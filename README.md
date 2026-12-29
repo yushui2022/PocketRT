@@ -3,15 +3,15 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/pocketrt-logo-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/pocketrt-logo-light.svg">
-  <img src="docs/assets/pocketrt-logo-light.svg" width="290" alt="PocketRT">
+  <img src="docs/assets/pocketrt-logo-light.svg" width="280" alt="PocketRT">
 </picture>
 
 ### Ultra-Lightweight Heterogeneous Multimodal & Structured Inference Runtime for iOS & Android
 
 <p>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-16a34a?style=flat-square" alt="MIT License"></a>
-  <a href="docs/BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/iOS_arm64_Delta-+319.2_KB-b04322?style=flat-square" alt="iOS Binary Delta"></a>
-  <a href="docs/BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/Android_AAR-299.5_KB_(14_Vulkan_SPIR--V_%7C_16KB_Aligned)-0d9488?style=flat-square" alt="Android AAR Size"></a>
+  <a href="docs/BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/iOS_arm64_Delta-+319.2_KB-0d9488?style=flat-square" alt="iOS Binary Delta"></a>
+  <a href="docs/BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/Android_AAR-299.5_KB_(14_Vulkan_SPIR--V_%7C_16KB_Aligned)-0f766e?style=flat-square" alt="Android AAR Size"></a>
   <a href="docs/BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/iPhone_13_4--VLM_ANE-32K_Ctx_%7C_33--74MB_RAM_%7C_1.30x_Spec-0f172a?style=flat-square" alt="iPhone 13 4-Family VLM CoreML ANE + 32K Ctx + Speculative Verified"></a>
   <a href="docs/BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/Android_HW_Verified-Adreno_740_%2B_Mali--G52-1d4ed8?style=flat-square" alt="Physical Android Adreno 740 + Mali-G52 Verified"></a>
   <img src="https://img.shields.io/badge/Platforms-iOS_16%2B_%7C_Android_8%2B_%7C_macOS_%7C_Linux-475569?style=flat-square" alt="Platforms">
