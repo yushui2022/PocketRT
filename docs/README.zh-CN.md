@@ -6,14 +6,12 @@
   <img src="assets/pocketrt-logo-light.svg" width="290" alt="PocketRT">
 </picture>
 
-### 面向 iOS 与 Android 的跨平台超轻量异构多模态与结构化推理运行时
+### 面向 iOS 与 Android 的轻量级 C++20 多模态与结构化 JSON 推理运行时
 
 <p>
   <a href="../LICENSE"><img src="https://img.shields.io/badge/开源协议-MIT-16a34a?style=flat-square" alt="MIT"></a>
-  <a href="BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/iOS_arm64_净增量-+319.2_KB-b04322?style=flat-square" alt="iOS 净增量"></a>
-  <a href="BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/Android_AAR-299.5_KB_(14_Vulkan_SPIR--V_%7C_16KB对齐)-0d9488?style=flat-square" alt="Android AAR 体积"></a>
-  <a href="BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/iPhone_13_四大VLM实测-32K上下文_%7C_33--74MB内存_%7C_1.30x投机解码-0f172a?style=flat-square" alt="iPhone 13 四家族 VLM CoreML ANE + 32K + 投机解码实测"></a>
-  <a href="BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/安卓真机双架构实测-骁龙Adreno_740_%2B_Mali--G52-1d4ed8?style=flat-square" alt="安卓真机实测"></a>
+  <a href="BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/iOS_arm64_增量-+303_KB-b04322?style=flat-square" alt="iOS 增量"></a>
+  <a href="BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/Android_AAR-299.5_KB-0d9488?style=flat-square" alt="Android AAR"></a>
   <img src="https://img.shields.io/badge/平台-iOS_16%2B_%7C_Android_8%2B_%7C_macOS_%7C_Linux-475569?style=flat-square" alt="支持平台">
 </p>
 
@@ -22,67 +20,80 @@
 </p>
 
 <p>
-  <a href="#核心技术特性">核心特性</a> ·
+  <a href="#与-llamacpp-同场实测4gb-iphone-13">同场对比 llama.cpp</a> ·
+  <a href="#核心能力">核心能力</a> ·
   <a href="MODELS.md">官方模型清单</a> ·
-  <a href="#本地一键验证与体积审计">构建与真机实测</a> ·
-  <a href="BENCHMARK_REPORT.md">性能与体积报告</a> ·
-  <a href="../plan.md">研发总纲</a>
+  <a href="#本地构建展示-app-与复现测试">构建与真机实测</a> ·
+  <a href="BENCHMARK_REPORT.md">完整测试报告</a>
 </p>
 
 </div>
 
 ---
 
-**PocketRT** 是一个 **100% 中立、纯 MIT 永久免费可商用** 的跨平台（iOS + Android + macOS/Linux）C++20 异构多模态推理引擎与 3 行代码原生嵌入式 SDK（`Swift Package` + `Android AAR`）。
+**PocketRT** 是一个独立编写（非 `llama.cpp` fork）、纯 MIT 协议的 C++20 跨平台推理运行时与原生 SDK（`Swift Package` + `Android AAR`），专门用于在生产级 iOS / Android App 内直接嵌入 **0.5B–2B 视觉语言与工具调用模型**（`Qwen3-VL`、`MiniCPM-V 4.7`、`LiquidAI LFM2.5-VL`、`SmolVLM2`、`Qwen2.5/3`），并在 **4GB 内存老机型（如 iPhone 13）** 上稳定运行。
 
-它向下整合芯片原厂底层加速原语（**Apple Metal、Accelerate AMX & CoreML 16 核 ANE**、**运行时 `AT_HWCAP` / `FEAT_DotProd` 零 `SIGILL` 与纯向量 `4-M` `SDOT` 的 Arm KleidiAI-NEON 微内核**、**内置 14 枚 `spirv-val` 校验 SPIR-V 着色器与全模型单 `VkCommandBuffer` 层融合图的标准 `Vulkan 1.1+`** 以及可选的 **高通骁龙 `QNN Hexagon HTP` 动态视觉加速插件**），向上完全中立原生支持 **`Qwen3-VL-2B`（3D IMRoPE + DeepStack）、`MiniCPM-V 4.7`（Qwen3.5 DeltaNet 混合架构）、`LiquidAI LFM2.5-VL-450M`（ShortConv 混合架构）、`SmolVLM2-500M`（Idefics3）** 四大不同体系的端侧多模态架构，接入商业 iOS App 后的**最终真机二进制净增量仅 `+319.2 KB`**，包含实时相机 HUD + 离线票据 JSON OCR + 30 秒硬件跑分海报的完整 SwiftUI 展示 App 剥离后也仅 **`745 KB`**；Android `arm64-v8a` 打包 `.aar` 仅 **`299.5 KB`**（16KB 页对齐，剥离后 `.so` 仅 `691.8 KB`，零 `libvulkan.so` 强依赖）。
-
----
-
-## 核心技术特性
-
-1. **双端外科手术级超小体积（iOS `+319.2 KB` / Android AAR `299.5 KB` / 完整 iOS App `745 KB`）**：
-   彻底剔除 180 MB 级通用 `onnxruntime` 与数十种无关桌面架构，采用模块化 C++20 核心 + 分目录混合优化（`-Oz`/`-O3`）+ 外置 `.dSYM` 分离：3 切片通用 `PocketRT.xcframework` 仅 **2.82 MB**（相比 ~369 MB 传统组合缩小 **131 倍**）；Android `arm64-v8a` 原生 JNI `libpocketrt_jni.so`（含 14 枚内嵌 Vulkan 1.1 SPIR-V 着色器与全模型层融合图，无第三方 `.so` 依赖，严格满足 Android 15/16+ 16KB ELF 页对齐）仅 **`691.8 KB`**，打包 AAR 仅 **`299.5 KB`**。
-2. **4GB 老机型 iPhone 13「四大血统 VLM + 16 核 ANE + 16K–32K 按需分页长上下文」实测**：
-   通过匿名 `mmap` 16KB 页对齐按需分页 KV + `MADV_FREE_REUSABLE` 内存回收 + 按模型 `bytes_per_tok` 自适应上下文，已在物理 4GB iPhone 13 上将短对话脏内存直接再砍 **35%–46%**，同时把上下文扩大 **2×–16×**（全程严格 **0 次 decode 堆分配**、100% 合法小票 JSON）：
-   - **`LiquidAI/LFM2.5-VL-450M`**（自动 **`16K` 上下文** `Q8_0`）：ANE 视觉 **`84–88 ms`**，看图问答 **`107.5 tok/s`** · JSON **`141.6 eff tok/s`**，脏内存峰值直降至 **`47.6 MB`**；
-   - **`HuggingFaceTB/SmolVLM2-500M`**（自动 **`4K` 上下文** `Q8_0`）：ANE 视觉 **`83.6 ms`**，看图问答 **`73.1 tok/s`** · JSON **`100.8 eff tok/s`**，脏内存峰值直降至 **`33.4 MB`**；
-   - **`openbmb/MiniCPM-V-4.7-1B`**（自动 **`16K` `Q8_0` / `32K` `Q4_0`**）：在 4GB iPhone 13 上实测 **`32,768` 上下文 + `3,577` token 长日志大海捞针精准命中**（`117 tok/s` Prefill / `37.8–42.0 tok/s` Decode，峰值脏内存 `89.6 MB` → `trim` 后立刻回落至 `77.6 MB`）；
-   - **`Qwen/Qwen3-VL-2B-Instruct`**（`1.83 GB` mmap，自动 **`4K` `Q4_0` KV**）：ANE 视觉 **`143.8–168.4 ms`**，脏内存峰值仅 **`74.2 MB / 350 MB`**（比之前 `115.6 MB` 再降 36%！）。
-3. **无损 `M=4` 投机解码引擎（零额外权重、可扩展 `DraftProvider`）**：
-   内置 64 KB 固定环表 `PromptLookupDraftProvider`（未来直接插 DSpark / EAGLE-3 特征投机头）+ 纯向量 `vpaddq_s32 + vfmaq_f32` `4-M` `SDOT` 内核与 16 行 Cache-Line 缓冲，贪心 **100% 比特级无损一致**、采样严格保持目标分布，0 堆分配：
-   - **4GB iPhone 13（2 颗大核 A15）**：`LFM2.5-VL` `91.4 → 118.4 tok/s`（**`1.30×`**，`63 → 19` 步）、`MiniCPM-V-4.7` `29.6 → 36.2 tok/s`（**`1.22×`**，`36/36` 接受）、`Qwen2.5-0.5B` `72.2 → 85.9 tok/s`（**`1.19×`**，`46/46` 接受）；
-   - **Apple M5 Max（`64K` 自动上下文）**：`Qwen2.5-0.5B` **`375.3 tok/s`（`1.71×`）**、`LFM2.5-VL` **`623.5 tok/s`（`1.66×`）**、`MiniCPM-V-4.7` **`231.8 tok/s`（`1.40×`）**。
-4. **安卓真机双 GPU 架构实测（高通 Adreno 740 + ARM Mali-G52，不锁旗舰 NPU！）**：
-   - **小米红米 K70（骁龙 8 Gen 2 / `SM8550` / Adreno 740 / Android 16）**：14 枚 Vulkan SPIR-V 算子全过 Oracle（`cos=1.000000`），`Q4_0` 16-op Vulkan 硬件带宽翻倍（`2.10×`），Vulkan 单 `VkCommandBuffer` 层融合 Jump-Ahead 提速 **`3.24×`**，运行时 `AT_HWCAP` `DotProd` + 大小核绑核达 **`1,433.8 tok/s`**（`1.41×`），Dirty RAM **`17.2 MB`**；
-   - **RK3568（4×A55 / Mali-G52 / 3.4GB / Android 11）**：Vulkan `1080p NV12 → 448×448` + 1024 块 FNV-1a 哈希提速至 **`8.31 ms/frame`（`8.63×`）**，Dirty RAM **`17.1 MB`**。
-5. **生产级稳定性防护、真增量多轮对话 & `745 KB` iOS SwiftUI Showcase App（[`apps/ios-showcase/`](../apps/ios-showcase/)）**：
-   **100% 零网络纯净运行时**（官方验证模型直链与国内镜像统一收录在 [`docs/MODELS.md`](MODELS.md)）+ **真增量多轮对话（`continue_conversation`，零重算历史 KV）** + 可控 **Attention-Sink 滑动窗口** + **`Q4_0` KV** + **`prt_session_cancel()` 原子中断** + **超大图片（`4096×3072+`）安全降采样** + **Android `onTrimMemory` 触发 `MADV_DONTNEED` 主动还页** + **20 轮零污染会话隔离**；内置完整可运行的飞行模式实时相机 HUD、离线票据 JSON OCR 与 30 秒 Roofline 跑分海报 App。
+全部能力收口在单一稳定 C ABI（[`core/include/pocket_rt.h`](../core/include/pocket_rt.h)）之后，核心目标是 **极小二进制净增量（iOS `+303 KB` / Android AAR `299.5 KB`）**、**极低 iOS Jetsam 脏内存**、**Apple 16 核 ANE 视觉卸载**、以及 **Jump-Ahead 强约束 JSON 提取**，运行时 100% 零网络请求。
 
 ---
 
-## 本地一键验证与体积审计
+## 与 `llama.cpp` 同场实测（4GB iPhone 13）
+
+以下数据全部在同一台物理 **4GB iPhone 13（`iPhone14,5`，Apple A15，iOS 27.2.1）** 上用相同官方 GGUF 文件（`n_ctx=2048`）与相同 Mach `task_vm_info` 接口实测获得。对比基线 **`llama.cpp v1.2.0`** 为 `Release` 构建，全开 Metal 内嵌着色器、Accelerate、`libmtmd` 与 `-mcpu=apple-a15`（`DotProd + I8MM + FP16`）。
+
+> **内存口径说明**：**脏内存（`phys_footprint`）** 是 iOS Jetsam 判定是否杀进程的内核指标，不含只读 `mmap` 映射且可被系统随时回收的权重页；**总常驻内存（`resident_size` / Total RSS）** 同时计入脏内存与当前已读入内存的干净 `mmap` 权重页。下表同时列出三项口径。
+
+| 实测任务（同一份 GGUF 文件） | 引擎 / 后端模式 | 视觉编码 | 热 Prefill | Decode 速度 | 脏内存 (`phys_footprint`) | 总 RSS (`resident_size`) | Clean `mmap` |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **iOS `arm64` 链接后二进制增量** *(dead-strip + strip)* | `llama.cpp` (LLM + `mtmd`) | — | — | — | **`+11.72 MB`** *(仅 LLM 为 +10.55 MB)* | — | — |
+| | **PocketRT** (LLM + 四家族 VLM + ANE) | — | — | — | **`+302.7 KB`（小 `39.7×`）** | — | — |
+| **`Qwen2.5-0.5B Q4_0`** · 小票强约束 JSON | `llama.cpp` Metal + GBNF | — | **`32.9 ms`** | `22.1 tok/s` | `72.6 MB` | `537.6 MB` | `408.9 MB` |
+| | `llama.cpp` CPU + GBNF | — | `199.9 ms` | `39.4 tok/s` | `410.8 MB` | `740.0 MB` | `408.9 MB` |
+| | **PocketRT** (Jump-Ahead + 稀疏输出头) | — | `162.5 ms` | **`100.8 eff tok/s`** | **`31.4 MB`** | **`407.8 MB`** | `408.9 MB` |
+| **`LFM2.5-VL-450M Q4_0`** · 小票识图 (`448×448`) | `llama.cpp` Metal (`ngl=99`) | `227.5 ms` | **`138.3 ms`** | `87.9 tok/s` | `253.7 MB` | `523.4 MB` | `389.5 MB` |
+| | **PocketRT** (16 核 ANE + NEON) | **`89.4 ms`** | `426.2 ms` | **`107.5 tok/s`** | **`48.3 MB`** | **`280.9 MB`** | `389.5 MB` |
+| **`MiniCPM-V-4.7-1B Q4_0`** · 小票识图 (`448×448`) | `llama.cpp` Metal (`ngl=99`) | `938.4 ms` | **`260.5 ms`** | `33.8 tok/s` | `1,242.0 MB` | `1,582.9 MB` | `1,673.0 MB` |
+| | **PocketRT** (16 核 ANE + NEON) | **`152.4 ms`** | `299.6 ms` | **`41.1 tok/s`** | **`98.1 MB`** | **`546.1 MB`** | `1,673.0 MB` |
+| **`Qwen3-VL-2B Q4_K_M`** · 小票识图 (`Q4_0` KV) | `llama.cpp` Metal (`ngl=99`) | **`SIGKILL`** | *Jetsam 杀进程* | *加载阶段 OOM* | *超出 4GB Jetsam 上限* | — | `1,837.5 MB` |
+| | **PocketRT** (16 核 ANE + NEON) | **`176.0 ms`** | `2,421.7 ms` | **`15.1 tok/s`** | **`71.9 MB`** | `1,105.0 MB` | `1,837.5 MB` |
+
+**坦诚取舍（各自适合的场景）：**
+- **适合选 PocketRT 的场景**：把 0.5B–2B 视觉或 JSON 提取能力直接嵌入对包体与内存敏感的商业 App——iOS 二进制小 `39.7×`，多模态脏内存低 `5×–12.7×`（4GB iPhone 13 能稳跑 2B VLM），16 核 ANE 视觉编码快 `2.5×–6.2×`，强约束 JSON 提取快 `3.5×–4.5×`，支持 16K–32K 按需分页长上下文、无损 `M=4` 投机解码，且 decode 循环严格 0 堆分配。
+- **适合选 `llama.cpp` 的场景**：桌面/服务器大内存 GPU 推理（例如 64GB M5 Max 上 `llama.cpp` Metal 自由生成快 `2×–3×`）、极致的 Metal Prefill 首字延迟（`11–40 ms` vs `100–795 ms`）、不希望承担 CoreML ANE 首次安装后的单次 `aned` 编译耗时（`~4–15 s`，之后系统缓存；PocketRT CPU 视觉兜底冷加载仅 `42–188 ms`），或需要覆盖 100+ 模型架构与服务端并发。
+
+> Apple M5 Max 同场对比、四家族 VLM 完整数据、32K 长文本大海捞针、投机解码（`1.19×–1.71×`）以及安卓真机双 GPU 实测（**红米 K70 Adreno 740** + **RK3568 Mali-G52**，14 枚 `spirv-val` 校验 Vulkan 1.1 着色器，16KB ELF 页对齐）详见 [BENCHMARK_REPORT.md](BENCHMARK_REPORT.md)。本地可用 [`scripts/bench_vs_llamacpp.sh`](../scripts/bench_vs_llamacpp.sh) 一键复现。
+
+---
+
+## 核心能力
+
+- **芯片原厂异构底座**：Apple Metal、Accelerate AMX、CoreML 16 核 ANE、运行时 `FEAT_DotProd` / `AT_HWCAP` 零 `SIGILL` 的 Arm64 `SDOT` 微内核、14 枚内嵌 Vulkan 1.1+ SPIR-V 着色器（`dlopen` 动态加载，无 `libvulkan.so` 硬依赖），以及可选高通 QNN Hexagon HTP 插件。
+- **强约束结构化 JSON 与工具调用**：Jump-Ahead 压缩状态机跳过确定性 JSON 语法字面量，并配合稀疏 LM Head（`matvec_rows`）仅计算合法候选词行，100% 输出合法 `Swift Codable` / `Kotlin Serializable` 结构。
+- **4GB 移动端生产级稳健性**：匿名 `mmap` 按需分页 KV（16K–32K）+ `MADV_FREE_REUSABLE`/`MADV_DONTNEED` 主动还页、`Q4_0`/`Q8_0` KV 量化、真增量多轮对话（`continue_conversation`）、Attention-Sink 滑动窗口、`cancel()` 原子中断与超大图片安全降采样。
+- **纯净零网络运行时**：官方校验模型直链与国内镜像统一维护在 [MODELS.md](MODELS.md)，SDK 内部零外网请求。
+
+---
+
+## 本地构建、展示 App 与复现测试
 
 ```bash
-# 1. 运行九项数值对拍、长上下文按需分页、无损投机解码与增量多轮对话测试 + 硬件带宽跑分 + Swift XCTest：
+# 1. 运行九项数值对拍测试、硬件带宽跑分与 Swift XCTest：
 ./scripts/run_tests_and_bench.sh
 
-# 2. 交叉编译三端通用 PocketRT.xcframework 并执行 iOS arm64 真机净增量审计：
-./scripts/build_xcframework.sh
-./scripts/audit_binary_size.sh
+# 2. 在 Mac 上一键复现 PocketRT vs. llama.cpp 同模型同场对比：
+./scripts/bench_vs_llamacpp.sh --llama-src /path/to/llama.cpp --llama-build /path/to/llama.cpp/build-metal --models-dir /path/to/ggufs --image receipt.png
 
-# 3. 将任意支持的视觉 mmproj（MiniCPM-V-4.7 / Qwen3-VL / LFM2.5-VL / SmolVLM2）一键导出编译为 Apple 16 核 ANE .mlmodelc：
-python3 tools/export_coreml_ane.py --mmproj mmproj.gguf --out Vision_ANE.mlpackage --quant lut8 --compile
+# 3. 编译三端通用 PocketRT.xcframework (2.82 MB) 并审计 iOS arm64 体积净增量：
+./scripts/build_xcframework.sh && ./scripts/audit_binary_size.sh
 
-# 4. 一键编译安装 745 KB SwiftUI 真机展示 App（飞行模式实时相机 HUD / 离线票据 JSON / 30秒跑分海报）到 USB 连接的 iPhone：
+# 4. 一键编译安装 745 KB SwiftUI 真机展示 App（离线票据 JSON OCR / 实时相机 HUD / 跑分海报）到 USB iPhone：
 ./scripts/run_showcase_ios.sh <DEVICE_UDID>
 
-# 5. 一键在 USB 连接的 iPhone 真机（如 4GB iPhone 13）上运行 7 模型 / 4 家族 VLM 自动化硬件门禁实测：
-./scripts/run_on_iphone.sh <DEVICE_UDID>
+# 5. 将支持的 mmproj 导出并编译为 Apple 16 核 ANE Bundle (.mlmodelc)：
+python3 tools/export_coreml_ane.py --mmproj mmproj.gguf --out Vision_ANE.mlpackage --quant lut8 --compile
 
-# 6. 交叉编译 Android arm64-v8a（14 枚内嵌 Vulkan 1.1 SPIR-V + 运行时 AT_HWCAP DotProd + 16KB 对齐 AAR）并在安卓真机实测：
-./scripts/build_android_aar.sh
-./scripts/run_on_android.sh --models-dir <GGUF模型目录>
+# 6. 编译 Android arm64-v8a AAR（299.5 KB，16KB 页对齐）并跑真机 ADB 验证：
+./scripts/build_android_aar.sh && ./scripts/run_on_android.sh --models-dir /path/to/ggufs
 ```
 
-详细实测数据见 [BENCHMARK_REPORT.md](BENCHMARK_REPORT.md)，协作与 PR 规范见 [../CONTRIBUTING.md](../CONTRIBUTING.md)。
+更多信息见 [MODELS.md](MODELS.md)（官方模型清单）、[BENCHMARK_REPORT.md](BENCHMARK_REPORT.md)（完整报告）、[../plan.md](../plan.md)（架构设计）与 [../CONTRIBUTING.md](../CONTRIBUTING.md)（协作规范）。

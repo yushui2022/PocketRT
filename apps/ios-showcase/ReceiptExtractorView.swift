@@ -146,10 +146,10 @@ struct ReceiptExtractorView: View {
                             LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
                                 metricBox(telemetry.usedANE ? "ANE Vision" : "CPU Vision", String(format: "%.1f ms", telemetry.visionEncodeMs), .cyan)
                                 metricBox("Eff Speed", String(format: "%.1f t/s", telemetry.effectiveTokPerSec), .mint)
-                                metricBox("Dirty RAM", String(format: "%.1f MB", telemetry.dirtyRamMB), .yellow)
+                                metricBox("Dirty (phys)", String(format: "%.1f MB", telemetry.dirtyRamMB), .yellow)
                                 metricBox("Prefill", String(format: "%.0f ms", telemetry.prefillMs), .white)
-                                metricBox("Fwd Steps", "\(telemetry.forwardSteps)", .orange)
-                                metricBox("Allocs", "\(telemetry.decodeAllocs)", .green)
+                                metricBox("mmap Weights", String(format: "%.0f MB", engine.mmapWeightMB), .orange)
+                                metricBox("Decode Allocs", "\(telemetry.decodeAllocs)", .green)
                             }
                         }
                         .padding(14)

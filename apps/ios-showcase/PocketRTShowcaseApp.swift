@@ -18,9 +18,14 @@ struct PocketRTShowcaseApp: App {
                     Text("PocketRT")
                         .font(.system(size: 12, weight: .heavy, design: .monospaced))
                         .foregroundColor(.mint)
-                    Text(String(format: "· %.0f/%.0fM", engine.dirtyRamMB, engine.budgetMB))
+                    Text(String(format: "· Dirty %.0f/%.0fM", engine.dirtyRamMB, engine.budgetMB))
                         .font(.system(size: 11, weight: .semibold, design: .monospaced))
                         .foregroundColor(.gray)
+                    if engine.mmapWeightMB > 1 {
+                        Text(String(format: "mmap %.0fM", engine.mmapWeightMB))
+                            .font(.system(size: 10, weight: .medium, design: .monospaced))
+                            .foregroundColor(.gray.opacity(0.85))
+                    }
                     if engine.maxContextTokens > 0 {
                         Text("\(engine.maxContextTokens / 1024)K·\(engine.activeKVLabel)")
                             .font(.system(size: 10, weight: .bold, design: .monospaced))

@@ -106,10 +106,10 @@ struct RooflineBenchView: View {
                     HStack(spacing: 10) {
                         bigStat(t.usedANE ? "16-Core ANE" : "CPU ViT", String(format: "%.0f ms", t.visionEncodeMs), .cyan)
                         bigStat("JSON Speed", String(format: "%.1f t/s", t.effectiveTokPerSec), .mint)
-                        bigStat("Dirty RAM", String(format: "%.0f MB", t.dirtyRamMB), .yellow)
+                        bigStat("Dirty (phys)", String(format: "%.0f MB", t.dirtyRamMB), .yellow)
                     }
                     HStack {
-                        Text("Decode Heap Allocs: \(t.decodeAllocs)")
+                        Text(String(format: "Clean mmap: %.0f MB · Allocs: %llu", engine.mmapWeightMB, t.decodeAllocs))
                         Spacer()
                         Text("100% Offline · MIT")
                     }
