@@ -1,6 +1,12 @@
 <div align="center">
 
-# PocketRT
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/pocketrt-logo-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/pocketrt-logo-light.svg" />
+  <img alt="PocketRT — Heterogeneous Edge Runtime" src="docs/assets/pocketrt-logo-light.svg" width="348" />
+</picture>
+
+<br />
 
 **Ultra-Lightweight Heterogeneous Multimodal & Structured Inference Runtime for iOS & Android**
 
