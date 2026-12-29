@@ -208,7 +208,10 @@ prt_status_t GGUFModelFile::open_mmap(const char* path) {
     }
 
     const size_t fsize = static_cast<size_t>(st.st_size);
-    void* mapped = ::mmap(nullptr, fsize, PROT_READ, MAP_PRIVATE, fd, 0);
+    // Use MAP_SHARED on O_RDONLY files: prevents Apple XNU Mach VM from creating a
+    // copy-on-write shadow object (charging clean pages to dirty `phys_footprint`!)
+    // when Metal GPU `newBufferWithBytesNoCopy` and CPU read the same GGUF/mmproj file.
+    void* mapped = ::mmap(nullptr, fsize, PROT_READ, MAP_SHARED, fd, 0);
     ::close(fd);
     if (mapped == MAP_FAILED) {
         return PRT_ERR_IO_MMAP_FAILED;

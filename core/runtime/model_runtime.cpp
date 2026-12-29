@@ -267,6 +267,9 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
     }
 
     backend_->register_mmap_weights(gguf_.mmap_base(), gguf_.mmap_size());
+    if (mmproj_gguf_.mmap_base() && mmproj_gguf_.mmap_size() > 0) {
+        backend_->register_mmap_weights(mmproj_gguf_.mmap_base(), mmproj_gguf_.mmap_size());
+    }
 
     // Resolve KV cache quantization + model-aware adaptive context window.
     // Because QuantizedKVCache uses demand-paged anonymous mmap with 16KB per-layer alignment,
@@ -328,56 +331,90 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
         }
     }
 
-    // Optional whole-model resident single-command-buffer graph (e.g. Vulkan layer fusion).
-    // Restricted to standard dense causal Transformer backbones with Q8_0 KV cache (excludes Qwen3.5 DeltaNet,
-    // LFM2 ShortConv, Qwen3-VL 3D IMRoPE + DeepStack visual injection, Q4_0 KV, and sliding-window eviction).
-    if (!hp_.hybrid_qwen35 && !hp_.hybrid_lfm2 && !hp_.use_imrope && hp_.n_deepstack_layers == 0 &&
-        resolved_kv_quant_ == PRT_KV_QUANT_Q8_0 &&
-        cfg.sliding_window_sink_tokens == 0 &&
-        backend_->type() == PRT_BACKEND_VULKAN &&
-        output_norm_ && output_weight_ && !llm_layers_.empty()) {
+    // Whole-model single-command-buffer fused GPU execution:
+    // - Apple Metal: supports ALL 4 architectures (Dense Causal, Qwen3-VL 3D IMRoPE + DeepStack,
+    //   LFM2 ShortConv, Qwen3.5 Gated DeltaNet) + Q8_0/Q4_0 zero-copy demand-paged KV + Sparse FSM LM Head!
+    // - Android Vulkan: standard dense causal Transformer backbones with Q8_0 KV cache.
+    const bool enable_metal_graph = (backend_->type() == PRT_BACKEND_METAL &&
+                                     output_norm_ && output_weight_ && !llm_layers_.empty());
+    const bool enable_vulkan_graph = (!hp_.hybrid_qwen35 && !hp_.hybrid_lfm2 && !hp_.use_imrope &&
+                                      hp_.n_deepstack_layers == 0 &&
+                                      resolved_kv_quant_ == PRT_KV_QUANT_Q8_0 &&
+                                      cfg.sliding_window_sink_tokens == 0 &&
+                                      backend_->type() == PRT_BACKEND_VULKAN &&
+                                      output_norm_ && output_weight_ && !llm_layers_.empty());
+    if (enable_metal_graph || enable_vulkan_graph) {
         std::vector<LlmLayerGraphDesc> gl(hp_.n_layers);
         for (uint32_t l = 0; l < hp_.n_layers; ++l) {
             const auto& lw = llm_layers_[l];
             auto ref = [](const TensorView* tv) -> GraphTensorRef {
                 return tv ? GraphTensorRef{tv->type, tv->data} : GraphTensorRef{};
             };
-            gl[l].attn_norm = ref(lw.attn_norm);
-            gl[l].wq        = ref(lw.wq);
-            gl[l].wk        = ref(lw.wk);
-            gl[l].wv        = ref(lw.wv);
-            gl[l].bq        = ref(lw.bq);
-            gl[l].bk        = ref(lw.bk);
-            gl[l].bv        = ref(lw.bv);
-            gl[l].q_norm    = ref(lw.q_norm);
-            gl[l].k_norm    = ref(lw.k_norm);
-            gl[l].wo        = ref(lw.wo);
-            gl[l].ffn_norm  = ref(lw.ffn_norm);
-            gl[l].w_gate    = ref(lw.w_gate);
-            gl[l].w_up      = ref(lw.w_up);
-            gl[l].w_down    = ref(lw.w_down);
+            gl[l].is_recurrent   = (l < hp_.is_recurrent.size()) ? hp_.is_recurrent[l] : 0;
+            gl[l].slot           = (l < hp_.layer_slot.size()) ? hp_.layer_slot[l] : l;
+            gl[l].attn_norm      = ref(lw.attn_norm);
+            gl[l].wq             = ref(lw.wq);
+            gl[l].wk             = ref(lw.wk);
+            gl[l].wv             = ref(lw.wv);
+            gl[l].bq             = ref(lw.bq);
+            gl[l].bk             = ref(lw.bk);
+            gl[l].bv             = ref(lw.bv);
+            gl[l].q_norm         = ref(lw.q_norm);
+            gl[l].k_norm         = ref(lw.k_norm);
+            gl[l].wo             = ref(lw.wo);
+            gl[l].ffn_norm       = ref(lw.ffn_norm);
+            gl[l].w_gate         = ref(lw.w_gate);
+            gl[l].w_up           = ref(lw.w_up);
+            gl[l].w_down         = ref(lw.w_down);
+            gl[l].post_attn_norm = ref(lw.post_attn_norm);
+            gl[l].ssm_qkv        = ref(lw.ssm_qkv);
+            gl[l].ssm_z          = ref(lw.ssm_z);
+            gl[l].ssm_alpha      = ref(lw.ssm_alpha);
+            gl[l].ssm_beta       = ref(lw.ssm_beta);
+            gl[l].ssm_a          = ref(lw.ssm_a);
+            gl[l].ssm_dt_bias    = ref(lw.ssm_dt_bias);
+            gl[l].ssm_conv1d     = ref(lw.ssm_conv1d);
+            gl[l].ssm_norm       = ref(lw.ssm_norm);
+            gl[l].ssm_out        = ref(lw.ssm_out);
+            gl[l].sc_conv        = ref(lw.sc_conv);
+            gl[l].sc_in_proj     = ref(lw.sc_in_proj);
+            gl[l].sc_out_proj    = ref(lw.sc_out_proj);
         }
         LlmModelGraphDesc gd {};
-        gd.n_layers = hp_.n_layers;
-        gd.hidden_dim = hp_.hidden_dim;
-        gd.ffn_dim = hp_.ffn_dim;
-        gd.n_heads = hp_.n_heads;
-        gd.n_kv_heads = hp_.n_kv_heads;
-        gd.head_dim = hp_.head_dim;
-        gd.vocab_size = hp_.vocab_size;
-        gd.rms_eps = hp_.rms_eps;
-        gd.rope_theta = hp_.rope_theta;
-        gd.rope_neox = hp_.rope_neox;
+        gd.n_layers           = hp_.n_layers;
+        gd.hidden_dim         = hp_.hidden_dim;
+        gd.ffn_dim            = hp_.ffn_dim;
+        gd.n_heads            = hp_.n_heads;
+        gd.n_kv_heads         = hp_.n_kv_heads;
+        gd.head_dim           = hp_.head_dim;
+        gd.vocab_size         = hp_.vocab_size;
+        gd.rms_eps            = hp_.rms_eps;
+        gd.rope_theta         = hp_.rope_theta;
+        gd.rope_neox          = hp_.rope_neox;
+        gd.rope_dims          = hp_.rope_dims;
+        gd.use_imrope         = hp_.use_imrope;
+        for (int k = 0; k < 4; ++k) gd.mrope_sections[k] = hp_.mrope_sections[k];
         gd.scale_depth_factor = hp_.scale_depth_factor;
-        gd.logit_scale = hp_.logit_scale;
-        gd.layers = gl.data();
-        gd.output_norm = {output_norm_->type, output_norm_->data};
-        gd.output_weight = {output_weight_->type, output_weight_->data};
+        gd.logit_scale        = hp_.logit_scale;
+        gd.hybrid_qwen35      = hp_.hybrid_qwen35;
+        gd.hybrid_lfm2        = hp_.hybrid_lfm2;
+        gd.ssm_conv_kernel    = hp_.ssm_conv_kernel;
+        gd.ssm_head_k_dim     = hp_.ssm_head_k_dim;
+        gd.ssm_n_k_heads      = hp_.ssm_n_k_heads;
+        gd.ssm_n_v_heads      = hp_.ssm_n_v_heads;
+        gd.ssm_head_v_dim     = hp_.ssm_head_v_dim;
+        gd.layers             = gl.data();
+        gd.output_norm        = {output_norm_->type, output_norm_->data};
+        gd.output_weight      = {output_weight_->type, output_weight_->data};
 
+        const uint32_t max_chunk = (mem_policy_.tier == PRT_MEM_TIER_4GB_STRICT) ? 128u : 256u;
+        const uint32_t graph_batch = enable_metal_graph
+            ? std::min<uint32_t>(resolved_max_context_tokens_, max_chunk)
+            : 64u;
         const uint64_t gpu_budget = (mem_policy_.tier == PRT_MEM_TIER_4GB_STRICT)
             ? (175ULL * 1024ULL * 1024ULL)
             : (mem_policy_.max_dirty_ram_bytes / 2ULL);
-        backend_->prepare_llm_graph(gd, resolved_max_context_tokens_, 64u, gpu_budget);
+        backend_->prepare_llm_graph(gd, resolved_max_context_tokens_, graph_batch, gpu_budget);
     }
 
     // Optional NPU Vision Offload (CoreML ANE on iOS/macOS, Qualcomm QNN HTP plugin on Snapdragon)
@@ -476,8 +513,47 @@ prt_status_t EngineImpl::forward_llm_embeddings(
     uint32_t num_active_logit_rows,
     const DeepStackBatchView* deepstack,
     bool compute_all_logits,
-    float* out_rec_step_snapshots
+    float* out_rec_step_snapshots,
+    uint32_t* out_argmax_token,
+    bool* out_argmax_computed
 ) {
+    if (out_argmax_computed) *out_argmax_computed = false;
+    if (batch_m == 0) return PRT_ERR_INVALID_ARGUMENT;
+    if (start_pos + batch_m > kv_cache.max_seq_len()) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+
+    // Fast path 1: Unified zero-copy single-MTLCommandBuffer Apple Metal GPU graph
+    // (supports Dense Causal, Qwen3-VL 3D IMRoPE + DeepStack, LFM2 ShortConv, Qwen3.5 DeltaNet,
+    // Q8_0/Q4_0 KV, Sparse FSM LM Head, on-GPU greedy argmax, and M=4 batched speculative verify!).
+    {
+        LlmGraphRunParams grp {};
+        grp.kv_cache              = &kv_cache;
+        grp.input_embeds          = input_embeds;
+        grp.batch_m               = batch_m;
+        grp.start_pos             = start_pos;
+        grp.rope_base             = kv_cache.current_rope_pos();
+        grp.pos_4d                = pos_4d;
+        if (deepstack && deepstack->data && deepstack->count > 0) {
+            grp.deepstack_data     = deepstack->data;
+            grp.deepstack_offset   = deepstack->batch_offset;
+            grp.deepstack_count    = deepstack->count;
+            grp.deepstack_n_layers = deepstack->n_layers;
+        }
+        if (active_logit_rows && num_active_logit_rows > 0 && tokenizer_.vocab_size() <= hp_.vocab_size) {
+            grp.active_logit_rows     = active_logit_rows;
+            grp.num_active_logit_rows = num_active_logit_rows;
+        }
+        grp.compute_all_logits     = compute_all_logits;
+        grp.out_logits             = out_last_logits;
+        grp.out_argmax_token       = out_argmax_token;
+        grp.out_argmax_computed    = out_argmax_computed;
+        grp.out_rec_step_snapshots = out_rec_step_snapshots;
+        if (backend_->forward_llm_unified_graph(grp)) {
+            kv_cache.advance_seq_len(start_pos + batch_m);
+            if (!pos_4d) kv_cache.advance_rope_pos(batch_m);
+            return PRT_OK;
+        }
+    }
+
     if (hp_.hybrid_qwen35) {
         return forward_qwen35_hybrid(
             input_embeds, batch_m, start_pos, kv_cache, arena, out_last_logits,
@@ -490,8 +566,6 @@ prt_status_t EngineImpl::forward_llm_embeddings(
             active_logit_rows, num_active_logit_rows, compute_all_logits, out_rec_step_snapshots
         );
     }
-    if (batch_m == 0) return PRT_ERR_INVALID_ARGUMENT;
-    if (start_pos + batch_m > kv_cache.max_seq_len()) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
 
     StaticArena::Scope scope(arena);
     const uint32_t h = hp_.hidden_dim;
@@ -1328,6 +1402,10 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
     if (!logits) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
 
     // 1. Prefill visual embeddings + text prompt embeddings (with chunked prefill & exact 4D IMRoPE)
+    const bool greedy_unconstrained = (!constrained && opts.temperature <= 1e-5f);
+    bool pre_argmax_ok = false;
+    uint32_t pre_argmax_id = 0;
+
     auto t_pre0 = Clock::now();
     {
         // If constrained & jump-ahead has an initial deterministic prefix (e.g. `{"merchant":"`),
@@ -1480,7 +1558,11 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
                 pos_ptr,
                 is_last ? pre_sparse_ids : nullptr,
                 is_last ? pre_sparse_cnt : 0u,
-                ds_ptr
+                ds_ptr,
+                false,
+                nullptr,
+                (is_last && greedy_unconstrained) ? &pre_argmax_id : nullptr,
+                (is_last && greedy_unconstrained) ? &pre_argmax_ok : nullptr
             );
             if (st != PRT_OK) return st;
         }
@@ -1582,8 +1664,8 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
         return false;
     };
 
-    bool has_pending_token = false;
-    uint32_t pending_token = 0;
+    bool has_pending_token = pre_argmax_ok;
+    uint32_t pending_token = pre_argmax_id;
     uint32_t spec_backoff = 0;
     auto t_dec0 = Clock::now();
 
@@ -1834,11 +1916,20 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
             const uint32_t* sparse_ids = nullptr;
             uint32_t sparse_cnt = 0;
             if (constrained) json_fsm_.sparse_candidate_tokens(sparse_ids, sparse_cnt);
+            uint32_t step_argmax_id = 0;
+            bool step_argmax_ok = false;
+            const bool want_step_argmax = (greedy_unconstrained && bm == 1u);
             prt_status_t st = engine_.forward_llm_embeddings(
                 step_embeds, bm, kv_cache_.current_len(), kv_cache_, arena_, logits,
-                nullptr, sparse_ids, sparse_cnt
+                nullptr, sparse_ids, sparse_cnt, nullptr, false, nullptr,
+                want_step_argmax ? &step_argmax_id : nullptr,
+                want_step_argmax ? &step_argmax_ok : nullptr
             );
             if (st != PRT_OK) return st;
+            if (step_argmax_ok) {
+                has_pending_token = true;
+                pending_token = step_argmax_id;
+            }
             has_pending_unfed_token_ = false;
             ++metrics.model_forward_steps;
         }

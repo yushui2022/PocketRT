@@ -271,7 +271,9 @@ public:
         uint32_t num_active_logit_rows = 0,
         const DeepStackBatchView* deepstack = nullptr,
         bool compute_all_logits = false,
-        float* out_rec_step_snapshots = nullptr
+        float* out_rec_step_snapshots = nullptr,
+        uint32_t* out_argmax_token = nullptr,
+        bool* out_argmax_computed = nullptr
     );
 
 private:

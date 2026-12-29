@@ -108,7 +108,7 @@ public:
     void pin_current_as_prefix() noexcept {
         pinned_len_ = cur_len_;
         pinned_rope_pos_ = rope_pos_;
-        if (!rec_state_.empty()) rec_snapshot_ = rec_state_; // snapshot outside decode (allocation allowed)
+        if (rec_mmap_ && rec_floats_ > 0) rec_snapshot_.assign(rec_mmap_, rec_mmap_ + rec_floats_);
     }
 
     // Advise the OS kernel to reclaim untouched/cleared KV tail pages beyond `cur_len_`
@@ -135,15 +135,25 @@ public:
     bool init_recurrent(uint32_t num_rec_layers, uint32_t conv_len, uint32_t conv_channels, size_t ssm_elems);
     uint32_t num_recurrent_layers() const noexcept { return num_rec_layers_; }
     float* conv_state(uint32_t rec_idx) noexcept {
-        return rec_state_.data() + static_cast<size_t>(rec_idx) * rec_stride_;
+        return rec_mmap_ + static_cast<size_t>(rec_idx) * rec_stride_;
     }
     float* ssm_state(uint32_t rec_idx) noexcept {
-        return rec_state_.data() + static_cast<size_t>(rec_idx) * rec_stride_ + conv_elems_;
+        return rec_mmap_ + static_cast<size_t>(rec_idx) * rec_stride_ + conv_elems_;
     }
-    float* recurrent_data() noexcept { return rec_state_.data(); }
-    const float* recurrent_data() const noexcept { return rec_state_.data(); }
-    size_t recurrent_floats() const noexcept { return rec_state_.size(); }
-    size_t recurrent_bytes() const noexcept { return rec_state_.size() * sizeof(float); }
+    float* recurrent_data() noexcept { return rec_mmap_; }
+    const float* recurrent_data() const noexcept { return rec_mmap_; }
+    size_t recurrent_floats() const noexcept { return rec_floats_; }
+    size_t recurrent_bytes() const noexcept { return rec_floats_ * sizeof(float); }
+    size_t recurrent_mmap_bytes() const noexcept { return rec_mmap_bytes_; }
+    size_t recurrent_conv_elems() const noexcept { return conv_elems_; }
+    size_t recurrent_layer_stride() const noexcept { return rec_stride_; }
+
+    // Raw zero-copy mmap accessors for Apple Silicon Unified Memory Metal binding (0 extra dirty RAM)
+    uint8_t* raw_kv_mmap_base() noexcept { return k_mmap_; }
+    size_t raw_kv_total_bytes() const noexcept { return total_reserved_bytes_; }
+    size_t raw_kv_half_bytes() const noexcept { return half_mmap_bytes_; }
+    size_t raw_kv_layer_stride_bytes() const noexcept { return layer_stride_bytes_; }
+    size_t raw_kv_token_row_bytes() const noexcept { return token_row_bytes_; }
 
     uint32_t current_len() const noexcept { return cur_len_; }
     uint32_t high_water_len() const noexcept { return high_water_len_; }
@@ -203,6 +213,7 @@ public:
 
 private:
     void release_mmap() noexcept;
+    void release_rec_mmap() noexcept;
 
     uint32_t num_layers_ = 0;
     uint32_t max_seq_len_ = 0;
@@ -228,7 +239,9 @@ private:
     uint32_t num_rec_layers_ = 0;
     size_t conv_elems_ = 0;
     size_t rec_stride_ = 0;
-    std::vector<float> rec_state_;
+    size_t rec_floats_ = 0;
+    size_t rec_mmap_bytes_ = 0;
+    float* rec_mmap_ = nullptr;
     std::vector<float> rec_snapshot_;
 };
 

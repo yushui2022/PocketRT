@@ -218,6 +218,20 @@ void* StaticArena::alloc_bytes(size_t byte_len, size_t alignment) noexcept {
 
 QuantizedKVCache::~QuantizedKVCache() {
     release_mmap();
+    release_rec_mmap();
+}
+
+void QuantizedKVCache::release_rec_mmap() noexcept {
+    if (rec_mmap_ && rec_mmap_bytes_ > 0) {
+#if defined(__APPLE__) || defined(__linux__) || defined(__ANDROID__)
+        ::munmap(rec_mmap_, rec_mmap_bytes_);
+#else
+        std::free(rec_mmap_);
+#endif
+    }
+    rec_mmap_ = nullptr;
+    rec_mmap_bytes_ = 0;
+    rec_floats_ = 0;
 }
 
 void QuantizedKVCache::release_mmap() noexcept {
@@ -361,12 +375,12 @@ void QuantizedKVCache::clear(bool keep_pinned_prefix) noexcept {
         rope_pos_ = 0;
         total_evicted_tokens_ = 0;
     }
-    if (!rec_state_.empty()) {
+    if (rec_mmap_ && rec_floats_ > 0) {
         // Recurrent state cannot be truncated like a KV cache: restore the pinned snapshot or zero it.
-        if (cur_len_ > 0 && rec_snapshot_.size() == rec_state_.size()) {
-            std::memcpy(rec_state_.data(), rec_snapshot_.data(), rec_state_.size() * sizeof(float));
+        if (cur_len_ > 0 && rec_snapshot_.size() == rec_floats_) {
+            std::memcpy(rec_mmap_, rec_snapshot_.data(), rec_floats_ * sizeof(float));
         } else {
-            std::memset(rec_state_.data(), 0, rec_state_.size() * sizeof(float));
+            std::memset(rec_mmap_, 0, rec_floats_ * sizeof(float));
         }
     }
     // Reclaim physical RAM pages back to iOS/Android OS when shrinking from a long sequence (>512 toks).
@@ -376,12 +390,36 @@ void QuantizedKVCache::clear(bool keep_pinned_prefix) noexcept {
 }
 
 bool QuantizedKVCache::init_recurrent(uint32_t num_rec_layers, uint32_t conv_len, uint32_t conv_channels, size_t ssm_elems) {
+    release_rec_mmap();
     num_rec_layers_ = num_rec_layers;
     conv_elems_ = static_cast<size_t>(conv_len) * conv_channels;
     rec_stride_ = conv_elems_ + ssm_elems;
-    rec_state_.assign(static_cast<size_t>(num_rec_layers) * rec_stride_, 0.0f);
+    rec_floats_ = static_cast<size_t>(num_rec_layers) * rec_stride_;
     rec_snapshot_.clear();
-    return num_rec_layers == 0 || !rec_state_.empty();
+    if (rec_floats_ == 0) return true;
+
+    const size_t raw_bytes = rec_floats_ * sizeof(float);
+    const size_t ps = std::max<size_t>(page_size_, 16384ULL);
+    const size_t aligned_bytes = (raw_bytes + ps - 1) & ~(ps - 1);
+#if defined(__APPLE__) || defined(__linux__) || defined(__ANDROID__)
+    void* ptr = ::mmap(nullptr, aligned_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (ptr == MAP_FAILED || !ptr) {
+        rec_floats_ = 0;
+        return false;
+    }
+    rec_mmap_ = static_cast<float*>(ptr);
+    rec_mmap_bytes_ = aligned_bytes;
+#else
+    void* ptr = nullptr;
+    if (::posix_memalign(&ptr, ps, aligned_bytes) != 0 || !ptr) {
+        rec_floats_ = 0;
+        return false;
+    }
+    std::memset(ptr, 0, aligned_bytes);
+    rec_mmap_ = static_cast<float*>(ptr);
+    rec_mmap_bytes_ = aligned_bytes;
+#endif
+    return true;
 }
 
 bool QuantizedKVCache::write_kv_batch(

@@ -125,7 +125,7 @@ final class EngineManager: ObservableObject {
         let fm = FileManager.default
         let docs = documentsURL
         let known: [(id: String, name: String, badge: String, gguf: String, mmproj: String?, ane: String?)] = [
-            ("lfm25-vl", "LFM2.5-VL-450M", "450M · 105 tok/s", "LFM2.5-VL-450M-Q4_0.gguf", "mmproj-LFM2.5-VL-450m-F16.gguf", "LFM25_ViT_512_ANE.mlmodelc"),
+            ("lfm25-vl", "LFM2.5-VL-450M", "450M · 110 tok/s", "LFM2.5-VL-450M-Q4_0.gguf", "mmproj-LFM2.5-VL-450m-F16.gguf", "LFM25_ViT_512_ANE.mlmodelc"),
             ("smolvlm2", "SmolVLM2-500M", "500M · 99 tok/s", "SmolVLM2-500M-Video-Instruct-Q8_0.gguf", "mmproj-SmolVLM2-500M-Video-Instruct-f16.gguf", "SmolVLM2_ViT_512_ANE.mlmodelc"),
             ("minicpmv47", "MiniCPM-V-4.7-1B", "1B · 16K-32K OCR", "MiniCPM-V-4_7-1B-Q4_0.gguf", "mmproj-model-f16.gguf", "MiniCPMV47_ViT_448_ANE.mlmodelc"),
             ("qwen3vl2b", "Qwen3-VL-2B", "2B · Q4 KV 4K", "Qwen3VL-2B-Instruct-Q4_K_M.gguf", "mmproj-Qwen3VL-2B-Instruct-F16.gguf", "Qwen3VL_2B_ViT_448_ANE.mlmodelc"),
@@ -205,7 +205,7 @@ final class EngineManager: ObservableObject {
                 if let oldE = holder.enginePtr { prt_engine_destroy(oldE); holder.enginePtr = nil }
 
                 var cfg = prt_default_engine_config()
-                cfg.backend = PRT_BACKEND_KLEIDIAI_CPU
+                cfg.backend = PRT_BACKEND_AUTO
                 cfg.memory_tier = PRT_MEM_TIER_4GB_STRICT
                 cfg.kv_quant = prt_kv_quant_t(rawValue: kvMode)
                 cfg.vision_accel = wantANE ? PRT_VISION_ACCEL_COREML_ANE : PRT_VISION_ACCEL_AUTO
