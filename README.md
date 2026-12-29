@@ -10,8 +10,8 @@
 
 <p>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-16a34a?style=flat-square" alt="MIT License"></a>
-  <a href="docs/BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/iOS_arm64_Delta-+157.6_KB-b04322?style=flat-square" alt="iOS Binary Delta"></a>
-  <a href="docs/BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/iPhone_13_4GB-25.35_GB%2Fs_(74.3%25)-0f172a?style=flat-square" alt="iPhone 13 Verified"></a>
+  <a href="docs/BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/iOS_arm64_Delta-+173.8_KB-b04322?style=flat-square" alt="iOS Binary Delta"></a>
+  <a href="docs/BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/iPhone_13_Qwen2.5--0.5B-72--92_tok%2Fs_%7C_29MB_RAM-0f172a?style=flat-square" alt="iPhone 13 Real Model Verified"></a>
   <a href="AGENTS.md"><img src="https://img.shields.io/badge/4GB_Dirty_RAM-%3C350_MB_Gate-2563eb?style=flat-square" alt="4GB Strict Budget"></a>
   <img src="https://img.shields.io/badge/Platforms-iOS_16%2B_%7C_Android_8%2B_%7C_macOS_%7C_Linux-475569?style=flat-square" alt="Platforms">
 </p>
@@ -44,10 +44,10 @@ Instead of bundling 350+ MB of monolithic C++ subtrees and generic ONNX runtimes
 | Metric / Capability | Typical Lab Mobile Demos (`llama + ORT`) | **PocketRT (`v0.1.0`)** |
 | :--- | :--- | :--- |
 | **License & Commercial Rights** | Often restricted or model-locked | **100% MIT · Multi-Model Neutral** |
-| **SDK Distribution Size** | ~369 MB (`189 MB llama + 180 MB ORT`) | **1.85 MB** universal 3-slice `.xcframework` (**200× smaller**) |
-| **Linked iOS `arm64` App Delta** | Tens of MBs | **`+157.6 KB` (`+0.154 MB`)** with separated `.dSYM` |
-| **4GB RAM Survival (iPhone 13 Verified)** | Unbounded KV/activations risk Jetsam kill | **Verified on physical 4GB iPhone 13: `35.4–54.5 MB` `phys_footprint` (`9.2 MB` background), `25.35 GB/s` (74.3% A15 peak), 0 decode `malloc`s** |
-| **Structured JSON & Tool Calls** | Token-by-token logit masking | **Jump-Ahead Compressed FSM (`2.13×–2.24×` faster, up to `6.27×` fewer weight reads)** |
+| **SDK Distribution Size** | ~369 MB (`189 MB llama + 180 MB ORT`) | **1.98 MB** universal 3-slice `.xcframework` (**186× smaller**) |
+| **Linked iOS `arm64` App Delta** | Tens of MBs | **`+173.8 KB` (`+0.170 MB`)** with separated `.dSYM` |
+| **4GB iPhone 13 Real-Model Verified** | Unbounded KV/activations risk Jetsam kill | **Official `Qwen2.5-0.5B-Instruct Q4_0` (`409 MiB`) live on 4GB iPhone 13: `110.5 ms` load, `72.0 tok/s` Q&A, `91.1–91.9 eff tok/s` JSON/Tools, **`29.02 MB`** peak Dirty RAM, `0` decode `malloc`s** |
+| **Structured JSON & Tool Calls** | Token-by-token logit masking | **Jump-Ahead Compressed FSM (`1.23×–3.42×` faster wall-clock, up to `6.27×` fewer weight reads)** |
 | **Heterogeneous Vision Split** | Monolithic GPU or CPU execution | **Fixed-shape ViT on ANE / Qualcomm QNN + Dynamic LLM on Metal / Vulkan / KleidiAI** |
 
 ---

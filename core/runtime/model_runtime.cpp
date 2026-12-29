@@ -78,6 +78,7 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
     if (st != PRT_OK) return st;
 
     tokenizer_.load_from_gguf(gguf_);
+    gguf_.release_tokenizer_metadata(); // Reclaim ~30-40 MB duplicate string arrays on 4GB phones!
 
     st = parse_hyperparams_and_bind_weights();
     if (st != PRT_OK) return st;
@@ -195,6 +196,11 @@ prt_status_t EngineImpl::parse_hyperparams_and_bind_weights() {
         lw.wq        = gguf_.find_tensor(p + "attn_q.weight");
         lw.wk        = gguf_.find_tensor(p + "attn_k.weight");
         lw.wv        = gguf_.find_tensor(p + "attn_v.weight");
+        lw.bq        = gguf_.find_tensor(p + "attn_q.bias");
+        lw.bk        = gguf_.find_tensor(p + "attn_k.bias");
+        lw.bv        = gguf_.find_tensor(p + "attn_v.bias");
+        lw.q_norm    = gguf_.find_tensor(p + "attn_q_norm.weight");
+        lw.k_norm    = gguf_.find_tensor(p + "attn_k_norm.weight");
         lw.wo        = gguf_.find_tensor(p + "attn_output.weight");
         lw.ffn_norm  = gguf_.find_tensor(p + "ffn_norm.weight");
         lw.w_gate    = gguf_.find_tensor(p + "ffn_gate.weight");
@@ -580,6 +586,28 @@ prt_status_t EngineImpl::forward_llm_embeddings(
         linear_op(lw.wk, x_norm, k_buf, kv_dim, h);
         linear_op(lw.wv, x_norm, v_buf, kv_dim, h);
 
+        // Optional Qwen2/Qwen2.5 QKV biases
+        if (lw.bq && lw.bq->type == TensorType::F32) {
+            const auto* b = static_cast<const float*>(lw.bq->data);
+            for (uint32_t m = 0; m < batch_m; ++m) vec_add_scaled_inplace(q_buf + size_t(m) * q_dim, b, 1.0f, q_dim);
+        }
+        if (lw.bk && lw.bk->type == TensorType::F32) {
+            const auto* b = static_cast<const float*>(lw.bk->data);
+            for (uint32_t m = 0; m < batch_m; ++m) vec_add_scaled_inplace(k_buf + size_t(m) * kv_dim, b, 1.0f, kv_dim);
+        }
+        if (lw.bv && lw.bv->type == TensorType::F32) {
+            const auto* b = static_cast<const float*>(lw.bv->data);
+            for (uint32_t m = 0; m < batch_m; ++m) vec_add_scaled_inplace(v_buf + size_t(m) * kv_dim, b, 1.0f, kv_dim);
+        }
+
+        // Optional Qwen3 per-head QK RMSNorm (applied per head before RoPE)
+        if (lw.q_norm && lw.q_norm->type == TensorType::F32) {
+            backend_->rmsnorm(q_buf, static_cast<const float*>(lw.q_norm->data), q_buf, batch_m * hp_.n_heads, hp_.head_dim, hp_.rms_eps);
+        }
+        if (lw.k_norm && lw.k_norm->type == TensorType::F32) {
+            backend_->rmsnorm(k_buf, static_cast<const float*>(lw.k_norm->data), k_buf, batch_m * hp_.n_kv_heads, hp_.head_dim, hp_.rms_eps);
+        }
+
         backend_->rope_inplace(q_buf, batch_m, hp_.n_heads, hp_.head_dim, pos_ids, hp_.rope_theta, hp_.rope_neox);
         backend_->rope_inplace(k_buf, batch_m, hp_.n_kv_heads, hp_.head_dim, pos_ids, hp_.rope_theta, hp_.rope_neox);
 
@@ -627,7 +655,8 @@ prt_status_t SessionImpl::init() {
         return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
     }
 
-    const size_t arena_cap = engine_.recommended_session_arena_bytes(std::min<uint32_t>(pol.default_context_tokens, 512u));
+    const uint32_t max_chunk = (pol.tier == PRT_MEM_TIER_4GB_STRICT) ? 128u : 256u;
+    const size_t arena_cap = engine_.recommended_session_arena_bytes(std::min<uint32_t>(pol.default_context_tokens, max_chunk));
     if (kv_cache_.allocated_bytes() + arena_cap > pol.max_dirty_ram_bytes) {
         return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
     }
@@ -681,7 +710,7 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
 
     const auto& hp = engine_.hparams();
     const auto& tok = engine_.tokenizer();
-    const bool add_bos = (kv_cache_.current_len() == 0);
+    const bool add_bos = tok.should_add_bos() && (kv_cache_.current_len() == 0);
     auto prompt_toks = tok.encode(prompt_utf8 ? prompt_utf8 : "", add_bos);
     if (prompt_toks.empty() && num_visual_tokens == 0) {
         prompt_toks.push_back(tok.bos_id());
