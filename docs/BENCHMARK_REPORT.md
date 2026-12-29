@@ -15,12 +15,12 @@ All measurements below are reproducible via `./scripts/run_tests_and_bench.sh`, 
 
 | Artifact Tier | Baseline (`llama.xcframework + onnxruntime.xcframework`) | **PocketRT (`POCKETRT_SLIM=ON`)** | Reduction |
 | :--- | :--- | :--- | :--- |
-| **1. Universal Apple `.xcframework` Disk Size** | ~369.00 MB (`189 MB + 180 MB`) | **2.79 MB** (`ios-arm64` + `ios-sim` + `macos-arm64`) | **132× smaller** |
-| **2. Single-Slice `ios-arm64` Library** | Multi-ten MB unstripped static archive | **`920.2 KB`** (`.a`) / **`368.4 KB`** (`.dylib`, `.dSYM` separated) | **>98% smaller** |
-| **3. Linked iOS `arm64` Mach-O App Binary Delta** | Prohibitive for size-sensitive mobile apps | **`+303.1 KB` (`+0.296 MB`)** (`48.5 KB` blank → `351.6 KB` linked) | **19.8× under 6 MB budget** |
-| **4. Complete Installable iOS SwiftUI Showcase App (`PocketRTShowcase.app`)** | 50+ MB consumer mobile AI apps | **`729 KB` (`0.71 MB`)** total stripped Mach-O binary (Camera HUD + JSON OCR + Roofline Poster + Engine!) | **75× smaller** |
-| **5. Android `arm64-v8a` Stripped JNI `.so` (`c++_static`)** | Tens of MBs (`libllama.so + libonnxruntime.so`) | **`685.5 KB` (`0.669 MB`)** (14 `spirv-val` SPIR-V shaders + whole-model Vulkan graph + runtime DotProd, 16KB aligned `0x4000`) | **>98% smaller** |
-| **6. Android Packaged `PocketRT-arm64-v8a.aar`** | Tens of MBs | **`295.5 KB` (`0.289 MB`)** compressed APK delta | **Android 15/16+ 16KB ready** |
+| **1. Universal Apple `.xcframework` Disk Size** | ~369.00 MB (`189 MB + 180 MB`) | **2.82 MB** (`ios-arm64` + `ios-sim` + `macos-arm64`) | **131× smaller** |
+| **2. Single-Slice `ios-arm64` Library** | Multi-ten MB unstripped static archive | **`928.5 KB`** (`.a`) / **`368.8 KB`** (`.dylib`, `.dSYM` separated) | **>98% smaller** |
+| **3. Linked iOS `arm64` Mach-O App Binary Delta** | Prohibitive for size-sensitive mobile apps | **`+319.2 KB` (`+0.312 MB`)** (`48.5 KB` blank → `367.7 KB` linked) | **18.8× under 6 MB budget** |
+| **4. Complete Installable iOS SwiftUI Showcase App (`PocketRTShowcase.app`)** | 50+ MB consumer mobile AI apps | **`745 KB` (`0.73 MB`)** total stripped Mach-O binary (Camera HUD + JSON OCR + Roofline Poster + 32K KV + Spec Decode!) | **70× smaller** |
+| **5. Android `arm64-v8a` Stripped JNI `.so` (`c++_static`)** | Tens of MBs (`libllama.so + libonnxruntime.so`) | **`691.8 KB` (`0.676 MB`)** (14 `spirv-val` SPIR-V shaders + whole-model Vulkan graph + vectorized `4-M` DotProd, 16KB aligned `0x4000`) | **>98% smaller** |
+| **6. Android Packaged `PocketRT-arm64-v8a.aar`** | Tens of MBs | **`299.5 KB` (`0.293 MB`)** compressed APK delta | **Android 15/16+ 16KB ready** |
 
 ---
 
@@ -32,14 +32,17 @@ Executed back-to-back inside a single process on the physical USB-connected **4G
 
 | Official VLM Family (Lab · LLM Arch + Vision Projector) | Clean `mmap` | KV Cache | CPU AMX+GCD Vision | **16-Core ANE Vision** | **ANE Speedup** | Receipt Q&A Decode | **Jump-Ahead JSON Decode** | **Peak iOS Dirty RAM** |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`LiquidAI/LFM2.5-VL-450M`** (`lfm2` ShortConv + 12L `lfm2` SigLIP2) | `387.2 MB` | `Q8_0` (`2K`) | `396.3 ms` | **`85.0 ms`** *(warm `91.8`)* | **`4.66×`** | **`105.1 tok/s`** | **`135.2 eff tok/s`** | **`72.42 MB`** |
-| **`HuggingFaceTB/SmolVLM2-500M`** (`llama` + 12L `idefics3` 4×4 PixelShuffle) | `605.1 MB` | `Q8_0` (`2K`) | `372.8 ms` | **`87.0–88.7 ms`** | **`4.29×`** | **`73.1 tok/s`** | **`99.4 eff tok/s`** | **`61.88 MB`** |
-| **`openbmb/MiniCPM-V-4.7-1B`** (`qwen35` DeltaNet + 27L SigLIP `vit_merger`) | `1,662.5 MB` | `Q8_0` (`2K`) | `779.1 ms` | **`149.1–162.8 ms`** | **`5.2×`** | **`40.7 tok/s`** | **`56.4 eff tok/s`** | **`104.63 MB`** |
-| **`Qwen/Qwen3-VL-2B-Instruct`** (`qwen3vl` `Q4_K_M` + 24L 2D-RoPE ViT + 3 DeepStack) | **`1,831.8 MB`** | **`Q4_0` Auto (`2K`, -47% RAM)** | `2,535.4 ms` | **`151.3 ms`** *(warm `178.8`)* | **`16.8×`** | **`14.5 tok/s`** | **`19.0 eff tok/s`** | **`115.60 MB`** |
+| **`LiquidAI/LFM2.5-VL-450M`** (`lfm2` ShortConv + 12L `lfm2` SigLIP2) | `387.2 MB` | **`Q8_0` Auto (`16K`)** | `387.5 ms` | **`84.3–88.6 ms`** | **`4.59×`** | **`107.5 tok/s`** | **`141.6 eff tok/s`** | **`47.63 MB`** |
+| **`HuggingFaceTB/SmolVLM2-500M`** (`llama` + 12L `idefics3` 4×4 PixelShuffle) | `605.1 MB` | **`Q8_0` Auto (`4K`)** | `366.0 ms` | **`83.6–89.6 ms`** | **`4.38×`** | **`73.1 tok/s`** | **`100.8 eff tok/s`** | **`33.41 MB`** |
+| **`openbmb/MiniCPM-V-4.7-1B`** (`qwen35` DeltaNet + 27L SigLIP `vit_merger`) | `1,662.5 MB` | **`Q8_0` (`16K`) / `Q4_0` (`32K`)** | `779.1 ms` | **`149.1–162.8 ms`** | **`5.2×`** | **`40.7–42.0 tok/s`** | **`56.4 eff tok/s`** | **`89.56 → 77.56 MB`** *(3,577-tok doc)* |
+| **`Qwen/Qwen3-VL-2B-Instruct`** (`qwen3vl` `Q4_K_M` + 24L 2D-RoPE ViT + 3 DeepStack) | **`1,831.8 MB`** | **`Q4_0` Auto (`4K`, -47% RAM)** | `2,506.0 ms` | **`143.8–168.4 ms`** | **`17.4×`** | **`14.9 tok/s`** | **`19.0 eff tok/s`** | **`74.17 MB`** |
 
-> **Milestones**:
-> - Enabling runtime `sysctl("hw.optional.arm.FEAT_DotProd")` `SDOT` on `ios-arm64` boosted every model on A15 by **`+10% to +22%`**, pushing **`LFM2.5-VL-450M` past `105.1 tok/s` Q&A (`135.2 eff tok/s` JSON)** and A15 1B-FFN `Q4_0` GEMV to **`0.094 ms` (`46.83 GB/s`)**!
-> - Auto **`Q4_0` 4-bit KV Cache (`-47.1%` KV RAM, `cos=0.999496` vs `Q8_0`)** doubled `Qwen3-VL-2B-Instruct`'s context on 4GB iPhone 13 from `1,024` → **`2,048` tokens** (and up to `4,096` tokens) while holding Peak Dirty RAM at **`115.60 MB / 350.0 MB`** (33% of iOS Jetsam ceiling) with **`0` decode heap allocations**!
+> **Milestones (PR #23 Demand-Paged Long Context & PR #24 Lossless `M=4` Speculative Decoding)**:
+> - **Demand-Paged Anonymous `mmap` KV + `MADV_FREE_REUSABLE`** simultaneously expanded context by **`2×–16×`** (`MiniCPM-V-4.7-1B` → **`32,768` tok**, `LFM2.5-VL-450M` → **`16,384` tok**, `Qwen3-VL-2B` → **`4,096` tok**) while cutting Peak iOS Dirty RAM by **35%–46%** across every VLM (`SmolVLM2` `61.9 → 33.4 MB`, `LFM2.5-VL` `72.4 → 47.6 MB`, `Qwen3-VL-2B` `115.6 → 74.2 MB`)!
+> - **Live 32K Long-Context Needle-in-a-Haystack on 4GB iPhone 13**: `MiniCPM-V-4.7-1B` (`32,768` tok `Q4_0` KV) ingested a **`3,577`-token** telemetry log (`117 tok/s` prefill) and retrieved `POCKETRT-9482` (`EXACT HIT`) at **`37.8–42.0 tok/s`** decode with **`89.56 MB`** peak Dirty RAM → **`77.56 MB`** immediately after `prt_session_trim_unused_kv()` (`0` decode allocs).
+> - **Live Lossless `M=4` Speculative Decoding A/B (`100% EXACT BIT-MATCH`, `0` extra model weights, `0` decode allocs)**:
+>   - **4GB iPhone 13 (2-core A15)**: `LFM2.5-VL-450M` `91.4 → 118.4 tok/s` (**`1.30×`**, `63 → 19` steps, `45/48` accepted), `MiniCPM-V-4.7-1B` `29.6 → 36.2 tok/s` (**`1.22×`**, `36/36` accepted), `Qwen2.5-0.5B` `72.2 → 85.9 tok/s` (**`1.19×`**, `46/46` accepted).
+>   - **Apple M5 Max (`64K` auto context)**: `Qwen2.5-0.5B` `219.5 → 375.3 tok/s` (**`1.71×`**), `LFM2.5-VL-450M` `374.9 → 623.5 tok/s` (**`1.66×`**), `MiniCPM-V-4.7-1B` `165.2 → 231.8 tok/s` (**`1.40×`**).
 
 #### 2A-1. Apple CoreML 16-Core ANE Vision Offload Details on Physical 4GB iPhone 13 (`MiniCPM-V-4.7-1B`)
 
@@ -113,6 +116,8 @@ Validated against unoptimized FP32 scalar reference (`CPU-FP32-Reference-Oracle`
 | Fused `matvec_pair`, Sparse `matvec_rows`, DeltaNet (`conv1d`, `gated_rmsnorm`), & ViT Attn | `>0.9999` / `<1e-5` | Delegated | `<1e-5` | PASS |
 | `NV12 -> CHW` Fused GPU Preprocess + Patch Hashes | Exact | Exact (16/16 hashes) | `3.28e-05` | PASS |
 | Production Hardening: Atomic `prt_session_cancel()`, `4096×3072` Image Clamp, & 20-Turn Isolation | Exact | 20/20 deterministic turns | `0` decode heap allocs | PASS |
+| Demand-Paged 32K KV (`mmap` + `MADV_FREE_REUSABLE`) & Controlled Attention-Sink Sliding Window | `0.38 MB` @ 64/32K tok | `121+36` tok in `48`-tok window | `0` decode heap allocs | PASS |
+| Lossless `M=4` Speculative Decoding (`PromptLookupDraftProvider` + Vectorized `4-M` `SDOT` GEMM) | Exact Bit-Match (`Std == Spec`) | Greedy + Stochastic (`T=0.7`) | `0` decode heap allocs | PASS |
 | End-to-End ViT + GQA LLM Greedy Token Parity | Exact | Exact (`Ref == GPU`) | `0` decode heap allocs | PASS |
 
 ---
@@ -165,10 +170,10 @@ Cross-compiled and ELF-audited using **Android NDK `28.2.13676358`** (`-march=ar
 
 | Android `arm64-v8a` Artifact & Audit Gate | Verified Result | Details |
 | :--- | :--- | :--- |
-| **Stripped JNI Library (`libpocketrt_jni.so`)** | **`685.5 KB` (`0.669 MB`)** | `c++_static`, `-Oz` slim glue + `-O3` KleidiAI-NEON/DotProd/Vulkan compute, hidden visibility, `--gc-sections` |
-| **Packaged AAR (`PocketRT-arm64-v8a.aar`)** | **`295.5 KB` (`0.289 MB`)** | Ready-to-drop Android AAR with `jni/arm64-v8a/libpocketrt_jni.so`, `AndroidManifest.xml`, `prefab`, `classes.jar` |
-| **Standalone ADB Device Binaries** | **`888.0 KB`** (`pocketrt_android_bench`) + `test_oracle_and_runtime` + `bench_roofline` | Runs 6/6 Oracle, Roofline GEMV, Jump-Ahead FSM, and real 4-VLM GGUF benchmarks over ADB |
+| **Stripped JNI Library (`libpocketrt_jni.so`)** | **`691.8 KB` (`0.676 MB`)** | `c++_static`, `-Oz` slim glue + `-O3` vectorized `4-M` KleidiAI-NEON/DotProd/Vulkan compute, hidden visibility, `--gc-sections` |
+| **Packaged AAR (`PocketRT-arm64-v8a.aar`)** | **`299.5 KB` (`0.293 MB`)** | Ready-to-drop Android AAR with `jni/arm64-v8a/libpocketrt_jni.so`, `AndroidManifest.xml`, `prefab`, `classes.jar` |
+| **Standalone ADB Device Binaries** | **`893.7 KB`** (`pocketrt_android_bench`) + `test_oracle_and_runtime` + `bench_roofline` | Runs 8/8 Oracle, Roofline GEMV, Jump-Ahead FSM, Demand-Paged 32K KV, Speculative Decode, and real 4-VLM GGUF benchmarks over ADB |
 | **Android 15/16+ 16 KB ELF Page Alignment (`llvm-readelf -l`)** | **PASS (`4/4` `PT_LOAD` segments strictly `Align = 0x4000`)** | Enforced locally & on GitHub Actions CI (`-Wl,-z,max-page-size=16384`) |
 | **Dynamic Link Dependencies (`llvm-readelf -d`)** | **Zero external/3rd-party `.so` dependencies (`0` `libvulkan.so`)** | Links ONLY NDK system libs (`libdl`, `liblog`, `libandroid`, `libjnigraphics`, `libm`, `libc`); `libvulkan.so` loaded dynamically via `dlopen` (`VK_NO_PROTOTYPES`) |
-| **JNI Symbol Exports (`llvm-readelf --dyn-syms`)** | **16/16 `Java_org_pocketrt_PocketNative_*` exported** | Full Session reuse (`pinSystemPrefix`, `resetSession`, `cancel`, `clearCancel`), zero-copy CameraX `extractNv12`, `generate`, `extract`, `routeToolCall`, `notifyForeground`, `onTrimMemory` |
+| **JNI Symbol Exports (`llvm-readelf --dyn-syms`)** | **19/19 `Java_org_pocketrt_PocketNative_*` exported** | Full Session reuse (`pinSystemPrefix`, `resetSession`, `cancel`, `clearCancel`, `maxContextTokens`, `currentContextTokens`, `trimUnusedKv`), zero-copy CameraX `extractNv12`, `generate`, `extract`, `routeToolCall`, `notifyForeground`, `onTrimMemory` |
 | **Embedded Vulkan 1.1+ SPIR-V Compute Shaders** | **14 `spirv-val`-verified GLSL 4.50 shaders (`93.40 KB`)** | `image_preprocess`, `patch_hash` (`uvec2` 64-bit FNV-1a), `q4_0`/`q4_0_sg`/`q8_0`/`q4_k`/`f32_matmul`, `rmsnorm`, `layernorm`, `rope`, `elementwise`, `gqa_attention_q8kv`, `vec_add_bias`, race-free paired-block `kv_write_q8` |
