@@ -95,6 +95,7 @@ public final class PocketEngine: @unchecked Sendable {
 
     public init(
         modelURL: URL,
+        mmprojURL: URL? = nil,
         backend: PocketBackend = .auto,
         memoryTier: PocketMemoryTier = .auto,
         maxContextTokens: UInt32 = 0,
@@ -107,13 +108,21 @@ public final class PocketEngine: @unchecked Sendable {
 
         var rawEngine: OpaquePointer?
         let status: prt_status_t = modelURL.path.withCString { modelCStr in
-            if let anePath = coreMLViTBundleURL?.path {
-                return anePath.withCString { aneCStr in
-                    cfg.coreml_vit_bundle_path = aneCStr
+            let invokeWithMmproj: (UnsafePointer<CChar>?) -> prt_status_t = { mmprojCStr in
+                cfg.mmproj_gguf_path = mmprojCStr
+                if let anePath = coreMLViTBundleURL?.path {
+                    return anePath.withCString { aneCStr in
+                        cfg.coreml_vit_bundle_path = aneCStr
+                        return prt_engine_create(modelCStr, &cfg, &rawEngine)
+                    }
+                } else {
                     return prt_engine_create(modelCStr, &cfg, &rawEngine)
                 }
+            }
+            if let mmPath = mmprojURL?.path {
+                return mmPath.withCString { invokeWithMmproj($0) }
             } else {
-                return prt_engine_create(modelCStr, &cfg, &rawEngine)
+                return invokeWithMmproj(nil)
             }
         }
 

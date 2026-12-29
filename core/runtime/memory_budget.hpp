@@ -98,8 +98,13 @@ public:
     void clear(bool keep_pinned_prefix = true) noexcept;
     void pin_current_as_prefix() noexcept {
         pinned_len_ = cur_len_;
+        pinned_rope_pos_ = rope_pos_;
         if (!rec_state_.empty()) rec_snapshot_ = rec_state_; // snapshot outside decode (allocation allowed)
     }
+
+    uint32_t current_rope_pos() const noexcept { return rope_pos_; }
+    void set_rope_pos(uint32_t pos) noexcept { rope_pos_ = pos; }
+    void advance_rope_pos(uint32_t delta) noexcept { rope_pos_ += delta; }
 
     // Hybrid linear-attention (Gated DeltaNet) recurrent state: per recurrent layer
     // [conv_len x conv_channels] conv history followed by [ssm_elems] delta-rule state.
@@ -153,6 +158,8 @@ private:
     uint32_t blocks_per_head_ = 0;
     uint32_t cur_len_ = 0;
     uint32_t pinned_len_ = 0;
+    uint32_t rope_pos_ = 0;
+    uint32_t pinned_rope_pos_ = 0;
     size_t total_bytes_ = 0;
 
     std::vector<BlockQ8_0> k_storage_;

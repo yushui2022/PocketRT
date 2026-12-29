@@ -102,7 +102,7 @@ EOF
 
 build_slice "ios-arm64"     "arm64-apple-ios16.4"           "${IOS_SDK}"
 build_slice "ios-arm64-sim" "arm64-apple-ios16.4-simulator" "${SIM_SDK}"
-build_slice "macos-arm64"   "arm64-apple-macos13.0"         "${MAC_SDK}"
+build_slice "macos-arm64"   "arm64-apple-macos13.3"         "${MAC_SDK}"
 
 echo "==> Creating universal PocketRT.xcframework..."
 xcodebuild -create-xcframework \

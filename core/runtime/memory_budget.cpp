@@ -195,6 +195,8 @@ bool QuantizedKVCache::init(
     blocks_per_head_ = head_dim / QK8_0;
     cur_len_ = 0;
     pinned_len_ = 0;
+    rope_pos_ = 0;
+    pinned_rope_pos_ = 0;
 
     const size_t total_blocks = static_cast<size_t>(num_layers) * max_seq_len * num_kv_heads * blocks_per_head_;
     k_storage_.assign(total_blocks, BlockQ8_0{});
@@ -206,9 +208,12 @@ bool QuantizedKVCache::init(
 void QuantizedKVCache::clear(bool keep_pinned_prefix) noexcept {
     if (keep_pinned_prefix) {
         cur_len_ = pinned_len_;
+        rope_pos_ = pinned_rope_pos_;
     } else {
         pinned_len_ = 0;
         cur_len_ = 0;
+        pinned_rope_pos_ = 0;
+        rope_pos_ = 0;
     }
     if (!rec_state_.empty()) {
         // Recurrent state cannot be truncated like a KV cache: restore the pinned snapshot or zero it.

@@ -114,6 +114,26 @@ public:
         fallback_->gelu_inplace(x, n);
     }
 
+    void gelu_erf_inplace(float* x, uint32_t n) override {
+        fallback_->gelu_erf_inplace(x, n);
+    }
+
+    void gated_delta_net_step(
+        const float* q, const float* k, const float* v,
+        const float* alpha, const float* beta, const float* dt_bias, const float* a_neg,
+        float* S, float* out,
+        uint32_t Hk, uint32_t Hv, uint32_t Sk, uint32_t Sv, float out_scale
+    ) override {
+        fallback_->gated_delta_net_step(q, k, v, alpha, beta, dt_bias, a_neg, S, out, Hk, Hv, Sk, Sv, out_scale);
+    }
+
+    void vit_bidirectional_attn(
+        const float* q, const float* k, const float* v, float* out,
+        uint32_t n_tok, uint32_t n_heads, uint32_t head_dim, float scale, StaticArena& scratch
+    ) override {
+        fallback_->vit_bidirectional_attn(q, k, v, out, n_tok, n_heads, head_dim, scale, scratch);
+    }
+
     void gqa_attention_q8kv(
         uint32_t layer_idx, const float* q, const float* k_new, const float* v_new,
         float* attn_out, uint32_t batch_m, uint32_t start_pos, uint32_t n_heads,

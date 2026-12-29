@@ -574,6 +574,119 @@ static void bench_printf(BenchAppDelegate* app, NSMutableString* fullLog, const 
             prt_engine_destroy(reng);
         }
 
+        // 6. Real End-to-End Multimodal VLM (MiniCPM-V-4.7-1B Q4_0 + mmproj-model-f16.gguf) on 4GB iPhone 13!
+        NSString* vlmLlmPath  = [docsDir stringByAppendingPathComponent:@"MiniCPM-V-4_7-1B-Q4_0.gguf"];
+        NSString* vlmProjPath = [docsDir stringByAppendingPathComponent:@"mmproj-model-f16.gguf"];
+        NSString* receiptPath = [docsDir stringByAppendingPathComponent:@"test_receipt.png"];
+        NSString* newsPath    = [docsDir stringByAppendingPathComponent:@"test-1.jpeg"];
+        if ([[NSFileManager defaultManager] fileExistsAtPath:vlmLlmPath] &&
+            [[NSFileManager defaultManager] fileExistsAtPath:vlmProjPath]) {
+            bench_printf(self, report, "");
+            bench_printf(self, report, "[REAL VLM] MiniCPM-V-4.7-1B Q4_0 + mmproj-model-f16.gguf (1.66 GB mmap) LIVE ON 4GB IPHONE 13:");
+            DecodeAllocationTracker::reset_violations();
+
+            auto load_uiimage_rgba = [](NSString* path, std::vector<uint8_t>& out, uint32_t& w, uint32_t& h) -> bool {
+                UIImage* ui = [UIImage imageWithContentsOfFile:path];
+                CGImageRef cg = ui.CGImage;
+                if (!cg) return false;
+                w = static_cast<uint32_t>(CGImageGetWidth(cg));
+                h = static_cast<uint32_t>(CGImageGetHeight(cg));
+                out.assign(static_cast<size_t>(w) * h * 4, 0);
+                CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+                CGContextRef ctx = CGBitmapContextCreate(
+                    out.data(), w, h, 8, w * 4, cs,
+                    static_cast<uint32_t>(kCGImageAlphaPremultipliedLast) | static_cast<uint32_t>(kCGBitmapByteOrder32Big)
+                );
+                CGColorSpaceRelease(cs);
+                if (!ctx) return false;
+                CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), cg);
+                CGContextRelease(ctx);
+                return true;
+            };
+
+            prt_engine_config_t vcfg = prt_default_engine_config();
+            vcfg.backend = PRT_BACKEND_KLEIDIAI_CPU;
+            vcfg.memory_tier = PRT_MEM_TIER_AUTO;
+            vcfg.max_context_tokens = 512;
+            vcfg.mmproj_gguf_path = [vlmProjPath UTF8String];
+
+            auto tv0 = Clock::now();
+            prt_engine_t* veng = nullptr;
+            prt_status_t vst = prt_engine_create([vlmLlmPath UTF8String], &vcfg, &veng);
+            const double vload_ms = ms_between(tv0, Clock::now());
+            prt_session_t* vsess = nullptr;
+            if (vst == PRT_OK && veng) vst = prt_session_create(veng, &vsess);
+            if (vst != PRT_OK || !vsess) {
+                bench_printf(self, report, "  FAIL: VLM init status %d (%s)", int(vst), prt_status_message(vst));
+                all_pass = false;
+                if (veng) prt_engine_destroy(veng);
+            } else {
+                prt_memory_stats_t vms {};
+                prt_engine_get_memory_stats(veng, &vms);
+                bench_printf(self, report, "  Loaded LLM+mmproj in %.1f ms | Clean mmap: %.1f MB | Dirty RAM: %.2f MB / %.1f MB",
+                     vload_ms, vms.mmap_clean_weight_bytes / 1048576.0,
+                     vms.os_phys_footprint_bytes / 1048576.0, vms.budget_limit_bytes / 1048576.0);
+
+                // A. Real 448x448 Receipt Image -> Visual Q&A + Jump-Ahead Strict JSON Extraction!
+                std::vector<uint8_t> rgba; uint32_t iw = 0, ih = 0;
+                if ([[NSFileManager defaultManager] fileExistsAtPath:receiptPath] &&
+                    load_uiimage_rgba(receiptPath, rgba, iw, ih)) {
+                    prt_image_view_t img {PRT_PIXEL_RGBA8888, iw, ih, iw * 4, rgba.data(), nullptr, 0, nullptr};
+                    prt_generation_options_t vo = prt_default_generation_options();
+                    vo.max_new_tokens = 48; vo.temperature = 0.0f;
+                    char vbuf[4096] = {0}; prt_perf_metrics_t vm {};
+                    prt_session_reset(vsess, false);
+                    prt_status_t qst = prt_session_generate(
+                        vsess, "What store is this receipt from and what is the total amount?",
+                        &img, &vo, nullptr, nullptr, vbuf, sizeof(vbuf), nullptr, &vm);
+                    bench_printf(self, report, "  [VLM Receipt Q&A %ux%u] st=%d | Preproc %.1f ms | Vision %.1f ms (%u patches -> %u vis_toks) | Prefill %.1f ms | Decode %.1f ms (%u tok = %.1f tok/s)",
+                         iw, ih, int(qst), vm.vision_preprocess_ms, vm.vision_encode_ms, vm.visual_patches_total,
+                         vm.visual_tokens, vm.prefill_ms, vm.decode_ms, vm.generated_tokens_total, vm.effective_tokens_per_sec);
+                    bench_printf(self, report, "    Out : %s", vbuf);
+
+                    const char* jschema = R"({"type":"object","properties":{"merchant":{"type":"string","maxLength":48},"date":{"type":"string","maxLength":24},"total":{"type":"number"},"currency":{"enum":["CNY","USD"]}},"required":["merchant","date","total","currency"]})";
+                    std::memset(vbuf, 0, sizeof(vbuf));
+                    prt_session_reset(vsess, false);
+                    prt_status_t jst = prt_extract_json(
+                        vsess, &img,
+                        "Extract the store name (merchant), date, total amount, and currency from this receipt image as strict JSON.",
+                        jschema, vbuf, sizeof(vbuf), nullptr, &vm);
+                    JsonNode jn;
+                    const bool jok = (jst == PRT_OK) && parse_json_strict(vbuf, jn);
+                    if (!jok) all_pass = false;
+                    bench_printf(self, report, "  [VLM Receipt JSON %ux%u] %s (%s)", iw, ih, vbuf, jok ? "VALID" : "INVALID");
+                    bench_printf(self, report, "    Vision %.1f ms | Prefill %.1f ms | Decode %.1f ms (%u tok, %u jump-ahead, %.1f eff tok/s)",
+                         vm.vision_encode_ms, vm.prefill_ms, vm.decode_ms,
+                         vm.generated_tokens_total, vm.jump_ahead_tokens_fast, vm.effective_tokens_per_sec);
+                }
+
+                // B. Real 640x488 Multi-Slice Newspaper Photo (3 tiles -> 188 visual tokens)
+                if ([[NSFileManager defaultManager] fileExistsAtPath:newsPath] &&
+                    load_uiimage_rgba(newsPath, rgba, iw, ih)) {
+                    prt_image_view_t img {PRT_PIXEL_RGBA8888, iw, ih, iw * 4, rgba.data(), nullptr, 0, nullptr};
+                    prt_generation_options_t vo = prt_default_generation_options();
+                    vo.max_new_tokens = 48; vo.temperature = 0.0f;
+                    char vbuf[4096] = {0}; prt_perf_metrics_t vm {};
+                    prt_session_reset(vsess, false);
+                    prt_status_t nst = prt_session_generate(
+                        vsess, "<|im_start|>user\n<|image_pad|>\nDescribe this image concisely in one sentence.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+                        &img, &vo, nullptr, nullptr, vbuf, sizeof(vbuf), nullptr, &vm);
+                    bench_printf(self, report, "  [VLM Multi-Slice %ux%u] st=%d | Preproc %.1f ms | Vision %.1f ms (%u patches -> %u vis_toks) | Prefill %.1f ms | Decode %.1f ms (%u tok = %.1f tok/s)",
+                         iw, ih, int(nst), vm.vision_preprocess_ms, vm.vision_encode_ms, vm.visual_patches_total,
+                         vm.visual_tokens, vm.prefill_ms, vm.decode_ms, vm.generated_tokens_total, vm.effective_tokens_per_sec);
+                    bench_printf(self, report, "    Out : %s", vbuf);
+                }
+
+                prt_engine_get_memory_stats(veng, &vms);
+                bench_printf(self, report, "  [VLM 4GB Gate] Peak iOS Dirty RAM: %.2f MB / %.1f MB | Decode Heap Allocs: %llu",
+                     vms.os_phys_footprint_bytes / 1048576.0, vms.budget_limit_bytes / 1048576.0,
+                     (unsigned long long)vms.decode_heap_alloc_count);
+                if (vms.decode_heap_alloc_count != 0 || vms.os_phys_footprint_bytes >= vms.budget_limit_bytes) all_pass = false;
+                prt_session_destroy(vsess);
+                prt_engine_destroy(veng);
+            }
+        }
+
         bench_printf(self, report, "");
         bench_printf(self, report, "RESULT: %s", all_pass ? "ALL POCKETRT IPHONE 13 HARDWARE GATES PASSED!" : "SOME CHECKS FAILED");
 

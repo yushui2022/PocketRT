@@ -10,7 +10,12 @@
 #include <condition_variable>
 #include <queue>
 
+#if defined(__aarch64__) || defined(_M_ARM64)
+#  include <arm_neon.h>
+#endif
+
 #if defined(__APPLE__)
+#  include <Accelerate/Accelerate.h>
 #  include <sys/sysctl.h>
 #endif
 
@@ -57,11 +62,325 @@ void read_tensor_row_to_f32(const TensorView& tv, uint32_t row_idx, uint32_t row
 }
 
 void vec_add_scaled_inplace(float* dst, const float* src, float scale, size_t n) noexcept {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    size_t i = 0;
+    if (scale == 1.0f) {
+        for (; i + 3 < n; i += 4) vst1q_f32(dst + i, vaddq_f32(vld1q_f32(dst + i), vld1q_f32(src + i)));
+        for (; i < n; ++i) dst[i] += src[i];
+    } else {
+        const float32x4_t vs = vdupq_n_f32(scale);
+        for (; i + 3 < n; i += 4) vst1q_f32(dst + i, vfmaq_f32(vld1q_f32(dst + i), vld1q_f32(src + i), vs));
+        for (; i < n; ++i) dst[i] += src[i] * scale;
+    }
+#else
     if (scale == 1.0f) {
         for (size_t i = 0; i < n; ++i) dst[i] += src[i];
     } else {
         for (size_t i = 0; i < n; ++i) dst[i] += src[i] * scale;
     }
+#endif
+}
+
+void add_bias_rows_inplace(float* mat, uint32_t rows, uint32_t cols, const TensorView* bias) noexcept {
+    if (!bias || bias->type != TensorType::F32) return;
+    const auto* b = static_cast<const float*>(bias->data);
+    for (uint32_t r = 0; r < rows; ++r) {
+        vec_add_scaled_inplace(mat + static_cast<size_t>(r) * cols, b, 1.0f, cols);
+    }
+}
+
+// ── MiniCPM-V 4.7 Image Slicing (PIL Bicubic + LLaVA-UHD v4) & Canvas IMRoPE ──
+
+inline int round_half_to_even_i(double v) noexcept {
+    const double fl = std::floor(v);
+    const double diff = v - fl;
+    if (diff > 0.5) return static_cast<int>(fl) + 1;
+    if (diff < 0.5) return static_cast<int>(fl);
+    const int lo = static_cast<int>(fl);
+    return (lo % 2 == 0) ? lo : lo + 1;
+}
+
+inline int ensure_divide_minicpmv(int length, int align) noexcept {
+    return std::max(round_half_to_even_i(static_cast<double>(length) / align) * align, align);
+}
+
+inline std::pair<int, int> minicpmv_best_resize(int w, int h, int scale_res, int align, bool allow_upscale) noexcept {
+    if ((static_cast<int64_t>(w) * h > static_cast<int64_t>(scale_res) * scale_res) || allow_upscale) {
+        const float r = static_cast<float>(w) / static_cast<float>(h);
+        h = static_cast<int>(static_cast<float>(scale_res) / std::sqrt(r));
+        w = static_cast<int>(static_cast<float>(h) * r);
+    }
+    return {ensure_divide_minicpmv(w, align), ensure_divide_minicpmv(h, align)};
+}
+
+inline std::pair<int, int> minicpmv_best_grid(int max_slice_nums, int multiple, float log_ratio) noexcept {
+    int best_gx = 1, best_gy = 1;
+    float min_err = 1e30f;
+    for (int cand : {multiple - 1, multiple, multiple + 1}) {
+        if (cand <= 1 || cand > max_slice_nums) continue;
+        for (int gx = 1; gx <= cand; ++gx) {
+            if (cand % gx != 0) continue;
+            const int gy = cand / gx;
+            const float err = std::fabs(log_ratio - std::log(static_cast<float>(gx) / static_cast<float>(gy)));
+            if (err < min_err) {
+                min_err = err;
+                best_gx = gx;
+                best_gy = gy;
+            }
+        }
+    }
+    return {best_gx, best_gy};
+}
+
+inline void read_view_rgb8(const prt_image_view_t& src, uint32_t sx, uint32_t sy, uint8_t out[3]) noexcept {
+    sx = std::min(sx, src.width - 1);
+    sy = std::min(sy, src.height - 1);
+    if (src.format == PRT_PIXEL_RGB888) {
+        const uint32_t stride = src.stride_bytes > 0 ? src.stride_bytes : src.width * 3u;
+        const uint8_t* p = src.plane0_data + static_cast<size_t>(sy) * stride + sx * 3u;
+        out[0] = p[0]; out[1] = p[1]; out[2] = p[2];
+    } else if (src.format == PRT_PIXEL_BGRA8888) {
+        const uint32_t stride = src.stride_bytes > 0 ? src.stride_bytes : src.width * 4u;
+        const uint8_t* p = src.plane0_data + static_cast<size_t>(sy) * stride + sx * 4u;
+        out[0] = p[2]; out[1] = p[1]; out[2] = p[0];
+    } else if (src.format == PRT_PIXEL_NV12) {
+        const uint32_t y_stride = src.stride_bytes > 0 ? src.stride_bytes : src.width;
+        const uint32_t uv_stride = src.plane1_stride_bytes > 0 ? src.plane1_stride_bytes : src.width;
+        const float y = static_cast<float>(src.plane0_data[static_cast<size_t>(sy) * y_stride + sx]);
+        const uint32_t uv_x = sx & ~1u;
+        const uint32_t uv_y = sy / 2u;
+        const float u = src.plane1_data ? static_cast<float>(src.plane1_data[static_cast<size_t>(uv_y) * uv_stride + uv_x]) - 128.0f : 0.0f;
+        const float v = src.plane1_data ? static_cast<float>(src.plane1_data[static_cast<size_t>(uv_y) * uv_stride + uv_x + 1]) - 128.0f : 0.0f;
+        out[0] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(y + 1.402f * v)), 0, 255));
+        out[1] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(y - 0.344136f * u - 0.714136f * v)), 0, 255));
+        out[2] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(y + 1.772f * u)), 0, 255));
+    } else {
+        const uint32_t stride = src.stride_bytes > 0 ? src.stride_bytes : src.width * 4u;
+        const uint8_t* p = src.plane0_data + static_cast<size_t>(sy) * stride + sx * 4u;
+        out[0] = p[0]; out[1] = p[1]; out[2] = p[2];
+    }
+}
+
+inline double pil_bicubic_filter(double x) noexcept {
+    x = std::fabs(x);
+    if (x < 1.0) return ((1.5 * x - 2.5) * x) * x + 1.0;
+    if (x < 2.0) return ((-0.5 * x + 2.5) * x - 4.0) * x + 2.0;
+    return 0.0;
+}
+
+// Separable 2-pass anti-aliased PIL BICUBIC resize into tight RGB888 buffer (matches llama.cpp mtmd-image.cpp).
+void resize_rgb8_bicubic(
+    const prt_image_view_t& src,
+    uint32_t dst_w,
+    uint32_t dst_h,
+    std::vector<uint8_t>& out_rgb
+) {
+    const uint32_t sw = src.width, sh = src.height;
+    out_rgb.resize(static_cast<size_t>(dst_w) * dst_h * 3);
+
+    auto build_coeffs = [](uint32_t in_len, uint32_t out_len,
+                           std::vector<int>& xmins, std::vector<int>& counts,
+                           std::vector<float>& weights, int& ksize) {
+        const double scale = static_cast<double>(in_len) / static_cast<double>(out_len);
+        const double fscale = std::max(1.0, scale);
+        const double support = 2.0 * fscale;
+        ksize = static_cast<int>(std::ceil(support)) * 2 + 1;
+        xmins.resize(out_len);
+        counts.resize(out_len);
+        weights.assign(static_cast<size_t>(out_len) * ksize, 0.0f);
+        const double inv_fscale = 1.0 / fscale;
+        for (uint32_t i = 0; i < out_len; ++i) {
+            const double center = (static_cast<double>(i) + 0.5) * scale;
+            const int xmin = std::max(0, static_cast<int>(std::floor(center - support + 0.5)));
+            const int xmax = std::min(static_cast<int>(in_len), static_cast<int>(std::floor(center + support + 0.5)));
+            const int cnt = std::max(1, xmax - xmin);
+            xmins[i] = xmin;
+            counts[i] = cnt;
+            double sum = 0.0;
+            float* wrow = weights.data() + static_cast<size_t>(i) * ksize;
+            for (int k = 0; k < cnt; ++k) {
+                const double w = pil_bicubic_filter((static_cast<double>(xmin + k) - center + 0.5) * inv_fscale);
+                wrow[k] = static_cast<float>(w);
+                sum += w;
+            }
+            if (sum != 0.0) {
+                const float inv_s = static_cast<float>(1.0 / sum);
+                for (int k = 0; k < cnt; ++k) wrow[k] *= inv_s;
+            }
+        }
+    };
+
+    std::vector<int> h_xmin, h_cnt, v_xmin, v_cnt;
+    std::vector<float> h_w, v_w;
+    int h_ks = 0, v_ks = 0;
+    build_coeffs(sw, dst_w, h_xmin, h_cnt, h_w, h_ks);
+    build_coeffs(sh, dst_h, v_xmin, v_cnt, v_w, v_ks);
+
+    // Pass 1: Horizontal -> [sh, dst_w, 3] float
+    std::vector<float> tmp(static_cast<size_t>(sh) * dst_w * 3);
+    std::vector<uint8_t> src_row(static_cast<size_t>(sw) * 3);
+    for (uint32_t y = 0; y < sh; ++y) {
+        for (uint32_t x = 0; x < sw; ++x) read_view_rgb8(src, x, y, src_row.data() + static_cast<size_t>(x) * 3);
+        float* dst_row = tmp.data() + static_cast<size_t>(y) * dst_w * 3;
+        for (uint32_t dx = 0; dx < dst_w; ++dx) {
+            const int x0 = h_xmin[dx];
+            const int cnt = h_cnt[dx];
+            const float* wrow = h_w.data() + static_cast<size_t>(dx) * h_ks;
+            float r = 0.0f, g = 0.0f, b = 0.0f;
+            for (int k = 0; k < cnt; ++k) {
+                const uint8_t* sp = src_row.data() + static_cast<size_t>(x0 + k) * 3;
+                const float w = wrow[k];
+                r += w * sp[0]; g += w * sp[1]; b += w * sp[2];
+            }
+            dst_row[dx * 3 + 0] = r;
+            dst_row[dx * 3 + 1] = g;
+            dst_row[dx * 3 + 2] = b;
+        }
+    }
+
+    // Pass 2: Vertical -> [dst_h, dst_w, 3] uint8
+    for (uint32_t dy = 0; dy < dst_h; ++dy) {
+        const int y0 = v_xmin[dy];
+        const int cnt = v_cnt[dy];
+        const float* wrow = v_w.data() + static_cast<size_t>(dy) * v_ks;
+        uint8_t* out_row = out_rgb.data() + static_cast<size_t>(dy) * dst_w * 3;
+        for (uint32_t dx = 0; dx < dst_w; ++dx) {
+            float r = 0.0f, g = 0.0f, b = 0.0f;
+            for (int k = 0; k < cnt; ++k) {
+                const float* sp = tmp.data() + (static_cast<size_t>(y0 + k) * dst_w + dx) * 3;
+                const float w = wrow[k];
+                r += w * sp[0]; g += w * sp[1]; b += w * sp[2];
+            }
+            out_row[dx * 3 + 0] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::floor(r + 0.5f)), 0, 255));
+            out_row[dx * 3 + 1] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::floor(g + 0.5f)), 0, 255));
+            out_row[dx * 3 + 2] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::floor(b + 0.5f)), 0, 255));
+        }
+    }
+}
+
+void rgb8_crop_to_chw_norm(
+    const uint8_t* rgb_buf,
+    uint32_t buf_w,
+    uint32_t crop_x,
+    uint32_t crop_y,
+    uint32_t crop_w,
+    uint32_t crop_h,
+    const float mean[3],
+    const float inv_std[3],
+    float* out_chw
+) noexcept {
+    const size_t plane = static_cast<size_t>(crop_w) * crop_h;
+    float* r_p = out_chw;
+    float* g_p = out_chw + plane;
+    float* b_p = out_chw + 2 * plane;
+    constexpr float kInv255 = 1.0f / 255.0f;
+    for (uint32_t y = 0; y < crop_h; ++y) {
+        const uint8_t* src_row = rgb_buf + (static_cast<size_t>(crop_y + y) * buf_w + crop_x) * 3;
+        const size_t row_off = static_cast<size_t>(y) * crop_w;
+        for (uint32_t x = 0; x < crop_w; ++x) {
+            r_p[row_off + x] = (static_cast<float>(src_row[x * 3 + 0]) * kInv255 - mean[0]) * inv_std[0];
+            g_p[row_off + x] = (static_cast<float>(src_row[x * 3 + 1]) * kInv255 - mean[1]) * inv_std[1];
+            b_p[row_off + x] = (static_cast<float>(src_row[x * 3 + 2]) * kInv255 - mean[2]) * inv_std[2];
+        }
+    }
+}
+
+inline uint32_t canvas_scale_coord(uint32_t idx, uint32_t n, uint32_t span) noexcept {
+    if (n <= 1 || span <= 1) return 0;
+    const double v = static_cast<double>(idx) * static_cast<double>(span - 1) / static_cast<double>(n - 1);
+    return std::min(static_cast<uint32_t>(round_half_to_even_i(v)), span - 1);
+}
+
+// Computes exact MiniCPM-V 4.7 MTMD_POS_TYPE_CANVAS 4D positions (mapped via ZYXT or TYXZ)
+// and returns the logical RoPE position advance `n_pos` for subsequent text tokens.
+uint32_t build_minicpmv47_canvas_positions(
+    const VisualCanvasInfo& canvas,
+    uint32_t pos_0,
+    bool section_order_zyxt,
+    std::vector<int32_t>& out_pos_4d
+) {
+    const uint32_t origin = (pos_0 > 0) ? (pos_0 - 1) : 0;
+    const uint32_t nx = canvas.ref_nx;
+    const uint32_t ny = canvas.ref_ny;
+    const bool tiled = (canvas.grid_x > 0 && canvas.grid_y > 0);
+    const uint32_t canvas_w = tiled ? (canvas.grid_x * nx) : nx;
+    const uint32_t canvas_h = tiled ? (canvas.grid_y * ny) : ny;
+    const uint32_t n_col = canvas.grid_x;
+
+    auto coord = [&](size_t entry, uint32_t row, uint32_t col) -> std::pair<uint32_t, uint32_t> {
+        if (entry == 0) {
+            const uint32_t gw = canvas.tiles[0].tok_w;
+            const uint32_t gh = canvas.tiles[0].tok_h;
+            return {canvas_scale_coord(row, gh, canvas_h), canvas_scale_coord(col, gw, canvas_w)};
+        }
+        const uint32_t crop = static_cast<uint32_t>(entry - 1);
+        return {(crop / n_col) * ny + row, (crop % n_col) * nx + col};
+    };
+
+    uint32_t t = pos_0;
+    bool seen = false;
+    uint32_t prev_h = 0, prev_w = 0;
+    auto advance = [&](uint32_t h, uint32_t w) {
+        if (seen && (h < prev_h || (h == prev_h && w <= prev_w))) ++t;
+        seen = true;
+        prev_h = h;
+        prev_w = w;
+    };
+
+    auto push_pos = [&](uint32_t h, uint32_t w) {
+        const int32_t pt = static_cast<int32_t>(t);
+        const int32_t py = static_cast<int32_t>(origin + h);
+        const int32_t px = static_cast<int32_t>(origin + w);
+        const int32_t pz = static_cast<int32_t>(origin);
+        if (section_order_zyxt) {
+            out_pos_4d.push_back(pz);
+            out_pos_4d.push_back(py);
+            out_pos_4d.push_back(px);
+            out_pos_4d.push_back(pt);
+        } else {
+            out_pos_4d.push_back(pt);
+            out_pos_4d.push_back(py);
+            out_pos_4d.push_back(px);
+            out_pos_4d.push_back(pz);
+        }
+    };
+
+    for (size_t entry = 0; entry < canvas.tiles.size(); ++entry) {
+        const auto& tm = canvas.tiles[entry];
+        const auto [h0, w0] = coord(entry, 0, 0);
+        const auto [h1, w1] = coord(entry, tm.tok_h - 1, tm.tok_w - 1);
+        advance(h0, w0);
+        for (uint32_t r = 0; r < tm.tok_h; ++r) {
+            for (uint32_t c = 0; c < tm.tok_w; ++c) {
+                const auto [h, w] = coord(entry, r, c);
+                push_pos(h, w);
+            }
+        }
+        prev_h = h1;
+        prev_w = w1;
+        for (uint32_t j = 0; j < tm.n_suffix; ++j) {
+            const uint8_t m = tm.suffix_rows[j];
+            uint32_t sh = 0, sw = 0;
+            if (m == 0) {
+                sh = canvas_h; sw = canvas_w;
+            } else if (m == 1) {
+                sh = (static_cast<uint32_t>(entry) / n_col) * ny;
+                sw = (static_cast<uint32_t>(entry) % n_col) * nx;
+            } else if (m == 2) {
+                auto p = coord(entry, tm.tok_h - 1, tm.tok_w - 1);
+                sh = p.first; sw = p.second;
+            } else if (m == 3) {
+                sh = ((static_cast<uint32_t>(entry) - 1) / n_col + 1) * ny - 1;
+                sw = n_col * nx;
+            }
+            advance(sh, sw);
+            push_pos(sh, sw);
+        }
+    }
+
+    const uint32_t n_canvas = std::max(canvas_w, canvas_h);
+    const uint32_t n_kv = (t - pos_0) + 1;
+    return std::max(n_canvas, n_kv);
 }
 
 } // namespace
@@ -85,6 +404,14 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
 
     st = parse_hyperparams_and_bind_weights();
     if (st != PRT_OK) return st;
+
+    // Optional external vision mmproj GGUF (e.g. openbmb/MiniCPM-V-4.7-1B mmproj-model-f16.gguf)
+    if (cfg.mmproj_gguf_path && cfg.mmproj_gguf_path[0] != '\0') {
+        st = mmproj_gguf_.open_mmap(cfg.mmproj_gguf_path);
+        if (st != PRT_OK) return st;
+        st = bind_external_mmproj();
+        if (st != PRT_OK) return st;
+    }
 
     // Always instantiate KleidiAI-pattern Arm64/SIMD CPU fallback first
     cpu_fallback_ = create_kleidiai_cpu_backend(cfg.num_threads);
@@ -117,7 +444,7 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
             break;
     }
 
-    backend_->register_mmap_weights(gguf_.tensor_data_base(), gguf_.tensor_data_bytes());
+    backend_->register_mmap_weights(gguf_.mmap_base(), gguf_.mmap_size());
 
     // Optional NPU Vision Offload (CoreML ANE on iOS/macOS, Qualcomm QNN HTP plugin on Snapdragon)
     if (hp_.has_vision) {
@@ -281,6 +608,10 @@ prt_status_t EngineImpl::bind_qwen35_hybrid_layers() {
     hp_.hybrid_qwen35   = true;
     hp_.rope_neox       = true;
     hp_.rope_dims       = static_cast<uint32_t>(gguf_.get_u64(a + "rope.dimension_count", hp_.head_dim));
+    if (const auto* secs = gguf_.get_int_array(a + "rope.dimension_sections"); secs && secs->size() >= 3) {
+        for (size_t i = 0; i < 4; ++i) hp_.mrope_sections[i] = (i < secs->size()) ? static_cast<int32_t>((*secs)[i]) : 0;
+    }
+    hp_.rope_section_order_zyxt = (gguf_.get_string(a + "rope.section_order", "tyxz") == "zyxt");
     hp_.ssm_conv_kernel = static_cast<uint32_t>(gguf_.get_u64(a + "ssm.conv_kernel", 4));
     hp_.ssm_head_k_dim  = static_cast<uint32_t>(gguf_.get_u64(a + "ssm.state_size", 128));
     hp_.ssm_n_k_heads   = static_cast<uint32_t>(gguf_.get_u64(a + "ssm.group_count", 16));
@@ -346,25 +677,143 @@ prt_status_t EngineImpl::bind_qwen35_hybrid_layers() {
     return PRT_OK;
 }
 
+prt_status_t EngineImpl::bind_external_mmproj() {
+    const std::string proj_type = mmproj_gguf_.get_string("clip.projector_type", "");
+    if (proj_type != "minicpmv4_7" && proj_type != "minicpmv4_6" && proj_type != "minicpm_ocr_1_0") {
+        return PRT_ERR_UNSUPPORTED_ARCH;
+    }
+
+    hp_.has_vision        = true;
+    hp_.vis_minicpmv47    = true;
+    hp_.vis_image_size    = static_cast<uint32_t>(mmproj_gguf_.get_u64("clip.vision.image_size", 448));
+    hp_.vis_patch_size    = static_cast<uint32_t>(mmproj_gguf_.get_u64("clip.vision.patch_size", 14));
+    hp_.vis_hidden_dim    = static_cast<uint32_t>(mmproj_gguf_.get_u64("clip.vision.embedding_length", 1152));
+    hp_.vis_ffn_dim       = static_cast<uint32_t>(mmproj_gguf_.get_u64("clip.vision.feed_forward_length", 4304));
+    hp_.vis_n_layers      = static_cast<uint32_t>(mmproj_gguf_.get_u64("clip.vision.block_count", 27));
+    hp_.vis_n_heads       = static_cast<uint32_t>(mmproj_gguf_.get_u64("clip.vision.attention.head_count", 16));
+    hp_.vis_spatial_merge = static_cast<uint32_t>(mmproj_gguf_.get_u64("clip.vision.projector.scale_factor", 4));
+    hp_.vis_max_slice_nums= static_cast<uint32_t>(mmproj_gguf_.get_u64("clip.vision.max_slice_nums", 9));
+    hp_.vis_ln_eps        = mmproj_gguf_.get_f32("clip.vision.attention.layer_norm_epsilon", 1e-6f);
+
+    if (const auto* wa = mmproj_gguf_.get_int_array("clip.vision.wa_layer_indexes"); wa && !wa->empty()) {
+        hp_.vis_insert_layer_id = static_cast<uint32_t>((*wa)[0]);
+    } else {
+        hp_.vis_insert_layer_id = 6;
+    }
+    if (const auto* m = mmproj_gguf_.get_float_array("clip.vision.image_mean"); m && m->size() >= 3) {
+        for (int c = 0; c < 3; ++c) hp_.image_mean[c] = (*m)[c];
+    }
+    if (const auto* s = mmproj_gguf_.get_float_array("clip.vision.image_std"); s && s->size() >= 3) {
+        for (int c = 0; c < 3; ++c) hp_.image_inv_std[c] = (*s)[c] > 0.0f ? (1.0f / (*s)[c]) : 1.0f;
+    }
+
+    const uint32_t proj_dim = static_cast<uint32_t>(mmproj_gguf_.get_u64("clip.vision.projection_dim", hp_.hidden_dim));
+    if (proj_dim != hp_.hidden_dim || (hp_.vis_spatial_merge != 2 && hp_.vis_spatial_merge != 4) ||
+        hp_.vis_n_layers == 0 || hp_.vis_hidden_dim == 0) {
+        return PRT_ERR_CORRUPT_GGUF;
+    }
+
+    vis_patch_w_     = mmproj_gguf_.find_tensor("v.patch_embd.weight");
+    vis_patch_b_     = mmproj_gguf_.find_tensor("v.patch_embd.bias");
+    vis_pos_embd_    = mmproj_gguf_.find_tensor("v.position_embd.weight");
+    vis_post_ln_w_   = mmproj_gguf_.find_tensor("v.post_ln.weight");
+    vis_post_ln_b_   = mmproj_gguf_.find_tensor("v.post_ln.bias");
+    mm_input_norm_w_ = mmproj_gguf_.find_tensor("mm.input_norm.weight");
+    mm_input_norm_b_ = mmproj_gguf_.find_tensor("mm.input_norm.bias");
+    mm_up_w_         = mmproj_gguf_.find_tensor("mm.up.weight");
+    mm_up_b_         = mmproj_gguf_.find_tensor("mm.up.bias");
+    mm_down_w_       = mmproj_gguf_.find_tensor("mm.down.weight");
+    mm_down_b_       = mmproj_gguf_.find_tensor("mm.down.bias");
+    vis_tok_embd_sep_= mmproj_gguf_.find_tensor("v.tok_embd_sep");
+
+    if (!vis_patch_w_ || !vis_pos_embd_ || !mm_input_norm_w_ || !mm_up_w_ || !mm_down_w_) {
+        return PRT_ERR_CORRUPT_GGUF;
+    }
+
+    vis_layers_.assign(hp_.vis_n_layers, VisionLayerWeights{});
+    for (uint32_t l = 0; l < hp_.vis_n_layers; ++l) {
+        char pfx[32];
+        std::snprintf(pfx, sizeof(pfx), "v.blk.%u.", l);
+        const std::string p(pfx);
+        auto& vw = vis_layers_[l];
+        vw.ln1_w = mmproj_gguf_.find_tensor(p + "ln1.weight");
+        vw.ln1_b = mmproj_gguf_.find_tensor(p + "ln1.bias");
+        vw.wq    = mmproj_gguf_.find_tensor(p + "attn_q.weight");
+        vw.qb    = mmproj_gguf_.find_tensor(p + "attn_q.bias");
+        vw.wk    = mmproj_gguf_.find_tensor(p + "attn_k.weight");
+        vw.kb    = mmproj_gguf_.find_tensor(p + "attn_k.bias");
+        vw.wv    = mmproj_gguf_.find_tensor(p + "attn_v.weight");
+        vw.vb    = mmproj_gguf_.find_tensor(p + "attn_v.bias");
+        vw.wo    = mmproj_gguf_.find_tensor(p + "attn_out.weight");
+        vw.ob    = mmproj_gguf_.find_tensor(p + "attn_out.bias");
+        vw.ln2_w = mmproj_gguf_.find_tensor(p + "ln2.weight");
+        vw.ln2_b = mmproj_gguf_.find_tensor(p + "ln2.bias");
+        vw.fc1_w = mmproj_gguf_.find_tensor(p + "ffn_up.weight");
+        vw.fc1_b = mmproj_gguf_.find_tensor(p + "ffn_up.bias");
+        vw.fc2_w = mmproj_gguf_.find_tensor(p + "ffn_down.weight");
+        vw.fc2_b = mmproj_gguf_.find_tensor(p + "ffn_down.bias");
+        if (!vw.ln1_w || !vw.wq || !vw.wk || !vw.wv || !vw.wo || !vw.ln2_w || !vw.fc1_w || !vw.fc2_w) {
+            return PRT_ERR_CORRUPT_GGUF;
+        }
+    }
+
+    if (hp_.vis_spatial_merge == 4) {
+        auto& vm = vit_merger_;
+        vm.ln1_w     = mmproj_gguf_.find_tensor("v.vit_merger.ln1.weight");
+        vm.ln1_b     = mmproj_gguf_.find_tensor("v.vit_merger.ln1.bias");
+        vm.wq        = mmproj_gguf_.find_tensor("v.vit_merger.attn_q.weight");
+        vm.qb        = mmproj_gguf_.find_tensor("v.vit_merger.attn_q.bias");
+        vm.wk        = mmproj_gguf_.find_tensor("v.vit_merger.attn_k.weight");
+        vm.kb        = mmproj_gguf_.find_tensor("v.vit_merger.attn_k.bias");
+        vm.wv        = mmproj_gguf_.find_tensor("v.vit_merger.attn_v.weight");
+        vm.vb        = mmproj_gguf_.find_tensor("v.vit_merger.attn_v.bias");
+        vm.wo        = mmproj_gguf_.find_tensor("v.vit_merger.attn_out.weight");
+        vm.ob        = mmproj_gguf_.find_tensor("v.vit_merger.attn_out.bias");
+        vm.ds_ln_w   = mmproj_gguf_.find_tensor("v.vit_merger.ds_ln.weight");
+        vm.ds_ln_b   = mmproj_gguf_.find_tensor("v.vit_merger.ds_ln.bias");
+        vm.ds_up_w   = mmproj_gguf_.find_tensor("v.vit_merger.ds_ffn_up.weight");
+        vm.ds_up_b   = mmproj_gguf_.find_tensor("v.vit_merger.ds_ffn_up.bias");
+        vm.ds_down_w = mmproj_gguf_.find_tensor("v.vit_merger.ds_ffn_down.weight");
+        vm.ds_down_b = mmproj_gguf_.find_tensor("v.vit_merger.ds_ffn_down.bias");
+        if (!vm.ln1_w || !vm.wq || !vm.wk || !vm.wv || !vm.wo || !vm.ds_ln_w || !vm.ds_up_w || !vm.ds_down_w) {
+            return PRT_ERR_CORRUPT_GGUF;
+        }
+    }
+
+    return PRT_OK;
+}
+
 size_t EngineImpl::recommended_session_arena_bytes(uint32_t max_batch_tokens) const noexcept {
     const size_t h = hp_.hidden_dim;
     const size_t ffn = hp_.ffn_dim;
     const size_t q_dim = static_cast<size_t>(hp_.n_heads) * hp_.head_dim;
     size_t per_tok_floats = h * 4 + q_dim * 3 + ffn * 3 + 256;
     if (hp_.hybrid_qwen35) {
-        // q_full (2x q_dim) + gate + qkv/conv (2x conv channels) + z + core out
         const size_t value_dim = static_cast<size_t>(hp_.ssm_n_v_heads) * hp_.ssm_head_v_dim;
         per_tok_floats += q_dim * 3 + static_cast<size_t>(hp_.ssm_conv_channels()) * 2 + value_dim * 2 + 64;
     }
     size_t llm_bytes = static_cast<size_t>(max_batch_tokens) * per_tok_floats * sizeof(float)
                        + static_cast<size_t>(hp_.vocab_size) * sizeof(float) * 2
-                       + 4 * 1024 * 1024;
-    if (hp_.has_vision) {
+                       + 6 * 1024 * 1024; // includes 4 MB AMX strip-dequant tile
+    if (hp_.vis_minicpmv47) {
+        // Aspect-ratio 56px-aligned tiles can reach ~1280 patches (e.g. 560x448 -> 40x32=1280).
+        // Reserve room for largest tile + >=20 MB AMX strip buffer (peaks ~60 MB, ~130 MB total Dirty RAM / 350 MB!).
+        const size_t np = std::max<size_t>(hp_.total_patches_per_slice(), 1280ULL);
+        const size_t vh = hp_.vis_hidden_dim;
+        const size_t vff = hp_.vis_ffn_dim;
+        const size_t scoped_attn = np * (vh * 6) + np * np;
+        const size_t scoped_ffn  = np * (vh * 3 + vff);
+        const size_t scoped_ds   = (np / 4) * (vh * 10 + vff * 4);
+        const size_t vis_bytes   = (3ULL * 560ULL * 560ULL
+                                    + std::max({scoped_attn, scoped_ffn, scoped_ds})) * sizeof(float)
+                                    + 22ULL * 1024ULL * 1024ULL;
+        llm_bytes = std::max(llm_bytes, vis_bytes);
+    } else if (hp_.has_vision) {
         const size_t np = hp_.total_patches_per_slice();
         const size_t vh = hp_.vis_hidden_dim;
         const size_t vff = hp_.vis_ffn_dim;
         const size_t vis_bytes = (3ULL * hp_.vis_image_size * hp_.vis_image_size
-                                 + np * (vh * 8 + vff * 2 + np * hp_.vis_n_heads)) * sizeof(float)
+                                 + np * (vh * 8 + vff * 2 + np)) * sizeof(float)
                                  + 2 * 1024 * 1024;
         llm_bytes = std::max(llm_bytes, vis_bytes + 8 * 1024 * 1024);
     }
@@ -475,34 +924,7 @@ void EngineImpl::encode_single_slice_vit(
         backend_->matmul(vw.wk->type, vw.wk->data, norm_buf, k_buf, n_patches, vh, vh, arena);
         backend_->matmul(vw.wv->type, vw.wv->data, norm_buf, v_buf, n_patches, vh, vh, arena);
 
-        // Bidirectional multi-head self-attention across visual patches
-        for (uint32_t h = 0; h < nh; ++h) {
-            const uint32_t h_off = h * hd;
-            for (uint32_t i = 0; i < n_patches; ++i) {
-                const float* qi = q_buf + static_cast<size_t>(i) * vh + h_off;
-                float max_s = -1e30f;
-                for (uint32_t j = 0; j < n_patches; ++j) {
-                    const float* kj = k_buf + static_cast<size_t>(j) * vh + h_off;
-                    float dot = 0.0f;
-                    for (uint32_t d = 0; d < hd; ++d) dot += qi[d] * kj[d];
-                    scores[j] = dot * attn_scale;
-                    if (scores[j] > max_s) max_s = scores[j];
-                }
-                float sum = 0.0f;
-                for (uint32_t j = 0; j < n_patches; ++j) {
-                    scores[j] = std::exp(scores[j] - max_s);
-                    sum += scores[j];
-                }
-                const float inv_sum = 1.0f / sum;
-                float* oi = attn_tmp + static_cast<size_t>(i) * vh + h_off;
-                std::memset(oi, 0, hd * sizeof(float));
-                for (uint32_t j = 0; j < n_patches; ++j) {
-                    const float w = scores[j] * inv_sum;
-                    const float* vj = v_buf + static_cast<size_t>(j) * vh + h_off;
-                    for (uint32_t d = 0; d < hd; ++d) oi[d] += w * vj[d];
-                }
-            }
-        }
+        backend_->vit_bidirectional_attn(q_buf, k_buf, v_buf, attn_tmp, n_patches, nh, hd, attn_scale, arena);
 
         backend_->matmul(vw.wo->type, vw.wo->data, attn_tmp, proj_tmp, n_patches, vh, vh, arena);
         vec_add_scaled_inplace(x, proj_tmp, 1.0f, static_cast<size_t>(n_patches) * vh);
@@ -553,6 +975,512 @@ void EngineImpl::encode_single_slice_vit(
     );
 }
 
+prt_status_t EngineImpl::encode_minicpmv47_tile(
+    const float* chw_rgb,
+    uint32_t tile_w,
+    uint32_t tile_h,
+    const VisualTileMeta& meta,
+    StaticArena& arena,
+    float* out_tile_embeds
+) {
+    StaticArena::Scope tile_scope(arena);
+    const uint32_t ps = hp_.vis_patch_size;
+    const uint32_t pos_w = tile_w / ps;
+    const uint32_t pos_h = tile_h / ps;
+    const uint32_t n_pos = pos_w * pos_h;
+    const uint32_t vh = hp_.vis_hidden_dim;
+    const uint32_t vff = hp_.vis_ffn_dim;
+    const uint32_t nh = hp_.vis_n_heads;
+    const uint32_t hd = vh / nh;
+    const float eps = hp_.vis_ln_eps;
+    const float attn_scale = 1.0f / std::sqrt(static_cast<float>(hd));
+    const bool is_4x = (hp_.vis_spatial_merge == 2);
+
+    float* x = arena.alloc_array<float>(static_cast<size_t>(n_pos) * vh);
+    if (!x) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+
+    // 1. Patch Conv2D (im2col in [c][dy][dx] order matches ggml v.patch_embd.weight [14,14,3,1152]) + bias + 70x70 bucket pos embd
+    {
+        StaticArena::Scope p_scope(arena);
+        const uint32_t patch_in = 3 * ps * ps;
+        float* cols = arena.alloc_array<float>(static_cast<size_t>(n_pos) * patch_in);
+        if (!cols) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+
+        const size_t plane = static_cast<size_t>(tile_w) * tile_h;
+        for (uint32_t py = 0; py < pos_h; ++py) {
+            for (uint32_t px = 0; px < pos_w; ++px) {
+                float* dst = cols + static_cast<size_t>(py * pos_w + px) * patch_in;
+                size_t k = 0;
+                for (uint32_t c = 0; c < 3; ++c) {
+                    const float* cp = chw_rgb + c * plane;
+                    for (uint32_t dy = 0; dy < ps; ++dy) {
+                        const float* row = cp + static_cast<size_t>(py * ps + dy) * tile_w + px * ps;
+                        std::memcpy(dst + k, row, ps * sizeof(float));
+                        k += ps;
+                    }
+                }
+            }
+        }
+        backend_->matmul(vis_patch_w_->type, vis_patch_w_->data, cols, x, n_pos, vh, patch_in, arena);
+        add_bias_rows_inplace(x, n_pos, vh, vis_patch_b_);
+
+        // 2D SigLIP position buckets (matches mtmd-subcontext.cpp: floor(70.0 * i / pos_h) * 70 + floor(70.0 * j / pos_w))
+        if (vis_pos_embd_ && vis_pos_embd_->type == TensorType::F32) {
+            const auto* pos_tbl = static_cast<const float*>(vis_pos_embd_->data);
+            const uint32_t side = static_cast<uint32_t>(std::lround(std::sqrt(static_cast<double>(vis_pos_embd_->dims[1]))));
+            for (uint32_t py = 0; py < pos_h; ++py) {
+                const uint32_t bh = std::min(side - 1, static_cast<uint32_t>(std::floor(static_cast<double>(side) * py / pos_h)));
+                for (uint32_t px = 0; px < pos_w; ++px) {
+                    const uint32_t bw = std::min(side - 1, static_cast<uint32_t>(std::floor(static_cast<double>(side) * px / pos_w)));
+                    const uint32_t pid = bh * side + bw;
+                    vec_add_scaled_inplace(x + static_cast<size_t>(py * pos_w + px) * vh,
+                                           pos_tbl + static_cast<size_t>(pid) * vh, 1.0f, vh);
+                }
+            }
+        }
+    }
+
+    // Scoped ViT layer runner (overlaps QKV+Scores and FFN scopes so peak arena stays ~35 MB for 1024 patches!)
+    auto run_vit_layers = [&](uint32_t n_tok, uint32_t l_begin, uint32_t l_end) -> prt_status_t {
+        StaticArena::Scope l_scope(arena);
+        float* norm = arena.alloc_array<float>(static_cast<size_t>(n_tok) * vh);
+        float* proj = arena.alloc_array<float>(static_cast<size_t>(n_tok) * vh);
+        if (!norm || !proj) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+
+        for (uint32_t l = l_begin; l < l_end; ++l) {
+            const auto& vw = vis_layers_[l];
+            {
+                StaticArena::Scope a_scope(arena);
+                float* q = arena.alloc_array<float>(static_cast<size_t>(n_tok) * vh);
+                float* k = arena.alloc_array<float>(static_cast<size_t>(n_tok) * vh);
+                float* v = arena.alloc_array<float>(static_cast<size_t>(n_tok) * vh);
+                if (!q || !k || !v) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+
+                backend_->layernorm(x, static_cast<const float*>(vw.ln1_w->data),
+                                    vw.ln1_b ? static_cast<const float*>(vw.ln1_b->data) : nullptr,
+                                    norm, n_tok, vh, eps);
+                backend_->matmul(vw.wq->type, vw.wq->data, norm, q, n_tok, vh, vh, arena);
+                add_bias_rows_inplace(q, n_tok, vh, vw.qb);
+                backend_->matmul(vw.wk->type, vw.wk->data, norm, k, n_tok, vh, vh, arena);
+                add_bias_rows_inplace(k, n_tok, vh, vw.kb);
+                backend_->matmul(vw.wv->type, vw.wv->data, norm, v, n_tok, vh, vh, arena);
+                add_bias_rows_inplace(v, n_tok, vh, vw.vb);
+
+                backend_->vit_bidirectional_attn(q, k, v, norm, n_tok, nh, hd, attn_scale, arena);
+                backend_->matmul(vw.wo->type, vw.wo->data, norm, proj, n_tok, vh, vh, arena);
+                add_bias_rows_inplace(proj, n_tok, vh, vw.ob);
+                vec_add_scaled_inplace(x, proj, 1.0f, static_cast<size_t>(n_tok) * vh);
+            }
+            {
+                StaticArena::Scope f_scope(arena);
+                float* ffn = arena.alloc_array<float>(static_cast<size_t>(n_tok) * vff);
+                if (!ffn) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+
+                backend_->layernorm(x, static_cast<const float*>(vw.ln2_w->data),
+                                    vw.ln2_b ? static_cast<const float*>(vw.ln2_b->data) : nullptr,
+                                    norm, n_tok, vh, eps);
+                backend_->matmul(vw.fc1_w->type, vw.fc1_w->data, norm, ffn, n_tok, vff, vh, arena);
+                add_bias_rows_inplace(ffn, n_tok, vff, vw.fc1_b);
+                backend_->gelu_inplace(ffn, n_tok * vff); // SigLIP uses gelu_pytorch_tanh (FFN_GELU)
+                backend_->matmul(vw.fc2_w->type, vw.fc2_w->data, ffn, proj, n_tok, vh, vff, arena);
+                add_bias_rows_inplace(proj, n_tok, vh, vw.fc2_b);
+                vec_add_scaled_inplace(x, proj, 1.0f, static_cast<size_t>(n_tok) * vh);
+            }
+        }
+        return PRT_OK;
+    };
+
+    uint32_t cur_h = pos_h;
+    uint32_t cur_w = pos_w;
+    uint32_t cur_n = n_pos;
+
+    if (!is_4x) {
+        const uint32_t insert_lid = hp_.vis_insert_layer_id;
+        prt_status_t st = run_vit_layers(n_pos, 0, insert_lid + 1);
+        if (st != PRT_OK) return st;
+
+        const uint32_t half_h = pos_h / 2;
+        const uint32_t half_w = pos_w / 2;
+        const uint32_t n_ds = half_h * half_w;
+
+        // 2a. Intra-ViT Merger: 2x2 Windowed Self-Attention (each 4-token window attends only to itself!)
+        {
+            StaticArena::Scope w_scope(arena);
+            float* norm   = arena.alloc_array<float>(static_cast<size_t>(n_pos) * vh);
+            float* win_in = arena.alloc_array<float>(static_cast<size_t>(n_pos) * vh);
+            float* q      = arena.alloc_array<float>(static_cast<size_t>(n_pos) * vh);
+            float* k      = arena.alloc_array<float>(static_cast<size_t>(n_pos) * vh);
+            float* v      = arena.alloc_array<float>(static_cast<size_t>(n_pos) * vh);
+            if (!norm || !win_in || !q || !k || !v) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+
+            backend_->layernorm(x, static_cast<const float*>(vit_merger_.ln1_w->data),
+                                vit_merger_.ln1_b ? static_cast<const float*>(vit_merger_.ln1_b->data) : nullptr,
+                                norm, n_pos, vh, eps);
+
+            // Reorder into 2x2 window-major order
+            uint32_t wi_out = 0;
+            for (uint32_t wi = 0; wi < half_h; ++wi) {
+                for (uint32_t wj = 0; wj < half_w; ++wj) {
+                    const uint32_t idx[4] = {
+                        (2 * wi    ) * pos_w + (2 * wj    ),
+                        (2 * wi    ) * pos_w + (2 * wj + 1),
+                        (2 * wi + 1) * pos_w + (2 * wj    ),
+                        (2 * wi + 1) * pos_w + (2 * wj + 1),
+                    };
+                    for (int t = 0; t < 4; ++t) {
+                        std::memcpy(win_in + static_cast<size_t>(wi_out++) * vh,
+                                    norm + static_cast<size_t>(idx[t]) * vh, vh * sizeof(float));
+                    }
+                }
+            }
+
+            backend_->matmul(vit_merger_.wq->type, vit_merger_.wq->data, win_in, q, n_pos, vh, vh, arena);
+            add_bias_rows_inplace(q, n_pos, vh, vit_merger_.qb);
+            backend_->matmul(vit_merger_.wk->type, vit_merger_.wk->data, win_in, k, n_pos, vh, vh, arena);
+            add_bias_rows_inplace(k, n_pos, vh, vit_merger_.kb);
+            backend_->matmul(vit_merger_.wv->type, vit_merger_.wv->data, win_in, v, n_pos, vh, vh, arena);
+            add_bias_rows_inplace(v, n_pos, vh, vit_merger_.vb);
+
+            // Exact 4x4 per-window multi-head self-attention -> reuse `win_in` for attn output
+            for (uint32_t w = 0; w < n_ds; ++w) {
+                const size_t base_t = static_cast<size_t>(w) * 4;
+                for (uint32_t h = 0; h < nh; ++h) {
+                    const uint32_t hoff = h * hd;
+                    for (uint32_t i = 0; i < 4; ++i) {
+                        const float* qi = q + (base_t + i) * vh + hoff;
+                        float s[4];
+                        float max_s = -1e30f;
+                        for (uint32_t j = 0; j < 4; ++j) {
+                            const float* kj = k + (base_t + j) * vh + hoff;
+                            float dot = 0.0f;
+                            for (uint32_t d = 0; d < hd; ++d) dot += qi[d] * kj[d];
+                            s[j] = dot * attn_scale;
+                            if (s[j] > max_s) max_s = s[j];
+                        }
+                        float sum = 0.0f;
+                        for (uint32_t j = 0; j < 4; ++j) { s[j] = std::exp(s[j] - max_s); sum += s[j]; }
+                        const float inv = 1.0f / sum;
+                        float* oi = win_in + (base_t + i) * vh + hoff;
+                        for (uint32_t d = 0; d < hd; ++d) oi[d] = 0.0f;
+                        for (uint32_t j = 0; j < 4; ++j) {
+                            const float wj = s[j] * inv;
+                            const float* vj = v + (base_t + j) * vh + hoff;
+                            for (uint32_t d = 0; d < hd; ++d) oi[d] += wj * vj[d];
+                        }
+                    }
+                }
+            }
+
+            backend_->matmul(vit_merger_.wo->type, vit_merger_.wo->data, win_in, norm, n_pos, vh, vh, arena);
+            add_bias_rows_inplace(norm, n_pos, vh, vit_merger_.ob);
+
+            // Invert window reorder + add residual to x
+            wi_out = 0;
+            for (uint32_t wi = 0; wi < half_h; ++wi) {
+                for (uint32_t wj = 0; wj < half_w; ++wj) {
+                    const uint32_t idx[4] = {
+                        (2 * wi    ) * pos_w + (2 * wj    ),
+                        (2 * wi    ) * pos_w + (2 * wj + 1),
+                        (2 * wi + 1) * pos_w + (2 * wj    ),
+                        (2 * wi + 1) * pos_w + (2 * wj + 1),
+                    };
+                    for (int t = 0; t < 4; ++t) {
+                        vec_add_scaled_inplace(x + static_cast<size_t>(idx[t]) * vh,
+                                               norm + static_cast<size_t>(wi_out++) * vh, 1.0f, vh);
+                    }
+                }
+            }
+        }
+
+        // 2b. Intra-ViT Merger: 2x2 Spatial Downsample + MLP (4 tokens -> 1, n_pos -> n_ds)
+        {
+            StaticArena::Scope d_scope(arena);
+            const uint32_t cat_dim = vh * 4;
+            const uint32_t ds_ffn_dim = static_cast<uint32_t>(vit_merger_.ds_up_w->dims[1]);
+            float* mean_res = arena.alloc_array<float>(static_cast<size_t>(n_ds) * vh);
+            float* cat      = arena.alloc_array<float>(static_cast<size_t>(n_ds) * cat_dim);
+            float* ds_ffn   = arena.alloc_array<float>(static_cast<size_t>(n_ds) * ds_ffn_dim);
+            float* ds_out   = arena.alloc_array<float>(static_cast<size_t>(n_ds) * vh);
+            if (!mean_res || !cat || !ds_ffn || !ds_out) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+
+            for (uint32_t i = 0; i < half_h; ++i) {
+                for (uint32_t j = 0; j < half_w; ++j) {
+                    const uint32_t o = i * half_w + j;
+                    const float* p0 = x + static_cast<size_t>((2 * i    ) * pos_w + (2 * j    )) * vh;
+                    const float* p1 = x + static_cast<size_t>((2 * i    ) * pos_w + (2 * j + 1)) * vh;
+                    const float* p2 = x + static_cast<size_t>((2 * i + 1) * pos_w + (2 * j    )) * vh;
+                    const float* p3 = x + static_cast<size_t>((2 * i + 1) * pos_w + (2 * j + 1)) * vh;
+                    float* mr = mean_res + static_cast<size_t>(o) * vh;
+                    for (uint32_t d = 0; d < vh; ++d) mr[d] = 0.25f * (p0[d] + p1[d] + p2[d] + p3[d]);
+                    float* c = cat + static_cast<size_t>(o) * cat_dim;
+                    std::memcpy(c + 0 * vh, p0, vh * sizeof(float));
+                    std::memcpy(c + 1 * vh, p1, vh * sizeof(float));
+                    std::memcpy(c + 2 * vh, p2, vh * sizeof(float));
+                    std::memcpy(c + 3 * vh, p3, vh * sizeof(float));
+                }
+            }
+
+            backend_->layernorm(cat, static_cast<const float*>(vit_merger_.ds_ln_w->data),
+                                vit_merger_.ds_ln_b ? static_cast<const float*>(vit_merger_.ds_ln_b->data) : nullptr,
+                                cat, n_ds, cat_dim, eps);
+            backend_->matmul(vit_merger_.ds_up_w->type, vit_merger_.ds_up_w->data, cat, ds_ffn, n_ds, ds_ffn_dim, cat_dim, arena);
+            add_bias_rows_inplace(ds_ffn, n_ds, ds_ffn_dim, vit_merger_.ds_up_b);
+            backend_->gelu_inplace(ds_ffn, n_ds * ds_ffn_dim); // ViTWindowAttentionMerger uses gelu_pytorch_tanh (FFN_GELU)
+            backend_->matmul(vit_merger_.ds_down_w->type, vit_merger_.ds_down_w->data, ds_ffn, ds_out, n_ds, vh, ds_ffn_dim, arena);
+            add_bias_rows_inplace(ds_out, n_ds, vh, vit_merger_.ds_down_b);
+            vec_add_scaled_inplace(ds_out, mean_res, 1.0f, static_cast<size_t>(n_ds) * vh);
+            std::memcpy(x, ds_out, static_cast<size_t>(n_ds) * vh * sizeof(float));
+        }
+
+        cur_h = half_h;
+        cur_w = half_w;
+        cur_n = n_ds;
+
+        // Remaining 20 ViT layers run at 1/4th sequence length!
+        st = run_vit_layers(n_ds, insert_lid + 1, hp_.vis_n_layers);
+        if (st != PRT_OK) return st;
+    } else {
+        prt_status_t st = run_vit_layers(n_pos, 0, hp_.vis_n_layers);
+        if (st != PRT_OK) return st;
+    }
+
+    // 3. Post LayerNorm
+    if (vis_post_ln_w_) {
+        backend_->layernorm(x, static_cast<const float*>(vis_post_ln_w_->data),
+                            vis_post_ln_b_ ? static_cast<const float*>(vis_post_ln_b_->data) : nullptr,
+                            x, cur_n, vh, eps);
+    }
+
+    // 4. Final Merger (DownsampleMLP: 2x2 spatial concat -> LN -> mm.up -> GELU_ERF -> mm.down)
+    const uint32_t out_h = cur_h / 2;
+    const uint32_t out_w = cur_w / 2;
+    const uint32_t n_out = out_h * out_w;
+    {
+        StaticArena::Scope m_scope(arena);
+        const uint32_t cat_dim = vh * 4;
+        const uint32_t up_dim = static_cast<uint32_t>(mm_up_w_->dims[1]);
+        float* cat    = arena.alloc_array<float>(static_cast<size_t>(n_out) * cat_dim);
+        float* mm_mid = arena.alloc_array<float>(static_cast<size_t>(n_out) * up_dim);
+        if (!cat || !mm_mid) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+
+        for (uint32_t i = 0; i < out_h; ++i) {
+            for (uint32_t j = 0; j < out_w; ++j) {
+                float* c = cat + static_cast<size_t>(i * out_w + j) * cat_dim;
+                std::memcpy(c + 0 * vh, x + static_cast<size_t>((2 * i    ) * cur_w + (2 * j    )) * vh, vh * sizeof(float));
+                std::memcpy(c + 1 * vh, x + static_cast<size_t>((2 * i    ) * cur_w + (2 * j + 1)) * vh, vh * sizeof(float));
+                std::memcpy(c + 2 * vh, x + static_cast<size_t>((2 * i + 1) * cur_w + (2 * j    )) * vh, vh * sizeof(float));
+                std::memcpy(c + 3 * vh, x + static_cast<size_t>((2 * i + 1) * cur_w + (2 * j + 1)) * vh, vh * sizeof(float));
+            }
+        }
+        backend_->layernorm(cat, static_cast<const float*>(mm_input_norm_w_->data),
+                            mm_input_norm_b_ ? static_cast<const float*>(mm_input_norm_b_->data) : nullptr,
+                            cat, n_out, cat_dim, eps);
+        backend_->matmul(mm_up_w_->type, mm_up_w_->data, cat, mm_mid, n_out, up_dim, cat_dim, arena);
+        add_bias_rows_inplace(mm_mid, n_out, up_dim, mm_up_b_);
+        backend_->gelu_erf_inplace(mm_mid, n_out * up_dim); // MiniCPMV4_6DownsampleMLP uses exact nn.GELU() (erf)
+        backend_->matmul(mm_down_w_->type, mm_down_w_->data, mm_mid, out_tile_embeds, n_out, hp_.hidden_dim, up_dim, arena);
+        add_bias_rows_inplace(out_tile_embeds, n_out, hp_.hidden_dim, mm_down_b_);
+    }
+
+    // 5. Append separator suffix rows from v.tok_embd_sep [hidden_dim, 4]
+    if (vis_tok_embd_sep_ && meta.n_suffix > 0) {
+        for (uint32_t s = 0; s < meta.n_suffix; ++s) {
+            float* dst = out_tile_embeds + static_cast<size_t>(n_out + s) * hp_.hidden_dim;
+            read_tensor_row_to_f32(*vis_tok_embd_sep_, meta.suffix_rows[s], hp_.hidden_dim, dst);
+        }
+    }
+    return PRT_OK;
+}
+
+prt_status_t EngineImpl::encode_image_minicpmv47(
+    const prt_image_view_t& img,
+    StaticArena& vision_arena,
+    std::vector<float>& out_visual_embeds,
+    uint32_t& out_num_visual_tokens,
+    uint32_t& out_patches_total,
+    uint32_t& out_patches_cached,
+    double& out_preprocess_ms,
+    double& out_encode_ms,
+    VisualCanvasInfo* out_canvas
+) {
+    const int slice_size = static_cast<int>(hp_.vis_image_size);
+    const int slice_align = static_cast<int>(hp_.vis_patch_size * 4); // always patch_size * 4 (56)
+    const int merge = static_cast<int>(hp_.vis_spatial_merge);
+    const int max_slices = static_cast<int>(std::min(hp_.vis_max_slice_nums, mem_policy_.max_image_slices));
+
+    const float ratio = (static_cast<float>(img.width) * static_cast<float>(img.height)) /
+                        static_cast<float>(slice_size * slice_size);
+
+    int ov_w = 0, ov_h = 0;
+    int grid_x = 0, grid_y = 0;
+    int ref_w = 0, ref_h = 0;
+
+    if (ratio <= 1.0f || max_slices <= 1 || (!img.plane0_data && img.platform_native_handle)) {
+        auto ov = minicpmv_best_resize(static_cast<int>(img.width), static_cast<int>(img.height),
+                                       slice_size, slice_align, /*allow_upscale=*/true);
+        ov_w = ov.first; ov_h = ov.second;
+    } else {
+        const float log_ratio = std::log(static_cast<float>(img.width) / static_cast<float>(img.height));
+        const int multiple = std::min(static_cast<int>(std::ceil(ratio)), max_slices);
+        auto grid = minicpmv_best_grid(max_slices, multiple, log_ratio);
+        if (grid.first * grid.second <= 1) {
+            auto ov = minicpmv_best_resize(static_cast<int>(img.width), static_cast<int>(img.height),
+                                           slice_size, slice_align, /*allow_upscale=*/true);
+            ov_w = ov.first; ov_h = ov.second;
+        } else {
+            grid_x = grid.first;
+            grid_y = grid.second;
+            const bool has_slices = (static_cast<int>(img.width) > slice_size || static_cast<int>(img.height) > slice_size);
+            auto ov = minicpmv_best_resize(static_cast<int>(img.width), static_cast<int>(img.height),
+                                           slice_size, slice_align, !has_slices);
+            ov_w = ov.first; ov_h = ov.second;
+            const int rw = ensure_divide_minicpmv(static_cast<int>(img.width), grid_x);
+            const int rh = ensure_divide_minicpmv(static_cast<int>(img.height), grid_y);
+            auto cell = minicpmv_best_resize(rw / grid_x, rh / grid_y, slice_size, slice_align, /*allow_upscale=*/true);
+            ref_w = cell.first * grid_x;
+            ref_h = cell.second * grid_y;
+        }
+    }
+
+    // Build tile metadata & exact separator suffix sequence
+    VisualCanvasInfo canvas;
+    canvas.is_minicpmv47_canvas = true;
+    canvas.grid_x = static_cast<uint32_t>(grid_x);
+    canvas.grid_y = static_cast<uint32_t>(grid_y);
+
+    const uint32_t ov_tok_w = static_cast<uint32_t>(ov_w / (static_cast<int>(hp_.vis_patch_size) * merge));
+    const uint32_t ov_tok_h = static_cast<uint32_t>(ov_h / (static_cast<int>(hp_.vis_patch_size) * merge));
+    VisualTileMeta ov_meta {};
+    ov_meta.tok_w = ov_tok_w;
+    ov_meta.tok_h = ov_tok_h;
+    if (grid_x == 0 || grid_y == 0) {
+        ov_meta.n_suffix = 1;
+        ov_meta.suffix_rows[0] = 0; // </image>
+        canvas.ref_nx = ov_tok_w;
+        canvas.ref_ny = ov_tok_h;
+        canvas.tiles.push_back(ov_meta);
+    } else {
+        ov_meta.n_suffix = 2;
+        ov_meta.suffix_rows[0] = 0; // </image>
+        ov_meta.suffix_rows[1] = 1; // <slice>
+        canvas.tiles.push_back(ov_meta);
+        const uint32_t sl_w = static_cast<uint32_t>(ref_w / grid_x);
+        const uint32_t sl_h = static_cast<uint32_t>(ref_h / grid_y);
+        const uint32_t sl_tok_w = sl_w / (hp_.vis_patch_size * static_cast<uint32_t>(merge));
+        const uint32_t sl_tok_h = sl_h / (hp_.vis_patch_size * static_cast<uint32_t>(merge));
+        canvas.ref_nx = sl_tok_w;
+        canvas.ref_ny = sl_tok_h;
+        for (int y = 0; y < grid_y; ++y) {
+            for (int x = 0; x < grid_x; ++x) {
+                VisualTileMeta sm {};
+                sm.tok_w = sl_tok_w;
+                sm.tok_h = sl_tok_h;
+                const bool end_row = (x == grid_x - 1);
+                const bool end_all = end_row && (y == grid_y - 1);
+                if (end_all) {
+                    sm.n_suffix = 1;
+                    sm.suffix_rows[0] = 2; // </slice>
+                } else if (end_row) {
+                    sm.n_suffix = 3;
+                    sm.suffix_rows[0] = 2; sm.suffix_rows[1] = 3; sm.suffix_rows[2] = 1; // </slice>\n<slice>
+                } else {
+                    sm.n_suffix = 2;
+                    sm.suffix_rows[0] = 2; sm.suffix_rows[1] = 1; // </slice><slice>
+                }
+                canvas.tiles.push_back(sm);
+            }
+        }
+    }
+
+    uint32_t total_tokens = 0;
+    for (const auto& tm : canvas.tiles) total_tokens += tm.tok_w * tm.tok_h + tm.n_suffix;
+    out_num_visual_tokens = total_tokens;
+    out_visual_embeds.resize(static_cast<size_t>(total_tokens) * hp_.hidden_dim);
+
+    // Preprocess & encode overview tile
+    std::vector<uint8_t> ov_rgb;
+    auto t0 = Clock::now();
+    const bool use_native_preproc = (!img.plane0_data && img.platform_native_handle);
+    if (!use_native_preproc) {
+        resize_rgb8_bicubic(img, static_cast<uint32_t>(ov_w), static_cast<uint32_t>(ov_h), ov_rgb);
+    }
+    auto t1 = Clock::now();
+    out_preprocess_ms += elapsed_ms(t0, t1);
+
+    size_t embed_cursor = 0;
+    {
+        StaticArena::Scope s_scope(vision_arena);
+        float* chw = vision_arena.alloc_array<float>(3ULL * ov_w * ov_h);
+        if (!chw) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+        auto tp0 = Clock::now();
+        if (use_native_preproc) {
+            backend_->preprocess_image_fused(img, static_cast<uint32_t>(ov_w), static_cast<uint32_t>(ov_h),
+                                             hp_.vis_patch_size, hp_.image_mean, hp_.image_inv_std, chw, nullptr);
+        } else {
+            rgb8_crop_to_chw_norm(ov_rgb.data(), static_cast<uint32_t>(ov_w), 0, 0,
+                                  static_cast<uint32_t>(ov_w), static_cast<uint32_t>(ov_h),
+                                  hp_.image_mean, hp_.image_inv_std, chw);
+        }
+        auto tp1 = Clock::now();
+        out_preprocess_ms += elapsed_ms(tp0, tp1);
+        out_patches_total += static_cast<uint32_t>((ov_w / hp_.vis_patch_size) * (ov_h / hp_.vis_patch_size));
+
+        auto te0 = Clock::now();
+        prt_status_t st = encode_minicpmv47_tile(
+            chw, static_cast<uint32_t>(ov_w), static_cast<uint32_t>(ov_h),
+            canvas.tiles[0], vision_arena,
+            out_visual_embeds.data() + embed_cursor * hp_.hidden_dim
+        );
+        auto te1 = Clock::now();
+        out_encode_ms += elapsed_ms(te0, te1);
+        if (st != PRT_OK) return st;
+        embed_cursor += canvas.tiles[0].tok_w * canvas.tiles[0].tok_h + canvas.tiles[0].n_suffix;
+    }
+    ov_rgb.clear();
+    ov_rgb.shrink_to_fit();
+
+    // Preprocess & encode HD crops (if tiled)
+    if (grid_x > 0 && grid_y > 0) {
+        std::vector<uint8_t> ref_rgb;
+        auto tr0 = Clock::now();
+        resize_rgb8_bicubic(img, static_cast<uint32_t>(ref_w), static_cast<uint32_t>(ref_h), ref_rgb);
+        auto tr1 = Clock::now();
+        out_preprocess_ms += elapsed_ms(tr0, tr1);
+
+        const uint32_t sl_w = static_cast<uint32_t>(ref_w / grid_x);
+        const uint32_t sl_h = static_cast<uint32_t>(ref_h / grid_y);
+        for (int y = 0; y < grid_y; ++y) {
+            for (int x = 0; x < grid_x; ++x) {
+                const size_t tile_idx = 1 + static_cast<size_t>(y * grid_x + x);
+                StaticArena::Scope s_scope(vision_arena);
+                float* chw = vision_arena.alloc_array<float>(3ULL * sl_w * sl_h);
+                if (!chw) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+
+                auto tp0 = Clock::now();
+                rgb8_crop_to_chw_norm(ref_rgb.data(), static_cast<uint32_t>(ref_w),
+                                      static_cast<uint32_t>(x) * sl_w, static_cast<uint32_t>(y) * sl_h,
+                                      sl_w, sl_h, hp_.image_mean, hp_.image_inv_std, chw);
+                auto tp1 = Clock::now();
+                out_preprocess_ms += elapsed_ms(tp0, tp1);
+                out_patches_total += (sl_w / hp_.vis_patch_size) * (sl_h / hp_.vis_patch_size);
+
+                auto te0 = Clock::now();
+                prt_status_t st = encode_minicpmv47_tile(
+                    chw, sl_w, sl_h, canvas.tiles[tile_idx], vision_arena,
+                    out_visual_embeds.data() + embed_cursor * hp_.hidden_dim
+                );
+                auto te1 = Clock::now();
+                out_encode_ms += elapsed_ms(te0, te1);
+                if (st != PRT_OK) return st;
+                embed_cursor += canvas.tiles[tile_idx].tok_w * canvas.tiles[tile_idx].tok_h + canvas.tiles[tile_idx].n_suffix;
+            }
+        }
+    }
+
+    if (out_canvas) *out_canvas = std::move(canvas);
+    return PRT_OK;
+}
+
 prt_status_t EngineImpl::encode_image(
     const prt_image_view_t& img,
     StaticArena& vision_arena,
@@ -561,17 +1489,26 @@ prt_status_t EngineImpl::encode_image(
     uint32_t& out_patches_total,
     uint32_t& out_patches_cached,
     double& out_preprocess_ms,
-    double& out_encode_ms
+    double& out_encode_ms,
+    VisualCanvasInfo* out_canvas
 ) {
     out_num_visual_tokens = 0;
     out_patches_total = 0;
     out_patches_cached = 0;
     out_preprocess_ms = 0.0;
     out_encode_ms = 0.0;
+    if (out_canvas) *out_canvas = VisualCanvasInfo{};
 
     if (!hp_.has_vision) return PRT_ERR_UNSUPPORTED_ARCH;
     if (img.width == 0 || img.height == 0 || (!img.plane0_data && !img.platform_native_handle)) {
         return PRT_ERR_INVALID_ARGUMENT;
+    }
+
+    if (hp_.vis_minicpmv47) {
+        return encode_image_minicpmv47(
+            img, vision_arena, out_visual_embeds, out_num_visual_tokens,
+            out_patches_total, out_patches_cached, out_preprocess_ms, out_encode_ms, out_canvas
+        );
     }
 
     const auto slices = plan_dynamic_hd_slices(
@@ -629,10 +1566,11 @@ prt_status_t EngineImpl::forward_llm_embeddings(
     uint32_t start_pos,
     QuantizedKVCache& kv_cache,
     StaticArena& arena,
-    float* out_last_logits
+    float* out_last_logits,
+    const int32_t* pos_4d
 ) {
     if (hp_.hybrid_qwen35) {
-        return forward_qwen35_hybrid(input_embeds, batch_m, start_pos, kv_cache, arena, out_last_logits);
+        return forward_qwen35_hybrid(input_embeds, batch_m, start_pos, kv_cache, arena, out_last_logits, pos_4d);
     }
     if (batch_m == 0) return PRT_ERR_INVALID_ARGUMENT;
     if (start_pos + batch_m > kv_cache.max_seq_len()) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
@@ -661,7 +1599,10 @@ prt_status_t EngineImpl::forward_llm_embeddings(
     }
 
     std::memcpy(x, input_embeds, static_cast<size_t>(batch_m) * h * sizeof(float));
-    for (uint32_t m = 0; m < batch_m; ++m) pos_ids[m] = start_pos + m;
+    const uint32_t rope_base = kv_cache.current_rope_pos();
+    for (uint32_t m = 0; m < batch_m; ++m) {
+        pos_ids[m] = pos_4d ? static_cast<uint32_t>(pos_4d[static_cast<size_t>(m) * 4]) : (rope_base + m);
+    }
 
     const float attn_scale = 1.0f / std::sqrt(static_cast<float>(hp_.head_dim));
 
@@ -724,6 +1665,7 @@ prt_status_t EngineImpl::forward_llm_embeddings(
     }
 
     kv_cache.advance_seq_len(start_pos + batch_m);
+    if (!pos_4d) kv_cache.advance_rope_pos(batch_m);
 
     if (out_last_logits) {
         const float* last_hidden = x + static_cast<size_t>(batch_m - 1) * h;
@@ -752,7 +1694,8 @@ prt_status_t EngineImpl::forward_qwen35_hybrid(
     uint32_t start_pos,
     QuantizedKVCache& kv,
     StaticArena& arena,
-    float* out_last_logits
+    float* out_last_logits,
+    const int32_t* pos_4d
 ) {
     if (M == 0) return PRT_ERR_INVALID_ARGUMENT;
     if (start_pos + M > kv.max_seq_len()) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
@@ -800,10 +1743,16 @@ prt_status_t EngineImpl::forward_qwen35_hybrid(
         return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
     }
     std::memcpy(x, input_embeds, size_t(M) * h * sizeof(float));
-    // IMROPE with identical (t,h,w) positions for text tokens == NEOX RoPE over the first rope_dims dims
+    // Interleaved MRoPE (IMROPE): sections [11, 11, 10, 0], section_order = zyxt for MiniCPM-V 4.7
     for (uint32_t i = 0; i < half_rot; ++i) {
         inv_freq[i] = std::pow(hp_.rope_theta, -2.0f * float(i) / float(rope_dims));
     }
+
+    const uint32_t rope_base = kv.current_rope_pos();
+    const int32_t sec0 = hp_.mrope_sections[0];
+    const int32_t sec1 = hp_.mrope_sections[1];
+    const int32_t sec2 = hp_.mrope_sections[2];
+    const int32_t sect_dims = std::max<int32_t>(1, sec0 + sec1 + sec2 + hp_.mrope_sections[3]);
 
     auto linear = [&](const TensorView* w, const float* in, float* out, uint32_t out_d, uint32_t in_d) {
         if (M == 1) backend_->matvec(w->type, w->data, in, out, out_d, in_d, arena);
@@ -811,10 +1760,21 @@ prt_status_t EngineImpl::forward_qwen35_hybrid(
     };
     auto rope_rows = [&](float* buf, uint32_t n_heads_r) {
         for (uint32_t t = 0; t < M; ++t) {
-            const float p = float(start_pos + t);
+            const float p0 = pos_4d ? float(pos_4d[size_t(t) * 4 + 0]) : float(rope_base + t);
+            const float p1 = pos_4d ? float(pos_4d[size_t(t) * 4 + 1]) : float(rope_base + t);
+            const float p2 = pos_4d ? float(pos_4d[size_t(t) * 4 + 2]) : float(rope_base + t);
+            const float p3 = pos_4d ? float(pos_4d[size_t(t) * 4 + 3]) : 0.0f;
             for (uint32_t hh = 0; hh < n_heads_r; ++hh) {
                 float* v = buf + (size_t(t) * n_heads_r + hh) * hd;
                 for (uint32_t i = 0; i < half_rot; ++i) {
+                    float p = p0;
+                    if (pos_4d) {
+                        const int32_t sector = static_cast<int32_t>(i) % sect_dims;
+                        if (sector % 3 == 1 && sector < 3 * sec1)      p = p1;
+                        else if (sector % 3 == 2 && sector < 3 * sec2) p = p2;
+                        else if (sector % 3 == 0 && sector < 3 * sec0) p = p0;
+                        else                                           p = p3;
+                    }
                     const float ang = p * inv_freq[i];
                     const float c = std::cos(ang), sn = std::sin(ang);
                     const float x0 = v[i], x1 = v[i + half_rot];
@@ -851,8 +1811,21 @@ prt_status_t EngineImpl::forward_qwen35_hybrid(
                     const float* wc = cw + size_t(c) * Kc;
                     float sum = xt[c] * wc[Kc - 1];
                     for (uint32_t i = 0; i + 1 < Kc; ++i) sum += cs[size_t(i) * conv_ch + c] * wc[i];
-                    co[c] = sum / (1.0f + std::exp(-sum));
+                    co[c] = sum;
                 }
+#if defined(__APPLE__)
+                {
+                    float neg_e[256];
+                    for (uint32_t off = 0; off < conv_ch; off += 256) {
+                        const int cnt = static_cast<int>(std::min(256u, conv_ch - off));
+                        for (int i = 0; i < cnt; ++i) neg_e[i] = -co[off + i];
+                        vvexpf(neg_e, neg_e, &cnt);
+                        for (int i = 0; i < cnt; ++i) co[off + i] /= (1.0f + neg_e[i]);
+                    }
+                }
+#else
+                for (uint32_t c = 0; c < conv_ch; ++c) co[c] = co[c] / (1.0f + std::exp(-co[c]));
+#endif
                 if (Kc > 2) std::memmove(cs, cs + conv_ch, size_t(Kc - 2) * conv_ch * sizeof(float));
                 if (Kc > 1) std::memcpy(cs + size_t(Kc - 2) * conv_ch, xt, conv_ch * sizeof(float));
 
@@ -863,47 +1836,78 @@ prt_status_t EngineImpl::forward_qwen35_hybrid(
                 for (uint32_t hk = 0; hk < Hk; ++hk) {
                     float* qh = q + size_t(hk) * Sk;
                     float* kh = k + size_t(hk) * Sk;
+#if defined(__aarch64__) || defined(_M_ARM64)
+                    float32x4_t sqv = vdupq_n_f32(0.0f), skv = vdupq_n_f32(0.0f);
+                    uint32_t i = 0;
+                    for (; i + 3 < Sk; i += 4) {
+                        const float32x4_t qv = vld1q_f32(qh + i);
+                        const float32x4_t kv_ = vld1q_f32(kh + i);
+                        sqv = vfmaq_f32(sqv, qv, qv);
+                        skv = vfmaq_f32(skv, kv_, kv_);
+                    }
+                    float sq = vaddvq_f32(sqv), sk = vaddvq_f32(skv);
+                    for (; i < Sk; ++i) { sq += qh[i] * qh[i]; sk += kh[i] * kh[i]; }
+                    const float iq = 1.0f / std::sqrt(sq + eps);
+                    const float ik = 1.0f / std::sqrt(sk + eps);
+                    const float32x4_t viq = vdupq_n_f32(iq), vik = vdupq_n_f32(ik);
+                    i = 0;
+                    for (; i + 3 < Sk; i += 4) {
+                        vst1q_f32(qh + i, vmulq_f32(vld1q_f32(qh + i), viq));
+                        vst1q_f32(kh + i, vmulq_f32(vld1q_f32(kh + i), vik));
+                    }
+                    for (; i < Sk; ++i) { qh[i] *= iq; kh[i] *= ik; }
+#else
                     float sq = 0.0f, sk = 0.0f;
                     for (uint32_t i = 0; i < Sk; ++i) { sq += qh[i] * qh[i]; sk += kh[i] * kh[i]; }
                     const float iq = 1.0f / std::sqrt(sq + eps);
                     const float ik = 1.0f / std::sqrt(sk + eps);
                     for (uint32_t i = 0; i < Sk; ++i) { qh[i] *= iq; kh[i] *= ik; }
+#endif
                 }
 
-                // 3. gated delta rule per value head
-                for (uint32_t hv = 0; hv < Hv; ++hv) {
-                    const float b_raw = beta[size_t(t) * Hv + hv];
-                    const float bta = 1.0f / (1.0f + std::exp(-b_raw));
-                    const float ab = alpha[size_t(t) * Hv + hv] + dt_b[hv];
-                    const float softplus = (ab > 20.0f) ? ab : std::log1p(std::exp(ab));
-                    const float decay = std::exp(softplus * a_neg[hv]);
-                    const float* qd = q + size_t(hv % Hk) * Sk;
-                    const float* kd = k + size_t(hv % Hk) * Sk;
-                    const float* vd = v + size_t(hv) * Sv;
-                    float* Mh = S + size_t(hv) * Sv * Sk;
-                    float* od = core + size_t(t) * value_dim + size_t(hv) * Sv;
-                    for (uint32_t j = 0; j < Sv; ++j) {
-                        float* row = Mh + size_t(j) * Sk;
-                        float dk = 0.0f;
-                        for (uint32_t i = 0; i < Sk; ++i) { row[i] *= decay; dk += row[i] * kd[i]; }
-                        const float delta = (vd[j] - dk) * bta;
-                        float dq = 0.0f;
-                        for (uint32_t i = 0; i < Sk; ++i) { row[i] += delta * kd[i]; dq += row[i] * qd[i]; }
-                        od[j] = dq * out_scale;
-                    }
-                }
+                // 3. parallel Arm64 NEON gated delta rule across all Hv value heads (0 mallocs)
+                backend_->gated_delta_net_step(
+                    q, k, v,
+                    alpha + size_t(t) * Hv, beta + size_t(t) * Hv,
+                    dt_b, a_neg, S,
+                    core + size_t(t) * value_dim,
+                    Hk, Hv, Sk, Sv, out_scale
+                );
 
                 // 4. gated RMSNorm per head: RMSNorm(o) * w * SiLU(z)
                 for (uint32_t hv = 0; hv < Hv; ++hv) {
                     float* od = core + size_t(t) * value_dim + size_t(hv) * Sv;
                     const float* zd = zbuf + size_t(t) * value_dim + size_t(hv) * Sv;
                     float ss = 0.0f;
+#if defined(__aarch64__) || defined(_M_ARM64)
+                    float32x4_t acc = vdupq_n_f32(0.0f);
+                    uint32_t j = 0;
+                    for (; j + 3 < Sv; j += 4) { const float32x4_t ov = vld1q_f32(od + j); acc = vfmaq_f32(acc, ov, ov); }
+                    ss = vaddvq_f32(acc);
+                    for (; j < Sv; ++j) ss += od[j] * od[j];
+#else
                     for (uint32_t j = 0; j < Sv; ++j) ss += od[j] * od[j];
+#endif
                     const float inv = 1.0f / std::sqrt(ss / float(Sv) + eps);
+#if defined(__APPLE__)
+                    float neg_z[256];
+                    const int sv_i = static_cast<int>(Sv);
+                    if (Sv <= 256) {
+                        for (uint32_t j = 0; j < Sv; ++j) neg_z[j] = -zd[j];
+                        vvexpf(neg_z, neg_z, &sv_i);
+                        for (uint32_t j = 0; j < Sv; ++j) od[j] = od[j] * inv * nw[j] * (zd[j] / (1.0f + neg_z[j]));
+                    } else {
+                        for (uint32_t j = 0; j < Sv; ++j) {
+                            const float zv = zd[j];
+                            od[j] = od[j] * inv * nw[j] * (zv / (1.0f + std::exp(-zv)));
+                        }
+                    }
+#else
                     for (uint32_t j = 0; j < Sv; ++j) {
                         const float zv = zd[j];
                         od[j] = od[j] * inv * nw[j] * (zv / (1.0f + std::exp(-zv)));
                     }
+#endif
                 }
             }
             linear(lw.ssm_out, core, proj, h, value_dim);
@@ -941,6 +1945,7 @@ prt_status_t EngineImpl::forward_qwen35_hybrid(
     }
 
     kv.advance_seq_len(start_pos + M);
+    if (!pos_4d) kv.advance_rope_pos(M);
 
     if (out_last_logits) {
         const float* last_hidden = x + size_t(M - 1) * h;
@@ -970,7 +1975,8 @@ prt_status_t SessionImpl::init() {
     }
 
     const uint32_t max_chunk = (pol.tier == PRT_MEM_TIER_4GB_STRICT) ? 128u : 256u;
-    const size_t arena_cap = engine_.recommended_session_arena_bytes(std::min<uint32_t>(pol.default_context_tokens, max_chunk));
+    prefill_chunk_limit_ = std::min<uint32_t>(pol.default_context_tokens, max_chunk);
+    const size_t arena_cap = engine_.recommended_session_arena_bytes(prefill_chunk_limit_);
     if (kv_cache_.allocated_bytes() + arena_cap > pol.max_dirty_ram_bytes) {
         return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
     }
@@ -1017,7 +2023,8 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
     prt_token_callback_fn callback,
     void* user_data,
     std::string& out_text,
-    prt_perf_metrics_t& metrics
+    prt_perf_metrics_t& metrics,
+    const VisualCanvasInfo* optional_canvas
 ) {
     out_text.clear();
     kv_cache_.clear(true); // rewind to pinned prefix if present!
@@ -1025,13 +2032,48 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
     const auto& hp = engine_.hparams();
     const auto& tok = engine_.tokenizer();
     const bool add_bos = tok.should_add_bos() && (kv_cache_.current_len() == 0);
-    auto prompt_toks = tok.encode(prompt_utf8 ? prompt_utf8 : "", add_bos);
-    if (prompt_toks.empty() && num_visual_tokens == 0) {
-        prompt_toks.push_back(tok.bos_id());
+    const std::string prompt_str = prompt_utf8 ? std::string(prompt_utf8) : std::string();
+    const bool is_mcpm47_vlm = (optional_canvas && optional_canvas->is_minicpmv47_canvas &&
+                                num_visual_tokens > 0 && optional_visual_embeds != nullptr);
+
+    std::vector<uint32_t> prefix_toks;
+    std::vector<uint32_t> suffix_toks;
+    if (is_mcpm47_vlm) {
+        std::string pre_s, suf_s;
+        const size_t p_pad = prompt_str.find("<|image_pad|>");
+        const size_t p_med = prompt_str.find("<__media__>");
+        if (p_pad != std::string::npos || p_med != std::string::npos) {
+            const size_t mpos = (p_pad != std::string::npos) ? p_pad : p_med;
+            const size_t mlen = (p_pad != std::string::npos) ? 13u : 11u;
+            pre_s = prompt_str.substr(0, mpos);
+            suf_s = prompt_str.substr(mpos + mlen);
+            if (pre_s.size() < 7 || pre_s.compare(pre_s.size() - 7, 7, "<image>") != 0) {
+                pre_s += "<image_id>0</image_id><image>";
+            }
+        } else {
+            const std::string user_hdr = "<|im_start|>user\n";
+            const size_t u_pos = prompt_str.find(user_hdr);
+            if (u_pos != std::string::npos) {
+                const size_t after = u_pos + user_hdr.size();
+                pre_s = prompt_str.substr(0, after) + "<image_id>0</image_id><image>";
+                suf_s = "\n" + prompt_str.substr(after);
+            } else {
+                pre_s = "<|im_start|>user\n<image_id>0</image_id><image>";
+                suf_s = "\n" + prompt_str + "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+            }
+        }
+        prefix_toks = tok.encode(pre_s, add_bos);
+        suffix_toks = tok.encode(suf_s, false);
+    } else {
+        suffix_toks = tok.encode(prompt_str, add_bos);
+        if (suffix_toks.empty() && num_visual_tokens == 0) {
+            suffix_toks.push_back(tok.bos_id());
+        }
     }
 
-    const uint32_t total_prefill = num_visual_tokens + static_cast<uint32_t>(prompt_toks.size());
-    metrics.prompt_tokens = static_cast<uint32_t>(prompt_toks.size());
+    const uint32_t total_prompt_toks = static_cast<uint32_t>(prefix_toks.size() + suffix_toks.size());
+    const uint32_t total_prefill = num_visual_tokens + total_prompt_toks;
+    metrics.prompt_tokens = total_prompt_toks;
     metrics.visual_tokens = num_visual_tokens;
 
     if (kv_cache_.current_len() + total_prefill >= kv_cache_.max_seq_len()) {
@@ -1050,63 +2092,113 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
     float* logits = arena_.alloc_array<float>(hp.vocab_size);
     if (!logits) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
 
-    // 1. Prefill visual embeddings + text prompt embeddings
+    // 1. Prefill visual embeddings + text prompt embeddings (with chunked prefill & exact 4D IMRoPE)
     auto t_pre0 = Clock::now();
     {
-        StaticArena::Scope pre_scope(arena_);
-        float* prefill_embeds = arena_.alloc_array<float>(static_cast<size_t>(total_prefill) * hp.hidden_dim);
-        if (!prefill_embeds) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
-
-        if (num_visual_tokens > 0 && optional_visual_embeds) {
-            std::memcpy(
-                prefill_embeds,
-                optional_visual_embeds,
-                static_cast<size_t>(num_visual_tokens) * hp.hidden_dim * sizeof(float)
-            );
-        }
-        if (!prompt_toks.empty()) {
-            engine_.embed_tokens(
-                prompt_toks.data(),
-                static_cast<uint32_t>(prompt_toks.size()),
-                prefill_embeds + static_cast<size_t>(num_visual_tokens) * hp.hidden_dim
-            );
-        }
-
         // If constrained & jump-ahead has an initial deterministic prefix (e.g. `{"merchant":"`),
         // fuse the initial jump-ahead tokens RIGHT into the prefill batch for 0 extra forward steps!
         std::vector<uint32_t> init_fast;
         if (constrained) {
             init_fast = json_fsm_.pop_jump_ahead_tokens(opts.enable_jump_ahead_fsm);
+            if (kv_cache_.current_len() + total_prefill + init_fast.size() >= kv_cache_.max_seq_len()) {
+                init_fast.clear();
+            }
         }
 
-        if (!init_fast.empty() && kv_cache_.current_len() + total_prefill + init_fast.size() < kv_cache_.max_seq_len()) {
-            const uint32_t fused_len = total_prefill + static_cast<uint32_t>(init_fast.size());
-            float* fused_embeds = arena_.alloc_array<float>(static_cast<size_t>(fused_len) * hp.hidden_dim);
-            if (!fused_embeds) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
-            std::memcpy(fused_embeds, prefill_embeds, static_cast<size_t>(total_prefill) * hp.hidden_dim * sizeof(float));
-            engine_.embed_tokens(
-                init_fast.data(),
-                static_cast<uint32_t>(init_fast.size()),
-                fused_embeds + static_cast<size_t>(total_prefill) * hp.hidden_dim
-            );
+        const uint32_t full_len = total_prefill + static_cast<uint32_t>(init_fast.size());
+        std::vector<float> full_embeds(static_cast<size_t>(full_len) * hp.hidden_dim);
+        std::vector<int32_t> full_pos_4d;
+        uint32_t final_rope_pos = kv_cache_.current_rope_pos();
 
-            prt_status_t st = engine_.forward_llm_embeddings(
-                fused_embeds, fused_len, kv_cache_.current_len(), kv_cache_, arena_, logits
+        if (is_mcpm47_vlm) {
+            full_pos_4d.reserve(static_cast<size_t>(full_len) * 4);
+            size_t cur = 0;
+            // (a) Prefix text tokens (<|im_start|>user\n<image_id>0</image_id><image>)
+            if (!prefix_toks.empty()) {
+                engine_.embed_tokens(prefix_toks.data(), static_cast<uint32_t>(prefix_toks.size()),
+                                     full_embeds.data() + cur * hp.hidden_dim);
+                for (size_t i = 0; i < prefix_toks.size(); ++i) {
+                    const int32_t p = static_cast<int32_t>(final_rope_pos++);
+                    full_pos_4d.push_back(p); full_pos_4d.push_back(p);
+                    full_pos_4d.push_back(p); full_pos_4d.push_back(0);
+                }
+                cur += prefix_toks.size();
+            }
+            // (b) Visual canvas + separator suffix embeddings with exact MiniCPM-V 4.7 ZYXT IMRoPE positions
+            std::memcpy(full_embeds.data() + cur * hp.hidden_dim,
+                        optional_visual_embeds,
+                        static_cast<size_t>(num_visual_tokens) * hp.hidden_dim * sizeof(float));
+            const uint32_t canvas_n_pos = build_minicpmv47_canvas_positions(
+                *optional_canvas, final_rope_pos, hp.rope_section_order_zyxt, full_pos_4d
             );
-            if (st != PRT_OK) return st;
-
-            for (uint32_t fid : init_fast) {
-                const std::string& piece = tok.decode_token(fid);
-                out_text += piece;
-                ++metrics.generated_tokens_total;
-                if (opts.enable_jump_ahead_fsm) ++metrics.jump_ahead_tokens_fast;
-                if (callback && !callback(piece.c_str(), fid, true, user_data)) return PRT_ERR_CANCELLED;
+            final_rope_pos += canvas_n_pos;
+            cur += num_visual_tokens;
+            // (c) Suffix text tokens + fused initial JSON jump-ahead tokens
+            if (!suffix_toks.empty()) {
+                engine_.embed_tokens(suffix_toks.data(), static_cast<uint32_t>(suffix_toks.size()),
+                                     full_embeds.data() + cur * hp.hidden_dim);
+                for (size_t i = 0; i < suffix_toks.size(); ++i) {
+                    const int32_t p = static_cast<int32_t>(final_rope_pos++);
+                    full_pos_4d.push_back(p); full_pos_4d.push_back(p);
+                    full_pos_4d.push_back(p); full_pos_4d.push_back(0);
+                }
+                cur += suffix_toks.size();
+            }
+            if (!init_fast.empty()) {
+                engine_.embed_tokens(init_fast.data(), static_cast<uint32_t>(init_fast.size()),
+                                     full_embeds.data() + cur * hp.hidden_dim);
+                for (size_t i = 0; i < init_fast.size(); ++i) {
+                    const int32_t p = static_cast<int32_t>(final_rope_pos++);
+                    full_pos_4d.push_back(p); full_pos_4d.push_back(p);
+                    full_pos_4d.push_back(p); full_pos_4d.push_back(0);
+                }
+                cur += init_fast.size();
             }
         } else {
+            size_t cur = 0;
+            if (num_visual_tokens > 0 && optional_visual_embeds) {
+                std::memcpy(full_embeds.data(), optional_visual_embeds,
+                            static_cast<size_t>(num_visual_tokens) * hp.hidden_dim * sizeof(float));
+                cur += num_visual_tokens;
+            }
+            if (!suffix_toks.empty()) {
+                engine_.embed_tokens(suffix_toks.data(), static_cast<uint32_t>(suffix_toks.size()),
+                                     full_embeds.data() + cur * hp.hidden_dim);
+                cur += suffix_toks.size();
+            }
+            if (!init_fast.empty()) {
+                engine_.embed_tokens(init_fast.data(), static_cast<uint32_t>(init_fast.size()),
+                                     full_embeds.data() + cur * hp.hidden_dim);
+                cur += init_fast.size();
+            }
+            final_rope_pos += full_len;
+        }
+
+        // Chunked prefill keeps StaticArena compact (<48 MB) even for multi-slice HD images!
+        const uint32_t chunk_lim = std::max(1u, prefill_chunk_limit_);
+        for (uint32_t off = 0; off < full_len; off += chunk_lim) {
+            const uint32_t cnt = std::min(chunk_lim, full_len - off);
+            const bool is_last = (off + cnt == full_len);
+            const int32_t* pos_ptr = full_pos_4d.empty() ? nullptr : (full_pos_4d.data() + static_cast<size_t>(off) * 4);
             prt_status_t st = engine_.forward_llm_embeddings(
-                prefill_embeds, total_prefill, kv_cache_.current_len(), kv_cache_, arena_, logits
+                full_embeds.data() + static_cast<size_t>(off) * hp.hidden_dim,
+                cnt,
+                kv_cache_.current_len(),
+                kv_cache_,
+                arena_,
+                is_last ? logits : nullptr,
+                pos_ptr
             );
             if (st != PRT_OK) return st;
+        }
+        kv_cache_.set_rope_pos(final_rope_pos);
+
+        for (uint32_t fid : init_fast) {
+            const std::string& piece = tok.decode_token(fid);
+            out_text += piece;
+            ++metrics.generated_tokens_total;
+            if (opts.enable_jump_ahead_fsm) ++metrics.jump_ahead_tokens_fast;
+            if (callback && !callback(piece.c_str(), fid, true, user_data)) return PRT_ERR_CANCELLED;
         }
     }
     auto t_pre1 = Clock::now();
@@ -1256,6 +2348,7 @@ prt_status_t SessionImpl::generate(
 ) {
     std::memset(&out_metrics, 0, sizeof(out_metrics));
     std::vector<float> vis_embeds;
+    VisualCanvasInfo canvas;
     uint32_t n_vis_toks = 0;
 
     if (optional_image) {
@@ -1267,7 +2360,8 @@ prt_status_t SessionImpl::generate(
             out_metrics.visual_patches_total,
             out_metrics.visual_patches_cached,
             out_metrics.vision_preprocess_ms,
-            out_metrics.vision_encode_ms
+            out_metrics.vision_encode_ms,
+            &canvas
         );
         if (vst != PRT_OK) return vst;
     }
@@ -1281,7 +2375,8 @@ prt_status_t SessionImpl::generate(
         callback,
         user_data,
         out_text,
-        out_metrics
+        out_metrics,
+        canvas.is_minicpmv47_canvas ? &canvas : nullptr
     );
 }
 
@@ -1369,6 +2464,7 @@ prt_engine_config_t prt_default_engine_config(void) {
     cfg.qnn_plugin_lib_path = nullptr;
     cfg.enable_template_patch_cache = true;
     cfg.enable_prefix_kv_pinning = true;
+    cfg.mmproj_gguf_path = nullptr;
     return cfg;
 }
 
@@ -1421,7 +2517,7 @@ prt_status_t prt_engine_get_memory_stats(
 ) {
     if (!engine || !out_stats) return PRT_ERR_INVALID_ARGUMENT;
     std::memset(out_stats, 0, sizeof(*out_stats));
-    out_stats->mmap_clean_weight_bytes = engine->impl.weight_bytes();
+    out_stats->mmap_clean_weight_bytes = engine->impl.total_mmap_weight_bytes();
     out_stats->os_phys_footprint_bytes = pocketrt::query_os_phys_footprint_bytes();
     out_stats->budget_limit_bytes = engine->impl.memory_policy().max_dirty_ram_bytes;
     out_stats->decode_heap_alloc_count = pocketrt::DecodeAllocationTracker::violation_count();
@@ -1590,6 +2686,7 @@ prt_status_t prt_extract_json_batch_pipelined(
         size_t index = 0;
         prt_status_t status = PRT_OK;
         std::vector<float> visual_embeds;
+        pocketrt::VisualCanvasInfo canvas;
         uint32_t num_visual_tokens = 0;
         uint32_t patches_total = 0;
         uint32_t patches_cached = 0;
@@ -1619,7 +2716,8 @@ prt_status_t prt_extract_json_batch_pipelined(
                 item.patches_total,
                 item.patches_cached,
                 item.preprocess_ms,
-                item.encode_ms
+                item.encode_ms,
+                &item.canvas
             );
 
             std::unique_lock<std::mutex> lk(q_mu);
@@ -1670,7 +2768,8 @@ prt_status_t prt_extract_json_batch_pipelined(
                 nullptr,
                 nullptr,
                 json_out,
-                im
+                im,
+                item.canvas.is_minicpmv47_canvas ? &item.canvas : nullptr
             );
         }
         if (st != PRT_OK && first_err == PRT_OK) first_err = st;
