@@ -128,6 +128,29 @@ public:
         float* out_chw_rgb,
         uint64_t* out_patch_hashes
     ) = 0;
+
+    // Benchmark N back-to-back Q4_0 GEMV dispatches per step (on GPU backends, encodes
+    // `layers_per_step` dispatches into a single command buffer to measure true multi-layer
+    // pipelined throughput and hardware GPU kernel timestamp). Returns wall-clock ms/op.
+    virtual double benchmark_pipelined_q4_0_gemv(
+        const void* w_data,
+        const float* x,
+        float* y,
+        uint32_t out_dim,
+        uint32_t in_dim,
+        uint32_t layers_per_step,
+        uint32_t steps,
+        StaticArena& scratch,
+        double* out_pure_device_ms_per_op = nullptr
+    ) {
+        for (uint32_t s = 0; s < steps; ++s) {
+            for (uint32_t l = 0; l < layers_per_step; ++l) {
+                matvec(TensorType::Q4_0, w_data, x, y, out_dim, in_dim, scratch);
+            }
+        }
+        if (out_pure_device_ms_per_op) *out_pure_device_ms_per_op = 0.0;
+        return 0.0;
+    }
 };
 
 // Optional Fixed-Shape NPU Vision Offload Interface (Apple CoreML ANE / Qualcomm QNN HTP Plugin)

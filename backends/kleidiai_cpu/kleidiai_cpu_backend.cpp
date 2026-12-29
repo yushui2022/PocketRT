@@ -4,6 +4,9 @@
 #include <cmath>
 #include <cstring>
 #include <algorithm>
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -13,6 +16,8 @@
 
 #if defined(__APPLE__)
 #  include <Accelerate/Accelerate.h>
+#  include <pthread/qos.h>
+#  include <sys/sysctl.h>
 #endif
 
 namespace pocketrt {
@@ -184,19 +189,138 @@ inline float dot_f32_f32_neon(const float* __restrict w, const float* __restrict
 
 #endif // __aarch64__
 
+static uint32_t query_performance_cpu_cores() noexcept {
+#if defined(__APPLE__)
+    int32_t pcores = 0;
+    size_t sz = sizeof(pcores);
+    if (::sysctlbyname("hw.perflevel0.physicalcpu", &pcores, &sz, nullptr, 0) == 0 && pcores > 0) {
+        return static_cast<uint32_t>(pcores);
+    }
+#endif
+    uint32_t hw = query_logical_cpu_cores();
+    return std::max(1u, hw / 2);
+}
+
+// Persistent pre-spawned P-core worker pool with zero runtime heap allocations
+// (safe inside DecodeAllocationTracker no-malloc scope and free of pthread_create overhead).
+class PersistentSpinPool {
+public:
+    using TaskFn = void(*)(void* ctx, uint32_t r0, uint32_t r1);
+
+    explicit PersistentSpinPool(uint32_t num_threads)
+        : num_threads_(std::max(1u, num_threads)) {
+        if (num_threads_ > 1) {
+            workers_.reserve(num_threads_ - 1);
+            for (uint32_t t = 1; t < num_threads_; ++t) {
+                workers_.emplace_back([this]() {
+#if defined(__APPLE__)
+                    ::pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
+                    worker_loop();
+                });
+            }
+        }
+    }
+
+    ~PersistentSpinPool() {
+        if (workers_.empty()) return;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_.store(true, std::memory_order_release);
+            gen_.fetch_add(1, std::memory_order_acq_rel);
+        }
+        cv_.notify_all();
+        for (auto& w : workers_) {
+            if (w.joinable()) w.join();
+        }
+    }
+
+    uint32_t size() const noexcept { return num_threads_; }
+
+    void parallel_for(uint32_t total_rows, uint32_t tile_rows, TaskFn fn, void* ctx) noexcept {
+        if (num_threads_ <= 1 || total_rows <= tile_rows || !call_mu_.try_lock()) {
+            fn(ctx, 0, total_rows);
+            return;
+        }
+        std::lock_guard<std::mutex> call_lk(call_mu_, std::adopt_lock);
+
+        task_fn_ = fn;
+        task_ctx_ = ctx;
+        total_rows_ = total_rows;
+        tile_rows_ = tile_rows;
+        next_row_.store(0, std::memory_order_relaxed);
+        pending_workers_.store(num_threads_ - 1, std::memory_order_relaxed);
+
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            gen_.fetch_add(1, std::memory_order_acq_rel);
+        }
+        cv_.notify_all();
+
+        drain_tiles();
+
+        while (pending_workers_.load(std::memory_order_acquire) != 0) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+            asm volatile("yield" ::: "memory");
+#else
+            std::this_thread::yield();
+#endif
+        }
+    }
+
+private:
+    void drain_tiles() noexcept {
+        while (true) {
+            const uint32_t r0 = next_row_.fetch_add(tile_rows_, std::memory_order_relaxed);
+            if (r0 >= total_rows_) break;
+            const uint32_t r1 = std::min(total_rows_, r0 + tile_rows_);
+            task_fn_(task_ctx_, r0, r1);
+        }
+    }
+
+    void worker_loop() noexcept {
+        uint64_t seen_gen = 0;
+        while (true) {
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [&]() {
+                    return gen_.load(std::memory_order_acquire) != seen_gen ||
+                           stop_.load(std::memory_order_acquire);
+                });
+                if (stop_.load(std::memory_order_acquire)) return;
+                seen_gen = gen_.load(std::memory_order_relaxed);
+            }
+            drain_tiles();
+            pending_workers_.fetch_sub(1, std::memory_order_release);
+        }
+    }
+
+    uint32_t num_threads_ = 1;
+    std::vector<std::thread> workers_;
+    std::mutex call_mu_;
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::atomic<uint64_t> gen_{0};
+    std::atomic<bool> stop_{false};
+
+    TaskFn task_fn_ = nullptr;
+    void* task_ctx_ = nullptr;
+    uint32_t total_rows_ = 0;
+    uint32_t tile_rows_ = 64;
+    std::atomic<uint32_t> next_row_{0};
+    std::atomic<uint32_t> pending_workers_{0};
+};
+
 } // namespace
 
 class KleidiAICpuBackend final : public ComputeBackend {
 public:
     explicit KleidiAICpuBackend(uint32_t num_threads)
-        : ref_(create_cpu_ref_backend()) {
-        if (num_threads == 0) {
-            uint32_t hw = query_logical_cpu_cores();
-            num_threads_ = std::clamp(hw / 2, 1u, 8u);
-        } else {
-            num_threads_ = std::clamp(num_threads, 1u, 16u);
-        }
-    }
+        : num_threads_(num_threads == 0
+              ? std::clamp(query_performance_cpu_cores(), 1u, 8u)
+              : std::clamp(num_threads, 1u, 16u)),
+          pool_(num_threads_),
+          ref_(create_cpu_ref_backend()) {}
 
     prt_backend_type_t type() const noexcept override { return PRT_BACKEND_KLEIDIAI_CPU; }
     const char* name() const noexcept override { return "Arm64-KleidiAI-NEON-SIMD"; }
@@ -220,24 +344,33 @@ public:
                 const size_t row_bytes = tensor_row_bytes(w_type, in_dim);
                 const auto* base = static_cast<const uint8_t*>(w_data);
 
-                auto worker = [&](uint32_t r0, uint32_t r1) {
-                    if (w_type == TensorType::Q4_0) {
+                struct MatvecCtx {
+                    TensorType w_type;
+                    const uint8_t* base;
+                    size_t row_bytes;
+                    const BlockQ8_0* x_q8;
+                    float* y;
+                    uint32_t nb;
+                } ctx {w_type, base, row_bytes, x_q8, y, nb};
+
+                auto task_fn = +[](void* raw, uint32_t r0, uint32_t r1) {
+                    const auto& c = *static_cast<const MatvecCtx*>(raw);
+                    if (c.w_type == TensorType::Q4_0) {
                         for (uint32_t r = r0; r < r1; ++r) {
-                            const auto* row = reinterpret_cast<const BlockQ4_0*>(base + static_cast<size_t>(r) * row_bytes);
-                            y[r] = dot_q4_0_q8_0_neon(row, x_q8, nb);
+                            const auto* row = reinterpret_cast<const BlockQ4_0*>(c.base + static_cast<size_t>(r) * c.row_bytes);
+                            c.y[r] = dot_q4_0_q8_0_neon(row, c.x_q8, c.nb);
                         }
                     } else {
                         for (uint32_t r = r0; r < r1; ++r) {
-                            const auto* row = reinterpret_cast<const BlockQ8_0*>(base + static_cast<size_t>(r) * row_bytes);
-                            y[r] = dot_q8_0_q8_0_neon(row, x_q8, nb);
+                            const auto* row = reinterpret_cast<const BlockQ8_0*>(c.base + static_cast<size_t>(r) * c.row_bytes);
+                            c.y[r] = dot_q8_0_q8_0_neon(row, c.x_q8, c.nb);
                         }
                     }
                 };
-                // Single-threaded in decode no-malloc guard to guarantee 0 std::thread heap allocs!
-                if (DecodeAllocationTracker::is_in_decode_scope() || num_threads_ <= 1 || out_dim < 1024) {
-                    worker(0, out_dim);
+                if (num_threads_ <= 1 || out_dim < 256) {
+                    task_fn(&ctx, 0, out_dim);
                 } else {
-                    parallel_rows(out_dim, worker);
+                    pool_.parallel_for(out_dim, 64, task_fn, &ctx);
                 }
                 return;
             }
@@ -302,26 +435,38 @@ public:
                 const size_t row_bytes = tensor_row_bytes(w_type, in_dim);
                 const auto* base = static_cast<const uint8_t*>(w_data);
 
-                auto worker = [&](uint32_t r0, uint32_t r1) {
+                struct MatmulCtx {
+                    TensorType w_type;
+                    const uint8_t* base;
+                    size_t row_bytes;
+                    const BlockQ8_0* x_q8_all;
+                    float* y;
+                    uint32_t batch_m;
+                    uint32_t out_dim;
+                    uint32_t nb;
+                } ctx {w_type, base, row_bytes, x_q8_all, y, batch_m, out_dim, nb};
+
+                auto task_fn = +[](void* raw, uint32_t r0, uint32_t r1) {
+                    const auto& c = *static_cast<const MatmulCtx*>(raw);
                     for (uint32_t r = r0; r < r1; ++r) {
-                        const uint8_t* w_row = base + static_cast<size_t>(r) * row_bytes;
-                        if (w_type == TensorType::Q4_0) {
+                        const uint8_t* w_row = c.base + static_cast<size_t>(r) * c.row_bytes;
+                        if (c.w_type == TensorType::Q4_0) {
                             const auto* w4 = reinterpret_cast<const BlockQ4_0*>(w_row);
-                            for (uint32_t m = 0; m < batch_m; ++m) {
-                                y[static_cast<size_t>(m) * out_dim + r] = dot_q4_0_q8_0_neon(w4, x_q8_all + static_cast<size_t>(m) * nb, nb);
+                            for (uint32_t m = 0; m < c.batch_m; ++m) {
+                                c.y[static_cast<size_t>(m) * c.out_dim + r] = dot_q4_0_q8_0_neon(w4, c.x_q8_all + static_cast<size_t>(m) * c.nb, c.nb);
                             }
                         } else {
                             const auto* w8 = reinterpret_cast<const BlockQ8_0*>(w_row);
-                            for (uint32_t m = 0; m < batch_m; ++m) {
-                                y[static_cast<size_t>(m) * out_dim + r] = dot_q8_0_q8_0_neon(w8, x_q8_all + static_cast<size_t>(m) * nb, nb);
+                            for (uint32_t m = 0; m < c.batch_m; ++m) {
+                                c.y[static_cast<size_t>(m) * c.out_dim + r] = dot_q8_0_q8_0_neon(w8, c.x_q8_all + static_cast<size_t>(m) * c.nb, c.nb);
                             }
                         }
                     }
                 };
-                if (DecodeAllocationTracker::is_in_decode_scope() || num_threads_ <= 1 || out_dim * batch_m < 1024) {
-                    worker(0, out_dim);
+                if (num_threads_ <= 1 || out_dim * batch_m < 256) {
+                    task_fn(&ctx, 0, out_dim);
                 } else {
-                    parallel_rows(out_dim, worker);
+                    pool_.parallel_for(out_dim, 64, task_fn, &ctx);
                 }
                 return;
             }
@@ -487,22 +632,8 @@ public:
     }
 
 private:
-    template <typename Fn>
-    void parallel_rows(uint32_t total_rows, Fn&& fn) {
-        const uint32_t nt = std::min(num_threads_, total_rows);
-        std::vector<std::thread> workers;
-        workers.reserve(nt - 1);
-        const uint32_t chunk = (total_rows + nt - 1) / nt;
-        for (uint32_t t = 1; t < nt; ++t) {
-            const uint32_t r0 = t * chunk;
-            const uint32_t r1 = std::min(total_rows, r0 + chunk);
-            if (r0 < r1) workers.emplace_back(fn, r0, r1);
-        }
-        fn(0, std::min(total_rows, chunk));
-        for (auto& th : workers) th.join();
-    }
-
     uint32_t num_threads_ = 2;
+    PersistentSpinPool pool_;
     std::unique_ptr<ComputeBackend> ref_;
 };
 

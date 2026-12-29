@@ -31,10 +31,10 @@ inline void unpack_q4_k_scale_min_msl(int j, thread const uchar* q, thread uchar
     }
 }
 
-// 1. 32-Thread Simdgroup Coalesced Q4_0 Matrix-Vector Multiply (M=1 Decode & Batched M>=1)
+// 1. 32-Thread Simdgroup 2-Row Naturally-Aligned `ushort` Q4_0 Matrix-Vector Multiply (8 rows/threadgroup)
 kernel void prt_q4_0_matmul_simdgroup(
     device const uchar* w_raw        [[buffer(0)]],
-    constant uint& w_byte_offset     [[buffer(1)]],
+    constant ulong& w_byte_offset    [[buffer(1)]],
     device const float* x            [[buffer(2)]],
     device float* y                  [[buffer(3)]],
     constant uint& batch_m           [[buffer(4)]],
@@ -44,35 +44,55 @@ kernel void prt_q4_0_matmul_simdgroup(
     uint tiisg                       [[thread_index_in_simdgroup]],
     uint sgitg                       [[simdgroup_index_in_threadgroup]]
 ) {
-    // 4 simdgroups (128 threads) per threadgroup -> 4 output rows per threadgroup
-    const uint row = tgid.x * 4 + sgitg;
-    const uint m   = tgid.y;
-    if (row >= out_dim || m >= batch_m) return;
+    const uint row_base = tgid.x * 8u + sgitg * 2u;
+    const uint m        = tgid.y;
+    if (row_base >= out_dim || m >= batch_m) return;
 
-    const uint nb = in_dim / 32;
-    device const BlockQ4_0_MSL* w_row = reinterpret_cast<device const BlockQ4_0_MSL*>(
-        w_raw + w_byte_offset + ulong(row) * ulong(nb) * 18ul
-    );
+    const uint nb = in_dim >> 5;
+    const ulong row_stride = ulong(nb) * 18ul;
+    device const uchar* r0 = w_raw + w_byte_offset + ulong(row_base) * row_stride;
+    const bool has1 = (row_base + 1u) < out_dim;
     device const float* xm = x + ulong(m) * ulong(in_dim);
+    const uint blk_lane = tiisg >> 3;
+    const uint q_off    = (tiisg & 7u) * 2u;
 
-    float sum = 0.0f;
-    for (uint b = tiisg; b < nb; b += 32) {
-        const float d = float(w_row[b].d);
-        device const float* xb = xm + b * 32;
-        float sub = 0.0f;
-        for (uint j = 0; j < 16; ++j) {
-            const uchar packed = w_row[b].qs[j];
-            const int v0 = int(packed & 0x0F) - 8;
-            const int v1 = int(packed >> 4)   - 8;
-            sub = fma(float(v0), xb[j], sub);
-            sub = fma(float(v1), xb[j + 16], sub);
+    float sum0 = 0.0f, sum1 = 0.0f;
+    if (has1) {
+        device const uchar* r1 = r0 + row_stride;
+        for (uint b = blk_lane; b < nb; b += 4u) {
+            device const float* xb = xm + (b << 5) + q_off;
+            const float2 x_lo = float2(xb[0], xb[1]);
+            const float2 x_hi = float2(xb[16], xb[17]);
+            const ulong boff  = ulong(b) * 18ul;
+
+            const float d0 = float(*reinterpret_cast<device const half*>(r0 + boff));
+            const ushort u0 = *reinterpret_cast<device const ushort*>(r0 + boff + 2ul + q_off);
+            sum0 = fma(d0, dot(float2(float(u0 & 0x0Fu), float((u0 >> 8) & 0x0Fu)) - 8.0f, x_lo) +
+                           dot(float2(float((u0 >> 4) & 0x0Fu), float(u0 >> 12)) - 8.0f, x_hi), sum0);
+
+            const float d1 = float(*reinterpret_cast<device const half*>(r1 + boff));
+            const ushort u1 = *reinterpret_cast<device const ushort*>(r1 + boff + 2ul + q_off);
+            sum1 = fma(d1, dot(float2(float(u1 & 0x0Fu), float((u1 >> 8) & 0x0Fu)) - 8.0f, x_lo) +
+                           dot(float2(float((u1 >> 4) & 0x0Fu), float(u1 >> 12)) - 8.0f, x_hi), sum1);
         }
-        sum = fma(d, sub, sum);
+    } else {
+        for (uint b = blk_lane; b < nb; b += 4u) {
+            device const float* xb = xm + (b << 5) + q_off;
+            const float2 x_lo = float2(xb[0], xb[1]);
+            const float2 x_hi = float2(xb[16], xb[17]);
+            const ulong boff  = ulong(b) * 18ul;
+            const float d0 = float(*reinterpret_cast<device const half*>(r0 + boff));
+            const ushort u0 = *reinterpret_cast<device const ushort*>(r0 + boff + 2ul + q_off);
+            sum0 = fma(d0, dot(float2(float(u0 & 0x0Fu), float((u0 >> 8) & 0x0Fu)) - 8.0f, x_lo) +
+                           dot(float2(float((u0 >> 4) & 0x0Fu), float(u0 >> 12)) - 8.0f, x_hi), sum0);
+        }
     }
-
-    const float total = simd_sum(sum);
+    const float t0 = simd_sum(sum0);
+    const float t1 = has1 ? simd_sum(sum1) : 0.0f;
     if (tiisg == 0) {
-        y[ulong(m) * ulong(out_dim) + ulong(row)] = total;
+        device float* ym = y + ulong(m) * ulong(out_dim) + ulong(row_base);
+        ym[0] = t0;
+        if (has1) ym[1] = t1;
     }
 }
 
