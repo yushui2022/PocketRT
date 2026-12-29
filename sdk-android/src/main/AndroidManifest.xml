@@ -1,0 +1,3 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- PocketRT requires ZERO network or storage permissions: 100% offline in-process runtime -->
+</manifest>

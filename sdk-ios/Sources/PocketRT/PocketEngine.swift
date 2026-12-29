@@ -1,0 +1,298 @@
+import Foundation
+import CoreGraphics
+import CoreVideo
+import PocketRTCore
+
+public enum PocketRTError: Error, LocalizedError {
+    case status(prt_status_t, String)
+    case utf8DecodingFailed
+    case jsonDecodingFailed(Error, rawJSON: String)
+    case invalidCGImage
+
+    public var errorDescription: String? {
+        switch self {
+        case let .status(code, msg):
+            return "PocketRT error (\(code.rawValue)): \(msg)"
+        case .utf8DecodingFailed:
+            return "PocketRT output was not valid UTF-8"
+        case let .jsonDecodingFailed(err, raw):
+            return "PocketRT Codable decode failed: \(err.localizedDescription) (raw: \(raw))"
+        case .invalidCGImage:
+            return "Failed to extract RGBA pixel buffer from CGImage"
+        }
+    }
+}
+
+public enum PocketBackend: UInt32, Sendable {
+    case auto        = 0
+    case cpuRef      = 1
+    case kleidiAICPU = 2
+    case metal       = 3
+    case vulkan      = 4
+}
+
+public enum PocketMemoryTier: UInt32, Sendable {
+    case auto        = 0
+    case strict4GB   = 1 // <350MB dirty RAM (iPhone 13 safe)
+    case balanced6GB = 2
+    case pro8GB      = 3
+}
+
+public struct PocketMemoryStats: Sendable {
+    public let mmapCleanWeightBytes: UInt64
+    public let osPhysFootprintBytes: UInt64
+    public let budgetLimitBytes: UInt64
+    public let decodeHeapAllocCount: UInt64
+}
+
+public struct PocketPerfMetrics: Sendable {
+    public let visionPreprocessMs: Double
+    public let visionEncodeMs: Double
+    public let prefillMs: Double
+    public let decodeMs: Double
+    public let promptTokens: UInt32
+    public let visualTokens: UInt32
+    public let visualPatchesTotal: UInt32
+    public let visualPatchesCached: UInt32
+    public let generatedTokensTotal: UInt32
+    public let jumpAheadTokensFast: UInt32
+    public let modelForwardSteps: UInt32
+    public let effectiveTokensPerSec: Double
+    public let singleStepTokensPerSec: Double
+    public let effectiveBandwidthGBps: Double
+
+    init(_ c: prt_perf_metrics_t) {
+        self.visionPreprocessMs = c.vision_preprocess_ms
+        self.visionEncodeMs = c.vision_encode_ms
+        self.prefillMs = c.prefill_ms
+        self.decodeMs = c.decode_ms
+        self.promptTokens = c.prompt_tokens
+        self.visualTokens = c.visual_tokens
+        self.visualPatchesTotal = c.visual_patches_total
+        self.visualPatchesCached = c.visual_patches_cached
+        self.generatedTokensTotal = c.generated_tokens_total
+        self.jumpAheadTokensFast = c.jump_ahead_tokens_fast
+        self.modelForwardSteps = c.model_forward_steps
+        self.effectiveTokensPerSec = c.effective_tokens_per_sec
+        self.singleStepTokensPerSec = c.single_step_tokens_per_sec
+        self.effectiveBandwidthGBps = c.effective_bandwidth_gbps
+    }
+}
+
+public struct PocketToolCall: Codable, Sendable, Equatable {
+    public let tool: String
+    public let rawArgumentsJSON: String
+}
+
+/// Thread-safe, ultra-lightweight (<6 MB app binary delta) multimodal & structured inference engine.
+public final class PocketEngine: @unchecked Sendable {
+    private let handle: OpaquePointer
+    private let queue = DispatchQueue(label: "org.pocketrt.engine", qos: .userInitiated)
+
+    public static var version: String {
+        String(cString: prt_version_string())
+    }
+
+    public init(
+        modelURL: URL,
+        backend: PocketBackend = .auto,
+        memoryTier: PocketMemoryTier = .auto,
+        maxContextTokens: UInt32 = 0,
+        coreMLViTBundleURL: URL? = nil
+    ) throws {
+        var cfg = prt_default_engine_config()
+        cfg.backend = prt_backend_type_t(rawValue: backend.rawValue)
+        cfg.memory_tier = prt_memory_tier_t(rawValue: memoryTier.rawValue)
+        cfg.max_context_tokens = maxContextTokens
+
+        var rawEngine: OpaquePointer?
+        let status: prt_status_t = modelURL.path.withCString { modelCStr in
+            if let anePath = coreMLViTBundleURL?.path {
+                return anePath.withCString { aneCStr in
+                    cfg.coreml_vit_bundle_path = aneCStr
+                    return prt_engine_create(modelCStr, &cfg, &rawEngine)
+                }
+            } else {
+                return prt_engine_create(modelCStr, &cfg, &rawEngine)
+            }
+        }
+
+        guard status == PRT_OK, let enginePtr = rawEngine else {
+            let msg = String(cString: prt_status_message(status))
+            throw PocketRTError.status(status, msg)
+        }
+        self.handle = enginePtr
+    }
+
+    deinit {
+        prt_engine_destroy(handle)
+    }
+
+    /// Notify foreground/background transitions on iOS so Metal GPU never submits in background.
+    public func notifyAppForeground(_ isForeground: Bool) {
+        prt_engine_notify_app_foreground(handle, isForeground)
+    }
+
+    public func memoryStats() throws -> PocketMemoryStats {
+        var st = prt_memory_stats_t()
+        let code = prt_engine_get_memory_stats(handle, &st)
+        guard code == PRT_OK else {
+            throw PocketRTError.status(code, String(cString: prt_status_message(code)))
+        }
+        return PocketMemoryStats(
+            mmapCleanWeightBytes: st.mmap_clean_weight_bytes,
+            osPhysFootprintBytes: st.os_phys_footprint_bytes,
+            budgetLimitBytes: st.budget_limit_bytes,
+            decodeHeapAllocCount: st.decode_heap_alloc_count
+        )
+    }
+
+    /// Scenario 1: 3-Line Offline Receipt / Document / Screenshot -> Strongly-Typed Swift `Decodable`!
+    public func extract<T: Decodable>(
+        _ cgImage: CGImage,
+        as type: T.Type,
+        jsonSchema: String,
+        instruction: String = "Extract structured fields as JSON."
+    ) async throws -> (value: T, rawJSON: String, metrics: PocketPerfMetrics) {
+        let rgba = try Self.makeRGBABuffer(from: cgImage)
+        let width = UInt32(cgImage.width)
+        let height = UInt32(cgImage.height)
+
+        return try await withCheckedThrowingContinuation { cont in
+            queue.async {
+                do {
+                    var session: OpaquePointer?
+                    let sCode = prt_session_create(self.handle, &session)
+                    guard sCode == PRT_OK, let sess = session else {
+                        throw PocketRTError.status(sCode, String(cString: prt_status_message(sCode)))
+                    }
+                    defer { prt_session_destroy(sess) }
+
+                    var outBuf = [CChar](repeating: 0, count: 16384)
+                    var outLen: Int = 0
+                    var cMetrics = prt_perf_metrics_t()
+
+                    let code: prt_status_t = rgba.withUnsafeBytes { rawBuf in
+                        var view = prt_image_view_t()
+                        view.format = PRT_PIXEL_RGBA8888
+                        view.width = width
+                        view.height = height
+                        view.stride_bytes = width * 4
+                        view.plane0_data = rawBuf.bindMemory(to: UInt8.self).baseAddress
+                        return instruction.withCString { instCStr in
+                            jsonSchema.withCString { schemaCStr in
+                                prt_extract_json(
+                                    sess, &view, instCStr, schemaCStr,
+                                    &outBuf, outBuf.count, &outLen, &cMetrics
+                                )
+                            }
+                        }
+                    }
+
+                    guard code == PRT_OK else {
+                        throw PocketRTError.status(code, String(cString: prt_status_message(code)))
+                    }
+                    let rawJSON = String(cString: outBuf)
+                    guard let data = rawJSON.data(using: .utf8) else {
+                        throw PocketRTError.utf8DecodingFailed
+                    }
+                    do {
+                        let decoded = try JSONDecoder().decode(T.self, from: data)
+                        cont.resume(returning: (decoded, rawJSON, PocketPerfMetrics(cMetrics)))
+                    } catch {
+                        throw PocketRTError.jsonDecodingFailed(error, rawJSON: rawJSON)
+                    }
+                } catch {
+                    cont.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    /// Zero-copy CVPixelBuffer overload (iOS Photos / VideoToolbox frames without CPU pixel copy!)
+    public func extractJSON(
+        pixelBuffer: CVPixelBuffer,
+        jsonSchema: String,
+        instruction: String = "Extract structured fields as JSON."
+    ) throws -> (json: String, metrics: PocketPerfMetrics) {
+        var session: OpaquePointer?
+        let sCode = prt_session_create(handle, &session)
+        guard sCode == PRT_OK, let sess = session else {
+            throw PocketRTError.status(sCode, String(cString: prt_status_message(sCode)))
+        }
+        defer { prt_session_destroy(sess) }
+
+        var view = prt_image_view_t()
+        view.width = UInt32(CVPixelBufferGetWidth(pixelBuffer))
+        view.height = UInt32(CVPixelBufferGetHeight(pixelBuffer))
+        view.platform_native_handle = Unmanaged.passUnretained(pixelBuffer).toOpaque()
+
+        var outBuf = [CChar](repeating: 0, count: 16384)
+        var outLen: Int = 0
+        var cMetrics = prt_perf_metrics_t()
+
+        let code = instruction.withCString { instCStr in
+            jsonSchema.withCString { schemaCStr in
+                prt_extract_json(sess, &view, instCStr, schemaCStr, &outBuf, outBuf.count, &outLen, &cMetrics)
+            }
+        }
+        guard code == PRT_OK else {
+            throw PocketRTError.status(code, String(cString: prt_status_message(code)))
+        }
+        return (String(cString: outBuf), PocketPerfMetrics(cMetrics))
+    }
+
+    /// Scenario 2: In-App Offline Function Calling & Intent Router (<300ms zero-cloud dispatch).
+    public func routeToolCall(
+        query: String,
+        toolsJSON: String
+    ) async throws -> (callJSON: String, metrics: PocketPerfMetrics) {
+        try await withCheckedThrowingContinuation { cont in
+            queue.async {
+                var session: OpaquePointer?
+                let sCode = prt_session_create(self.handle, &session)
+                guard sCode == PRT_OK, let sess = session else {
+                    cont.resume(throwing: PocketRTError.status(sCode, String(cString: prt_status_message(sCode))))
+                    return
+                }
+                defer { prt_session_destroy(sess) }
+
+                var outBuf = [CChar](repeating: 0, count: 16384)
+                var outLen: Int = 0
+                var cMetrics = prt_perf_metrics_t()
+
+                let code = query.withCString { qCStr in
+                    toolsJSON.withCString { tCStr in
+                        prt_route_tool_call(sess, qCStr, nil, tCStr, &outBuf, outBuf.count, &outLen, &cMetrics)
+                    }
+                }
+                if code == PRT_OK {
+                    cont.resume(returning: (String(cString: outBuf), PocketPerfMetrics(cMetrics)))
+                } else {
+                    cont.resume(throwing: PocketRTError.status(code, String(cString: prt_status_message(code))))
+                }
+            }
+        }
+    }
+
+    private static func makeRGBABuffer(from cgImage: CGImage) throws -> [UInt8] {
+        let width = cgImage.width
+        let height = cgImage.height
+        guard width > 0, height > 0 else { throw PocketRTError.invalidCGImage }
+        var buf = [UInt8](repeating: 0, count: width * height * 4)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: &buf,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            throw PocketRTError.invalidCGImage
+        }
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return buf
+    }
+}
