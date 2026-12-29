@@ -10,8 +10,8 @@
 
 <p>
   <a href="../LICENSE"><img src="https://img.shields.io/badge/开源协议-MIT-16a34a?style=flat-square" alt="MIT"></a>
-  <a href="BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/iOS_arm64_净增量-+319.2_KB-0d9488?style=flat-square" alt="iOS 净增量"></a>
-  <a href="BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/Android_AAR-299.5_KB_(14_Vulkan_SPIR--V_%7C_16KB对齐)-0f766e?style=flat-square" alt="Android AAR 体积"></a>
+  <a href="BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/iOS_arm64_净增量-+319.2_KB-d9480f?style=flat-square" alt="iOS 净增量"></a>
+  <a href="BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/Android_AAR-299.5_KB_(14_Vulkan_SPIR--V_%7C_16KB对齐)-0d9488?style=flat-square" alt="Android AAR 体积"></a>
   <a href="BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/iPhone_13_四大VLM实测-32K上下文_%7C_33--74MB内存_%7C_1.30x投机解码-0f172a?style=flat-square" alt="iPhone 13 四家族 VLM CoreML ANE + 32K + 投机解码实测"></a>
   <a href="BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/安卓真机双架构实测-骁龙Adreno_740_%2B_Mali--G52-1d4ed8?style=flat-square" alt="安卓真机实测"></a>
   <img src="https://img.shields.io/badge/平台-iOS_16%2B_%7C_Android_8%2B_%7C_macOS_%7C_Linux-475569?style=flat-square" alt="支持平台">
