@@ -106,109 +106,144 @@ bool looks_like_control_token(const std::string& raw) {
     return false;
 }
 
-inline bool is_ascii_letter(uint8_t c) noexcept {
-    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
-}
-inline bool is_ascii_digit(uint8_t c) noexcept {
-    return (c >= '0' && c <= '9');
-}
-inline bool is_ascii_space(uint8_t c) noexcept {
-    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+struct CodePoint {
+    uint32_t cp;
+    uint32_t len;
+};
+
+inline CodePoint decode_utf8_at(const std::string& s, size_t i) noexcept {
+    const uint8_t c = static_cast<uint8_t>(s[i]);
+    if (c < 0x80u) return {c, 1};
+    if ((c & 0xE0u) == 0xC0u && i + 1 < s.size()) {
+        return {((c & 0x1Fu) << 6) | (static_cast<uint8_t>(s[i + 1]) & 0x3Fu), 2};
+    }
+    if ((c & 0xF0u) == 0xE0u && i + 2 < s.size()) {
+        return {((c & 0x0Fu) << 12) | ((static_cast<uint8_t>(s[i + 1]) & 0x3Fu) << 6) |
+                (static_cast<uint8_t>(s[i + 2]) & 0x3Fu), 3};
+    }
+    if ((c & 0xF8u) == 0xF0u && i + 3 < s.size()) {
+        return {((c & 0x07u) << 18) | ((static_cast<uint8_t>(s[i + 1]) & 0x3Fu) << 12) |
+                ((static_cast<uint8_t>(s[i + 2]) & 0x3Fu) << 6) | (static_cast<uint8_t>(s[i + 3]) & 0x3Fu), 4};
+    }
+    return {c, 1};
 }
 
-// Qwen2 / GPT-4 style zero-regex pre-tokenizer splitting chunks cleanly before BPE merges
-std::vector<std::string> pretokenize_qwen2(const std::string& text) {
+// Unicode approximations of PCRE \s, \p{N}, \p{L} sufficient for Qwen2 / Llama-3 BPE pre-tokenization
+inline bool cp_is_space(uint32_t cp) noexcept {
+    return cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == 0x0B || cp == 0x0C ||
+           cp == 0x85 || cp == 0xA0 || cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200A) ||
+           cp == 0x2028 || cp == 0x2029 || cp == 0x202F || cp == 0x205F || cp == 0x3000;
+}
+inline bool cp_is_digit(uint32_t cp) noexcept {
+    return (cp >= '0' && cp <= '9') || (cp >= 0xFF10 && cp <= 0xFF19) ||
+           (cp >= 0x0660 && cp <= 0x0669) || (cp >= 0x2460 && cp <= 0x249B) ||
+           cp == 0x00B2 || cp == 0x00B3 || cp == 0x00B9 || (cp >= 0x00BC && cp <= 0x00BE);
+}
+inline bool cp_is_letter(uint32_t cp) noexcept {
+    if (cp < 0x80) return (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z');
+    if (cp_is_space(cp) || cp_is_digit(cp)) return false;
+    if (cp < 0xC0) return cp == 0xAA || cp == 0xB5 || cp == 0xBA;
+    if (cp == 0xD7 || cp == 0xF7) return false;
+    if (cp >= 0x2000 && cp <= 0x2BFF) return false;   // general punctuation, symbols, arrows, math, box drawing
+    if (cp >= 0x3000 && cp <= 0x3004) return false;   // CJK symbols & punctuation 、。〃〄
+    if (cp >= 0x3008 && cp <= 0x3020) return false;   // CJK brackets 「」『』【】〒〓
+    if (cp == 0x3030 || cp == 0x303D || cp == 0x30FB) return false;
+    if (cp >= 0xFE10 && cp <= 0xFE6F) return false;   // vertical / small form punctuation
+    if (cp >= 0xFF01 && cp <= 0xFF0F) return false;   // fullwidth ！＂＃％＆（），－．／
+    if (cp >= 0xFF1A && cp <= 0xFF20) return false;   // fullwidth ：；＜＝＞？＠
+    if (cp >= 0xFF3B && cp <= 0xFF40) return false;
+    if (cp >= 0xFF5B && cp <= 0xFF65) return false;
+    if (cp >= 0x1F000 && cp <= 0x1FAFF) return false; // emoji & pictographs
+    if (cp >= 0xE000 && cp <= 0xF8FF) return false;   // private use
+    return true;                                       // Latin-ext, Greek, Cyrillic, CJK ideographs, Kana, Hangul...
+}
+inline bool cp_is_newline(uint32_t cp) noexcept { return cp == '\n' || cp == '\r'; }
+
+// Regex-faithful (no std::regex) implementation of the Qwen2 / Llama-3 BPE pre-tokenizer:
+//   (?i:'s|'t|'re|'ve|'m|'ll|'d) | [^\r\n\p{L}\p{N}]?\p{L}+ | \p{N}{1,G} | ?[^\s\p{L}\p{N}]+[\r\n]* |
+//   \s*[\r\n]+ | \s+(?!\S) | \s+
+std::vector<std::string> pretokenize_bpe(const std::string& text, uint32_t max_digit_group) {
+    std::vector<CodePoint> cps;
+    std::vector<size_t> offs;
+    cps.reserve(text.size());
+    offs.reserve(text.size() + 1);
+    for (size_t i = 0; i < text.size();) {
+        CodePoint c = decode_utf8_at(text, i);
+        cps.push_back(c);
+        offs.push_back(i);
+        i += c.len;
+    }
+    offs.push_back(text.size());
+    const size_t n = cps.size();
+    auto cp_at = [&](size_t k) -> uint32_t { return k < n ? cps[k].cp : 0xFFFFFFFFu; };
+    auto lower = [](uint32_t c) -> uint32_t { return (c >= 'A' && c <= 'Z') ? c + 32 : c; };
+    auto is_other = [&](uint32_t c) { return c != 0xFFFFFFFFu && !cp_is_space(c) && !cp_is_letter(c) && !cp_is_digit(c); };
+
     std::vector<std::string> chunks;
-    const size_t n = text.size();
     size_t i = 0;
+    auto emit = [&](size_t a, size_t b) { chunks.push_back(text.substr(offs[a], offs[b] - offs[a])); };
+
     while (i < n) {
-        const uint8_t c = static_cast<uint8_t>(text[i]);
+        const uint32_t c = cps[i].cp;
 
-        // 1. Newlines (with optional leading spaces)
-        if (c == '\r' || c == '\n') {
+        // 1. English contractions
+        if (c == '\'' && i + 1 < n) {
+            const uint32_t c1 = lower(cp_at(i + 1));
+            const uint32_t c2 = lower(cp_at(i + 2));
+            if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') { emit(i, i + 2); i += 2; continue; }
+            if ((c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l')) {
+                emit(i, i + 3); i += 3; continue;
+            }
+        }
+
+        // 2. [^\r\n\p{L}\p{N}]?\p{L}+
+        {
             size_t j = i;
-            while (j < n && (text[j] == '\r' || text[j] == '\n')) ++j;
-            chunks.push_back(text.substr(i, j - i));
-            i = j;
-            continue;
-        }
-
-        // 2. Single ASCII digit (Qwen2 splits digits individually: [0-9])
-        if (is_ascii_digit(c)) {
-            chunks.push_back(text.substr(i, 1));
-            ++i;
-            continue;
-        }
-
-        // 3. Optional single leading space + ASCII letters OR non-ASCII UTF-8 (Chinese/CJK runs)
-        if (c == ' ' && i + 1 < n) {
-            const uint8_t nx = static_cast<uint8_t>(text[i + 1]);
-            if (is_ascii_letter(nx)) {
-                size_t j = i + 1;
-                while (j < n && is_ascii_letter(static_cast<uint8_t>(text[j]))) ++j;
-                chunks.push_back(text.substr(i, j - i));
-                i = j;
-                continue;
-            }
-            if (nx >= 0x80u) {
-                size_t j = i + 1;
-                while (j < n && static_cast<uint8_t>(text[j]) >= 0x80u) ++j;
-                chunks.push_back(text.substr(i, j - i));
-                i = j;
-                continue;
-            }
-            if (!is_ascii_space(nx) && !is_ascii_digit(nx)) {
-                size_t j = i + 1;
-                while (j < n) {
-                    const uint8_t u = static_cast<uint8_t>(text[j]);
-                    if (is_ascii_space(u) || is_ascii_letter(u) || is_ascii_digit(u) || u >= 0x80u) break;
-                    ++j;
-                }
-                chunks.push_back(text.substr(i, j - i));
-                i = j;
-                continue;
+            if (!cp_is_newline(c) && !cp_is_letter(c) && !cp_is_digit(c) && cp_is_letter(cp_at(i + 1))) j = i + 1;
+            if (cp_is_letter(cp_at(j))) {
+                size_t k = j;
+                while (k < n && cp_is_letter(cps[k].cp)) ++k;
+                emit(i, k); i = k; continue;
             }
         }
 
-        // 4. ASCII word
-        if (is_ascii_letter(c)) {
-            size_t j = i + 1;
-            while (j < n && is_ascii_letter(static_cast<uint8_t>(text[j]))) ++j;
-            chunks.push_back(text.substr(i, j - i));
-            i = j;
-            continue;
+        // 3. \p{N}{1,G}
+        if (cp_is_digit(c)) {
+            size_t k = i;
+            while (k < n && k - i < max_digit_group && cp_is_digit(cps[k].cp)) ++k;
+            emit(i, k); i = k; continue;
         }
 
-        // 5. Multibyte UTF-8 run (Chinese, Japanese, Korean, emoji, etc.)
-        if (c >= 0x80u) {
-            size_t j = i + 1;
-            while (j < n && static_cast<uint8_t>(text[j]) >= 0x80u) ++j;
-            chunks.push_back(text.substr(i, j - i));
-            i = j;
-            continue;
-        }
-
-        // 6. Whitespace run (leave last space attached to next word if followed by non-space)
-        if (c == ' ' || c == '\t') {
+        // 4. " ?[^\s\p{L}\p{N}]+[\r\n]*"
+        {
             size_t j = i;
-            while (j < n && (text[j] == ' ' || text[j] == '\t')) ++j;
-            if (j - i > 1 && j < n && text[j] != '\r' && text[j] != '\n' && text[j - 1] == ' ') {
-                --j;
+            if (c == ' ' && is_other(cp_at(i + 1))) j = i + 1;
+            if (is_other(cp_at(j))) {
+                size_t k = j;
+                while (k < n && is_other(cps[k].cp)) ++k;
+                while (k < n && cp_is_newline(cps[k].cp)) ++k;
+                emit(i, k); i = k; continue;
             }
-            chunks.push_back(text.substr(i, j - i));
-            i = j;
-            continue;
         }
 
-        // 7. Punctuation / symbols run (e.g., `{"`, `":`, `,"`)
-        size_t j = i + 1;
-        while (j < n) {
-            const uint8_t u = static_cast<uint8_t>(text[j]);
-            if (is_ascii_space(u) || is_ascii_letter(u) || is_ascii_digit(u) || u >= 0x80u) break;
-            ++j;
+        // 5-7. Whitespace runs
+        size_t k = i;
+        while (k < n && cp_is_space(cps[k].cp)) ++k;
+        if (k > i) {
+            // 5. \s*[\r\n]+ : end right after the last newline inside the whitespace run
+            size_t last_nl = n;
+            for (size_t t = i; t < k; ++t) if (cp_is_newline(cps[t].cp)) last_nl = t;
+            if (last_nl != n) { emit(i, last_nl + 1); i = last_nl + 1; continue; }
+            // 6. \s+(?!\S) : leave the final space to prefix the following word
+            if (k == n) { emit(i, k); i = k; continue; }
+            if (k - i >= 2) { emit(i, k - 1); i = k - 1; continue; }
+            // 7. \s+
+            emit(i, k); i = k; continue;
         }
-        chunks.push_back(text.substr(i, j - i));
-        i = j;
+
+        // Fallback: single code point
+        emit(i, i + 1);
+        ++i;
     }
     return chunks;
 }
@@ -234,6 +269,13 @@ bool Tokenizer::load_from_gguf(const GGUFModelFile& gguf) {
     bos_id_ = static_cast<uint32_t>(gguf.get_u64("tokenizer.ggml.bos_token_id", 1));
     eos_id_ = static_cast<uint32_t>(gguf.get_u64("tokenizer.ggml.eos_token_id", 2));
     should_add_bos_ = gguf.get_bool("tokenizer.ggml.add_bos_token", style_ == Style::SENTENCEPIECE);
+    {
+        const std::string pre = gguf.get_string("tokenizer.ggml.pre", "");
+        // Qwen2-family splits every digit; Llama-3 / llama-bpe / MiniCPM5 groups up to 3 digits
+        max_digit_group_ = (pre.rfind("qwen", 0) == 0 || pre == "deepseek-llm") ? 1u : 3u;
+    }
+    // GGUF llama_token_type: 1=NORMAL 2=UNKNOWN 3=CONTROL 4=USER_DEFINED 5=UNUSED 6=BYTE
+    const auto* token_types = gguf.get_int_array("tokenizer.ggml.token_type");
     extra_eos_ids_.clear();
     special_tokens_.clear();
     std::memset(has_byte_to_id_, 0, sizeof(has_byte_to_id_));
@@ -265,9 +307,17 @@ bool Tokenizer::load_from_gguf(const GGUFModelFile& gguf) {
             special_tokens_.emplace_back(raw, id);
             continue;
         }
-        if (looks_like_control_token(raw) || i == bos_id_ || i == eos_id_) {
+        const int64_t ttype = (token_types && i < token_types->size()) ? (*token_types)[i] : 1;
+        if (ttype == 3 || looks_like_control_token(raw) || i == bos_id_ || i == eos_id_) {
             is_special_[i] = true;
             if (!raw.empty()) special_tokens_.emplace_back(raw, id);
+            continue;
+        }
+        if (ttype == 4 && !raw.empty()) {
+            // User-defined added tokens (e.g. <think>, </think>, <tool_call>) are matched verbatim on encode
+            // and decode to their literal text.
+            special_tokens_.emplace_back(raw, id);
+            id_to_decoded_[i] = raw;
             continue;
         }
 
@@ -377,7 +427,7 @@ bool Tokenizer::is_eos(uint32_t id) const noexcept {
 }
 
 void Tokenizer::encode_bpe_segment(const std::string& seg, std::vector<uint32_t>& out) const {
-    auto chunks = pretokenize_qwen2(seg);
+    auto chunks = pretokenize_bpe(seg, max_digit_group_);
     std::vector<uint32_t> syms;
     for (const auto& chunk : chunks) {
         syms.clear();

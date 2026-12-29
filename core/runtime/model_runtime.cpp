@@ -173,12 +173,21 @@ prt_status_t EngineImpl::parse_hyperparams_and_bind_weights() {
     hp_.rope_theta = gguf_.get_f32(key("rope.freq_base"), 10000.0f);
     hp_.scale_emb  = gguf_.get_f32(key("embedding_scale"), 1.0f);
 
-    const float scale_depth = gguf_.get_f32(key("residual_scale"), 0.0f);
-    if (scale_depth > 0.0f && hp_.n_layers > 0) {
-        hp_.scale_depth_factor = scale_depth / std::sqrt(static_cast<float>(hp_.n_layers));
+    // llama.cpp converters permute Q/K for LLaMA-family & MiniCPM checkpoints -> interleaved (NORM) RoPE;
+    // Qwen2 / Qwen2.5 / Qwen3 / Qwen3.5 keep rotate-half (NEOX) RoPE.
+    hp_.rope_neox = !(arch == "llama" || arch == "minicpm" || arch == "pocketrt_vlm");
+
+    // GGUF `residual_scale` already equals scale_depth / sqrt(n_layers) (see llama.cpp convert_hf_to_gguf MiniCPM)
+    const float residual_scale = gguf_.get_f32(key("residual_scale"), 0.0f);
+    if (residual_scale > 0.0f) {
+        hp_.scale_depth_factor = residual_scale;
     }
+    // GGUF `logit_scale` = hidden_size / dim_model_base; logits are multiplied by its reciprocal
+    const float gguf_logit_scale = gguf_.get_f32(key("logit_scale"), 0.0f);
     const float dim_model_base = gguf_.get_f32(key("dim_model_base"), 0.0f);
-    if (dim_model_base > 0.0f && hp_.hidden_dim > 0) {
+    if (gguf_logit_scale > 0.0f) {
+        hp_.logit_scale = 1.0f / gguf_logit_scale;
+    } else if (dim_model_base > 0.0f && hp_.hidden_dim > 0) {
         hp_.logit_scale = 1.0f / (static_cast<float>(hp_.hidden_dim) / dim_model_base);
     }
 

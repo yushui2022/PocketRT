@@ -46,7 +46,7 @@ Instead of bundling 350+ MB of monolithic C++ subtrees and generic ONNX runtimes
 | **License & Commercial Rights** | Often restricted or model-locked | **100% MIT · Multi-Model Neutral** |
 | **SDK Distribution Size** | ~369 MB (`189 MB llama + 180 MB ORT`) | **1.98 MB** universal 3-slice `.xcframework` (**186× smaller**) |
 | **Linked iOS `arm64` App Delta** | Tens of MBs | **`+173.8 KB` (`+0.170 MB`)** with separated `.dSYM` |
-| **4GB iPhone 13 Real-Model Verified** | Unbounded KV/activations risk Jetsam kill | **Official `Qwen2.5-0.5B-Instruct Q4_0` (`409 MiB`) live on 4GB iPhone 13: `110.5 ms` load, `72.0 tok/s` Q&A, `91.1–91.9 eff tok/s` JSON/Tools, **`29.02 MB`** peak Dirty RAM, `0` decode `malloc`s** |
+| **4GB iPhone 13 Real-Model Verified** | Unbounded KV/activations risk Jetsam kill | **Official `Qwen2.5-0.5B` (66–72 tok/s), `Qwen3-0.6B` (43 tok/s) and `MiniCPM5-1B` (29.5 tok/s) all run live on a 4GB iPhone 13 with 43–75 MB peak Dirty RAM and `0` decode `malloc`s** |
 | **Structured JSON & Tool Calls** | Token-by-token logit masking | **Jump-Ahead Compressed FSM (`1.23×–3.42×` faster wall-clock, up to `6.27×` fewer weight reads)** |
 | **Heterogeneous Vision Split** | Monolithic GPU or CPU execution | **Fixed-shape ViT on ANE / Qualcomm QNN + Dynamic LLM on Metal / Vulkan / KleidiAI** |
 

@@ -79,6 +79,7 @@ public:
     bool get_bool(const std::string& key, bool def = false) const;
     const std::vector<std::string>* get_string_array(const std::string& key) const;
     const std::vector<float>* get_float_array(const std::string& key) const;
+    const std::vector<int64_t>* get_int_array(const std::string& key) const;
 
     const TensorView* find_tensor(const std::string& name) const;
     const std::unordered_map<std::string, TensorView>& tensors() const noexcept { return tensors_; }

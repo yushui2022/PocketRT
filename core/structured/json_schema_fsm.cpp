@@ -618,6 +618,11 @@ bool JumpAheadJsonDecoder::try_apply_char(
             if (c >= '0' && c <= '9') {
                 // Disallow leading zeros like `01`
                 if (top.prim_buf == "0" || top.prim_buf == "-0") return false;
+                // Cap fractional precision at 6 digits so quantized LMs can't emit float noise like 38.50000000000001
+                if (top.num_has_dot) {
+                    const size_t dot = top.prim_buf.find('.');
+                    if (dot != std::string::npos && top.prim_buf.size() - dot - 1 >= 6) return false;
+                }
                 top.num_has_digit = true;
                 top.prim_buf.push_back(c);
                 return true;

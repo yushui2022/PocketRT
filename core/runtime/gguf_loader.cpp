@@ -373,6 +373,12 @@ const std::vector<float>* GGUFModelFile::get_float_array(const std::string& key)
     return std::get_if<std::vector<float>>(&it->second);
 }
 
+const std::vector<int64_t>* GGUFModelFile::get_int_array(const std::string& key) const {
+    auto it = metadata_.find(key);
+    if (it == metadata_.end()) return nullptr;
+    return std::get_if<std::vector<int64_t>>(&it->second);
+}
+
 const TensorView* GGUFModelFile::find_tensor(const std::string& name) const {
     auto it = tensors_.find(name);
     return it != tensors_.end() ? &it->second : nullptr;
