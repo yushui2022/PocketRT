@@ -33,7 +33,24 @@ Executed end-to-end on the physical USB-connected **iPhone 13 (`iPhone14,5`, 3.5
 | **Peak iOS Kernel Dirty RAM (`task_vm_info.phys_footprint`)** | **`29.02 MB / 350.0 MB Budget`** | **12× below** the 4GB iPhone Jetsam kill ceiling (`16.42 MB` post-load, `29.02 MB` peak across all 3 generations!) |
 | **Decode Loop Heap Allocations** | **`0` (`Hard Gate == 0`)** | Strictly zero `malloc`/`free` inside autoregressive & micro-prefill decode |
 
-### 2B. Physical iPhone 13 (A15) Micro-Kernel Roofline & Background GPU Safety Guard
+### 2B. Multi-Model Matrix on the Same Physical 4GB iPhone 13 (Qwen × MiniCPM, one app run, 2 Firestorm P-cores, KleidiAI-NEON)
+
+All three official checkpoints loaded back-to-back inside one app process from `Documents/`, ChatML prompts, greedy decoding (Qwen3 / MiniCPM5 with thinking disabled via empty `<think></think>`):
+
+| Model (official GGUF) | Arch / Quant | Weights | Load | Chinese Q&A Decode | Receipt JSON (Std → Jump-Ahead) | Tool Call | Peak Dirty RAM |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `Qwen/Qwen2.5-0.5B-Instruct` | `qwen2` · `Q4_0` | 403.2 MB | 118.5 ms | **66.4 tok/s** | 71.0 → **83.5 eff tok/s** (35 → 22 steps) | ✅ `add_expense(dining, 42.5)` | **43.13 MB** |
+| `Qwen/Qwen3-0.6B` | `qwen3` (QK-Norm) · `Q8_0` | 604.1 MB | 123.5 ms | **43.0 tok/s** | 47.5 → **54.5 eff tok/s** (40 → 27 steps) | ⚠️ picked `set_alarm` with out-of-range ints (schema had no bounds; host run picked `add_expense`) | **75.47 MB** |
+| `openbmb/MiniCPM5-1B` | `llama` (NORM RoPE, GQA 16/2) · `Q8_0` | 1095.2 MB | 112.2 ms | **29.5 tok/s** | 33.3 → **40.7 eff tok/s** (32 → 18 steps) | ✅ `add_expense(dining, 42.5)` | **53.08 MB** |
+
+Real outputs on device (`用一句话介绍上海东方明珠。`):
+- **Qwen2.5-0.5B**: 上海东方明珠是上海的一座标志性建筑，位于上海市中心，是一座现代化的国际大都市的标志性建筑。
+- **Qwen3-0.6B**: 上海东方明珠是上海的标志性建筑，位于上海中心大厦的顶部，是世界上海之最。 *(factually wrong — 0.6B model hallucination)*
+- **MiniCPM5-1B**: 上海东方明珠是上海的标志性建筑之一，以其独特的观光塔和现代设计闻名。
+
+All three receipt JSON outputs were schema-valid with `order_id: 88421`, `total_amount: 38.5`, `currency: "CNY"`, `verified: true`. Known gap: CPU prefill is not yet M-tiled (MiniCPM5 33-token prefill = 3.39 s on device); batched prefill micro-kernels / Metal prefill offload are the next optimization.
+
+### 2C. Physical iPhone 13 (A15) Micro-Kernel Roofline & Background GPU Safety Guard
 
 Verified on the same physical **4GB iPhone 13 (`iPhone14,5`, `3.58 GB` physical RAM)** across both Foreground Active Metal mode and Screen-Locked Background Safety mode:
 

@@ -40,6 +40,7 @@ private:
     uint32_t bos_id_ = 1;
     uint32_t eos_id_ = 2;
     bool should_add_bos_ = true;
+    uint32_t max_digit_group_ = 1; // Qwen2 pre-tokenizer: \p{N}; Llama-3 / llama-bpe: \p{N}{1,3}
     std::vector<uint32_t> extra_eos_ids_;
 
     std::vector<std::string> id_to_decoded_;
