@@ -5,9 +5,15 @@
 #import <CoreML/CoreML.h>
 #include <cstring>
 
+#if defined(__aarch64__) || defined(_M_ARM64)
+#  include <arm_neon.h>
+#endif
+
 namespace pocketrt {
 
 // Fixed-Shape Apple Neural Engine (16-core ANE) Vision Encoder Offload Bridge
+// Supports pre-compiled `.mlmodelc` (zero startup compile latency) and `.mlpackage`,
+// FP16 & FP32 MLMultiArray I/O, and strided ANE IOSurface output layouts.
 class CoreMLAneAccelerator final : public VisionAccelerator {
 public:
     bool init(const char* mlmodelc_path) {
@@ -16,9 +22,15 @@ public:
             NSString* ns_path = [NSString stringWithUTF8String:mlmodelc_path];
             if (![[NSFileManager defaultManager] fileExistsAtPath:ns_path]) return false;
             NSURL* url = [NSURL fileURLWithPath:ns_path];
+            NSError* err = nil;
+            if (![ns_path hasSuffix:@".mlmodelc"]) {
+                NSURL* compiled = [MLModel compileModelAtURL:url error:&err];
+                if (!compiled) return false;
+                url = compiled;
+            }
+
             MLModelConfiguration* cfg = [[MLModelConfiguration alloc] init];
             cfg.computeUnits = MLComputeUnitsCPUAndNeuralEngine;
-            NSError* err = nil;
             model_ = [MLModel modelWithContentsOfURL:url configuration:cfg error:&err];
             if (!model_) return false;
 
@@ -26,7 +38,11 @@ public:
             NSDictionary<NSString*, MLFeatureDescription*>* outputs = model_.modelDescription.outputDescriptionsByName;
             in_name_  = inputs.allKeys.firstObject;
             out_name_ = outputs.allKeys.firstObject;
-            return (in_name_ != nil && out_name_ != nil);
+            if (!in_name_ || !out_name_) return false;
+
+            MLMultiArrayConstraint* in_c = inputs[in_name_].multiArrayConstraint;
+            in_dtype_ = in_c ? in_c.dataType : MLMultiArrayDataTypeFloat32;
+            return true;
         }
     }
 
@@ -45,19 +61,57 @@ public:
         @autoreleasepool {
             NSError* err = nil;
             NSArray<NSNumber*>* shape = @[@1, @3, @(image_size), @(image_size)];
-            NSArray<NSNumber*>* strides = @[
-                @(3 * image_size * image_size),
-                @(image_size * image_size),
-                @(image_size),
-                @1
-            ];
-            MLMultiArray* arr = [[MLMultiArray alloc] initWithDataPointer:const_cast<float*>(chw_rgb)
-                                                                    shape:shape
-                                                                 dataType:MLMultiArrayDataTypeFloat32
-                                                                  strides:strides
-                                                              deallocator:nil
-                                                                    error:&err];
-            if (!arr) return false;
+            MLMultiArray* arr = nil;
+            const size_t n_in = static_cast<size_t>(3) * image_size * image_size;
+
+            if (in_dtype_ == MLMultiArrayDataTypeFloat16) {
+                if (!in_f16_buf_ || in_f16_size_ != image_size) {
+                    in_f16_buf_ = [[MLMultiArray alloc] initWithShape:shape
+                                                             dataType:MLMultiArrayDataTypeFloat16
+                                                                error:&err];
+                    if (!in_f16_buf_) return false;
+                    in_f16_size_ = image_size;
+                }
+                arr = in_f16_buf_;
+                const NSInteger s_c = arr.strides[1].integerValue;
+                const NSInteger s_h = arr.strides[2].integerValue;
+                const NSInteger s_w = arr.strides[3].integerValue;
+                auto* dst_base = static_cast<uint16_t*>(arr.dataPointer);
+                if (s_w == 1 && s_h == static_cast<NSInteger>(image_size) &&
+                    s_c == static_cast<NSInteger>(image_size * image_size)) {
+                    size_t i = 0;
+#if (defined(__aarch64__) || defined(_M_ARM64)) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+                    for (; i + 7 < n_in; i += 8) {
+                        const float16x4_t lo = vcvt_f16_f32(vld1q_f32(chw_rgb + i));
+                        const float16x4_t hi = vcvt_f16_f32(vld1q_f32(chw_rgb + i + 4));
+                        vst1q_f16(reinterpret_cast<__fp16*>(dst_base + i), vcombine_f16(lo, hi));
+                    }
+#endif
+                    for (; i < n_in; ++i) dst_base[i] = fp32_to_fp16(chw_rgb[i]);
+                } else {
+                    for (uint32_t c = 0; c < 3; ++c) {
+                        for (uint32_t y = 0; y < image_size; ++y) {
+                            const float* src_row = chw_rgb + (static_cast<size_t>(c) * image_size + y) * image_size;
+                            uint16_t* dst_row = dst_base + c * s_c + y * s_h;
+                            for (uint32_t x = 0; x < image_size; ++x) dst_row[x * s_w] = fp32_to_fp16(src_row[x]);
+                        }
+                    }
+                }
+            } else {
+                NSArray<NSNumber*>* strides = @[
+                    @(3 * image_size * image_size),
+                    @(image_size * image_size),
+                    @(image_size),
+                    @1
+                ];
+                arr = [[MLMultiArray alloc] initWithDataPointer:const_cast<float*>(chw_rgb)
+                                                          shape:shape
+                                                       dataType:MLMultiArrayDataTypeFloat32
+                                                        strides:strides
+                                                    deallocator:nil
+                                                          error:&err];
+                if (!arr) return false;
+            }
 
             NSDictionary<NSString*, id>* dict = @{in_name_: [MLFeatureValue featureValueWithMultiArray:arr]};
             MLDictionaryFeatureProvider* provider = [[MLDictionaryFeatureProvider alloc] initWithDictionary:dict error:&err];
@@ -71,11 +125,42 @@ public:
             const size_t expected = static_cast<size_t>(num_visual_tokens) * llm_hidden_dim;
             if (static_cast<size_t>(out_arr.count) < expected) return false;
 
+            // Respect ANE IOSurface row strides (CoreML often 64-byte aligns inner dimensions!)
+            const NSUInteger ndim = out_arr.strides.count;
+            const NSInteger row_stride = (ndim >= 2) ? out_arr.strides[ndim - 2].integerValue : static_cast<NSInteger>(llm_hidden_dim);
+            const NSInteger col_stride = (ndim >= 1) ? out_arr.strides[ndim - 1].integerValue : 1;
+
             if (out_arr.dataType == MLMultiArrayDataTypeFloat32) {
-                std::memcpy(out_visual_embeds, out_arr.dataPointer, expected * sizeof(float));
+                const auto* sptr = static_cast<const float*>(out_arr.dataPointer);
+                if (col_stride == 1 && row_stride == static_cast<NSInteger>(llm_hidden_dim)) {
+                    std::memcpy(out_visual_embeds, sptr, expected * sizeof(float));
+                } else {
+                    for (uint32_t t = 0; t < num_visual_tokens; ++t) {
+                        const float* sr = sptr + static_cast<size_t>(t) * row_stride;
+                        float* dr = out_visual_embeds + static_cast<size_t>(t) * llm_hidden_dim;
+                        if (col_stride == 1) std::memcpy(dr, sr, llm_hidden_dim * sizeof(float));
+                        else for (uint32_t d = 0; d < llm_hidden_dim; ++d) dr[d] = sr[static_cast<size_t>(d) * col_stride];
+                    }
+                }
             } else if (out_arr.dataType == MLMultiArrayDataTypeFloat16) {
                 const auto* hptr = static_cast<const uint16_t*>(out_arr.dataPointer);
-                for (size_t i = 0; i < expected; ++i) out_visual_embeds[i] = fp16_to_fp32(hptr[i]);
+                for (uint32_t t = 0; t < num_visual_tokens; ++t) {
+                    const uint16_t* sr = hptr + static_cast<size_t>(t) * row_stride;
+                    float* dr = out_visual_embeds + static_cast<size_t>(t) * llm_hidden_dim;
+                    if (col_stride == 1) {
+                        uint32_t d = 0;
+#if (defined(__aarch64__) || defined(_M_ARM64)) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+                        for (; d + 7 < llm_hidden_dim; d += 8) {
+                            const float16x8_t hv = vld1q_f16(reinterpret_cast<const __fp16*>(sr + d));
+                            vst1q_f32(dr + d,     vcvt_f32_f16(vget_low_f16(hv)));
+                            vst1q_f32(dr + d + 4, vcvt_f32_f16(vget_high_f16(hv)));
+                        }
+#endif
+                        for (; d < llm_hidden_dim; ++d) dr[d] = fp16_to_fp32(sr[d]);
+                    } else {
+                        for (uint32_t d = 0; d < llm_hidden_dim; ++d) dr[d] = fp16_to_fp32(sr[static_cast<size_t>(d) * col_stride]);
+                    }
+                }
             } else {
                 return false;
             }
@@ -87,6 +172,9 @@ private:
     MLModel* model_ = nil;
     NSString* in_name_ = nil;
     NSString* out_name_ = nil;
+    MLMultiArrayDataType in_dtype_ = MLMultiArrayDataTypeFloat32;
+    MLMultiArray* in_f16_buf_ = nil;
+    uint32_t in_f16_size_ = 0;
 };
 
 std::unique_ptr<VisionAccelerator> create_coreml_ane_accelerator(const char* mlmodelc_path) {

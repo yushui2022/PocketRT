@@ -35,7 +35,7 @@ let package = Package(
             name: "PocketRTBackendsCPU",
             dependencies: ["PocketRTCore"],
             path: "backends",
-            exclude: ["metal", "coreml_ane"],
+            exclude: ["metal", "coreml_ane", "vulkan/compile_shaders.sh", "vulkan/shaders"],
             sources: ["kleidiai_cpu", "vulkan", "qnn_plugin"],
             publicHeadersPath: "kleidiai_cpu",
             cxxSettings: [
@@ -76,7 +76,7 @@ let package = Package(
                 .headerSearchPath("../../core"),
                 .headerSearchPath("../../core/include"),
                 .headerSearchPath("../../core/internal"),
-                .unsafeFlags(["-std=c++20", "-Oz", "-fobjc-arc"])
+                .unsafeFlags(["-std=c++20", "-O3", "-fobjc-arc"])
             ],
             linkerSettings: [
                 .linkedFramework("Foundation", .when(platforms: [.iOS, .macOS])),

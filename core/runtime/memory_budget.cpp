@@ -66,6 +66,20 @@ uint64_t query_os_phys_footprint_bytes() noexcept {
         return static_cast<uint64_t>(vm_info.phys_footprint);
     }
 #elif defined(__linux__) || defined(__ANDROID__)
+    // Prefer kernel `RssAnon` from /proc/self/status (exact anonymous dirty heap+arena RAM, excluding clean mmap RssFile!)
+    if (FILE* sf = std::fopen("/proc/self/status", "r")) {
+        char line[256];
+        unsigned long rss_anon_kb = 0;
+        bool found = false;
+        while (std::fgets(line, sizeof(line), sf)) {
+            if (std::strncmp(line, "RssAnon:", 8) == 0) {
+                if (std::sscanf(line + 8, "%lu", &rss_anon_kb) == 1) found = true;
+                break;
+            }
+        }
+        std::fclose(sf);
+        if (found) return static_cast<uint64_t>(rss_anon_kb) * 1024ULL;
+    }
     FILE* fp = std::fopen("/proc/self/statm", "r");
     if (fp) {
         unsigned long size_pages = 0, resident_pages = 0, shared_pages = 0;

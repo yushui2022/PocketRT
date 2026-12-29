@@ -1,0 +1,66 @@
+#version 450
+// PocketRT Vulkan 1.1 Core Q8_0 MatMul/MatVec Compute Shader (Adreno + Mali + Lavapipe portable)
+// Zero extensions required: unpacks 34-byte BlockQ8_0 (FP16 d + 32 int8 quants) from uint32 SSBO.
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly  buffer BufW { uint  w_u32[]; };
+layout(std430, binding = 1) readonly  buffer BufX { float x_f32[]; };
+layout(std430, binding = 2) writeonly buffer BufY { float y_f32[]; };
+
+layout(push_constant) uniform PushConsts {
+    uint batch_m;
+    uint out_dim;
+    uint in_dim;
+    uint w_byte_off;
+} pc;
+
+shared float s_acc[4][32];
+
+uint read_u8(uint byte_idx) {
+    uint word = w_u32[byte_idx >> 2u];
+    return (word >> ((byte_idx & 3u) << 3u)) & 0xFFu;
+}
+
+int read_i8(uint byte_idx) {
+    int word = int(w_u32[byte_idx >> 2u]);
+    int shift = int((byte_idx & 3u) << 3u);
+    return bitfieldExtract(word, shift, 8);
+}
+
+uint read_u16(uint byte_idx) {
+    return read_u8(byte_idx) | (read_u8(byte_idx + 1u) << 8u);
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;   // 0..31
+    uint sub  = gl_LocalInvocationID.y;   // 0..3
+    uint row  = gl_WorkGroupID.x * 4u + sub;
+    uint m    = gl_WorkGroupID.y;
+
+    float sum = 0.0;
+    if (row < pc.out_dim && m < pc.batch_m) {
+        uint nb = pc.in_dim >> 5u;
+        uint row_base = pc.w_byte_off + row * nb * 34u;
+        uint x_base   = m * pc.in_dim;
+
+        for (uint b = 0u; b < nb; ++b) {
+            uint boff = row_base + b * 34u;
+            float d = unpackHalf2x16(read_u16(boff)).x;
+            float w = float(read_i8(boff + 2u + lane));
+            sum += d * w * x_f32[x_base + (b << 5u) + lane];
+        }
+    }
+
+    s_acc[sub][lane] = sum;
+    barrier();
+    for (uint stride = 16u; stride > 0u; stride >>= 1u) {
+        if (lane < stride) {
+            s_acc[sub][lane] += s_acc[sub][lane + stride];
+        }
+        barrier();
+    }
+    if (lane == 0u && row < pc.out_dim && m < pc.batch_m) {
+        y_f32[m * pc.out_dim + row] = s_acc[sub][0];
+    }
+}

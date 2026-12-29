@@ -28,7 +28,13 @@ apps/android-showcase/build/
 models/*.gguf
 *.gguf
 *.mbin
+*.mlmodelc/
+*.mlpackage/
 /tmp_*
+
+# Python
+__pycache__/
+*.pyc
 
 # OS & Editors
 .DS_Store

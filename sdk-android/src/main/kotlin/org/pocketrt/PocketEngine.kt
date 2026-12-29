@@ -51,8 +51,10 @@ internal object PocketNative {
     }
 
     @JvmStatic external fun nativeVersion(): String
+    @JvmStatic external fun nativeProbeCapabilitiesJson(): String
     @JvmStatic external fun nativeCreateEngine(
         modelPath: String,
+        mmprojPath: String?,
         backendType: Int,
         memoryTier: Int,
         maxContextTokens: Int,
@@ -60,6 +62,14 @@ internal object PocketNative {
     ): Long
     @JvmStatic external fun nativeDestroyEngine(engineHandle: Long)
     @JvmStatic external fun nativeGetMemoryStats(engineHandle: Long): LongArray
+    @JvmStatic external fun nativeGenerateBitmap(
+        engineHandle: Long,
+        bitmap: Bitmap?,
+        prompt: String,
+        maxNewTokens: Int,
+        temperature: Float,
+        outMetrics: DoubleArray
+    ): String?
     @JvmStatic external fun nativeExtractJsonBitmap(
         engineHandle: Long,
         bitmap: Bitmap?,
@@ -76,12 +86,13 @@ internal object PocketNative {
 }
 
 /**
- * PocketRT Android SDK (<6 MB APK binary delta, MIT licensed).
- * Supports Vulkan 1.1+ GPU (Adreno/Mali), Arm KleidiAI NEON CPU fallback,
- * and optional Qualcomm QNN Hexagon HTP vision offload plugin.
+ * PocketRT Android SDK (<1 MB arm64-v8a AAR delta, MIT licensed).
+ * Supports Khronos Vulkan 1.1+ GPU (Adreno/Mali), Arm64 KleidiAI-NEON SIMD,
+ * external multimodal `mmproj` encoders (MiniCPM-V 4.7), and optional Qualcomm QNN HTP plugin.
  */
 class PocketEngine(
     modelPath: String,
+    mmprojPath: String? = null,
     backend: PocketBackend = PocketBackend.AUTO,
     memoryTier: PocketMemoryTier = PocketMemoryTier.AUTO,
     maxContextTokens: Int = 0,
@@ -91,7 +102,7 @@ class PocketEngine(
 
     @PublishedApi
     internal var handle: Long = PocketNative.nativeCreateEngine(
-        modelPath, backend.code, memoryTier.code, maxContextTokens, qnnPluginPath
+        modelPath, mmprojPath, backend.code, memoryTier.code, maxContextTokens, qnnPluginPath
     )
 
     init {
@@ -101,6 +112,20 @@ class PocketEngine(
     fun memoryStats(): PocketMemoryStats {
         val raw = PocketNative.nativeGetMemoryStats(handle)
         return PocketMemoryStats(raw[0], raw[1], raw[2], raw[3])
+    }
+
+    /** Multimodal or text-only Q&A generation. */
+    suspend fun generate(
+        prompt: String,
+        bitmap: Bitmap? = null,
+        maxNewTokens: Int = 128,
+        temperature: Float = 0.0f
+    ): Pair<String, PocketPerfMetrics> = withContext(Dispatchers.Default) {
+        val rawMetrics = DoubleArray(8)
+        val text = PocketNative.nativeGenerateBitmap(
+            handle, bitmap, prompt, maxNewTokens, temperature, rawMetrics
+        ) ?: error("PocketRT nativeGenerateBitmap failed")
+        text to parseMetrics(rawMetrics)
     }
 
     /** Scenario 1: 3-Line Offline Receipt / Screenshot -> Strongly-Typed Kotlin Serializable! */
@@ -149,5 +174,6 @@ class PocketEngine(
 
     companion object {
         val version: String get() = PocketNative.nativeVersion()
+        val capabilitiesJson: String get() = PocketNative.nativeProbeCapabilitiesJson()
     }
 }
