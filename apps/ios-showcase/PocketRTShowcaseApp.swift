@@ -1,113 +1,128 @@
 import SwiftUI
-import PocketRT
+import UniformTypeIdentifiers
 
-/*
- * PocketRT Official iOS Showcase App (TestFlight Ready)
- * Three Zero-Gimmick Commercial & Systems Tabs:
- *   1. Offline Album / Receipt Batch JSON Extractor (with live iOS Jetsam Dirty RAM Gauge)
- *   2. In-App Offline Function Calling Sandbox (<300ms zero-cloud dispatch)
- *   3. Multi-Generation Silicon Roofline & Jump-Ahead Benchmark (iPhone 13 -> 18 Pro)
- */
+@main
+struct PocketRTShowcaseApp: App {
+    @StateObject private var engine = EngineManager()
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var showModelsSheet = false
 
-struct ReceiptRecord: Codable, Identifiable {
-    var id: String { "\(merchant)-\(total)" }
-    let merchant: String
-    let date: String
-    let total: Double
-    let currency: String
-}
-
-public struct PocketRTShowcaseRootView: View {
-    @State private var selectedTab = 0
-    @State private var dirtyRamMB: Double = 0
-    @State private var budgetLimitMB: Double = 350
-
-    public init() {}
-
-    public var body: some View {
-        VStack(spacing: 0) {
-            // Persistent Top Hardware & Dirty RAM Telemetry Strip
-            HStack {
-                Label("Airplane-Mode Offline", systemImage: "airplane")
-                    .font(.caption.bold())
-                    .foregroundStyle(.green)
-                Spacer()
-                Text(String(format: "Dirty RAM: %.0f / %.0f MB", dirtyRamMB, budgetLimitMB))
-                    .font(.system(.caption, design: .monospaced))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(Color.black.opacity(0.08))
-                    .clipShape(Capsule())
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
-
-            TabView(selection: $selectedTab) {
-                AlbumReceiptBatchTab()
-                    .tabItem { Label("Offline JSON", systemImage: "doc.text.viewfinder") }
-                    .tag(0)
-
-                FunctionCallingSandboxTab()
-                    .tabItem { Label("Tool Router", systemImage: "terminal") }
-                    .tag(1)
-
-                RooflineBenchmarkTab()
-                    .tabItem { Label("3DMark Bench", systemImage: "gauge.with.dots.needle.67percent") }
-                    .tag(2)
-            }
-        }
-    }
-}
-
-private struct AlbumReceiptBatchTab: View {
-    @State private var statusText = "Select receipts or screenshots from Photos — 0 bytes uploaded."
-    var body: some View {
-        NavigationStack {
-            VStack(alignment: .leading, spacing: 16) {
-                Text("Album & PDF Privacy Batch Extractor")
-                    .font(.title3.bold())
-                Text(statusText)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                Spacer()
-            }
-            .padding()
-            .navigationTitle("PocketRT v\(PocketEngine.version)")
-        }
-    }
-}
-
-private struct FunctionCallingSandboxTab: View {
-    @State private var query = "记一笔今天中午全家便利店餐费 38.5 元"
-    @State private var outputJSON = "{\"tool\":\"add_expense\",\"arguments\":{\"merchant\":\"全家便利店\",\"amount\":38.5,\"currency\":\"CNY\"}}"
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section("Natural Language User Intent") {
-                    TextField("Enter command", text: $query)
+    var body: some Scene {
+        WindowGroup {
+            VStack(spacing: 0) {
+                // Sleek persistent top telemetry & model selector bar (zero overlap on all 3 tabs!)
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(engine.loadedModelID != nil ? Color.mint : Color.orange)
+                        .frame(width: 7, height: 7)
+                    Text("PocketRT")
+                        .font(.system(size: 12, weight: .heavy, design: .monospaced))
+                        .foregroundColor(.mint)
+                    Text(String(format: "· %.0f/%.0fM", engine.dirtyRamMB, engine.budgetMB))
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .foregroundColor(.gray)
+                    Spacer()
+                    Button {
+                        showModelsSheet = true
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(engine.selectedModel?.displayName ?? "Select Model")
+                                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 9, weight: .bold))
+                        }
+                        .padding(.horizontal, 10).padding(.vertical, 5)
+                        .background(Color.white.opacity(0.1))
+                        .foregroundColor(.white)
+                        .clipShape(Capsule())
+                    }
                 }
-                Section("Jump-Ahead Constrained Tool Call Output") {
-                    Text(outputJSON)
-                        .font(.system(.footnote, design: .monospaced))
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(Color(red: 0.04, green: 0.05, blue: 0.07))
+
+                TabView {
+                    CameraHUDView()
+                        .tabItem { Label("Camera HUD", systemImage: "camera.viewfinder") }
+                    ReceiptExtractorView()
+                        .tabItem { Label("JSON OCR", systemImage: "doc.text.viewfinder") }
+                    RooflineBenchView()
+                        .tabItem { Label("Roofline", systemImage: "gauge.with.dots.needle.67percent") }
                 }
+                .tint(.mint)
             }
-            .navigationTitle("Offline Tool Calling")
+            .preferredColorScheme(.dark)
+            .environmentObject(engine)
+            .sheet(isPresented: $showModelsSheet) {
+                ModelPickerSheet()
+                    .environmentObject(engine)
+            }
+            .onChange(of: scenePhase) { phase in
+                engine.notifyForeground(phase == .active)
+            }
         }
     }
 }
 
-private struct RooflineBenchmarkTab: View {
+struct ModelPickerSheet: View {
+    @EnvironmentObject var engine: EngineManager
+    @Environment(\.dismiss) private var dismiss
+    @State private var showImporter = false
+
     var body: some View {
         NavigationStack {
             List {
-                Section("Hardware Roofline Scorecard") {
-                    LabeledContent("Binary Delta (.ipa)", value: "< 5.0 MB (0 ONNX)")
-                    LabeledContent("Memory Policy", value: "4GB Strict (< 350 MB Dirty)")
-                    LabeledContent("Backends", value: "Apple ANE + Metal Simdgroup + KleidiAI")
-                    LabeledContent("JSON Jump-Ahead Speedup", value: "2.1x - 2.7x fewer forward steps")
+                Section("On-Device Models (Documents/)") {
+                    ForEach(engine.models) { m in
+                        Button {
+                            engine.selectedModel = m
+                            dismiss()
+                        } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 6) {
+                                        Text(m.displayName).font(.headline).foregroundColor(.white)
+                                        if m.hasANE {
+                                            Text("ANE")
+                                                .font(.system(size: 9, weight: .heavy, design: .monospaced))
+                                                .padding(.horizontal, 5).padding(.vertical, 2)
+                                                .background(Color.cyan.opacity(0.25))
+                                                .foregroundColor(.cyan)
+                                                .clipShape(Capsule())
+                                        }
+                                    }
+                                    Text("\(m.badge) · \(String(format: "%.0f MB", m.sizeMB)) mmap")
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .foregroundColor(.gray)
+                                }
+                                Spacer()
+                                if engine.selectedModel?.id == m.id {
+                                    Image(systemName: "checkmark.circle.fill").foregroundColor(.mint)
+                                }
+                            }
+                        }
+                    }
+                }
+                Section {
+                    Button {
+                        showImporter = true
+                    } label: {
+                        Label("Import Local .gguf from Files", systemImage: "folder.badge.plus")
+                            .foregroundColor(.mint)
+                    }
                 }
             }
-            .navigationTitle("Silicon Benchmark")
+            .navigationTitle("PocketRT Models")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) { Button("Done") { dismiss() } }
+            }
+            .fileImporter(isPresented: $showImporter, allowedContentTypes: [.data, .item]) { res in
+                if case let .success(url) = res {
+                    engine.importModelFile(from: url)
+                }
+            }
         }
+        .preferredColorScheme(.dark)
     }
 }
