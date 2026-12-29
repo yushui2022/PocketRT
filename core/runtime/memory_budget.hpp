@@ -84,11 +84,18 @@ private:
     size_t peak_offset_ = 0;
 };
 
-// Quantized KV Cache (Q8_0 or Q4_0) with O(1) System/Schema Prefix Pinning.
-// Q8_0 cuts KV RAM by 50% vs FP16; Q4_0 cuts KV RAM by 72% vs FP16 (-47% vs Q8_0),
-// enabling 2K-4K contexts on 2B models inside 4GB iPhone 13 Jetsam budgets!
+// Demand-Paged Quantized KV Cache (Q8_0 or Q4_0) backed by anonymous OS mmap
+// with per-layer 16KB page alignment, O(1) Prefix Pinning, Controlled Attention-Sink
+// Sliding-Window Eviction, and OS Page Trimming (MADV_FREE_REUSABLE / MADV_DONTNEED).
+// Short prompts fault only active pages (keeping iOS Jetsam phys_footprint tiny even with 16K-32K ctx!).
 class QuantizedKVCache {
 public:
+    QuantizedKVCache() = default;
+    ~QuantizedKVCache();
+
+    QuantizedKVCache(const QuantizedKVCache&) = delete;
+    QuantizedKVCache& operator=(const QuantizedKVCache&) = delete;
+
     bool init(
         uint32_t num_layers,
         uint32_t max_seq_len,
@@ -104,11 +111,26 @@ public:
         if (!rec_state_.empty()) rec_snapshot_ = rec_state_; // snapshot outside decode (allocation allowed)
     }
 
+    // Advise the OS kernel to reclaim untouched/cleared KV tail pages beyond `cur_len_`
+    // back to physical RAM (iOS MADV_FREE_REUSABLE / Android MADV_DONTNEED).
+    void trim_unused_pages() noexcept;
+
+    // Controlled Attention Sink + Sliding Window eviction (0 mallocs, memmove per layer):
+    // Keeps [0 .. keep_prefix) and shifts [keep_prefix + drop_count .. cur_len_) left by drop_count.
+    // Preserves monotonic `rope_pos_` for exact relative positions in the active window.
+    bool evict_middle(uint32_t keep_prefix, uint32_t drop_count) noexcept;
+
+    // O(1) rollback of sequence length and RoPE cursor (used by speculative decode verify).
+    void rewind_to(uint32_t new_len, uint32_t new_rope_pos) noexcept {
+        if (new_len <= cur_len_) cur_len_ = new_len;
+        rope_pos_ = new_rope_pos;
+    }
+
     uint32_t current_rope_pos() const noexcept { return rope_pos_; }
     void set_rope_pos(uint32_t pos) noexcept { rope_pos_ = pos; }
     void advance_rope_pos(uint32_t delta) noexcept { rope_pos_ += delta; }
 
-    // Hybrid linear-attention (Gated DeltaNet) recurrent state: per recurrent layer
+    // Hybrid linear-attention (Gated DeltaNet / LFM2 ShortConv) recurrent state: per recurrent layer
     // [conv_len x conv_channels] conv history followed by [ssm_elems] delta-rule state.
     bool init_recurrent(uint32_t num_rec_layers, uint32_t conv_len, uint32_t conv_channels, size_t ssm_elems);
     uint32_t num_recurrent_layers() const noexcept { return num_rec_layers_; }
@@ -118,17 +140,25 @@ public:
     float* ssm_state(uint32_t rec_idx) noexcept {
         return rec_state_.data() + static_cast<size_t>(rec_idx) * rec_stride_ + conv_elems_;
     }
+    float* recurrent_data() noexcept { return rec_state_.data(); }
+    const float* recurrent_data() const noexcept { return rec_state_.data(); }
+    size_t recurrent_floats() const noexcept { return rec_state_.size(); }
     size_t recurrent_bytes() const noexcept { return rec_state_.size() * sizeof(float); }
 
     uint32_t current_len() const noexcept { return cur_len_; }
+    uint32_t high_water_len() const noexcept { return high_water_len_; }
     uint32_t pinned_len() const noexcept { return pinned_len_; }
     uint32_t max_seq_len() const noexcept { return max_seq_len_; }
+    uint32_t num_layers() const noexcept { return num_layers_; }
     uint32_t num_kv_heads() const noexcept { return num_kv_heads_; }
     uint32_t head_dim() const noexcept { return head_dim_; }
     uint32_t blocks_per_head() const noexcept { return blocks_per_head_; }
+    uint64_t total_evicted_tokens() const noexcept { return total_evicted_tokens_; }
     prt_kv_quant_t kv_quant() const noexcept { return kv_quant_; }
     bool is_q4_kv() const noexcept { return kv_quant_ == PRT_KV_QUANT_Q4_0; }
-    size_t allocated_bytes() const noexcept { return total_bytes_ + recurrent_bytes(); }
+    size_t reserved_bytes() const noexcept { return total_reserved_bytes_ + recurrent_bytes(); }
+    size_t committed_bytes() const noexcept;
+    size_t allocated_bytes() const noexcept { return committed_bytes(); }
 
     // Write K & V vectors for positions [start_pos .. start_pos + batch_m - 1]
     // Input layout: [batch_m, num_kv_heads, head_dim]
@@ -141,46 +171,59 @@ public:
     ) noexcept;
 
     void advance_seq_len(uint32_t new_len) noexcept {
-        if (new_len <= max_seq_len_) cur_len_ = new_len;
+        if (new_len <= max_seq_len_) {
+            cur_len_ = new_len;
+            if (cur_len_ > high_water_len_) high_water_len_ = cur_len_;
+        }
     }
 
     const BlockQ8_0* k_blocks(uint32_t layer_idx, uint32_t pos, uint32_t kv_head) const noexcept {
-        const size_t idx = ((static_cast<size_t>(layer_idx) * max_seq_len_ + pos) * num_kv_heads_ + kv_head) * blocks_per_head_;
-        return k_storage_.data() + idx;
+        const uint8_t* base = k_mmap_ + static_cast<size_t>(layer_idx) * layer_stride_bytes_;
+        const size_t blk_off = (static_cast<size_t>(pos) * num_kv_heads_ + kv_head) * blocks_per_head_;
+        return reinterpret_cast<const BlockQ8_0*>(base) + blk_off;
     }
 
     const BlockQ8_0* v_blocks(uint32_t layer_idx, uint32_t pos, uint32_t kv_head) const noexcept {
-        const size_t idx = ((static_cast<size_t>(layer_idx) * max_seq_len_ + pos) * num_kv_heads_ + kv_head) * blocks_per_head_;
-        return v_storage_.data() + idx;
+        const uint8_t* base = v_mmap_ + static_cast<size_t>(layer_idx) * layer_stride_bytes_;
+        const size_t blk_off = (static_cast<size_t>(pos) * num_kv_heads_ + kv_head) * blocks_per_head_;
+        return reinterpret_cast<const BlockQ8_0*>(base) + blk_off;
     }
 
     const BlockQ4_0* k_blocks_q4(uint32_t layer_idx, uint32_t pos, uint32_t kv_head) const noexcept {
-        const size_t idx = ((static_cast<size_t>(layer_idx) * max_seq_len_ + pos) * num_kv_heads_ + kv_head) * blocks_per_head_;
-        return k_storage_q4_.data() + idx;
+        const uint8_t* base = k_mmap_ + static_cast<size_t>(layer_idx) * layer_stride_bytes_;
+        const size_t blk_off = (static_cast<size_t>(pos) * num_kv_heads_ + kv_head) * blocks_per_head_;
+        return reinterpret_cast<const BlockQ4_0*>(base) + blk_off;
     }
 
     const BlockQ4_0* v_blocks_q4(uint32_t layer_idx, uint32_t pos, uint32_t kv_head) const noexcept {
-        const size_t idx = ((static_cast<size_t>(layer_idx) * max_seq_len_ + pos) * num_kv_heads_ + kv_head) * blocks_per_head_;
-        return v_storage_q4_.data() + idx;
+        const uint8_t* base = v_mmap_ + static_cast<size_t>(layer_idx) * layer_stride_bytes_;
+        const size_t blk_off = (static_cast<size_t>(pos) * num_kv_heads_ + kv_head) * blocks_per_head_;
+        return reinterpret_cast<const BlockQ4_0*>(base) + blk_off;
     }
 
 private:
+    void release_mmap() noexcept;
+
     uint32_t num_layers_ = 0;
     uint32_t max_seq_len_ = 0;
     uint32_t num_kv_heads_ = 0;
     uint32_t head_dim_ = 0;
     uint32_t blocks_per_head_ = 0;
     uint32_t cur_len_ = 0;
+    uint32_t high_water_len_ = 0;
     uint32_t pinned_len_ = 0;
     uint32_t rope_pos_ = 0;
     uint32_t pinned_rope_pos_ = 0;
+    uint64_t total_evicted_tokens_ = 0;
     prt_kv_quant_t kv_quant_ = PRT_KV_QUANT_Q8_0;
-    size_t total_bytes_ = 0;
 
-    std::vector<BlockQ8_0> k_storage_;
-    std::vector<BlockQ8_0> v_storage_;
-    std::vector<BlockQ4_0> k_storage_q4_;
-    std::vector<BlockQ4_0> v_storage_q4_;
+    size_t page_size_ = 16384;
+    size_t token_row_bytes_ = 0;     // bytes per token position within one layer (K or V)
+    size_t layer_stride_bytes_ = 0;  // page-aligned stride between layers (K or V)
+    size_t half_mmap_bytes_ = 0;     // num_layers_ * layer_stride_bytes_
+    size_t total_reserved_bytes_ = 0;
+    uint8_t* k_mmap_ = nullptr;
+    uint8_t* v_mmap_ = nullptr;
 
     uint32_t num_rec_layers_ = 0;
     size_t conv_elems_ = 0;

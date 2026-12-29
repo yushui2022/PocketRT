@@ -8,7 +8,10 @@
 #if defined(__APPLE__)
 #  include <mach/mach.h>
 #  include <sys/sysctl.h>
+#  include <sys/mman.h>
+#  include <unistd.h>
 #elif defined(__linux__) || defined(__ANDROID__)
+#  include <sys/mman.h>
 #  include <unistd.h>
 #  include <cstdio>
 #endif
@@ -211,7 +214,25 @@ void* StaticArena::alloc_bytes(size_t byte_len, size_t alignment) noexcept {
     return out;
 }
 
-// ── QuantizedKVCache ────────────────────────────────────────────────────────
+// ── QuantizedKVCache (Demand-Paged Anonymous mmap + OS Page Reclaim) ───────
+
+QuantizedKVCache::~QuantizedKVCache() {
+    release_mmap();
+}
+
+void QuantizedKVCache::release_mmap() noexcept {
+    if (k_mmap_ && total_reserved_bytes_ > 0) {
+#if defined(__APPLE__) || defined(__linux__) || defined(__ANDROID__)
+        ::munmap(k_mmap_, total_reserved_bytes_);
+#else
+        std::free(k_mmap_);
+#endif
+    }
+    k_mmap_ = nullptr;
+    v_mmap_ = nullptr;
+    half_mmap_bytes_ = 0;
+    total_reserved_bytes_ = 0;
+}
 
 bool QuantizedKVCache::init(
     uint32_t num_layers,
@@ -223,35 +244,113 @@ bool QuantizedKVCache::init(
     if (num_layers == 0 || max_seq_len == 0 || num_kv_heads == 0 || head_dim == 0 || (head_dim % QK8_0) != 0) {
         return false;
     }
+    release_mmap();
+
     num_layers_ = num_layers;
     max_seq_len_ = max_seq_len;
     num_kv_heads_ = num_kv_heads;
     head_dim_ = head_dim;
     blocks_per_head_ = head_dim / QK8_0;
     cur_len_ = 0;
+    high_water_len_ = 0;
     pinned_len_ = 0;
     rope_pos_ = 0;
     pinned_rope_pos_ = 0;
+    total_evicted_tokens_ = 0;
     kv_quant_ = (kv_quant == PRT_KV_QUANT_Q4_0) ? PRT_KV_QUANT_Q4_0 : PRT_KV_QUANT_Q8_0;
 
-    const size_t total_blocks = static_cast<size_t>(num_layers) * max_seq_len * num_kv_heads * blocks_per_head_;
-    k_storage_.clear();
-    v_storage_.clear();
-    k_storage_q4_.clear();
-    v_storage_q4_.clear();
-    if (kv_quant_ == PRT_KV_QUANT_Q4_0) {
-        k_storage_q4_.assign(total_blocks, BlockQ4_0{});
-        v_storage_q4_.assign(total_blocks, BlockQ4_0{});
-        total_bytes_ = total_blocks * sizeof(BlockQ4_0) * 2;
-    } else {
-        k_storage_.assign(total_blocks, BlockQ8_0{});
-        v_storage_.assign(total_blocks, BlockQ8_0{});
-        total_bytes_ = total_blocks * sizeof(BlockQ8_0) * 2;
+    long os_ps = 16384;
+#if defined(__APPLE__) || defined(__linux__) || defined(__ANDROID__)
+    os_ps = ::sysconf(_SC_PAGESIZE);
+    if (os_ps <= 0) os_ps = 4096;
+#endif
+    page_size_ = std::max<size_t>(static_cast<size_t>(os_ps), 16384ULL);
+
+    const size_t blk_size = (kv_quant_ == PRT_KV_QUANT_Q4_0) ? sizeof(BlockQ4_0) : sizeof(BlockQ8_0);
+    token_row_bytes_ = static_cast<size_t>(num_kv_heads_) * blocks_per_head_ * blk_size;
+    const size_t raw_layer_bytes = static_cast<size_t>(max_seq_len_) * token_row_bytes_;
+    layer_stride_bytes_ = (raw_layer_bytes + page_size_ - 1) & ~(page_size_ - 1);
+    half_mmap_bytes_ = static_cast<size_t>(num_layers_) * layer_stride_bytes_;
+    total_reserved_bytes_ = half_mmap_bytes_ * 2ULL;
+
+#if defined(__APPLE__) || defined(__linux__) || defined(__ANDROID__)
+    void* ptr = ::mmap(nullptr, total_reserved_bytes_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (ptr == MAP_FAILED || !ptr) {
+        total_reserved_bytes_ = 0;
+        half_mmap_bytes_ = 0;
+        return false;
     }
+    k_mmap_ = static_cast<uint8_t*>(ptr);
+    v_mmap_ = k_mmap_ + half_mmap_bytes_;
+#else
+    void* ptr = nullptr;
+    if (::posix_memalign(&ptr, page_size_, total_reserved_bytes_) != 0 || !ptr) {
+        total_reserved_bytes_ = 0;
+        half_mmap_bytes_ = 0;
+        return false;
+    }
+    k_mmap_ = static_cast<uint8_t*>(ptr);
+    v_mmap_ = k_mmap_ + half_mmap_bytes_;
+#endif
+    return true;
+}
+
+size_t QuantizedKVCache::committed_bytes() const noexcept {
+    if (num_layers_ == 0 || high_water_len_ == 0) return recurrent_bytes();
+    const size_t active_per_layer = static_cast<size_t>(high_water_len_) * token_row_bytes_;
+    const size_t paged_per_layer = (active_per_layer + page_size_ - 1) & ~(page_size_ - 1);
+    const size_t clamped = std::min(paged_per_layer, layer_stride_bytes_);
+    return static_cast<size_t>(num_layers_) * clamped * 2ULL + recurrent_bytes();
+}
+
+void QuantizedKVCache::trim_unused_pages() noexcept {
+    if (!k_mmap_ || !v_mmap_ || num_layers_ == 0) return;
+#if defined(__APPLE__) || defined(__linux__) || defined(__ANDROID__)
+    const size_t used_per_layer = static_cast<size_t>(cur_len_) * token_row_bytes_;
+    const size_t keep_aligned = (used_per_layer + page_size_ - 1) & ~(page_size_ - 1);
+    if (keep_aligned < layer_stride_bytes_) {
+        const size_t reclaim_len = layer_stride_bytes_ - keep_aligned;
+#if defined(__APPLE__) && defined(MADV_FREE_REUSABLE)
+        const int advice = MADV_FREE_REUSABLE;
+#else
+        const int advice = MADV_DONTNEED;
+#endif
+        for (uint32_t l = 0; l < num_layers_; ++l) {
+            const size_t layer_off = static_cast<size_t>(l) * layer_stride_bytes_ + keep_aligned;
+            ::madvise(k_mmap_ + layer_off, reclaim_len, advice);
+            ::madvise(v_mmap_ + layer_off, reclaim_len, advice);
+        }
+    }
+#endif
+    high_water_len_ = cur_len_;
+}
+
+bool QuantizedKVCache::evict_middle(uint32_t keep_prefix, uint32_t drop_count) noexcept {
+    if (!k_mmap_ || !v_mmap_ || drop_count == 0 || keep_prefix >= cur_len_) return false;
+    if (keep_prefix + drop_count > cur_len_) {
+        drop_count = cur_len_ - keep_prefix;
+    }
+    const uint32_t tail_tokens = cur_len_ - (keep_prefix + drop_count);
+    const size_t dst_off = static_cast<size_t>(keep_prefix) * token_row_bytes_;
+    const size_t src_off = static_cast<size_t>(keep_prefix + drop_count) * token_row_bytes_;
+    const size_t move_bytes = static_cast<size_t>(tail_tokens) * token_row_bytes_;
+
+    if (move_bytes > 0) {
+        for (uint32_t l = 0; l < num_layers_; ++l) {
+            uint8_t* kl = k_mmap_ + static_cast<size_t>(l) * layer_stride_bytes_;
+            uint8_t* vl = v_mmap_ + static_cast<size_t>(l) * layer_stride_bytes_;
+            std::memmove(kl + dst_off, kl + src_off, move_bytes);
+            std::memmove(vl + dst_off, vl + src_off, move_bytes);
+        }
+    }
+    cur_len_ -= drop_count;
+    total_evicted_tokens_ += drop_count;
+    // Keep rope_pos_ monotonically advancing so active-window relative positions remain exact!
     return true;
 }
 
 void QuantizedKVCache::clear(bool keep_pinned_prefix) noexcept {
+    const uint32_t prev_hw = high_water_len_;
     if (keep_pinned_prefix) {
         cur_len_ = pinned_len_;
         rope_pos_ = pinned_rope_pos_;
@@ -260,6 +359,7 @@ void QuantizedKVCache::clear(bool keep_pinned_prefix) noexcept {
         cur_len_ = 0;
         pinned_rope_pos_ = 0;
         rope_pos_ = 0;
+        total_evicted_tokens_ = 0;
     }
     if (!rec_state_.empty()) {
         // Recurrent state cannot be truncated like a KV cache: restore the pinned snapshot or zero it.
@@ -268,6 +368,10 @@ void QuantizedKVCache::clear(bool keep_pinned_prefix) noexcept {
         } else {
             std::memset(rec_state_.data(), 0, rec_state_.size() * sizeof(float));
         }
+    }
+    // Reclaim physical RAM pages back to iOS/Android OS when shrinking from a long sequence (>512 toks).
+    if (!DecodeAllocationTracker::is_in_decode_scope() && prev_hw > cur_len_ + 512u) {
+        trim_unused_pages();
     }
 }
 
@@ -287,23 +391,28 @@ bool QuantizedKVCache::write_kv_batch(
     const float* k_fp32,
     const float* v_fp32
 ) noexcept {
-    if (layer_idx >= num_layers_ || start_pos + batch_m > max_seq_len_) return false;
+    if (!k_mmap_ || !v_mmap_ || layer_idx >= num_layers_ || start_pos + batch_m > max_seq_len_) return false;
     const size_t kv_stride = static_cast<size_t>(num_kv_heads_) * head_dim_;
+    uint8_t* kl = k_mmap_ + static_cast<size_t>(layer_idx) * layer_stride_bytes_;
+    uint8_t* vl = v_mmap_ + static_cast<size_t>(layer_idx) * layer_stride_bytes_;
 
     for (uint32_t m = 0; m < batch_m; ++m) {
         const uint32_t pos = start_pos + m;
-        const float* k_row = k_fp32 + m * kv_stride;
-        const float* v_row = v_fp32 + m * kv_stride;
+        const float* k_row = k_fp32 + static_cast<size_t>(m) * kv_stride;
+        const float* v_row = v_fp32 + static_cast<size_t>(m) * kv_stride;
         for (uint32_t h = 0; h < num_kv_heads_; ++h) {
-            const size_t blk_idx = ((static_cast<size_t>(layer_idx) * max_seq_len_ + pos) * num_kv_heads_ + h) * blocks_per_head_;
+            const size_t blk_off = (static_cast<size_t>(pos) * num_kv_heads_ + h) * blocks_per_head_;
             if (kv_quant_ == PRT_KV_QUANT_Q4_0) {
-                quantize_row_q4_0(k_row + h * head_dim_, k_storage_q4_.data() + blk_idx, head_dim_);
-                quantize_row_q4_0(v_row + h * head_dim_, v_storage_q4_.data() + blk_idx, head_dim_);
+                quantize_row_q4_0(k_row + static_cast<size_t>(h) * head_dim_, reinterpret_cast<BlockQ4_0*>(kl) + blk_off, head_dim_);
+                quantize_row_q4_0(v_row + static_cast<size_t>(h) * head_dim_, reinterpret_cast<BlockQ4_0*>(vl) + blk_off, head_dim_);
             } else {
-                quantize_row_q8_0(k_row + h * head_dim_, k_storage_.data() + blk_idx, head_dim_);
-                quantize_row_q8_0(v_row + h * head_dim_, v_storage_.data() + blk_idx, head_dim_);
+                quantize_row_q8_0(k_row + static_cast<size_t>(h) * head_dim_, reinterpret_cast<BlockQ8_0*>(kl) + blk_off, head_dim_);
+                quantize_row_q8_0(v_row + static_cast<size_t>(h) * head_dim_, reinterpret_cast<BlockQ8_0*>(vl) + blk_off, head_dim_);
             }
         }
+    }
+    if (start_pos + batch_m > high_water_len_) {
+        high_water_len_ = start_pos + batch_m;
     }
     return true;
 }

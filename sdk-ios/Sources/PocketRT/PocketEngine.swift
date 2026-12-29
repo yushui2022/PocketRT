@@ -106,13 +106,15 @@ public final class PocketEngine: @unchecked Sendable {
         memoryTier: PocketMemoryTier = .auto,
         maxContextTokens: UInt32 = 0,
         coreMLViTBundleURL: URL? = nil,
-        kvQuant: PocketKVQuant = .auto
+        kvQuant: PocketKVQuant = .auto,
+        slidingWindowSinkTokens: UInt32 = 0
     ) throws {
         var cfg = prt_default_engine_config()
         cfg.backend = prt_backend_type_t(rawValue: backend.rawValue)
         cfg.memory_tier = prt_memory_tier_t(rawValue: memoryTier.rawValue)
         cfg.max_context_tokens = maxContextTokens
         cfg.kv_quant = prt_kv_quant_t(rawValue: kvQuant.rawValue)
+        cfg.sliding_window_sink_tokens = slidingWindowSinkTokens
 
         var rawEngine: OpaquePointer?
         let status: prt_status_t = modelURL.path.withCString { modelCStr in

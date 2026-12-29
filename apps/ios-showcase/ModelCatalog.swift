@@ -46,6 +46,8 @@ final class EngineManager: ObservableObject {
     @Published var dirtyRamMB: Double = 0
     @Published var budgetMB: Double = 350
     @Published var mmapWeightMB: Double = 0
+    @Published var maxContextTokens: UInt32 = 0
+    @Published var activeKVLabel: String = "AUTO"
     @Published var decodeAllocs: UInt64 = 0
     @Published var machineID: String = "iPhone"
     @Published var gpuName: String = "Apple GPU"
@@ -90,6 +92,10 @@ final class EngineManager: ObservableObject {
 
     func refreshMemory() {
         dirtyRamMB = prt_showcase_dirty_ram_mb()
+        if let s = native.sessionPtr {
+            maxContextTokens = prt_session_max_context_tokens(s)
+            activeKVLabel = (prt_session_kv_quant(s) == PRT_KV_QUANT_Q4_0) ? "Q4" : "Q8"
+        }
         if let e = native.enginePtr {
             var st = prt_memory_stats_t()
             if prt_engine_get_memory_stats(e, &st) == PRT_OK {
@@ -101,6 +107,10 @@ final class EngineManager: ObservableObject {
     }
 
     func notifyForeground(_ fg: Bool) {
+        if let s = native.sessionPtr {
+            maxContextTokens = prt_session_max_context_tokens(s)
+            activeKVLabel = (prt_session_kv_quant(s) == PRT_KV_QUANT_Q4_0) ? "Q4" : "Q8"
+        }
         if let e = native.enginePtr { prt_engine_notify_app_foreground(e, fg) }
     }
 
@@ -117,8 +127,8 @@ final class EngineManager: ObservableObject {
         let known: [(id: String, name: String, badge: String, gguf: String, mmproj: String?, ane: String?)] = [
             ("lfm25-vl", "LFM2.5-VL-450M", "450M · 105 tok/s", "LFM2.5-VL-450M-Q4_0.gguf", "mmproj-LFM2.5-VL-450m-F16.gguf", "LFM25_ViT_512_ANE.mlmodelc"),
             ("smolvlm2", "SmolVLM2-500M", "500M · 99 tok/s", "SmolVLM2-500M-Video-Instruct-Q8_0.gguf", "mmproj-SmolVLM2-500M-Video-Instruct-f16.gguf", "SmolVLM2_ViT_512_ANE.mlmodelc"),
-            ("minicpmv47", "MiniCPM-V-4.7-1B", "1B · ZH/EN OCR", "MiniCPM-V-4_7-1B-Q4_0.gguf", "mmproj-model-f16.gguf", "MiniCPMV47_ViT_448_ANE.mlmodelc"),
-            ("qwen3vl2b", "Qwen3-VL-2B", "2B · Q4 KV 2K", "Qwen3VL-2B-Instruct-Q4_K_M.gguf", "mmproj-Qwen3VL-2B-Instruct-F16.gguf", "Qwen3VL_2B_ViT_448_ANE.mlmodelc"),
+            ("minicpmv47", "MiniCPM-V-4.7-1B", "1B · 16K-32K OCR", "MiniCPM-V-4_7-1B-Q4_0.gguf", "mmproj-model-f16.gguf", "MiniCPMV47_ViT_448_ANE.mlmodelc"),
+            ("qwen3vl2b", "Qwen3-VL-2B", "2B · Q4 KV 4K", "Qwen3VL-2B-Instruct-Q4_K_M.gguf", "mmproj-Qwen3VL-2B-Instruct-F16.gguf", "Qwen3VL_2B_ViT_448_ANE.mlmodelc"),
             ("qwen25-05b", "Qwen2.5-0.5B", "0.5B Text", "qwen2.5-0.5b-instruct-q4_0.gguf", nil, nil),
             ("qwen3-06b", "Qwen3-0.6B", "0.6B Text", "Qwen3-0.6B-Q8_0.gguf", nil, nil),
             ("minicpm5-1b", "MiniCPM5-1B", "1B Text", "MiniCPM5-1B-Q8_0.gguf", nil, nil)

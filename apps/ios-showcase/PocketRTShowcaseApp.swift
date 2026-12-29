@@ -21,6 +21,14 @@ struct PocketRTShowcaseApp: App {
                     Text(String(format: "· %.0f/%.0fM", engine.dirtyRamMB, engine.budgetMB))
                         .font(.system(size: 11, weight: .semibold, design: .monospaced))
                         .foregroundColor(.gray)
+                    if engine.maxContextTokens > 0 {
+                        Text("\(engine.maxContextTokens / 1024)K·\(engine.activeKVLabel)")
+                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                            .padding(.horizontal, 5).padding(.vertical, 2)
+                            .background(Color.cyan.opacity(0.18))
+                            .foregroundColor(.cyan)
+                            .clipShape(Capsule())
+                    }
                     Spacer()
                     Button {
                         showModelsSheet = true
