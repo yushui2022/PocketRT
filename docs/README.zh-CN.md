@@ -24,10 +24,10 @@
 
 1. **外科手术级超小体积（`+157.4 KB` 真机净增量）**：
    彻底剔除 180 MB 级通用 `onnxruntime` 与数十种无关桌面架构，采用分目录混合优化（外围调度与解析 `-Oz`、核心算子 `-O3`）+ 外置 `.dSYM` 符号分离，3 切片通用 `PocketRT.xcframework` 仅 **1.84 MB**（相比 ~369 MB 传统组合缩小 **201 倍**）。
-2. **4GB 内存老机型求生架构（iPhone 13 稳跑不崩）**：
-   权重采用 16KB 页对齐只读 `mmap` + Metal `newBufferWithBytesNoCopy` 零拷贝直通统一内存；推理激活值来自预分配 `StaticArena`（解码循环内严格 **0 次动态堆分配**），配合 `Q8_0` 量化 KV Cache 与实时内核 `phys_footprint` 监控，将脏内存严控在 **<350 MB**。
+2. **4GB 内存老机型求生架构（iPhone 13 真机已实测验证）**：
+   在物理连接的 4GB iPhone 13（`iPhone14,5`，A15 Bionic，3.58 GB 可用物理内存）上实测：自动识别 `4GB_STRICT` 档位，前台 Metal 脏内存 `phys_footprint` 仅 **`35.4–54.5 MB / 350 MB`**（锁屏后台自动退避至零内存分配常驻 P 核 KleidiAI-NEON 线程池，脏内存低至 **`9.22 MB`**），单步 `Q4_0` `[4096×2048]` 有效访存带宽高达 **`25.35 GB/s`（榨干 A15 34.1 GB/s 理论带宽峰值的 `74.3%`）**，1080p `NV12→448×448` 融合 Metal 图像预处理仅 **`1.19 ms/帧`**，解码循环严格 **0 次动态堆分配**。
 3. **JSON Schema / Function-Calling 压缩状态机跳步解码（Jump-Ahead FSM）**：
-   将 JSON Schema 或工具定义编译为压缩确定性自动机——遇到唯一确定的 JSON 键名与语法符号（如 `{"merchant_name":"`、`","total_amount":`）时直接整段零采样跳步直填，并在单次微批（Micro-Prefill）中推进 KV Cache，实测减少 **4.39 倍** 串行权重访存步数，端到端结构化提取提速 **2.24 倍**，且 100% 首次语法合法。
+   将 JSON Schema 或工具定义编译为压缩确定性自动机——遇到唯一确定的 JSON 键名与语法符号（如 `{"merchant_name":"`、`","total_amount":`）时直接整段零采样跳步直填，并在单次微批（Micro-Prefill）中推进 KV Cache，实测减少 **4.39–6.27 倍** 串行权重访存步数，端到端结构化提取提速 **2.13–2.24 倍**，且 100% 首次语法合法。
 4. **NPU + GPU 异步重叠相册批处理与共享模板块缓存**：
    针对本地相册账单截图、单据与多页文档批处理，双线程流水线在编码第 `N+1` 张图像特征的同时并行解码第 `N` 张图的 JSON，并对同版式截图顶部公共 UI 块通过 `SharedTemplatePatchCache` 自动跳过重复投影。
 
@@ -43,6 +43,9 @@
 # 2. 交叉编译三端通用 PocketRT.xcframework 并执行 iOS arm64 真机净增量审计：
 ./scripts/build_xcframework.sh
 ./scripts/audit_binary_size.sh
+
+# 3. 一键签名安装并在 USB 连接的 iPhone 真机（如 4GB iPhone 13）上运行硬件带宽与 Jetsam 脏内存实测：
+./scripts/run_on_iphone.sh <DEVICE_UDID>
 ```
 
 详细实测数据见 [BENCHMARK_REPORT.md](BENCHMARK_REPORT.md)，协作与 PR 规范见 [../CONTRIBUTING.md](../CONTRIBUTING.md)。

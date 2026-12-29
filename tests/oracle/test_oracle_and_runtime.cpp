@@ -191,7 +191,7 @@ void test_kernel_differential_oracle() {
     std::printf("[1/5] Differential Kernel Oracle (FP32-Ref vs KleidiAI-NEON vs Apple Metal)...\n");
     auto ref = create_cpu_ref_backend();
     auto neon = create_kleidiai_cpu_backend(2);
-    auto metal = create_metal_backend(neon.get());
+    auto metal = create_metal_backend(nullptr); // standalone GPU mode (zero size-based CPU fallback)
 
     StaticArena arena;
     CHECK(arena.init(16 * 1024 * 1024), "Arena init failed");

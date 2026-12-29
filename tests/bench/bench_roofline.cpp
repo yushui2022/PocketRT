@@ -53,7 +53,7 @@ int main() {
 
     auto ref_b   = create_cpu_ref_backend();
     auto neon_b  = create_kleidiai_cpu_backend(caps.cpu_logical_cores / 2);
-    auto metal_b = create_metal_backend(neon_b.get());
+    auto metal_b = create_metal_backend(nullptr); // standalone GPU mode for direct Metal shader roofline
     if (metal_b) metal_b->register_mmap_weights(raw_q4, q4_bytes);
 
     auto bench_gemv = [&](ComputeBackend& b, int warmup, int iters) {

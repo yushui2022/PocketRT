@@ -26,10 +26,10 @@ Instead of bundling 350+ MB of monolithic C++ subtrees and generic ONNX runtimes
 | Metric / Capability | Typical Lab Mobile Demos (`llama + ORT`) | **PocketRT (`v0.1.0`)** |
 | :--- | :--- | :--- |
 | **License & Commercial Rights** | Often restricted or model-locked | **100% MIT · Multi-Model Neutral** |
-| **SDK Distribution Size** | ~369 MB (`189 MB llama + 180 MB ORT`) | **1.84 MB** universal 3-slice `.xcframework` (**201× smaller**) |
-| **Linked iOS `arm64` App Delta** | Tens of MBs | **`+157.4 KB` (`+0.154 MB`)** with separated `.dSYM` |
-| **4GB RAM Survival (iPhone 13)** | Unbounded KV/activations risk Jetsam kill | **Explicit `4GB Strict` Arena (`<350 MB` `phys_footprint`, 0 decode `malloc`s)** |
-| **Structured JSON & Tool Calls** | Token-by-token logit masking | **Jump-Ahead Compressed FSM (`2.24×` faster, `4.39×` fewer weight reads)** |
+| **SDK Distribution Size** | ~369 MB (`189 MB llama + 180 MB ORT`) | **1.85 MB** universal 3-slice `.xcframework` (**200× smaller**) |
+| **Linked iOS `arm64` App Delta** | Tens of MBs | **`+157.6 KB` (`+0.154 MB`)** with separated `.dSYM` |
+| **4GB RAM Survival (iPhone 13 Verified)** | Unbounded KV/activations risk Jetsam kill | **Verified on physical 4GB iPhone 13: `35.4–54.5 MB` `phys_footprint` (`9.2 MB` background), `25.35 GB/s` (74.3% A15 peak), 0 decode `malloc`s** |
+| **Structured JSON & Tool Calls** | Token-by-token logit masking | **Jump-Ahead Compressed FSM (`2.13×–2.24×` faster, up to `6.27×` fewer weight reads)** |
 | **Heterogeneous Vision Split** | Monolithic GPU or CPU execution | **Fixed-shape ViT on ANE / Qualcomm QNN + Dynamic LLM on Metal / Vulkan / KleidiAI** |
 
 ---
@@ -85,6 +85,9 @@ PocketEngine(modelPath, backend = PocketBackend.AUTO, memoryTier = PocketMemoryT
 #    with external .dSYM separation and audit exact linked iOS arm64 binary delta:
 ./scripts/build_xcframework.sh
 ./scripts/audit_binary_size.sh
+
+# 3. Sign, install, and run live hardware Roofline & Jetsam verification on a USB-connected iPhone:
+./scripts/run_on_iphone.sh <DEVICE_UDID>
 ```
 
 See [docs/BENCHMARK_REPORT.md](docs/BENCHMARK_REPORT.md) for full verified measurements and [CONTRIBUTING.md](CONTRIBUTING.md) for parallel track conventions.
