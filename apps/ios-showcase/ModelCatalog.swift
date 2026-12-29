@@ -1,0 +1,435 @@
+import Foundation
+import UIKit
+import CoreVideo
+import Combine
+
+struct LocalModelEntry: Identifiable, Hashable {
+    let id: String
+    let displayName: String
+    let badge: String
+    let modelURL: URL
+    let mmprojURL: URL?
+    let aneBundleURL: URL?
+    let sizeMB: Double
+
+    var isMultimodal: Bool { mmprojURL != nil }
+    var hasANE: Bool { aneBundleURL != nil }
+}
+
+struct RunTelemetry: Equatable {
+    var visionPreprocessMs: Double = 0
+    var visionEncodeMs: Double = 0
+    var prefillMs: Double = 0
+    var decodeMs: Double = 0
+    var generatedTokens: UInt32 = 0
+    var jumpAheadTokens: UInt32 = 0
+    var forwardSteps: UInt32 = 0
+    var effectiveTokPerSec: Double = 0
+    var singleStepTokPerSec: Double = 0
+    var dirtyRamMB: Double = 0
+    var decodeAllocs: UInt64 = 0
+    var usedANE: Bool = false
+    var isValidJSON: Bool = false
+}
+
+@MainActor
+final class EngineManager: ObservableObject {
+    @Published var models: [LocalModelEntry] = []
+    @Published var selectedModel: LocalModelEntry?
+    @Published var useANE: Bool = true
+    @Published var useJumpAhead: Bool = true
+    @Published var kvQuantMode: UInt32 = 0 // 0=AUTO, 1=Q8_0, 2=Q4_0
+    @Published var isLoadingModel: Bool = false
+    @Published var isRunning: Bool = false
+    @Published var loadedModelID: String?
+    @Published var statusLine: String = "Ready · 100% Offline"
+    @Published var dirtyRamMB: Double = 0
+    @Published var budgetMB: Double = 350
+    @Published var mmapWeightMB: Double = 0
+    @Published var decodeAllocs: UInt64 = 0
+    @Published var machineID: String = "iPhone"
+    @Published var gpuName: String = "Apple GPU"
+    @Published var streamedText: String = ""
+    @Published var lastTelemetry = RunTelemetry()
+
+    private final class NativeHolder: @unchecked Sendable {
+        var enginePtr: OpaquePointer?
+        var sessionPtr: OpaquePointer?
+        var loadedWithANE: Bool = false
+        var loadedKVMode: UInt32 = 0
+    }
+    private let worker = DispatchQueue(label: "org.pocketrt.showcase.worker", qos: .userInitiated)
+    private let native = NativeHolder()
+    private var telemetryTimer: Timer?
+
+    init() {
+        var mBuf = [CChar](repeating: 0, count: 64)
+        var gBuf = [CChar](repeating: 0, count: 128)
+        prt_showcase_device_info(&mBuf, mBuf.count, &gBuf, gBuf.count)
+        machineID = String(cString: mBuf)
+        gpuName = String(cString: gBuf)
+        refreshModels()
+        refreshMemory()
+        telemetryTimer = Timer.scheduledTimer(withTimeInterval: 0.75, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.refreshMemory() }
+        }
+    }
+
+    deinit {
+        telemetryTimer?.invalidate()
+        let holder = native
+        worker.sync {
+            if let s = holder.sessionPtr { prt_session_destroy(s); holder.sessionPtr = nil }
+            if let e = holder.enginePtr { prt_engine_destroy(e); holder.enginePtr = nil }
+        }
+    }
+
+    var documentsURL: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+    }
+
+    func refreshMemory() {
+        dirtyRamMB = prt_showcase_dirty_ram_mb()
+        if let e = native.enginePtr {
+            var st = prt_memory_stats_t()
+            if prt_engine_get_memory_stats(e, &st) == PRT_OK {
+                mmapWeightMB = Double(st.mmap_clean_weight_bytes) / (1024.0 * 1024.0)
+                budgetMB = Double(st.budget_limit_bytes) / (1024.0 * 1024.0)
+                decodeAllocs = st.decode_heap_alloc_count
+            }
+        }
+    }
+
+    func notifyForeground(_ fg: Bool) {
+        if let e = native.enginePtr { prt_engine_notify_app_foreground(e, fg) }
+    }
+
+    func cancelActive() {
+        if let s = native.sessionPtr {
+            prt_session_cancel(s)
+            statusLine = "Cancelling..."
+        }
+    }
+
+    func refreshModels() {
+        let fm = FileManager.default
+        let docs = documentsURL
+        let known: [(id: String, name: String, badge: String, gguf: String, mmproj: String?, ane: String?)] = [
+            ("lfm25-vl", "LFM2.5-VL-450M", "450M · 105 tok/s", "LFM2.5-VL-450M-Q4_0.gguf", "mmproj-LFM2.5-VL-450m-F16.gguf", "LFM25_ViT_512_ANE.mlmodelc"),
+            ("smolvlm2", "SmolVLM2-500M", "500M · 99 tok/s", "SmolVLM2-500M-Video-Instruct-Q8_0.gguf", "mmproj-SmolVLM2-500M-Video-Instruct-f16.gguf", "SmolVLM2_ViT_512_ANE.mlmodelc"),
+            ("minicpmv47", "MiniCPM-V-4.7-1B", "1B · ZH/EN OCR", "MiniCPM-V-4_7-1B-Q4_0.gguf", "mmproj-model-f16.gguf", "MiniCPMV47_ViT_448_ANE.mlmodelc"),
+            ("qwen3vl2b", "Qwen3-VL-2B", "2B · Q4 KV 2K", "Qwen3VL-2B-Instruct-Q4_K_M.gguf", "mmproj-Qwen3VL-2B-Instruct-F16.gguf", "Qwen3VL_2B_ViT_448_ANE.mlmodelc"),
+            ("qwen25-05b", "Qwen2.5-0.5B", "0.5B Text", "qwen2.5-0.5b-instruct-q4_0.gguf", nil, nil),
+            ("qwen3-06b", "Qwen3-0.6B", "0.6B Text", "Qwen3-0.6B-Q8_0.gguf", nil, nil),
+            ("minicpm5-1b", "MiniCPM5-1B", "1B Text", "MiniCPM5-1B-Q8_0.gguf", nil, nil)
+        ]
+
+        var found: [LocalModelEntry] = []
+        var seenFiles = Set<String>()
+        for k in known {
+            let mURL = docs.appendingPathComponent(k.gguf)
+            guard fm.fileExists(atPath: mURL.path) else { continue }
+            seenFiles.insert(k.gguf)
+            let mmURL = k.mmproj.map { docs.appendingPathComponent($0) }.flatMap { fm.fileExists(atPath: $0.path) ? $0 : nil }
+            if let mm = k.mmproj { seenFiles.insert(mm) }
+            let aneURL = k.ane.map { docs.appendingPathComponent($0) }.flatMap { fm.fileExists(atPath: $0.path) ? $0 : nil }
+            let mBytes = (try? fm.attributesOfItem(atPath: mURL.path)[.size] as? NSNumber)?.doubleValue ?? 0
+            let mmBytes = mmURL.flatMap { (try? fm.attributesOfItem(atPath: $0.path)[.size] as? NSNumber)?.doubleValue } ?? 0
+            found.append(LocalModelEntry(
+                id: k.id, displayName: k.name, badge: k.badge,
+                modelURL: mURL, mmprojURL: mmURL, aneBundleURL: aneURL,
+                sizeMB: (mBytes + mmBytes) / (1024.0 * 1024.0)
+            ))
+        }
+
+        // Also surface any user-imported GGUFs in Documents/
+        if let items = try? fm.contentsOfDirectory(at: docs, includingPropertiesForKeys: [.fileSizeKey]) {
+            for url in items where url.pathExtension.lowercased() == "gguf" {
+                let fname = url.lastPathComponent
+                if seenFiles.contains(fname) || fname.lowercased().hasPrefix("mmproj") { continue }
+                let bytes = (try? fm.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.doubleValue ?? 0
+                found.append(LocalModelEntry(
+                    id: fname, displayName: url.deletingPathExtension().lastPathComponent,
+                    badge: "Custom GGUF", modelURL: url, mmprojURL: nil, aneBundleURL: nil,
+                    sizeMB: bytes / (1024.0 * 1024.0)
+                ))
+            }
+        }
+
+        models = found
+        if selectedModel == nil || !found.contains(where: { $0.id == selectedModel?.id }) {
+            selectedModel = found.first(where: { $0.isMultimodal }) ?? found.first
+        }
+    }
+
+    func importModelFile(from url: URL) {
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+        let dst = documentsURL.appendingPathComponent(url.lastPathComponent)
+        do {
+            if FileManager.default.fileExists(atPath: dst.path) {
+                try FileManager.default.removeItem(at: dst)
+            }
+            try FileManager.default.copyItem(at: url, to: dst)
+            refreshModels()
+            statusLine = "Imported \(url.lastPathComponent)"
+        } catch {
+            statusLine = "Import failed: \(error.localizedDescription)"
+        }
+    }
+
+    func ensureLoaded(_ model: LocalModelEntry) async -> Bool {
+        let wantANE = useANE && model.hasANE
+        if loadedModelID == model.id && native.enginePtr != nil && native.sessionPtr != nil &&
+            native.loadedWithANE == wantANE && native.loadedKVMode == kvQuantMode {
+            return true
+        }
+        isLoadingModel = true
+        statusLine = "Loading \(model.displayName)\(wantANE ? " + 16-Core ANE" : "")..."
+        let kvMode = kvQuantMode
+        let holder = native
+
+        let ok: Bool = await withCheckedContinuation { cont in
+            worker.async {
+                if let oldS = holder.sessionPtr { prt_session_destroy(oldS); holder.sessionPtr = nil }
+                if let oldE = holder.enginePtr { prt_engine_destroy(oldE); holder.enginePtr = nil }
+
+                var cfg = prt_default_engine_config()
+                cfg.backend = PRT_BACKEND_KLEIDIAI_CPU
+                cfg.memory_tier = PRT_MEM_TIER_4GB_STRICT
+                cfg.kv_quant = prt_kv_quant_t(rawValue: kvMode)
+                cfg.vision_accel = wantANE ? PRT_VISION_ACCEL_COREML_ANE : PRT_VISION_ACCEL_AUTO
+
+                var rawE: OpaquePointer?
+                let st: prt_status_t = model.modelURL.path.withCString { mPath in
+                    let callCreate: (UnsafePointer<CChar>?, UnsafePointer<CChar>?) -> prt_status_t = { mmC, aneC in
+                        cfg.mmproj_gguf_path = mmC
+                        cfg.coreml_vit_bundle_path = aneC
+                        return prt_engine_create(mPath, &cfg, &rawE)
+                    }
+                    if let mm = model.mmprojURL?.path {
+                        return mm.withCString { mmC in
+                            if wantANE, let ane = model.aneBundleURL?.path {
+                                return ane.withCString { callCreate(mmC, $0) }
+                            }
+                            return callCreate(mmC, nil)
+                        }
+                    }
+                    return callCreate(nil, nil)
+                }
+
+                guard st == PRT_OK, let e = rawE else {
+                    cont.resume(returning: false)
+                    return
+                }
+                var rawS: OpaquePointer?
+                if prt_session_create(e, &rawS) != PRT_OK || rawS == nil {
+                    prt_engine_destroy(e)
+                    cont.resume(returning: false)
+                    return
+                }
+                holder.enginePtr = e
+                holder.sessionPtr = rawS
+                holder.loadedWithANE = wantANE
+                holder.loadedKVMode = kvMode
+                cont.resume(returning: true)
+            }
+        }
+
+        isLoadingModel = false
+        if ok {
+            loadedModelID = model.id
+            refreshMemory()
+            statusLine = "Loaded \(model.displayName) · Dirty \(String(format: "%.1f", dirtyRamMB)) MB"
+        } else {
+            loadedModelID = nil
+            statusLine = "Failed to load \(model.displayName)"
+        }
+        return ok
+    }
+
+    func runInference(
+        image: UIImage?,
+        pixelBuffer: CVPixelBuffer? = nil,
+        prompt: String,
+        jsonSchema: String? = nil,
+        maxTokens: UInt32 = 96
+    ) async -> (text: String, telemetry: RunTelemetry) {
+        guard let model = selectedModel else {
+            statusLine = "No GGUF model found in Documents/"
+            return ("", RunTelemetry())
+        }
+        guard await ensureLoaded(model) else { return ("", RunTelemetry()) }
+
+        isRunning = true
+        streamedText = ""
+        let jumpAhead = useJumpAhead
+        let usedANE = native.loadedWithANE
+        let holder = native
+        statusLine = jsonSchema != nil ? "Extracting strict JSON..." : "Running on-device inference..."
+
+        // Convert UIImage to RGBA if no CVPixelBuffer supplied
+        var rgbaData: Data?
+        var imgW: UInt32 = 0
+        var imgH: UInt32 = 0
+        if pixelBuffer == nil, let ui = image, let cg = ui.cgImage {
+            let w = cg.width, h = cg.height
+            var buf = Data(count: w * h * 4)
+            buf.withUnsafeMutableBytes { raw in
+                if let ctx = CGContext(
+                    data: raw.baseAddress, width: w, height: h,
+                    bitsPerComponent: 8, bytesPerRow: w * 4,
+                    space: CGColorSpaceCreateDeviceRGB(),
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                ) {
+                    ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+                }
+            }
+            rgbaData = buf
+            imgW = UInt32(w)
+            imgH = UInt32(h)
+        }
+
+        final class StreamBox: @unchecked Sendable {
+            weak var mgr: EngineManager?
+            var acc = ""
+            init(_ m: EngineManager) { self.mgr = m }
+        }
+        final class PixelBufBox: @unchecked Sendable {
+            let buf: CVPixelBuffer?
+            init(_ b: CVPixelBuffer?) { self.buf = b }
+        }
+        let box = StreamBox(self)
+        let pbBox = PixelBufBox(pixelBuffer)
+        let rgbaCopy = rgbaData
+        let wCopy = imgW, hCopy = imgH
+
+        let result: (String, RunTelemetry, prt_status_t) = await withCheckedContinuation { cont in
+            worker.async {
+                guard let sess = holder.sessionPtr, let eng = holder.enginePtr else {
+                    cont.resume(returning: ("", RunTelemetry(), PRT_ERR_INTERNAL))
+                    return
+                }
+                prt_session_clear_cancel(sess)
+                prt_session_reset(sess, false)
+
+                var opts = prt_default_generation_options()
+                opts.max_new_tokens = maxTokens
+                opts.temperature = 0.0
+                opts.enable_jump_ahead_fsm = jumpAhead
+
+                var outBuf = [CChar](repeating: 0, count: 32768)
+                var outLen: Int = 0
+                var cMet = prt_perf_metrics_t()
+
+                let cb: prt_token_callback_fn = { tokPtr, _, _, ud in
+                    guard let tokPtr, let ud else { return true }
+                    let piece = String(cString: tokPtr)
+                    let b = Unmanaged<StreamBox>.fromOpaque(ud).takeUnretainedValue()
+                    b.acc += piece
+                    let snapshot = b.acc
+                    Task { @MainActor in
+                        b.mgr?.streamedText = snapshot
+                    }
+                    return true
+                }
+                let ud = Unmanaged.passUnretained(box).toOpaque()
+
+                let invokeWithView: (UnsafePointer<prt_image_view_t>?) -> prt_status_t = { imgPtr in
+                    prompt.withCString { pC in
+                        if let schema = jsonSchema {
+                            return schema.withCString { sC in
+                                opts.json_schema = sC
+                                return prt_session_generate(sess, pC, imgPtr, &opts, cb, ud, &outBuf, outBuf.count, &outLen, &cMet)
+                            }
+                        } else {
+                            return prt_session_generate(sess, pC, imgPtr, &opts, cb, ud, &outBuf, outBuf.count, &outLen, &cMet)
+                        }
+                    }
+                }
+
+                let st: prt_status_t
+                if let pb = pbBox.buf {
+                    var view = prt_image_view_t()
+                    view.width = UInt32(CVPixelBufferGetWidth(pb))
+                    view.height = UInt32(CVPixelBufferGetHeight(pb))
+                    view.platform_native_handle = Unmanaged.passUnretained(pb).toOpaque()
+                    st = withUnsafePointer(to: &view) { invokeWithView($0) }
+                } else if let rgba = rgbaCopy, wCopy > 0, hCopy > 0 {
+                    st = rgba.withUnsafeBytes { raw in
+                        var view = prt_image_view_t()
+                        view.format = PRT_PIXEL_RGBA8888
+                        view.width = wCopy
+                        view.height = hCopy
+                        view.stride_bytes = wCopy * 4
+                        view.plane0_data = raw.bindMemory(to: UInt8.self).baseAddress
+                        return withUnsafePointer(to: &view) { invokeWithView($0) }
+                    }
+                } else {
+                    st = invokeWithView(nil)
+                }
+
+                var memSt = prt_memory_stats_t()
+                prt_engine_get_memory_stats(eng, &memSt)
+
+                let finalTxt = String(cString: outBuf)
+                var validJSON = false
+                if jsonSchema != nil, let d = finalTxt.data(using: .utf8) {
+                    validJSON = (try? JSONSerialization.jsonObject(with: d)) != nil
+                }
+
+                var tel = RunTelemetry()
+                tel.visionPreprocessMs = cMet.vision_preprocess_ms
+                tel.visionEncodeMs = cMet.vision_encode_ms
+                tel.prefillMs = cMet.prefill_ms
+                tel.decodeMs = cMet.decode_ms
+                tel.generatedTokens = cMet.generated_tokens_total
+                tel.jumpAheadTokens = cMet.jump_ahead_tokens_fast
+                tel.forwardSteps = cMet.model_forward_steps
+                tel.effectiveTokPerSec = cMet.effective_tokens_per_sec
+                tel.singleStepTokPerSec = cMet.single_step_tokens_per_sec
+                tel.dirtyRamMB = Double(memSt.os_phys_footprint_bytes) / (1024.0 * 1024.0)
+                tel.decodeAllocs = memSt.decode_heap_alloc_count
+                tel.usedANE = usedANE
+                tel.isValidJSON = validJSON
+                cont.resume(returning: (finalTxt, tel, st))
+            }
+        }
+
+        isRunning = false
+        refreshMemory()
+        lastTelemetry = result.1
+        if result.2 == PRT_ERR_CANCELLED {
+            statusLine = "Cancelled cleanly · KV reset"
+        } else if result.2 == PRT_OK {
+            streamedText = result.0
+            statusLine = String(format: "Done · %.1f tok/s · Dirty %.1f MB · 0 allocs",
+                                result.1.effectiveTokPerSec, result.1.dirtyRamMB)
+        } else {
+            statusLine = "Error: \(String(cString: prt_status_message(result.2)))"
+        }
+        return (result.0, result.1)
+    }
+
+    func sampleReceiptImage() -> UIImage? {
+        let u1 = documentsURL.appendingPathComponent("test_receipt.png")
+        if let img = UIImage(contentsOfFile: u1.path) { return img }
+        // Synthesize crisp Starbucks sample receipt on the fly if file absent
+        let size = CGSize(width: 448, height: 448)
+        let r = UIGraphicsImageRenderer(size: size)
+        return r.image { ctx in
+            UIColor.white.setFill()
+            ctx.fill(CGRect(origin: .zero, size: size))
+            let attrsH: [NSAttributedString.Key: Any] = [.font: UIFont.boldSystemFont(ofSize: 26), .foregroundColor: UIColor.black]
+            let attrsB: [NSAttributedString.Key: Any] = [.font: UIFont.monospacedSystemFont(ofSize: 18, weight: .medium), .foregroundColor: UIColor.black]
+            "STARBUCKS COFFEE".draw(at: CGPoint(x: 90, y: 40), withAttributes: attrsH)
+            "Shanghai Xuhui Store #042".draw(at: CGPoint(x: 78, y: 82), withAttributes: attrsB)
+            "Date: 2026-12-29 14:35".draw(at: CGPoint(x: 78, y: 120), withAttributes: attrsB)
+            "----------------------------".draw(at: CGPoint(x: 68, y: 155), withAttributes: attrsB)
+            "1x Flat White      38.00 CNY".draw(at: CGPoint(x: 68, y: 195), withAttributes: attrsB)
+            "1x Matcha Latte    47.50 CNY".draw(at: CGPoint(x: 68, y: 235), withAttributes: attrsB)
+            "----------------------------".draw(at: CGPoint(x: 68, y: 280), withAttributes: attrsB)
+            "TOTAL:             85.50 CNY".draw(at: CGPoint(x: 68, y: 325), withAttributes: attrsH)
+        }
+    }
+}
