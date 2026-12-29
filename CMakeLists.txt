@@ -10,6 +10,7 @@ option(POCKETRT_SLIM "Strip unused architectures & apply per-target -Oz/-O3 size
 option(POCKETRT_BUILD_SHARED "Build shared library (libpocketrt.so / .dylib) instead of static" OFF)
 option(POCKETRT_BUILD_TESTS "Build PocketRT numerical oracle & benchmark suites" ON)
 option(POCKETRT_BUILD_ANDROID_JNI "Build Android JNI bridge into libpocketrt_jni.so" OFF)
+option(POCKETRT_BUILD_ANDROID_CLI_TESTS "Build standalone CLI oracle & bench binaries on Android" OFF)
 
 if(APPLE)
     enable_language(OBJCXX)
@@ -29,6 +30,7 @@ set(POCKETRT_CORE_SOURCES
 set(POCKETRT_KERNEL_SOURCES
     backends/kleidiai_cpu/cpu_ref_backend.cpp
     backends/kleidiai_cpu/kleidiai_cpu_backend.cpp
+    backends/kleidiai_cpu/kleidiai_cpu_dotprod.cpp
     backends/vulkan/vulkan_backend.cpp
     backends/qnn_plugin/qnn_htp_plugin.cpp
 )
@@ -63,6 +65,20 @@ if(POCKETRT_SLIM)
     set_source_files_properties(${POCKETRT_KERNEL_SOURCES} PROPERTIES
         COMPILE_OPTIONS "-O3;-ffunction-sections;-fdata-sections;-fvisibility=hidden"
     )
+    if((ANDROID AND ANDROID_ABI STREQUAL "arm64-v8a") OR
+       (CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64"))
+        # Runtime-dispatched via AT_HWCAP (Android/Linux) or sysctl FEAT_DotProd (Apple) -> safe on ARMv8.0 / A11-A12!
+        set_source_files_properties(backends/kleidiai_cpu/kleidiai_cpu_dotprod.cpp PROPERTIES
+            COMPILE_OPTIONS "-O3;-march=armv8.2-a+dotprod;-ffunction-sections;-fdata-sections;-fvisibility=hidden"
+        )
+    endif()
+else()
+    if((ANDROID AND ANDROID_ABI STREQUAL "arm64-v8a") OR
+       (CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64"))
+        set_source_files_properties(backends/kleidiai_cpu/kleidiai_cpu_dotprod.cpp PROPERTIES
+            COMPILE_OPTIONS "-O3;-march=armv8.2-a+dotprod"
+        )
+    endif()
 endif()
 
 if(APPLE)
@@ -90,18 +106,25 @@ if(POCKETRT_BUILD_ANDROID_JNI)
     target_link_libraries(pocketrt_jni PRIVATE pocketrt)
     if(ANDROID)
         target_link_libraries(pocketrt_jni PRIVATE log android jnigraphics)
+        target_link_options(pocketrt_jni PRIVATE "-Wl,-z,max-page-size=16384" "-Wl,--gc-sections")
     endif()
 endif()
 
-if(POCKETRT_BUILD_TESTS AND NOT IOS AND NOT ANDROID)
-    enable_testing()
+if((POCKETRT_BUILD_TESTS AND NOT IOS AND NOT ANDROID) OR (ANDROID AND POCKETRT_BUILD_ANDROID_CLI_TESTS))
+    if(NOT ANDROID)
+        enable_testing()
+    endif()
     add_executable(test_oracle_and_runtime tests/oracle/test_oracle_and_runtime.cpp)
     target_include_directories(test_oracle_and_runtime PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/core
         ${CMAKE_CURRENT_SOURCE_DIR}/core/include
     )
     target_link_libraries(test_oracle_and_runtime PRIVATE pocketrt)
-    add_test(NAME PocketRTOracleAndRuntime COMMAND test_oracle_and_runtime)
+    if(ANDROID)
+        target_link_options(test_oracle_and_runtime PRIVATE "-Wl,-z,max-page-size=16384" "-Wl,--gc-sections")
+    else()
+        add_test(NAME PocketRTOracleAndRuntime COMMAND test_oracle_and_runtime)
+    endif()
 
     add_executable(bench_roofline tests/bench/bench_roofline.cpp)
     target_include_directories(bench_roofline PRIVATE
@@ -109,4 +132,7 @@ if(POCKETRT_BUILD_TESTS AND NOT IOS AND NOT ANDROID)
         ${CMAKE_CURRENT_SOURCE_DIR}/core/include
     )
     target_link_libraries(bench_roofline PRIVATE pocketrt)
+    if(ANDROID)
+        target_link_options(bench_roofline PRIVATE "-Wl,-z,max-page-size=16384" "-Wl,--gc-sections")
+    endif()
 endif()

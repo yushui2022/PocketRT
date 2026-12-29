@@ -38,9 +38,10 @@ STRIP="${TOOLCHAIN}/bin/llvm-strip"
 echo "==> Using Android NDK: ${NDK_DIR}"
 echo "==> Compiler         : ${CXX}"
 
-# Regenerate Vulkan 1.1 SPIR-V header if glslc is present
-if [[ -x "${ROOT_DIR}/backends/vulkan/compile_shaders.sh" ]]; then
-    "${ROOT_DIR}/backends/vulkan/compile_shaders.sh"
+# Pre-verified 14 SPIR-V shaders live in core/shaders/vulkan/generated_spirv.hpp.
+# Set POCKETRT_RECOMPILE_SHADERS=1 to regenerate them from core/shaders/vulkan/*.comp.
+if [[ "${POCKETRT_RECOMPILE_SHADERS:-0}" == "1" && -x "${ROOT_DIR}/scripts/compile_vulkan_shaders.sh" ]]; then
+    "${ROOT_DIR}/scripts/compile_vulkan_shaders.sh"
 fi
 
 rm -rf "${OUT_ROOT}"
@@ -49,8 +50,9 @@ OBJ_DIR="${ABI_DIR}/objs"
 SYM_DIR="${OUT_ROOT}/symbols"
 mkdir -p "${OBJ_DIR}" "${SYM_DIR}"
 
-# Enable Armv8.2-A DotProd + FP16 (universal across Snapdragon 845+, Dimensity, Tensor, Apple-host AVDs)
-ARCH_FLAGS=(-march=armv8.2-a+dotprod+fp16 -fPIC -ffunction-sections -fdata-sections -fvisibility=hidden -DPOCKETRT_SLIM=1)
+# Baseline arm64-v8a flags (ARMv8.0-safe, zero SIGILL); runtime AT_HWCAP dotprod TU adds +dotprod separately!
+ARCH_FLAGS=(-march=armv8-a -fPIC -ffunction-sections -fdata-sections -fvisibility=hidden -DPOCKETRT_SLIM=1)
+DOTPROD_FLAGS=(-march=armv8.2-a+dotprod -fPIC -ffunction-sections -fdata-sections -fvisibility=hidden -DPOCKETRT_SLIM=1)
 INC_FLAGS=(-I"${ROOT_DIR}/core" -I"${ROOT_DIR}/core/include" -I"${ROOT_DIR}/core/internal")
 
 CORE_SRCS=(
@@ -67,8 +69,9 @@ KERNEL_SRCS=(
     "${ROOT_DIR}/backends/vulkan/vulkan_backend.cpp"
     "${ROOT_DIR}/backends/qnn_plugin/qnn_htp_plugin.cpp"
 )
+DOTPROD_SRC="${ROOT_DIR}/backends/kleidiai_cpu/kleidiai_cpu_dotprod.cpp"
 
-echo "==> [1/4] Compiling PocketRTCore (-Oz) & Arm64 NEON/Vulkan1.1 Kernels (-O3) for arm64-v8a..."
+echo "==> [1/4] Compiling PocketRTCore (-Oz) & Arm64 NEON/DotProd/Vulkan1.1 Kernels (-O3) for arm64-v8a..."
 OBJS=()
 for src in "${CORE_SRCS[@]}"; do
     obj="${OBJ_DIR}/$(basename "${src}").o"
@@ -80,6 +83,9 @@ for src in "${KERNEL_SRCS[@]}"; do
     "${CXX}" -std=c++20 -O3 -g "${ARCH_FLAGS[@]}" "${INC_FLAGS[@]}" -c "${src}" -o "${obj}"
     OBJS+=("${obj}")
 done
+DOTPROD_OBJ="${OBJ_DIR}/kleidiai_cpu_dotprod.cpp.o"
+"${CXX}" -std=c++20 -O3 -g "${DOTPROD_FLAGS[@]}" "${INC_FLAGS[@]}" -c "${DOTPROD_SRC}" -o "${DOTPROD_OBJ}"
+OBJS+=("${DOTPROD_OBJ}")
 
 "${AR}" rcs "${ABI_DIR}/libpocketrt.a" "${OBJS[@]}"
 
@@ -97,7 +103,7 @@ JNI_SO="${ABI_DIR}/libpocketrt_jni.so"
 "${OBJCOPY}" --only-keep-debug "${JNI_SO}" "${SYM_DIR}/libpocketrt_jni.so.debug"
 "${STRIP}" --strip-unneeded "${JNI_SO}"
 
-echo "==> [3/4] Linking standalone Android arm64-v8a ADB hardware benchmark binary..."
+echo "==> [3/4] Linking standalone Android arm64-v8a ADB hardware benchmark & oracle binaries..."
 BENCH_BIN="${ABI_DIR}/pocketrt_android_bench"
 "${CXX}" -std=c++20 -O3 -static-libstdc++ -Wl,--gc-sections -Wl,-z,max-page-size=16384 \
     "${ARCH_FLAGS[@]}" "${INC_FLAGS[@]}" \
@@ -105,6 +111,22 @@ BENCH_BIN="${ABI_DIR}/pocketrt_android_bench"
     "${ABI_DIR}/libpocketrt.a" -ldl -llog -landroid \
     -o "${BENCH_BIN}"
 "${STRIP}" --strip-unneeded "${BENCH_BIN}"
+
+ORACLE_BIN="${ABI_DIR}/test_oracle_and_runtime"
+"${CXX}" -std=c++20 -O2 -static-libstdc++ -Wl,--gc-sections -Wl,-z,max-page-size=16384 \
+    "${ARCH_FLAGS[@]}" "${INC_FLAGS[@]}" \
+    "${ROOT_DIR}/tests/oracle/test_oracle_and_runtime.cpp" \
+    "${ABI_DIR}/libpocketrt.a" -ldl -llog -landroid \
+    -o "${ORACLE_BIN}"
+"${STRIP}" --strip-unneeded "${ORACLE_BIN}"
+
+ROOFLINE_BIN="${ABI_DIR}/bench_roofline"
+"${CXX}" -std=c++20 -O3 -static-libstdc++ -Wl,--gc-sections -Wl,-z,max-page-size=16384 \
+    "${ARCH_FLAGS[@]}" "${INC_FLAGS[@]}" \
+    "${ROOT_DIR}/tests/bench/bench_roofline.cpp" \
+    "${ABI_DIR}/libpocketrt.a" -ldl -llog -landroid \
+    -o "${ROOFLINE_BIN}"
+"${STRIP}" --strip-unneeded "${ROOFLINE_BIN}"
 
 echo "==> [4/4] Packaging PocketRT-arm64-v8a.aar + Running Android Binary Size Audit..."
 AAR_STAGE="${OUT_ROOT}/aar-stage"

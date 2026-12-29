@@ -17,6 +17,7 @@ CORE_SRCS=(
 KERNEL_CPP_SRCS=(
     "${ROOT_DIR}/backends/kleidiai_cpu/cpu_ref_backend.cpp"
     "${ROOT_DIR}/backends/kleidiai_cpu/kleidiai_cpu_backend.cpp"
+    "${ROOT_DIR}/backends/kleidiai_cpu/kleidiai_cpu_dotprod.cpp"
     "${ROOT_DIR}/backends/vulkan/vulkan_backend.cpp"
     "${ROOT_DIR}/backends/qnn_plugin/qnn_htp_plugin.cpp"
 )

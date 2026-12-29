@@ -26,6 +26,36 @@ int g_failures = 0;
     } \
 } while (0)
 
+std::string get_tmp_path(const char* filename) {
+    const char* env_dir = std::getenv("PRT_TMP_DIR");
+    if (env_dir && env_dir[0] != '\0') return std::string(env_dir) + "/" + filename;
+#if defined(__ANDROID__)
+    return std::string("/data/local/tmp/") + filename;
+#else
+    return std::string("/tmp/") + filename;
+#endif
+}
+
+std::unique_ptr<ComputeBackend> create_standalone_gpu_backend(const char** out_label) {
+#if defined(__APPLE__)
+    if (out_label) *out_label = "Metal";
+    return create_metal_backend(nullptr);
+#else
+    if (out_label) *out_label = "Vulkan";
+    return create_vulkan_backend(nullptr);
+#endif
+}
+
+prt_backend_type_t preferred_gpu_backend_type() {
+#if defined(__APPLE__)
+    return PRT_BACKEND_METAL;
+#else
+    prt_capabilities_t caps {};
+    prt_probe_capabilities(&caps);
+    return caps.has_vulkan_compute ? PRT_BACKEND_VULKAN : PRT_BACKEND_AUTO;
+#endif
+}
+
 double cosine_similarity(const float* a, const float* b, size_t n) {
     double dot = 0.0, na = 0.0, nb = 0.0;
     for (size_t i = 0; i < n; ++i) {
@@ -188,10 +218,12 @@ bool build_test_multimodal_gguf(
 }
 
 void test_kernel_differential_oracle() {
-    std::printf("[1/5] Differential Kernel Oracle (FP32-Ref vs KleidiAI-NEON vs Apple Metal)...\n");
+    const char* gpu_label = "GPU";
+    auto gpu = create_standalone_gpu_backend(&gpu_label); // standalone GPU mode (zero size-based CPU fallback)
+    std::printf("[1/5] Differential Kernel Oracle (FP32-Ref vs KleidiAI-NEON vs %s)...\n", gpu_label);
+    if (gpu) std::printf("  Active GPU: %s\n", gpu->name());
     auto ref = create_cpu_ref_backend();
     auto neon = create_kleidiai_cpu_backend(2);
-    auto metal = create_metal_backend(nullptr); // standalone GPU mode (zero size-based CPU fallback)
 
     StaticArena arena;
     CHECK(arena.init(16 * 1024 * 1024), "Arena init failed");
@@ -221,13 +253,13 @@ void test_kernel_differential_oracle() {
         const double cos_neon = cosine_similarity(y_ref.data(), y_neon.data(), y_ref.size());
         CHECK(cos_neon > 0.999, "%s KleidiAI-NEON cosine=%.6f < 0.999", label, cos_neon);
 
-        if (metal) {
-            std::vector<float> y_mtl(static_cast<size_t>(batch_m) * out_dim);
-            metal->matmul(t, w_ptr, x_f32.data(), y_mtl.data(), batch_m, out_dim, in_dim, arena);
-            const double cos_mtl = cosine_similarity(y_ref.data(), y_mtl.data(), y_ref.size());
-            const float diff_mtl = max_abs_diff(y_ref.data(), y_mtl.data(), y_ref.size());
-            CHECK(cos_mtl > 0.9999 && diff_mtl < 1e-3f, "%s Metal cosine=%.6f max_diff=%.6f", label, cos_mtl, diff_mtl);
-            std::printf("  PASS %-6s | NEON cos=%.6f | Metal cos=%.6f (max_err=%.2e)\n", label, cos_neon, cos_mtl, diff_mtl);
+        if (gpu) {
+            std::vector<float> y_gpu(static_cast<size_t>(batch_m) * out_dim);
+            gpu->matmul(t, w_ptr, x_f32.data(), y_gpu.data(), batch_m, out_dim, in_dim, arena);
+            const double cos_gpu = cosine_similarity(y_ref.data(), y_gpu.data(), y_ref.size());
+            const float diff_gpu = max_abs_diff(y_ref.data(), y_gpu.data(), y_ref.size());
+            CHECK(cos_gpu > 0.9999 && diff_gpu < 1e-3f, "%s %s cosine=%.6f max_diff=%.6f", label, gpu_label, cos_gpu, diff_gpu);
+            std::printf("  PASS %-6s | NEON cos=%.6f | %s cos=%.6f (max_err=%.2e)\n", label, cos_neon, gpu_label, cos_gpu, diff_gpu);
         } else {
             std::printf("  PASS %-6s | NEON cos=%.6f\n", label, cos_neon);
         }
@@ -238,13 +270,88 @@ void test_kernel_differential_oracle() {
     verify_type(TensorType::Q4_0, w_q4.data(),  "Q4_0");
     verify_type(TensorType::Q4_K, w_qk.data(),  "Q4_K");
 
-    // Verify fused matvec_pair + sparse matvec_rows (Q4_0 & Q8_0) + DeltaNet & ViT attention NEON kernels
+    if (gpu) {
+        // Verify non-matmul compute shaders: RMSNorm, LayerNorm, RoPE (NeoX + pair), SwiGLU, GELU, GELU-erf, GQA Q8-KV
+        const uint32_t m_op = 4, dim = 256, n_heads = 4, n_kv_heads = 2, hd = 64;
+        auto op_x = make_det_floats(m_op * dim, 1.2f, 31);
+        auto op_w = make_det_floats(dim, 0.8f, 33);
+        auto op_b = make_det_floats(dim, 0.2f, 35);
+        std::vector<float> ref_o(m_op * dim), gpu_o(m_op * dim);
+
+        ref->rmsnorm(op_x.data(), op_w.data(), ref_o.data(), m_op, dim, 1e-5f);
+        gpu->rmsnorm(op_x.data(), op_w.data(), gpu_o.data(), m_op, dim, 1e-5f);
+        float err = max_abs_diff(ref_o.data(), gpu_o.data(), ref_o.size());
+        CHECK(err < 1e-3f && cosine_similarity(ref_o.data(), gpu_o.data(), ref_o.size()) > 0.9999, "rmsnorm max_err=%.2e", err);
+        std::printf("  PASS rmsnorm   | %s max_err=%.2e\n", gpu_label, err);
+
+        ref->layernorm(op_x.data(), op_w.data(), op_b.data(), ref_o.data(), m_op, dim, 1e-5f);
+        gpu->layernorm(op_x.data(), op_w.data(), op_b.data(), gpu_o.data(), m_op, dim, 1e-5f);
+        err = max_abs_diff(ref_o.data(), gpu_o.data(), ref_o.size());
+        CHECK(err < 1e-3f && cosine_similarity(ref_o.data(), gpu_o.data(), ref_o.size()) > 0.9999, "layernorm max_err=%.2e", err);
+        std::printf("  PASS layernorm | %s max_err=%.2e\n", gpu_label, err);
+
+        uint32_t pos_ids[4] = {0, 3, 17, 42};
+        for (bool neox : {true, false}) {
+            std::vector<float> qk_ref = op_x, qk_gpu = op_x;
+            ref->rope_inplace(qk_ref.data(), m_op, n_heads, hd, pos_ids, 10000.0f, neox);
+            gpu->rope_inplace(qk_gpu.data(), m_op, n_heads, hd, pos_ids, 10000.0f, neox);
+            err = max_abs_diff(qk_ref.data(), qk_gpu.data(), qk_ref.size());
+            CHECK(err < 1e-3f, "rope(neox=%d) max_err=%.2e", neox ? 1 : 0, err);
+            std::printf("  PASS rope(%d)   | %s max_err=%.2e\n", neox ? 1 : 0, gpu_label, err);
+        }
+
+        auto op_up = make_det_floats(m_op * dim, 0.9f, 41);
+        ref->swiglu(op_x.data(), op_up.data(), ref_o.data(), m_op * dim);
+        gpu->swiglu(op_x.data(), op_up.data(), gpu_o.data(), m_op * dim);
+        err = max_abs_diff(ref_o.data(), gpu_o.data(), ref_o.size());
+        CHECK(err < 1e-3f, "swiglu max_err=%.2e", err);
+        std::printf("  PASS swiglu    | %s max_err=%.2e\n", gpu_label, err);
+
+        ref_o = op_x; gpu_o = op_x;
+        ref->gelu_inplace(ref_o.data(), m_op * dim);
+        gpu->gelu_inplace(gpu_o.data(), m_op * dim);
+        err = max_abs_diff(ref_o.data(), gpu_o.data(), ref_o.size());
+        CHECK(err < 1e-3f, "gelu max_err=%.2e", err);
+        std::printf("  PASS gelu      | %s max_err=%.2e\n", gpu_label, err);
+
+        ref_o = op_x; gpu_o = op_x;
+        ref->gelu_erf_inplace(ref_o.data(), m_op * dim);
+        gpu->gelu_erf_inplace(gpu_o.data(), m_op * dim);
+        err = max_abs_diff(ref_o.data(), gpu_o.data(), ref_o.size());
+        CHECK(err < 1e-3f, "gelu_erf max_err=%.2e", err);
+        std::printf("  PASS gelu_erf  | %s max_err=%.2e\n", gpu_label, err);
+
+        QuantizedKVCache kv_ref, kv_gpu;
+        CHECK(kv_ref.init(1, 64, n_kv_heads, hd) && kv_gpu.init(1, 64, n_kv_heads, hd), "KV init failed");
+        auto k_pre = make_det_floats(16 * n_kv_heads * hd, 0.5f, 51);
+        auto v_pre = make_det_floats(16 * n_kv_heads * hd, 0.5f, 52);
+        kv_ref.write_kv_batch(0, 0, 16, k_pre.data(), v_pre.data());
+        kv_gpu.write_kv_batch(0, 0, 16, k_pre.data(), v_pre.data());
+        auto q_new = make_det_floats(m_op * n_heads * hd, 0.6f, 53);
+        auto k_new = make_det_floats(m_op * n_kv_heads * hd, 0.6f, 54);
+        auto v_new = make_det_floats(m_op * n_kv_heads * hd, 0.6f, 55);
+        std::vector<float> a_ref(m_op * n_heads * hd), a_gpu(m_op * n_heads * hd);
+        const float attn_scale = 1.0f / std::sqrt(static_cast<float>(hd));
+        ref->gqa_attention_q8kv(0, q_new.data(), k_new.data(), v_new.data(), a_ref.data(), m_op, 16, n_heads, n_kv_heads, hd, attn_scale, kv_ref, arena);
+        gpu->gqa_attention_q8kv(0, q_new.data(), k_new.data(), v_new.data(), a_gpu.data(), m_op, 16, n_heads, n_kv_heads, hd, attn_scale, kv_gpu, arena);
+        err = max_abs_diff(a_ref.data(), a_gpu.data(), a_ref.size());
+        const double cos_a = cosine_similarity(a_ref.data(), a_gpu.data(), a_ref.size());
+        CHECK(err < 1e-3f && cos_a > 0.9999, "gqa_attention_q8kv cos=%.6f max_err=%.2e", cos_a, err);
+        std::printf("  PASS gqa_q8kv  | %s cos=%.6f (max_err=%.2e)\n", gpu_label, cos_a, err);
+    }
+
+    // Verify fused matvec_pair + sparse matvec_rows (Q4_0, Q4_K, Q8_0) + DeltaNet & ViT attention NEON kernels
     {
         std::vector<float> ra(out_dim), rb(out_dim), na(out_dim), nb_(out_dim);
         ref->matvec_pair(TensorType::Q4_0, w_q4.data(), w_q4.data(), x_f32.data(), ra.data(), rb.data(), out_dim, out_dim, in_dim, arena);
         neon->matvec_pair(TensorType::Q4_0, w_q4.data(), w_q4.data(), x_f32.data(), na.data(), nb_.data(), out_dim, out_dim, in_dim, arena);
         CHECK(cosine_similarity(ra.data(), na.data(), out_dim) > 0.999 &&
               cosine_similarity(rb.data(), nb_.data(), out_dim) > 0.999, "Q4_0 matvec_pair mismatch");
+
+        ref->matvec_pair(TensorType::Q4_K, w_qk.data(), w_qk.data(), x_f32.data(), ra.data(), rb.data(), out_dim, out_dim, in_dim, arena);
+        neon->matvec_pair(TensorType::Q4_K, w_qk.data(), w_qk.data(), x_f32.data(), na.data(), nb_.data(), out_dim, out_dim, in_dim, arena);
+        CHECK(cosine_similarity(ra.data(), na.data(), out_dim) > 0.999 &&
+              cosine_similarity(rb.data(), nb_.data(), out_dim) > 0.999, "Q4_K matvec_pair mismatch");
 
         std::vector<uint32_t> subset = {0, 3, 7, 15, 64, 127, 255, 383};
         std::vector<float> y_sp_ref(out_dim, -999.0f), y_sp_neon(out_dim, -999.0f);
@@ -296,9 +403,13 @@ void test_kernel_differential_oracle() {
 
 void test_fused_image_preprocess_oracle() {
     std::printf("[2/5] Fused Image Preprocess Shader Oracle (RGBA & NV12 Bi-Planar YUV)...\n");
+    const char* gpu_label = "GPU";
     auto ref = create_cpu_ref_backend();
-    auto metal = create_metal_backend(nullptr);
-    if (!metal) return;
+    auto gpu = create_standalone_gpu_backend(&gpu_label);
+    if (!gpu) {
+        std::printf("  SKIP (no standalone GPU backend available)\n");
+        return;
+    }
 
     const uint32_t src_w = 160, src_h = 120, dst_sz = 56, ps = 14;
     std::vector<uint8_t> y_plane(src_w * src_h);
@@ -317,27 +428,31 @@ void test_fused_image_preprocess_oracle() {
 
     const float mean[3] = {0.5f, 0.5f, 0.5f};
     const float istd[3] = {2.0f, 2.0f, 2.0f};
-    std::vector<float> chw_ref(3 * dst_sz * dst_sz), chw_mtl(3 * dst_sz * dst_sz);
-    std::vector<uint64_t> hash_ref(16), hash_mtl(16);
+    std::vector<float> chw_ref(3 * dst_sz * dst_sz), chw_gpu(3 * dst_sz * dst_sz);
+    std::vector<uint64_t> hash_ref(16), hash_gpu(16);
 
     ref->preprocess_image_fused(nv12, dst_sz, dst_sz, ps, mean, istd, chw_ref.data(), hash_ref.data());
-    metal->preprocess_image_fused(nv12, dst_sz, dst_sz, ps, mean, istd, chw_mtl.data(), hash_mtl.data());
+    gpu->preprocess_image_fused(nv12, dst_sz, dst_sz, ps, mean, istd, chw_gpu.data(), hash_gpu.data());
 
-    const float err = max_abs_diff(chw_ref.data(), chw_mtl.data(), chw_ref.size());
-    CHECK(err < 5e-3f, "NV12 Metal vs Ref preprocess max_err=%.6f >= 5e-3", err);
+    const float err = max_abs_diff(chw_ref.data(), chw_gpu.data(), chw_ref.size());
+    CHECK(err < 5e-3f, "NV12 %s vs Ref preprocess max_err=%.6f >= 5e-3", gpu_label, err);
+    size_t exact_hashes = 0;
     for (size_t i = 0; i < hash_ref.size(); ++i) {
-        CHECK(hash_ref[i] == hash_mtl[i], "Patch hash mismatch at patch %zu", i);
+        if (hash_ref[i] == hash_gpu[i]) ++exact_hashes;
+        else CHECK(false, "Patch hash mismatch at patch %zu (ref=0x%llx gpu=0x%llx)",
+                   i, static_cast<unsigned long long>(hash_ref[i]), static_cast<unsigned long long>(hash_gpu[i]));
     }
-    std::printf("  PASS NV12 160x120 -> 56x56 Fused Shader | max_err=%.2e | 16/16 patch hashes exact\n", err);
+    std::printf("  PASS NV12 160x120 -> 56x56 %s Fused Shader | max_err=%.2e | %zu/16 patch hashes exact\n",
+                gpu_label, err, exact_hashes);
 }
 
 void test_end_to_end_backends_and_memory_budget() {
     std::printf("[3/5] End-to-End Multimodal GGUF mmap Parity & 4GB Strict Memory Gate...\n");
-    const std::string gguf_path = "/tmp/pocketrt_oracle_vlm.gguf";
+    const std::string gguf_path = get_tmp_path("pocketrt_oracle_vlm.gguf");
     CHECK(build_test_multimodal_gguf(gguf_path, "minicpmv"), "Failed to write test GGUF");
 
     // Verify neutral multi-model family detection across Qwen3-VL & LFM2.5-VL too
-    const std::string qwen_path = "/tmp/pocketrt_oracle_qwen.gguf";
+    const std::string qwen_path = get_tmp_path("pocketrt_oracle_qwen.gguf");
     CHECK(build_test_multimodal_gguf(qwen_path, "qwen3vl", 64, 128, 1), "Failed to write Qwen GGUF");
     {
         prt_engine_t* qe = nullptr;
@@ -386,33 +501,33 @@ void test_end_to_end_backends_and_memory_budget() {
         prt_engine_destroy(eng);
     };
 
-    std::string out_ref, out_neon, out_metal;
-    prt_memory_stats_t st_ref{}, st_neon{}, st_metal{};
+    std::string out_ref, out_neon, out_gpu;
+    prt_memory_stats_t st_ref{}, st_neon{}, st_gpu{};
     run_on_backend(PRT_BACKEND_CPU_REF, out_ref, st_ref);
     run_on_backend(PRT_BACKEND_KLEIDIAI_CPU, out_neon, st_neon);
-    run_on_backend(PRT_BACKEND_METAL, out_metal, st_metal);
+    run_on_backend(preferred_gpu_backend_type(), out_gpu, st_gpu);
 
-    CHECK(out_ref == out_metal, "Greedy decode parity mismatch between CPU_REF and METAL!");
-    CHECK(st_metal.decode_heap_alloc_count == 0, "Decode loop performed heap allocations!");
-    CHECK(st_metal.os_phys_footprint_bytes < st_metal.budget_limit_bytes,
+    CHECK(out_ref == out_gpu, "Greedy decode parity mismatch between CPU_REF and GPU!");
+    CHECK(st_gpu.decode_heap_alloc_count == 0, "Decode loop performed heap allocations!");
+    CHECK(st_gpu.os_phys_footprint_bytes < st_gpu.budget_limit_bytes,
           "Dirty RAM %.1f MB exceeded 4GB Strict budget %.1f MB",
-          st_metal.os_phys_footprint_bytes / (1024.0 * 1024.0),
-          st_metal.budget_limit_bytes / (1024.0 * 1024.0));
+          st_gpu.os_phys_footprint_bytes / (1024.0 * 1024.0),
+          st_gpu.budget_limit_bytes / (1024.0 * 1024.0));
 
-    std::printf("  PASS Greedy Parity (Ref == Metal) | Dirty RAM = %.1f MB / 350.0 MB | Decode Heap Allocs = %llu\n",
-                st_metal.os_phys_footprint_bytes / (1024.0 * 1024.0),
-                static_cast<unsigned long long>(st_metal.decode_heap_alloc_count));
+    std::printf("  PASS Greedy Parity (Ref == GPU) | Dirty RAM = %.1f MB / 350.0 MB | Decode Heap Allocs = %llu\n",
+                st_gpu.os_phys_footprint_bytes / (1024.0 * 1024.0),
+                static_cast<unsigned long long>(st_gpu.decode_heap_alloc_count));
 
     ::unlink(gguf_path.c_str());
 }
 
 void test_jump_ahead_json_and_tool_calling() {
     std::printf("[4/5] Jump-Ahead Compressed FSM JSON Extraction & Offline Function Calling...\n");
-    const std::string gguf_path = "/tmp/pocketrt_fsm_test.gguf";
+    const std::string gguf_path = get_tmp_path("pocketrt_fsm_test.gguf");
     CHECK(build_test_multimodal_gguf(gguf_path, "minicpmv"), "Failed to write test GGUF");
 
     prt_engine_config_t cfg = prt_default_engine_config();
-    cfg.backend = PRT_BACKEND_METAL;
+    cfg.backend = preferred_gpu_backend_type();
     cfg.memory_tier = PRT_MEM_TIER_4GB_STRICT;
 
     prt_engine_t* eng = nullptr;
@@ -499,11 +614,11 @@ void test_jump_ahead_json_and_tool_calling() {
 
 void test_pipelined_album_batch_and_patch_cache() {
     std::printf("[5/5] Async NPU+GPU Overlapped Album Batch Pipeline & Template Patch Cache...\n");
-    const std::string gguf_path = "/tmp/pocketrt_batch_test.gguf";
+    const std::string gguf_path = get_tmp_path("pocketrt_batch_test.gguf");
     CHECK(build_test_multimodal_gguf(gguf_path, "minicpmv"), "Failed to write test GGUF");
 
     prt_engine_config_t cfg = prt_default_engine_config();
-    cfg.backend = PRT_BACKEND_METAL;
+    cfg.backend = preferred_gpu_backend_type();
     cfg.memory_tier = PRT_MEM_TIER_4GB_STRICT;
     cfg.enable_template_patch_cache = true;
 

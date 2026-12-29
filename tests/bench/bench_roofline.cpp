@@ -28,9 +28,9 @@ int main() {
     std::printf("Device       : %s (%u logical cores, %.1f GB RAM)\n",
                 caps.device_name, caps.cpu_logical_cores,
                 caps.total_physical_ram_bytes / (1024.0 * 1024.0 * 1024.0));
-    std::printf("Capabilities : NEON=%d DotProd=%d I8MM=%d Metal=%d CoreML_ANE=%d\n\n",
+    std::printf("Capabilities : NEON=%d DotProd=%d I8MM=%d Metal=%d CoreML_ANE=%d Vulkan=%d\n\n",
                 caps.has_arm_neon, caps.has_arm_dotprod, caps.has_arm_i8mm,
-                caps.has_apple_metal, caps.has_apple_coreml_ane);
+                caps.has_apple_metal, caps.has_apple_coreml_ane, caps.has_vulkan_compute);
 
     // 1. 1B-Scale FFN Matrix-Vector Bandwidth Roofline ([4096 x 2048] = 8.38M params)
     const uint32_t out_dim = 4096;
@@ -53,8 +53,12 @@ int main() {
 
     auto ref_b   = create_cpu_ref_backend();
     auto neon_b  = create_kleidiai_cpu_backend(caps.cpu_logical_cores / 2);
-    auto metal_b = create_metal_backend(nullptr); // standalone GPU mode for direct Metal shader roofline
-    if (metal_b) metal_b->register_mmap_weights(raw_q4, q4_bytes);
+#if defined(__APPLE__)
+    auto gpu_b   = create_metal_backend(nullptr); // standalone GPU mode for direct shader roofline
+#else
+    auto gpu_b   = create_vulkan_backend(nullptr);
+#endif
+    if (gpu_b) gpu_b->register_mmap_weights(raw_q4, q4_bytes);
 
     auto bench_gemv = [&](ComputeBackend& b, int warmup, int iters) {
         for (int i = 0; i < warmup; ++i) b.matvec(TensorType::Q4_0, raw_q4, x.data(), y.data(), out_dim, in_dim, arena);
@@ -67,13 +71,21 @@ int main() {
     };
 
     std::printf("[Bench 1] Q4_0 1B-FFN GEMV [4096 x 2048] (%.2f MB weights):\n", q4_bytes / (1024.0 * 1024.0));
-    bench_gemv(*ref_b,   3, 15);
-    bench_gemv(*neon_b,  10, 60);
-    if (metal_b) bench_gemv(*metal_b, 10, 100);
+    bench_gemv(*ref_b,  3, 15);
+    bench_gemv(*neon_b, 10, 60);
+    if (gpu_b) {
+        bench_gemv(*gpu_b, 10, 60);
+        double pure_gpu_ms = 0.0;
+        double pipe_wall_ms = gpu_b->benchmark_pipelined_q4_0_gemv(
+            raw_q4, x.data(), y.data(), out_dim, in_dim, 16, 10, arena, &pure_gpu_ms);
+        double pipe_gbps = (static_cast<double>(q4_bytes) / (1024.0 * 1024.0 * 1024.0)) / (std::max(1e-6, pure_gpu_ms) / 1000.0);
+        std::printf("  %-38s : %7.3f ms/op wall | %7.3f ms/op GPU HW | %7.2f GB/s HW BW\n",
+                    "GPU 16-op Pipelined CmdBuf", pipe_wall_ms, pure_gpu_ms, pipe_gbps);
+    }
     ::munmap(raw_q4, q4_bytes);
 
     // 2. Fused 1080p NV12 -> 448x448 ViT Preprocess Benchmark
-    if (metal_b) {
+    if (gpu_b) {
         const uint32_t sw = 1920, sh = 1080, dw = 448, dh = 448;
         std::vector<uint8_t> yp(sw * sh, 128), uvp(sw * (sh / 2), 128);
         std::vector<float> out_chw(3 * dw * dh);
@@ -81,16 +93,22 @@ int main() {
         const float mean[3] = {0.5f, 0.5f, 0.5f}, istd[3] = {2.0f, 2.0f, 2.0f};
         prt_image_view_t v {PRT_PIXEL_NV12, sw, sh, sw, yp.data(), uvp.data(), sw, nullptr};
 
-        for (int i = 0; i < 5; ++i) metal_b->preprocess_image_fused(v, dw, dh, 14, mean, istd, out_chw.data(), hashes.data());
+        for (int i = 0; i < 5; ++i) gpu_b->preprocess_image_fused(v, dw, dh, 14, mean, istd, out_chw.data(), hashes.data());
         auto t0 = Clock::now();
-        constexpr int kImgIters = 40;
-        for (int i = 0; i < kImgIters; ++i) metal_b->preprocess_image_fused(v, dw, dh, 14, mean, istd, out_chw.data(), hashes.data());
+        constexpr int kImgIters = 20;
+        for (int i = 0; i < kImgIters; ++i) gpu_b->preprocess_image_fused(v, dw, dh, 14, mean, istd, out_chw.data(), hashes.data());
         double avg_img_ms = ms_between(t0, Clock::now()) / kImgIters;
-        std::printf("\n[Bench 2] 1080p NV12 -> 448x448 Fused Metal Preprocess + 1024 Patch Hashes: %.3f ms/frame\n", avg_img_ms);
+        std::printf("\n[Bench 2] 1080p NV12 -> 448x448 Fused GPU Preprocess + 1024 Patch Hashes: %.3f ms/frame\n", avg_img_ms);
     }
 
     // 3. Jump-Ahead Compressed FSM vs Standard Token-by-Token Constrained Decoding
+#if defined(__ANDROID__)
+    const std::string bench_gguf = std::getenv("PRT_TMP_DIR")
+        ? (std::string(std::getenv("PRT_TMP_DIR")) + "/pocketrt_bench_llm.gguf")
+        : "/data/local/tmp/pocketrt_bench_llm.gguf";
+#else
     const std::string bench_gguf = "/tmp/pocketrt_bench_llm.gguf";
+#endif
     {
         GGUFBuilder gb;
         gb.add_string("general.architecture", "minicpmv");
@@ -146,62 +164,72 @@ int main() {
         gb.write_to_file(bench_gguf, 16384);
     }
 
-    prt_engine_config_t ecfg = prt_default_engine_config();
-    ecfg.backend = PRT_BACKEND_METAL;
-    ecfg.memory_tier = PRT_MEM_TIER_4GB_STRICT;
-    prt_engine_t* eng = nullptr;
-    prt_engine_create(bench_gguf.c_str(), &ecfg, &eng);
-    prt_session_t* sess = nullptr;
-    prt_session_create(eng, &sess);
+    auto run_fsm_bench = [&](prt_backend_type_t btype, const char* label) {
+        prt_engine_config_t ecfg = prt_default_engine_config();
+        ecfg.backend = btype;
+        ecfg.memory_tier = PRT_MEM_TIER_4GB_STRICT;
+        prt_engine_t* eng = nullptr;
+        prt_engine_create(bench_gguf.c_str(), &ecfg, &eng);
+        prt_session_t* sess = nullptr;
+        prt_session_create(eng, &sess);
 
-    const char* invoice_schema = R"({
-        "type": "object",
-        "properties": {
-            "merchant_title": {"type": "string", "maxLength": 16},
-            "invoice_number": {"type": "integer"},
-            "subtotal_amount": {"type": "number"},
-            "tax_amount": {"type": "number"},
-            "currency_code": {"enum": ["CNY", "USD"]},
-            "reimbursable": {"type": "boolean"}
-        }
-    })";
+        const char* invoice_schema = R"({
+            "type": "object",
+            "properties": {
+                "merchant_title": {"type": "string", "maxLength": 16},
+                "invoice_number": {"type": "integer"},
+                "subtotal_amount": {"type": "number"},
+                "tax_amount": {"type": "number"},
+                "currency_code": {"enum": ["CNY", "USD"]},
+                "reimbursable": {"type": "boolean"}
+            }
+        })";
 
-    char out_buf[2048];
-    prt_perf_metrics_t m_std{}, m_jump{};
-    prt_generation_options_t o_std = prt_default_generation_options();
-    o_std.json_schema = invoice_schema;
-    o_std.enable_jump_ahead_fsm = false;
+        char out_buf[2048];
+        prt_perf_metrics_t m_std{}, m_jump{};
+        prt_generation_options_t o_std = prt_default_generation_options();
+        o_std.json_schema = invoice_schema;
+        o_std.enable_jump_ahead_fsm = false;
 
-    prt_generation_options_t o_jump = prt_default_generation_options();
-    o_jump.json_schema = invoice_schema;
-    o_jump.enable_jump_ahead_fsm = true;
+        prt_generation_options_t o_jump = prt_default_generation_options();
+        o_jump.json_schema = invoice_schema;
+        o_jump.enable_jump_ahead_fsm = true;
 
-    // Warmup
-    prt_session_generate(sess, "Extract invoice:", nullptr, &o_jump, nullptr, nullptr, out_buf, sizeof(out_buf), nullptr, &m_jump);
-
-    constexpr int kRuns = 10;
-    double std_ms = 0.0, jump_ms = 0.0;
-    for (int i = 0; i < kRuns; ++i) {
-        auto t0 = Clock::now();
-        prt_session_generate(sess, "Extract invoice:", nullptr, &o_std, nullptr, nullptr, out_buf, sizeof(out_buf), nullptr, &m_std);
-        std_ms += ms_between(t0, Clock::now());
-
-        auto t1 = Clock::now();
         prt_session_generate(sess, "Extract invoice:", nullptr, &o_jump, nullptr, nullptr, out_buf, sizeof(out_buf), nullptr, &m_jump);
-        jump_ms += ms_between(t1, Clock::now());
+
+        constexpr int kRuns = 10;
+        double std_ms = 0.0, jump_ms = 0.0;
+        for (int i = 0; i < kRuns; ++i) {
+            auto t0 = Clock::now();
+            prt_session_generate(sess, "Extract invoice:", nullptr, &o_std, nullptr, nullptr, out_buf, sizeof(out_buf), nullptr, &m_std);
+            std_ms += ms_between(t0, Clock::now());
+
+            auto t1 = Clock::now();
+            prt_session_generate(sess, "Extract invoice:", nullptr, &o_jump, nullptr, nullptr, out_buf, sizeof(out_buf), nullptr, &m_jump);
+            jump_ms += ms_between(t1, Clock::now());
+        }
+        std_ms /= kRuns;
+        jump_ms /= kRuns;
+
+        std::printf("\n[Bench 3 - %s] Structured JSON Extraction Ablation (6-Field Invoice Schema):\n", label);
+        std::printf("  Standard Token-by-Token FSM : %6.2f ms | %2u forward steps | %7.1f effective tok/s\n",
+                    std_ms, m_std.model_forward_steps, m_std.generated_tokens_total / (std_ms / 1000.0));
+        std::printf("  PocketRT Jump-Ahead FSM     : %6.2f ms | %2u forward steps | %7.1f effective tok/s (%.2fx end-to-end speedup!)\n",
+                    jump_ms, m_jump.model_forward_steps, m_jump.generated_tokens_total / (jump_ms / 1000.0),
+                    std_ms / std::max(0.01, jump_ms));
+
+        prt_session_destroy(sess);
+        prt_engine_destroy(eng);
+    };
+
+#if defined(__APPLE__)
+    run_fsm_bench(PRT_BACKEND_METAL, "Metal");
+#else
+    run_fsm_bench(PRT_BACKEND_KLEIDIAI_CPU, "Arm64-DotProd-NEON");
+    if (caps.has_vulkan_compute) {
+        run_fsm_bench(PRT_BACKEND_VULKAN, "Vulkan-LayerFused-1CmdBuf");
     }
-    std_ms /= kRuns;
-    jump_ms /= kRuns;
-
-    std::printf("\n[Bench 3] Structured JSON Extraction Ablation (6-Field Invoice Schema):\n");
-    std::printf("  Standard Token-by-Token FSM : %6.2f ms | %2u forward steps | %7.1f effective tok/s\n",
-                std_ms, m_std.model_forward_steps, m_std.generated_tokens_total / (std_ms / 1000.0));
-    std::printf("  PocketRT Jump-Ahead FSM     : %6.2f ms | %2u forward steps | %7.1f effective tok/s (%.2fx end-to-end speedup!)\n",
-                jump_ms, m_jump.model_forward_steps, m_jump.generated_tokens_total / (jump_ms / 1000.0),
-                std_ms / std::max(0.01, jump_ms));
-
-    prt_session_destroy(sess);
-    prt_engine_destroy(eng);
+#endif
     ::unlink(bench_gguf.c_str());
     return 0;
 }

@@ -1,10 +1,16 @@
 package org.pocketrt
 
+import android.content.ComponentCallbacks2
 import android.graphics.Bitmap
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import java.io.Closeable
+import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicBoolean
 
 enum class PocketBackend(val code: Int) {
     AUTO(0),
@@ -36,7 +42,10 @@ data class PocketPerfMetrics(
     val generatedTokensTotal: Int,
     val jumpAheadTokensFast: Int,
     val effectiveTokensPerSec: Double,
-    val effectiveBandwidthGBps: Double
+    val effectiveBandwidthGBps: Double,
+    val modelForwardSteps: Int = 0,
+    val visualPatchesTotal: Int = 0,
+    val visualPatchesCached: Int = 0
 )
 
 data class ExtractionResult<T>(
@@ -61,9 +70,15 @@ internal object PocketNative {
         qnnPluginPath: String?
     ): Long
     @JvmStatic external fun nativeDestroyEngine(engineHandle: Long)
+    @JvmStatic external fun nativeSetForeground(engineHandle: Long, isForeground: Boolean)
+    @JvmStatic external fun nativeCreateSession(engineHandle: Long): Long
+    @JvmStatic external fun nativeResetSession(sessionHandle: Long, keepPinnedPrefix: Boolean)
+    @JvmStatic external fun nativeDestroySession(sessionHandle: Long)
+    @JvmStatic external fun nativePinSystemPrefix(sessionHandle: Long, systemPrompt: String): Boolean
     @JvmStatic external fun nativeGetMemoryStats(engineHandle: Long): LongArray
     @JvmStatic external fun nativeGenerateBitmap(
         engineHandle: Long,
+        sessionHandle: Long,
         bitmap: Bitmap?,
         prompt: String,
         maxNewTokens: Int,
@@ -72,13 +87,28 @@ internal object PocketNative {
     ): String?
     @JvmStatic external fun nativeExtractJsonBitmap(
         engineHandle: Long,
+        sessionHandle: Long,
         bitmap: Bitmap?,
+        instruction: String,
+        jsonSchema: String,
+        outMetrics: DoubleArray
+    ): String?
+    @JvmStatic external fun nativeExtractJsonNv12(
+        engineHandle: Long,
+        sessionHandle: Long,
+        yDirectBuf: ByteBuffer,
+        yStride: Int,
+        uvDirectBuf: ByteBuffer,
+        uvStride: Int,
+        width: Int,
+        height: Int,
         instruction: String,
         jsonSchema: String,
         outMetrics: DoubleArray
     ): String?
     @JvmStatic external fun nativeRouteToolCall(
         engineHandle: Long,
+        sessionHandle: Long,
         query: String,
         toolsJson: String,
         outMetrics: DoubleArray
@@ -86,9 +116,11 @@ internal object PocketNative {
 }
 
 /**
- * PocketRT Android SDK (<1 MB arm64-v8a AAR delta, MIT licensed).
- * Supports Khronos Vulkan 1.1+ GPU (Adreno/Mali), Arm64 KleidiAI-NEON SIMD,
- * external multimodal `mmproj` encoders (MiniCPM-V 4.7), and optional Qualcomm QNN HTP plugin.
+ * PocketRT Android SDK (<1 MB stripped arm64-v8a .so delta, MIT licensed).
+ * Supports Khronos Vulkan 1.1+ GPU (Adreno/Mali), runtime AT_HWCAP dotprod Arm64 CPU fallback,
+ * external multimodal `mmproj` encoders (4 VLM families), persistent reusable Session
+ * (prefix KV pinning), zero-copy NV12 ByteBuffer intake, lifecycle/onTrimMemory guards,
+ * and optional Qualcomm QNN HTP plugin.
  */
 class PocketEngine(
     modelPath: String,
@@ -105,11 +137,67 @@ class PocketEngine(
         modelPath, mmprojPath, backend.code, memoryTier.code, maxContextTokens, qnnPluginPath
     )
 
+    @PublishedApi
+    internal var sessionHandle: Long = 0L
+
+    @PublishedApi
+    internal val closed = AtomicBoolean(false)
+
+    @PublishedApi
+    internal val callMutex = Mutex()
+
     init {
         require(handle != 0L) { "Failed to initialize PocketRT engine from model: $modelPath" }
+        sessionHandle = PocketNative.nativeCreateSession(handle)
+        if (sessionHandle == 0L) {
+            PocketNative.nativeDestroyEngine(handle)
+            handle = 0L
+            error("Failed to initialize reusable PocketRT session")
+        }
+    }
+
+    /** Pause/resume GPU submissions in sync with Activity/Process foreground state. */
+    fun notifyForeground(isForeground: Boolean) {
+        if (!closed.get() && handle != 0L) {
+            PocketNative.nativeSetForeground(handle, isForeground)
+        }
+    }
+
+    /** Bridge from Android ComponentCallbacks2.onTrimMemory(level). */
+    fun onTrimMemory(level: Int) {
+        if (closed.get() || handle == 0L) return
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+            PocketNative.nativeSetForeground(handle, false)
+        }
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW && callMutex.tryLock()) {
+            try {
+                if (!closed.get() && sessionHandle != 0L) {
+                    val dropPrefix = level >= ComponentCallbacks2.TRIM_MEMORY_COMPLETE
+                    PocketNative.nativeResetSession(sessionHandle, !dropPrefix)
+                }
+            } finally {
+                callMutex.unlock()
+            }
+        }
+    }
+
+    suspend fun pinSystemPrefix(systemPrompt: String): Boolean = withContext(Dispatchers.Default) {
+        callMutex.withLock {
+            check(!closed.get() && sessionHandle != 0L) { "PocketEngine is closed" }
+            PocketNative.nativePinSystemPrefix(sessionHandle, systemPrompt)
+        }
+    }
+
+    suspend fun resetSession(keepPinnedPrefix: Boolean = true) = withContext(Dispatchers.Default) {
+        callMutex.withLock {
+            if (!closed.get() && sessionHandle != 0L) {
+                PocketNative.nativeResetSession(sessionHandle, keepPinnedPrefix)
+            }
+        }
     }
 
     fun memoryStats(): PocketMemoryStats {
+        check(!closed.get() && handle != 0L) { "PocketEngine is closed" }
         val raw = PocketNative.nativeGetMemoryStats(handle)
         return PocketMemoryStats(raw[0], raw[1], raw[2], raw[3])
     }
@@ -121,11 +209,14 @@ class PocketEngine(
         maxNewTokens: Int = 128,
         temperature: Float = 0.0f
     ): Pair<String, PocketPerfMetrics> = withContext(Dispatchers.Default) {
-        val rawMetrics = DoubleArray(8)
-        val text = PocketNative.nativeGenerateBitmap(
-            handle, bitmap, prompt, maxNewTokens, temperature, rawMetrics
-        ) ?: error("PocketRT nativeGenerateBitmap failed")
-        text to parseMetrics(rawMetrics)
+        callMutex.withLock {
+            check(!closed.get() && handle != 0L && sessionHandle != 0L) { "PocketEngine is closed" }
+            val rawMetrics = DoubleArray(11)
+            val text = PocketNative.nativeGenerateBitmap(
+                handle, sessionHandle, bitmap, prompt, maxNewTokens, temperature, rawMetrics
+            ) ?: error("PocketRT nativeGenerateBitmap failed")
+            text to parseMetrics(rawMetrics)
+        }
     }
 
     /** Scenario 1: 3-Line Offline Receipt / Screenshot -> Strongly-Typed Kotlin Serializable! */
@@ -134,12 +225,39 @@ class PocketEngine(
         jsonSchema: String,
         instruction: String = "Extract structured fields as JSON."
     ): ExtractionResult<T> = withContext(Dispatchers.Default) {
-        val rawMetrics = DoubleArray(8)
-        val rawJson = PocketNative.nativeExtractJsonBitmap(
-            handle, bitmap, instruction, jsonSchema, rawMetrics
-        ) ?: error("PocketRT nativeExtractJsonBitmap failed")
-        val parsed = jsonSerializer.decodeFromString<T>(rawJson)
-        ExtractionResult(parsed, rawJson, parseMetrics(rawMetrics))
+        callMutex.withLock {
+            check(!closed.get() && handle != 0L && sessionHandle != 0L) { "PocketEngine is closed" }
+            val rawMetrics = DoubleArray(11)
+            val rawJson = PocketNative.nativeExtractJsonBitmap(
+                handle, sessionHandle, bitmap, instruction, jsonSchema, rawMetrics
+            ) ?: error("PocketRT nativeExtractJsonBitmap failed")
+            val parsed = jsonSerializer.decodeFromString<T>(rawJson)
+            ExtractionResult(parsed, rawJson, parseMetrics(rawMetrics))
+        }
+    }
+
+    /** Zero-copy CameraX NV12 direct ByteBuffer extraction -> Strongly-Typed Kotlin Serializable. */
+    suspend inline fun <reified T> extractNv12(
+        yPlane: ByteBuffer,
+        yStride: Int,
+        uvPlane: ByteBuffer,
+        uvStride: Int,
+        width: Int,
+        height: Int,
+        jsonSchema: String,
+        instruction: String = "Extract structured fields as JSON."
+    ): ExtractionResult<T> = withContext(Dispatchers.Default) {
+        require(yPlane.isDirect && uvPlane.isDirect) { "NV12 ByteBuffers must be direct" }
+        callMutex.withLock {
+            check(!closed.get() && handle != 0L && sessionHandle != 0L) { "PocketEngine is closed" }
+            val rawMetrics = DoubleArray(11)
+            val rawJson = PocketNative.nativeExtractJsonNv12(
+                handle, sessionHandle, yPlane, yStride, uvPlane, uvStride, width, height,
+                instruction, jsonSchema, rawMetrics
+            ) ?: error("PocketRT nativeExtractJsonNv12 failed")
+            val parsed = jsonSerializer.decodeFromString<T>(rawJson)
+            ExtractionResult(parsed, rawJson, parseMetrics(rawMetrics))
+        }
     }
 
     /** Scenario 2: In-App Offline Function Calling & Intent Router (<300ms zero-cloud dispatch). */
@@ -147,10 +265,14 @@ class PocketEngine(
         query: String,
         toolsJson: String
     ): Pair<String, PocketPerfMetrics> = withContext(Dispatchers.Default) {
-        val rawMetrics = DoubleArray(8)
-        val callJson = PocketNative.nativeRouteToolCall(handle, query, toolsJson, rawMetrics)
-            ?: error("PocketRT nativeRouteToolCall failed")
-        callJson to parseMetrics(rawMetrics)
+        callMutex.withLock {
+            check(!closed.get() && handle != 0L && sessionHandle != 0L) { "PocketEngine is closed" }
+            val rawMetrics = DoubleArray(11)
+            val callJson = PocketNative.nativeRouteToolCall(
+                handle, sessionHandle, query, toolsJson, rawMetrics
+            ) ?: error("PocketRT nativeRouteToolCall failed")
+            callJson to parseMetrics(rawMetrics)
+        }
     }
 
     @PublishedApi
@@ -162,13 +284,24 @@ class PocketEngine(
         generatedTokensTotal = m[4].toInt(),
         jumpAheadTokensFast = m[5].toInt(),
         effectiveTokensPerSec = m[6],
-        effectiveBandwidthGBps = m[7]
+        effectiveBandwidthGBps = m[7],
+        modelForwardSteps = if (m.size > 8) m[8].toInt() else 0,
+        visualPatchesTotal = if (m.size > 9) m[9].toInt() else 0,
+        visualPatchesCached = if (m.size > 10) m[10].toInt() else 0
     )
 
     override fun close() {
-        if (handle != 0L) {
-            PocketNative.nativeDestroyEngine(handle)
-            handle = 0L
+        if (!closed.compareAndSet(false, true)) return
+        // Drain any in-flight native inference call under callMutex before freeing C++ handles (zero UAF).
+        runBlocking {
+            callMutex.withLock {
+                val s = sessionHandle
+                val e = handle
+                sessionHandle = 0L
+                handle = 0L
+                if (s != 0L) PocketNative.nativeDestroySession(s)
+                if (e != 0L) PocketNative.nativeDestroyEngine(e)
+            }
         }
     }
 

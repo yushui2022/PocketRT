@@ -12,6 +12,46 @@ namespace pocketrt {
 class QuantizedKVCache;
 class StaticArena;
 
+struct GraphTensorRef {
+    TensorType type = TensorType::F32;
+    const void* data = nullptr;
+};
+
+struct LlmLayerGraphDesc {
+    GraphTensorRef attn_norm;
+    GraphTensorRef wq;
+    GraphTensorRef wk;
+    GraphTensorRef wv;
+    GraphTensorRef bq;
+    GraphTensorRef bk;
+    GraphTensorRef bv;
+    GraphTensorRef q_norm;
+    GraphTensorRef k_norm;
+    GraphTensorRef wo;
+    GraphTensorRef ffn_norm;
+    GraphTensorRef w_gate;
+    GraphTensorRef w_up;
+    GraphTensorRef w_down;
+};
+
+struct LlmModelGraphDesc {
+    uint32_t n_layers = 0;
+    uint32_t hidden_dim = 0;
+    uint32_t ffn_dim = 0;
+    uint32_t n_heads = 0;
+    uint32_t n_kv_heads = 0;
+    uint32_t head_dim = 0;
+    uint32_t vocab_size = 0;
+    float rms_eps = 1e-5f;
+    float rope_theta = 10000.0f;
+    bool rope_neox = true;
+    float scale_depth_factor = 1.0f;
+    float logit_scale = 1.0f;
+    const LlmLayerGraphDesc* layers = nullptr;
+    GraphTensorRef output_norm;
+    GraphTensorRef output_weight;
+};
+
 // Pluggable Hardware Execution Interface (Metal / Vulkan / Arm KleidiAI-NEON / FP32 Reference)
 class ComputeBackend {
 public:
@@ -353,6 +393,34 @@ public:
         }
         if (out_pure_device_ms_per_op) *out_pure_device_ms_per_op = 0.0;
         return 0.0;
+    }
+
+    // Optional whole-model single-command-buffer fused execution (e.g. Vulkan resident weight graph).
+    virtual bool prepare_llm_graph(
+        const LlmModelGraphDesc&,
+        uint32_t,
+        uint32_t,
+        uint64_t
+    ) {
+        return false;
+    }
+
+    virtual bool forward_llm_graph(
+        const void*,
+        const float*,
+        uint32_t,
+        uint32_t,
+        const uint32_t*,
+        float*,
+        float* = nullptr
+    ) {
+        return false;
+    }
+
+    virtual void invalidate_llm_graph(const void*) noexcept {}
+
+    virtual bool has_active_llm_graph_session(const void*) const noexcept {
+        return false;
     }
 };
 

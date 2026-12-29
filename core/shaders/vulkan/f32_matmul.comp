@@ -1,0 +1,51 @@
+#version 450
+
+// PocketRT Vulkan 1.1+ FP32 Batched MatMul / GEMV
+// Subgroup-agnostic 128-thread workgroup: 4 rows/WG, 32 threads per row.
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer WeightsBuf { uint w_words[]; };
+layout(std430, binding = 1) readonly buffer InputBuf   { float x_data[]; };
+layout(std430, binding = 2) writeonly buffer OutputBuf { float y_data[]; };
+
+layout(push_constant) uniform MatmulPush {
+    uint w_byte_off;
+    uint batch_m;
+    uint out_dim;
+    uint in_dim;
+    uint x_elem_off;
+    uint y_elem_off;
+} pc;
+
+shared float s_sum[128];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint grp = tid >> 5;
+    uint lane = tid & 31u;
+    uint row = gl_WorkGroupID.x * 4u + grp;
+    uint m = gl_WorkGroupID.y;
+    bool is_active = (row < pc.out_dim) && (m < pc.batch_m);
+
+    float sum = 0.0;
+    if (is_active) {
+        uint w_base = (pc.w_byte_off >> 2) + row * pc.in_dim;
+        uint x_base = pc.x_elem_off + m * pc.in_dim;
+        for (uint i = lane; i < pc.in_dim; i += 32u) {
+            sum = fma(uintBitsToFloat(w_words[w_base + i]), x_data[x_base + i], sum);
+        }
+    }
+
+    s_sum[tid] = sum;
+    barrier();
+
+    for (uint s = 16u; s > 0u; s >>= 1) {
+        if (lane < s) s_sum[tid] += s_sum[tid + s];
+        barrier();
+    }
+
+    if (lane == 0u && is_active) {
+        y_data[pc.y_elem_off + m * pc.out_dim + row] = s_sum[tid];
+    }
+}

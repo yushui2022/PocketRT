@@ -35,7 +35,7 @@ let package = Package(
             name: "PocketRTBackendsCPU",
             dependencies: ["PocketRTCore"],
             path: "backends",
-            exclude: ["metal", "coreml_ane", "vulkan/compile_shaders.sh", "vulkan/shaders"],
+            exclude: ["metal", "coreml_ane"],
             sources: ["kleidiai_cpu", "vulkan", "qnn_plugin"],
             publicHeadersPath: "kleidiai_cpu",
             cxxSettings: [

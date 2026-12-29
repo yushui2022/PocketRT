@@ -1,4 +1,5 @@
 #include "model_runtime.hpp"
+#include "../../backends/kleidiai_cpu/kleidiai_cpu_dotprod.hpp"
 
 #include <chrono>
 #include <cmath>
@@ -654,6 +655,56 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
     }
 
     backend_->register_mmap_weights(gguf_.mmap_base(), gguf_.mmap_size());
+
+    // Optional whole-model resident single-command-buffer graph (e.g. Vulkan layer fusion).
+    // Restricted to standard dense causal Transformer backbones (excludes Qwen3.5 DeltaNet,
+    // LFM2 ShortConv, and Qwen3-VL 3D IMRoPE + DeepStack visual injection).
+    if (!hp_.hybrid_qwen35 && !hp_.hybrid_lfm2 && !hp_.use_imrope && hp_.n_deepstack_layers == 0 &&
+        backend_->type() == PRT_BACKEND_VULKAN &&
+        output_norm_ && output_weight_ && !llm_layers_.empty()) {
+        std::vector<LlmLayerGraphDesc> gl(hp_.n_layers);
+        for (uint32_t l = 0; l < hp_.n_layers; ++l) {
+            const auto& lw = llm_layers_[l];
+            auto ref = [](const TensorView* tv) -> GraphTensorRef {
+                return tv ? GraphTensorRef{tv->type, tv->data} : GraphTensorRef{};
+            };
+            gl[l].attn_norm = ref(lw.attn_norm);
+            gl[l].wq        = ref(lw.wq);
+            gl[l].wk        = ref(lw.wk);
+            gl[l].wv        = ref(lw.wv);
+            gl[l].bq        = ref(lw.bq);
+            gl[l].bk        = ref(lw.bk);
+            gl[l].bv        = ref(lw.bv);
+            gl[l].q_norm    = ref(lw.q_norm);
+            gl[l].k_norm    = ref(lw.k_norm);
+            gl[l].wo        = ref(lw.wo);
+            gl[l].ffn_norm  = ref(lw.ffn_norm);
+            gl[l].w_gate    = ref(lw.w_gate);
+            gl[l].w_up      = ref(lw.w_up);
+            gl[l].w_down    = ref(lw.w_down);
+        }
+        LlmModelGraphDesc gd {};
+        gd.n_layers = hp_.n_layers;
+        gd.hidden_dim = hp_.hidden_dim;
+        gd.ffn_dim = hp_.ffn_dim;
+        gd.n_heads = hp_.n_heads;
+        gd.n_kv_heads = hp_.n_kv_heads;
+        gd.head_dim = hp_.head_dim;
+        gd.vocab_size = hp_.vocab_size;
+        gd.rms_eps = hp_.rms_eps;
+        gd.rope_theta = hp_.rope_theta;
+        gd.rope_neox = hp_.rope_neox;
+        gd.scale_depth_factor = hp_.scale_depth_factor;
+        gd.logit_scale = hp_.logit_scale;
+        gd.layers = gl.data();
+        gd.output_norm = {output_norm_->type, output_norm_->data};
+        gd.output_weight = {output_weight_->type, output_weight_->data};
+
+        const uint64_t gpu_budget = (mem_policy_.tier == PRT_MEM_TIER_4GB_STRICT)
+            ? (175ULL * 1024ULL * 1024ULL)
+            : (mem_policy_.max_dirty_ram_bytes / 2ULL);
+        backend_->prepare_llm_graph(gd, mem_policy_.default_context_tokens, 64u, gpu_budget);
+    }
 
     // Optional NPU Vision Offload (CoreML ANE on iOS/macOS, Qualcomm QNN HTP plugin on Snapdragon)
     if (hp_.has_vision) {
@@ -2430,6 +2481,41 @@ prt_status_t EngineImpl::forward_llm_embeddings(
         pos_ids[m] = pos_4d ? static_cast<uint32_t>(pos_4d[static_cast<size_t>(m) * 4]) : (rope_base + m);
     }
 
+    // Fast path: whole-model single-VkCommandBuffer fused GPU execution (0 per-layer fences!)
+    const bool use_sparse_head = (out_last_logits && active_logit_rows && num_active_logit_rows > 0 &&
+                                  num_active_logit_rows * 8u < hp_.vocab_size &&
+                                  tokenizer_.vocab_size() <= hp_.vocab_size);
+    const bool graph_eligible = (!pos_4d && !deepstack);
+    if (graph_eligible) {
+        bool graph_ok = false;
+        if (use_sparse_head) {
+            if (backend_->forward_llm_graph(&kv_cache, input_embeds, batch_m, start_pos, pos_ids, nullptr, x_norm)) {
+                backend_->matvec_rows(output_weight_->type, output_weight_->data, x_norm, out_last_logits,
+                                      active_logit_rows, num_active_logit_rows, h, arena);
+                if (hp_.logit_scale != 1.0f) {
+                    for (uint32_t k = 0; k < num_active_logit_rows; ++k) {
+                        const uint32_t v = active_logit_rows[k];
+                        if (v < hp_.vocab_size) out_last_logits[v] *= hp_.logit_scale;
+                    }
+                }
+                graph_ok = true;
+            }
+        } else {
+            graph_ok = backend_->forward_llm_graph(&kv_cache, input_embeds, batch_m, start_pos, pos_ids, out_last_logits, nullptr);
+        }
+        if (graph_ok) {
+            kv_cache.advance_seq_len(start_pos + batch_m);
+            kv_cache.advance_rope_pos(batch_m);
+            return PRT_OK;
+        }
+    }
+    // Never silently fall back to an empty CPU KV cache if this session already populated
+    // GPU-resident KV history at [0..start_pos) (e.g. interrupted by backgrounding or DEVICE_LOST).
+    if (start_pos > 0 && backend_->has_active_llm_graph_session(&kv_cache)) {
+        backend_->invalidate_llm_graph(&kv_cache);
+        return PRT_ERR_BACKEND_UNAVAILABLE;
+    }
+
     const float attn_scale = 1.0f / std::sqrt(static_cast<float>(hp_.head_dim));
 
     auto linear_op = [&](const TensorView* w, const float* in, float* out, uint32_t out_d, uint32_t in_d) {
@@ -2941,6 +3027,9 @@ prt_status_t SessionImpl::init() {
 
 void SessionImpl::reset(bool keep_pinned_prefix) noexcept {
     kv_cache_.clear(keep_pinned_prefix);
+    if (!keep_pinned_prefix) {
+        engine_.backend().invalidate_llm_graph(&kv_cache_);
+    }
     arena_.reset();
 }
 
@@ -3498,12 +3587,8 @@ prt_status_t prt_probe_capabilities(prt_capabilities_t* out_caps) {
 
 #if defined(__aarch64__) || defined(_M_ARM64)
     out_caps->has_arm_neon = true;
-#  if defined(__ARM_FEATURE_DOTPROD)
-    out_caps->has_arm_dotprod = true;
-#  endif
-#  if defined(__ARM_FEATURE_MATMUL_INT8)
-    out_caps->has_arm_i8mm = true;
-#  endif
+    out_caps->has_arm_dotprod = pocketrt::has_runtime_arm_dotprod();
+    out_caps->has_arm_i8mm = pocketrt::has_runtime_arm_i8mm();
 #endif
 
 #if defined(__APPLE__)
@@ -3525,15 +3610,23 @@ prt_status_t prt_probe_capabilities(prt_capabilities_t* out_caps) {
     __system_property_get("ro.product.model", model);
     __system_property_get("ro.soc.model", soc);
     if (soc[0] == '\0') __system_property_get("ro.hardware", soc);
-    if (model[0] != '\0' && soc[0] != '\0') {
+    if (model[0] != '\0' && soc[0] != '\0' && vk) {
+        std::snprintf(out_caps->device_name, sizeof(out_caps->device_name), "%s (%s) / %s", model, soc, vk->name());
+    } else if (model[0] != '\0' && soc[0] != '\0') {
         std::snprintf(out_caps->device_name, sizeof(out_caps->device_name), "%s (%s)", model, soc);
+    } else if (vk) {
+        std::snprintf(out_caps->device_name, sizeof(out_caps->device_name), "%s", vk->name());
     } else if (model[0] != '\0') {
         std::snprintf(out_caps->device_name, sizeof(out_caps->device_name), "%s", model);
     } else {
         std::snprintf(out_caps->device_name, sizeof(out_caps->device_name), "Android Arm64 Device");
     }
 #  else
-    std::snprintf(out_caps->device_name, sizeof(out_caps->device_name), "Linux Arm64 Host");
+    if (vk) {
+        std::snprintf(out_caps->device_name, sizeof(out_caps->device_name), "%s", vk->name());
+    } else {
+        std::snprintf(out_caps->device_name, sizeof(out_caps->device_name), "Linux Arm64 Host");
+    }
 #  endif
 #endif
     return PRT_OK;
