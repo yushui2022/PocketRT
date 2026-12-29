@@ -10,9 +10,9 @@
 
 <p>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-16a34a?style=flat-square" alt="MIT License"></a>
-  <a href="docs/BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/iOS_arm64_Delta-+271.0_KB-b04322?style=flat-square" alt="iOS Binary Delta"></a>
-  <a href="docs/BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/Android_AAR-220.3_KB_(16KB_Aligned)-0d9488?style=flat-square" alt="Android AAR Size"></a>
-  <a href="docs/BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/iPhone_13_ANE_VLM-149ms_ViT_%7C_50--97_tok%2Fs_%7C_105MB_RAM-0f172a?style=flat-square" alt="iPhone 13 CoreML ANE Real VLM Verified"></a>
+  <a href="docs/BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/iOS_arm64_Delta-+287.0_KB-b04322?style=flat-square" alt="iOS Binary Delta"></a>
+  <a href="docs/BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/Android_AAR-234.4_KB_(16KB_Aligned)-0d9488?style=flat-square" alt="Android AAR Size"></a>
+  <a href="docs/BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/iPhone_13_4--VLM_ANE-86--151ms_ViT_%7C_16--117_tok%2Fs_%7C_62--115MB_RAM-0f172a?style=flat-square" alt="iPhone 13 4-Family VLM CoreML ANE Verified"></a>
   <a href="AGENTS.md"><img src="https://img.shields.io/badge/4GB_Dirty_RAM-%3C350_MB_Gate-2563eb?style=flat-square" alt="4GB Strict Budget"></a>
   <img src="https://img.shields.io/badge/Platforms-iOS_16%2B_%7C_Android_8%2B_%7C_macOS_%7C_Linux-475569?style=flat-square" alt="Platforms">
 </p>
@@ -36,7 +36,7 @@
 
 **PocketRT** is a neutral, MIT-licensed, zero-bloat C++20 heterogeneous runtime and 3-line native SDK (`Swift Package` + `Android AAR`) built to embed **0.5B–2B Vision-Language & Function-Calling models** (`Qwen3-VL`, `MiniCPM-V 4.7 / MiniCPM-OCR`, `LiquidAI LFM2.5-VL`, `SmolVLM2`) directly inside production mobile apps — even on **4GB RAM legacy devices like iPhone 13** and mid-range Android phones.
 
-Instead of bundling 350+ MB of monolithic C++ subtrees and generic ONNX runtimes, PocketRT unifies vendor-native silicon primitives (**Apple Metal, Accelerate AMX & CoreML 16-Core ANE**, **Arm KleidiAI / NEON `dotprod`**, **Khronos Vulkan 1.1+ embedded SPIR-V compute shaders**, and an optional **Qualcomm QNN Hexagon HTP** vision offload plugin) behind a single stable C ABI ([`core/include/pocket_rt.h`](core/include/pocket_rt.h)) adding only **`+271.0 KB`** to a linked iOS `arm64` app binary and **`220.3 KB`** (`522.9 KB` stripped `.so`, 16KB page-aligned) as an Android `arm64-v8a` AAR.
+Instead of bundling 350+ MB of monolithic C++ subtrees and generic ONNX runtimes, PocketRT unifies vendor-native silicon primitives (**Apple Metal, Accelerate AMX & CoreML 16-Core ANE**, **Arm KleidiAI / NEON `dotprod`**, **Khronos Vulkan 1.1+ embedded SPIR-V compute shaders**, and an optional **Qualcomm QNN Hexagon HTP** vision offload plugin) behind a single stable C ABI ([`core/include/pocket_rt.h`](core/include/pocket_rt.h)) adding only **`+287.0 KB`** to a linked iOS `arm64` app binary and **`234.4 KB`** (`546.8 KB` stripped `.so`, 16KB page-aligned) as an Android `arm64-v8a` AAR.
 
 ---
 
@@ -44,12 +44,12 @@ Instead of bundling 350+ MB of monolithic C++ subtrees and generic ONNX runtimes
 
 | Metric / Capability | Typical Lab Mobile Demos (`llama + ORT`) | **PocketRT (`v0.1.0`)** |
 | :--- | :--- | :--- |
-| **License & Commercial Rights** | Often restricted or model-locked | **100% MIT · Multi-Model Neutral** |
-| **SDK Distribution Size** | ~369 MB (`189 MB llama + 180 MB ORT`) | **2.48 MB** universal 3-slice `.xcframework` (**149× smaller**) · **220.3 KB** Android `arm64-v8a` `.aar` (`522.9 KB` `.so`) |
-| **Linked iOS `arm64` App Delta** | Tens of MBs | **`+271.0 KB` (`+0.265 MB`)** with separated `.dSYM` |
-| **4GB iPhone 13 Real-VLM + 16-Core ANE Verified** | Unbounded KV/activations risk Jetsam kill | **Full `MiniCPM-V-4.7-1B` + 27-layer SigLIP on CoreML 16-Core ANE (`149.1 ms` warm ViT = `5.23×` faster than CPU AMX, `50.1 eff tok/s` receipt JSON, `104.5 MB` Dirty RAM), CPU `mmproj` fallback (`779 ms`, `122.8 MB`), plus `Qwen2.5-0.5B` (`79–163 tok/s`), `Qwen3-0.6B` (`46–93 tok/s`), and `MiniCPM5-1B` (`32–56 tok/s`) live on 4GB iPhone 13 with `0` decode `malloc`s** |
+| **License & Commercial Rights** | Often restricted or model-locked | **100% MIT · 4-Family Multi-Model Neutral** |
+| **SDK Distribution Size** | ~369 MB (`189 MB llama + 180 MB ORT`) | **2.58 MB** universal 3-slice `.xcframework` (**143× smaller**) · **234.4 KB** Android `arm64-v8a` `.aar` (`546.8 KB` `.so`) |
+| **Linked iOS `arm64` App Delta** | Tens of MBs | **`+287.0 KB` (`+0.280 MB`)** with separated `.dSYM` |
+| **4GB iPhone 13 Multi-VLM + 16-Core ANE Verified** | Single-model demos or Jetsam crash on 2B VLMs | **All 4 distinct VLM families verified live on the same 4GB iPhone 13 with `0` decode `malloc`s: `MiniCPM-V-4.7-1B` (`149 ms` ANE, `51 eff tok/s`, `104 MB` RAM), `Qwen3-VL-2B-Instruct` (`1.83 GB` mmap, `147 ms` ANE = `16.7×` faster, `115 MB` RAM!), `LiquidAI/LFM2.5-VL-450M` (`86 ms` ANE, `117 eff tok/s`, `70 MB` RAM), and `SmolVLM2-500M` (`89 ms` ANE, `82 eff tok/s`, `62 MB` RAM)** |
 | **Structured JSON & Tool Calls** | Token-by-token full-vocab logit masking | **Jump-Ahead Compressed FSM + Sparse FSM-Masked LM Head (`matvec_rows`) (`1.26×–2.97×` faster, up to `4.87×` fewer weight reads, bit-exact logits)** |
-| **Heterogeneous Vision Split** | Monolithic GPU or CPU execution | **Fixed-shape 27-layer ViT on Apple 16-Core ANE (`149 ms` on A15 / `97 ms` on M5 Max) / AMX / Qualcomm QNN + Dynamic LLM on Metal / Vulkan 1.1 SPIR-V / KleidiAI** |
+| **Heterogeneous Vision Split** | Monolithic GPU or CPU execution | **Unified Apple 16-Core ANE exporter (`86–151 ms` on A15 / `45–97 ms` on M5 Max across SigLIP, Idefics3, LFM2, & Qwen3-VL DeepStack) / AMX / QNN + Dynamic LLM on Metal / Vulkan 1.1 SPIR-V / KleidiAI** |
 
 ---
 
@@ -110,8 +110,8 @@ PocketEngine(
 ./scripts/build_xcframework.sh
 ./scripts/audit_binary_size.sh
 
-# 3. Export & compile 27-layer MiniCPM-V-4.7 SigLIP mmproj to Apple 16-Core ANE (.mlmodelc, lut8):
-python3 tools/export_minicpmv47_coreml_ane.py --mmproj mmproj-model-f16.gguf --quant lut8 --compile
+# 3. Export & compile ANY supported mmproj (MiniCPM-V-4.7 / Qwen3-VL / LFM2.5-VL / SmolVLM2) to Apple 16-Core ANE (.mlmodelc):
+python3 tools/export_coreml_ane.py --mmproj mmproj.gguf --out Vision_ANE.mlpackage --quant lut8 --compile
 
 # 4. Sign, install, and run live hardware Roofline, CoreML ANE & Jetsam verification on USB iPhone:
 ./scripts/run_on_iphone.sh <DEVICE_UDID>

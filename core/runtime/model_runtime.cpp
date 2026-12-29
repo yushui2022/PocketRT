@@ -385,6 +385,211 @@ uint32_t build_minicpmv47_canvas_positions(
     return std::max(n_canvas, n_kv);
 }
 
+// ── Shared Multi-VLM Vision & Hybrid-LLM Helpers (Idefics3 / LFM2 / Qwen3-VL) ──
+
+void bilinear_resize_pos_embd(
+    const float* src,
+    uint32_t src_side,
+    uint32_t dst_w,
+    uint32_t dst_h,
+    uint32_t dim,
+    bool align_corners,
+    float* dst
+) noexcept {
+    if (src_side == dst_w && src_side == dst_h) {
+        std::memcpy(dst, src, static_cast<size_t>(dst_w) * dst_h * dim * sizeof(float));
+        return;
+    }
+    const float sy_scale = align_corners
+        ? (dst_h > 1 ? static_cast<float>(src_side - 1) / static_cast<float>(dst_h - 1) : 0.0f)
+        : (static_cast<float>(src_side) / static_cast<float>(dst_h));
+    const float sx_scale = align_corners
+        ? (dst_w > 1 ? static_cast<float>(src_side - 1) / static_cast<float>(dst_w - 1) : 0.0f)
+        : (static_cast<float>(src_side) / static_cast<float>(dst_w));
+
+    for (uint32_t y = 0; y < dst_h; ++y) {
+        float yf = align_corners ? (static_cast<float>(y) * sy_scale)
+                                 : ((static_cast<float>(y) + 0.5f) * sy_scale - 0.5f);
+        yf = std::clamp(yf, 0.0f, static_cast<float>(src_side - 1));
+        const uint32_t y0 = static_cast<uint32_t>(std::floor(yf));
+        const uint32_t y1 = std::min(src_side - 1, y0 + 1);
+        const float wy1 = yf - static_cast<float>(y0);
+        const float wy0 = 1.0f - wy1;
+
+        for (uint32_t x = 0; x < dst_w; ++x) {
+            float xf = align_corners ? (static_cast<float>(x) * sx_scale)
+                                     : ((static_cast<float>(x) + 0.5f) * sx_scale - 0.5f);
+            xf = std::clamp(xf, 0.0f, static_cast<float>(src_side - 1));
+            const uint32_t x0 = static_cast<uint32_t>(std::floor(xf));
+            const uint32_t x1 = std::min(src_side - 1, x0 + 1);
+            const float wx1 = xf - static_cast<float>(x0);
+            const float wx0 = 1.0f - wx1;
+
+            const float w00 = wy0 * wx0, w01 = wy0 * wx1, w10 = wy1 * wx0, w11 = wy1 * wx1;
+            const float* p00 = src + static_cast<size_t>(y0 * src_side + x0) * dim;
+            const float* p01 = src + static_cast<size_t>(y0 * src_side + x1) * dim;
+            const float* p10 = src + static_cast<size_t>(y1 * src_side + x0) * dim;
+            const float* p11 = src + static_cast<size_t>(y1 * src_side + x1) * dim;
+            float* out = dst + static_cast<size_t>(y * dst_w + x) * dim;
+            for (uint32_t d = 0; d < dim; ++d) {
+                out[d] = w00 * p00[d] + w01 * p01[d] + w10 * p10[d] + w11 * p11[d];
+            }
+        }
+    }
+}
+
+// Exact mirror of llama.cpp mtmd_graph::build_patch_merge_permute (Idefics3 scale=4 & LFM2 scale=2):
+// Groups each (scale x scale) spatial window in row-major (dy, dx) order into a single merged token.
+void patch_merge_permute_rowmajor(
+    const float* x,
+    uint32_t pos_w,
+    uint32_t pos_h,
+    uint32_t vh,
+    uint32_t scale,
+    float* out
+) noexcept {
+    const uint32_t out_w = pos_w / scale;
+    const uint32_t out_h = pos_h / scale;
+    const size_t merged_dim = static_cast<size_t>(vh) * scale * scale;
+    for (uint32_t gy = 0; gy < out_h; ++gy) {
+        for (uint32_t gx = 0; gx < out_w; ++gx) {
+            float* dst = out + static_cast<size_t>(gy * out_w + gx) * merged_dim;
+            uint32_t sub = 0;
+            for (uint32_t dy = 0; dy < scale; ++dy) {
+                for (uint32_t dx = 0; dx < scale; ++dx) {
+                    const uint32_t pidx = (gy * scale + dy) * pos_w + (gx * scale + dx);
+                    std::memcpy(dst + static_cast<size_t>(sub++) * vh,
+                                x + static_cast<size_t>(pidx) * vh, vh * sizeof(float));
+                }
+            }
+        }
+    }
+}
+
+// Qwen3-VL 2D Vision RoPE on 2x2-window-ordered Q or K [n_pos, n_heads, head_dim]
+void apply_qwen3vl_vision_rope_2d(
+    float* buf,
+    uint32_t pos_w,
+    uint32_t pos_h,
+    uint32_t merge,
+    uint32_t n_heads,
+    uint32_t head_dim
+) noexcept {
+    const uint32_t half = head_dim / 2;
+    const uint32_t quarter = head_dim / 4;
+    float inv_freq[64];
+    for (uint32_t k = 0; k < quarter; ++k) {
+        inv_freq[k] = std::pow(10000.0f, -2.0f * static_cast<float>(k) / static_cast<float>(half));
+    }
+    const uint32_t pw = pos_w / merge;
+    const uint32_t ph = pos_h / merge;
+    uint32_t tok = 0;
+    for (uint32_t ty = 0; ty < ph; ++ty) {
+        for (uint32_t tx = 0; tx < pw; ++tx) {
+            for (uint32_t dy = 0; dy < merge; ++dy) {
+                for (uint32_t dx = 0; dx < merge; ++dx) {
+                    const float py = static_cast<float>(ty * merge + dy);
+                    const float px = static_cast<float>(tx * merge + dx);
+                    float cs[64], sn[64];
+                    for (uint32_t k = 0; k < quarter; ++k) {
+                        const float ay = py * inv_freq[k];
+                        const float ax = px * inv_freq[k];
+                        cs[k]           = std::cos(ay); sn[k]           = std::sin(ay);
+                        cs[k + quarter] = std::cos(ax); sn[k + quarter] = std::sin(ax);
+                    }
+                    for (uint32_t hh = 0; hh < n_heads; ++hh) {
+                        float* v = buf + (static_cast<size_t>(tok) * n_heads + hh) * head_dim;
+                        for (uint32_t i = 0; i < half; ++i) {
+                            const float x0 = v[i], x1 = v[i + half];
+                            v[i]        = x0 * cs[i] - x1 * sn[i];
+                            v[i + half] = x0 * sn[i] + x1 * cs[i];
+                        }
+                    }
+                    ++tok;
+                }
+            }
+        }
+    }
+}
+
+// Interleaved 3D/4D M-RoPE (shared by Qwen3.5 / MiniCPM-V 4.7 and Qwen3-VL)
+void apply_interleaved_mrope(
+    float* buf,
+    uint32_t M,
+    uint32_t n_heads,
+    uint32_t head_dim,
+    uint32_t rope_dims,
+    float rope_theta,
+    const int32_t mrope_sections[4],
+    const int32_t* pos_4d,
+    uint32_t rope_base
+) noexcept {
+    const uint32_t rdims = rope_dims ? rope_dims : head_dim;
+    const uint32_t half_rot = rdims / 2;
+    float inv_freq[128];
+    for (uint32_t i = 0; i < half_rot; ++i) {
+        inv_freq[i] = std::pow(rope_theta, -2.0f * static_cast<float>(i) / static_cast<float>(rdims));
+    }
+    const int32_t sec0 = mrope_sections[0];
+    const int32_t sec1 = mrope_sections[1];
+    const int32_t sec2 = mrope_sections[2];
+    const int32_t sect_dims = std::max<int32_t>(1, sec0 + sec1 + sec2 + mrope_sections[3]);
+
+    for (uint32_t t = 0; t < M; ++t) {
+        const float p0 = pos_4d ? static_cast<float>(pos_4d[static_cast<size_t>(t) * 4 + 0]) : static_cast<float>(rope_base + t);
+        const float p1 = pos_4d ? static_cast<float>(pos_4d[static_cast<size_t>(t) * 4 + 1]) : static_cast<float>(rope_base + t);
+        const float p2 = pos_4d ? static_cast<float>(pos_4d[static_cast<size_t>(t) * 4 + 2]) : static_cast<float>(rope_base + t);
+        const float p3 = pos_4d ? static_cast<float>(pos_4d[static_cast<size_t>(t) * 4 + 3]) : 0.0f;
+        for (uint32_t hh = 0; hh < n_heads; ++hh) {
+            float* v = buf + (static_cast<size_t>(t) * n_heads + hh) * head_dim;
+            for (uint32_t i = 0; i < half_rot; ++i) {
+                float p = p0;
+                if (pos_4d) {
+                    const int32_t sector = static_cast<int32_t>(i) % sect_dims;
+                    if (sector % 3 == 1 && sector < 3 * sec1)      p = p1;
+                    else if (sector % 3 == 2 && sector < 3 * sec2) p = p2;
+                    else if (sector % 3 == 0 && sector < 3 * sec0) p = p0;
+                    else                                           p = p3;
+                }
+                const float ang = p * inv_freq[i];
+                const float c = std::cos(ang), sn = std::sin(ang);
+                const float x0 = v[i], x1 = v[i + half_rot];
+                v[i]            = x0 * c - x1 * sn;
+                v[i + half_rot] = x0 * sn + x1 * c;
+            }
+        }
+    }
+}
+
+// LiquidAI LFM2 causal depthwise ShortConv step (exact mirror of llama.cpp build_lfm_shortconv, 0 mallocs):
+// bcx = [B(H) | C(H) | x(H)], cw = [H][Kc] (ggml layout [Kc, H]), cs = [Kc-1][H] (oldest first).
+void lfm2_shortconv_step(
+    const float* __restrict bcx,
+    const float* __restrict cw,
+    float* __restrict cs,
+    float* __restrict y_out,
+    uint32_t H,
+    uint32_t Kc
+) noexcept {
+    const float* B = bcx;
+    const float* C = bcx + H;
+    const float* X = bcx + static_cast<size_t>(2) * H;
+    const uint32_t d_conv = Kc - 1;
+    for (uint32_t c = 0; c < H; ++c) {
+        const float bx = B[c] * X[c];
+        const float* w = cw + static_cast<size_t>(c) * Kc;
+        float acc = w[d_conv] * bx;
+        for (uint32_t k = 0; k < d_conv; ++k) {
+            acc += w[k] * cs[static_cast<size_t>(k) * H + c];
+        }
+        for (uint32_t k = 0; k + 1 < d_conv; ++k) {
+            cs[static_cast<size_t>(k) * H + c] = cs[static_cast<size_t>(k + 1) * H + c];
+        }
+        if (d_conv > 0) cs[static_cast<size_t>(d_conv - 1) * H + c] = bx;
+        y_out[c] = C[c] * acc;
+    }
+}
+
 } // namespace
 
 // ── EngineImpl ──────────────────────────────────────────────────────────────
@@ -491,8 +696,9 @@ prt_status_t EngineImpl::parse_hyperparams_and_bind_weights() {
 
     tok_embd_ = gguf_.find_tensor("token_embd.weight");
     output_norm_ = gguf_.find_tensor("output_norm.weight");
+    if (!output_norm_) output_norm_ = gguf_.find_tensor("token_embd_norm.weight"); // LiquidAI LFM2
     output_weight_ = gguf_.find_tensor("output.weight");
-    if (!output_weight_) output_weight_ = tok_embd_; // tied embeddings (MiniCPM / Qwen / SmolVLM!)
+    if (!output_weight_) output_weight_ = tok_embd_; // tied embeddings (MiniCPM / Qwen / LFM2 / SmolVLM)
 
     if (!tok_embd_ || !output_norm_ || !output_weight_) {
         return PRT_ERR_CORRUPT_GGUF;
@@ -504,14 +710,31 @@ prt_status_t EngineImpl::parse_hyperparams_and_bind_weights() {
     hp_.ffn_dim    = static_cast<uint32_t>(gguf_.get_u64(key("feed_forward_length"), hp_.hidden_dim * 4));
     hp_.n_heads    = static_cast<uint32_t>(gguf_.get_u64(key("attention.head_count"), 1));
     hp_.n_kv_heads = static_cast<uint32_t>(gguf_.get_u64(key("attention.head_count_kv"), hp_.n_heads));
+    if (const auto* kv_arr = gguf_.get_int_array(key("attention.head_count_kv")); kv_arr && !kv_arr->empty()) {
+        uint32_t max_kv = 0;
+        for (int64_t v : *kv_arr) if (v > 0) max_kv = std::max(max_kv, static_cast<uint32_t>(v));
+        if (max_kv > 0) hp_.n_kv_heads = max_kv;
+    }
     hp_.head_dim   = static_cast<uint32_t>(gguf_.get_u64(key("attention.key_length"), hp_.hidden_dim / std::max(1u, hp_.n_heads)));
     hp_.rms_eps    = gguf_.get_f32(key("attention.layer_norm_rms_epsilon"), 1e-5f);
     hp_.rope_theta = gguf_.get_f32(key("rope.freq_base"), 10000.0f);
     hp_.scale_emb  = gguf_.get_f32(key("embedding_scale"), 1.0f);
 
     // llama.cpp converters permute Q/K for LLaMA-family & MiniCPM checkpoints -> interleaved (NORM) RoPE;
-    // Qwen2 / Qwen2.5 / Qwen3 / Qwen3.5 keep rotate-half (NEOX) RoPE.
+    // Qwen2 / Qwen2.5 / Qwen3 / Qwen3-VL / Qwen3.5 / LFM2 keep rotate-half (NEOX) RoPE.
     hp_.rope_neox = !(arch == "llama" || arch == "minicpm" || arch == "pocketrt_vlm");
+
+    // Qwen3-VL 3D IMRoPE + DeepStack visual injection metadata
+    if (arch == "qwen3vl") {
+        hp_.use_imrope = true;
+        hp_.rope_section_order_zyxt = false;
+        hp_.n_deepstack_layers = static_cast<uint32_t>(gguf_.get_u64(key("n_deepstack_layers"), 0));
+        if (const auto* secs = gguf_.get_int_array(key("rope.dimension_sections")); secs && secs->size() >= 3) {
+            for (size_t i = 0; i < 4; ++i) hp_.mrope_sections[i] = (i < secs->size()) ? static_cast<int32_t>((*secs)[i]) : 0;
+        } else {
+            hp_.mrope_sections[0] = 24; hp_.mrope_sections[1] = 20; hp_.mrope_sections[2] = 20; hp_.mrope_sections[3] = 0;
+        }
+    }
 
     // GGUF `residual_scale` already equals scale_depth / sqrt(n_layers) (see llama.cpp convert_hf_to_gguf MiniCPM)
     const float residual_scale = gguf_.get_f32(key("residual_scale"), 0.0f);
@@ -533,6 +756,9 @@ prt_status_t EngineImpl::parse_hyperparams_and_bind_weights() {
 
     if (arch == "qwen35") {
         prt_status_t hst = bind_qwen35_hybrid_layers();
+        if (hst != PRT_OK) return hst;
+    } else if (arch == "lfm2") {
+        prt_status_t hst = bind_lfm2_hybrid_layers();
         if (hst != PRT_OK) return hst;
     } else {
     llm_layers_.resize(hp_.n_layers);
@@ -568,6 +794,7 @@ prt_status_t EngineImpl::parse_hyperparams_and_bind_weights() {
     mm_proj_w_    = gguf_.find_tensor("mm.0.weight");
     if (vis_patch_w_ && mm_proj_w_) {
         hp_.has_vision       = true;
+        hp_.vis_projector    = VisionProjectorType::EmbeddedLegacy;
         hp_.vis_image_size   = static_cast<uint32_t>(gguf_.get_u64("vision.image_size", 224));
         hp_.vis_patch_size   = static_cast<uint32_t>(gguf_.get_u64("vision.patch_size", 14));
         hp_.vis_hidden_dim   = static_cast<uint32_t>(gguf_.get_u64("vision.embedding_length", vis_patch_w_->dims[1]));
@@ -683,21 +910,87 @@ prt_status_t EngineImpl::bind_qwen35_hybrid_layers() {
     return PRT_OK;
 }
 
+prt_status_t EngineImpl::bind_lfm2_hybrid_layers() {
+    const std::string a = "lfm2.";
+    hp_.hybrid_lfm2    = true;
+    hp_.rope_neox      = true;
+    hp_.ssm_conv_kernel = static_cast<uint32_t>(gguf_.get_u64(a + "shortconv.l_cache", 3));
+    if (hp_.ssm_conv_kernel < 2) return PRT_ERR_UNSUPPORTED_ARCH;
+
+    const auto* kv_arr = gguf_.get_int_array(a + "attention.head_count_kv");
+    hp_.is_recurrent.assign(hp_.n_layers, 0);
+    hp_.layer_slot.assign(hp_.n_layers, 0);
+    hp_.n_rec_layers = 0;
+    hp_.n_attn_layers = 0;
+    for (uint32_t l = 0; l < hp_.n_layers; ++l) {
+        const bool is_sc = (kv_arr && l < kv_arr->size()) ? ((*kv_arr)[l] == 0) : false;
+        hp_.is_recurrent[l] = is_sc ? 1 : 0;
+        hp_.layer_slot[l] = is_sc ? hp_.n_rec_layers++ : hp_.n_attn_layers++;
+    }
+
+    llm_layers_.assign(hp_.n_layers, LLMLayerWeights{});
+    for (uint32_t l = 0; l < hp_.n_layers; ++l) {
+        char pfx[32];
+        std::snprintf(pfx, sizeof(pfx), "blk.%u.", l);
+        const std::string p(pfx);
+        auto& lw = llm_layers_[l];
+        lw.attn_norm = gguf_.find_tensor(p + "attn_norm.weight");
+        lw.ffn_norm  = gguf_.find_tensor(p + "ffn_norm.weight");
+        lw.w_gate    = gguf_.find_tensor(p + "ffn_gate.weight");
+        lw.w_up      = gguf_.find_tensor(p + "ffn_up.weight");
+        lw.w_down    = gguf_.find_tensor(p + "ffn_down.weight");
+        if (!lw.attn_norm || !lw.ffn_norm || !lw.w_gate || !lw.w_up || !lw.w_down) return PRT_ERR_CORRUPT_GGUF;
+        if (hp_.is_recurrent[l]) {
+            lw.sc_conv     = gguf_.find_tensor(p + "shortconv.conv.weight");
+            lw.sc_in_proj  = gguf_.find_tensor(p + "shortconv.in_proj.weight");
+            lw.sc_out_proj = gguf_.find_tensor(p + "shortconv.out_proj.weight");
+            if (!lw.sc_conv || !lw.sc_in_proj || !lw.sc_out_proj || lw.sc_conv->type != TensorType::F32) {
+                return PRT_ERR_CORRUPT_GGUF;
+            }
+        } else {
+            lw.wq     = gguf_.find_tensor(p + "attn_q.weight");
+            lw.wk     = gguf_.find_tensor(p + "attn_k.weight");
+            lw.wv     = gguf_.find_tensor(p + "attn_v.weight");
+            lw.wo     = gguf_.find_tensor(p + "attn_output.weight");
+            lw.q_norm = gguf_.find_tensor(p + "attn_q_norm.weight");
+            lw.k_norm = gguf_.find_tensor(p + "attn_k_norm.weight");
+            if (!lw.wq || !lw.wk || !lw.wv || !lw.wo || !lw.q_norm || !lw.k_norm) {
+                return PRT_ERR_CORRUPT_GGUF;
+            }
+        }
+    }
+    return PRT_OK;
+}
+
 prt_status_t EngineImpl::bind_external_mmproj() {
     const std::string proj_type = mmproj_gguf_.get_string("clip.projector_type", "");
-    if (proj_type != "minicpmv4_7" && proj_type != "minicpmv4_6" && proj_type != "minicpm_ocr_1_0") {
+    if (proj_type == "minicpmv4_7" || proj_type == "minicpmv4_6" || proj_type == "minicpm_ocr_1_0") {
+        hp_.vis_projector = VisionProjectorType::MiniCPMV47;
+        hp_.family = PRT_FAMILY_MINICPM_V;
+    } else if (proj_type == "idefics3") {
+        hp_.vis_projector = VisionProjectorType::Idefics3;
+        hp_.family = PRT_FAMILY_SMOLVLM2;
+    } else if (proj_type == "lfm2") {
+        hp_.vis_projector = VisionProjectorType::LFM2;
+        hp_.family = PRT_FAMILY_LFM2_VL;
+    } else if (proj_type == "qwen3vl_merger") {
+        hp_.vis_projector = VisionProjectorType::Qwen3VL;
+        hp_.family = PRT_FAMILY_QWEN3_VL;
+    } else {
         return PRT_ERR_UNSUPPORTED_ARCH;
     }
 
     hp_.has_vision        = true;
-    hp_.vis_minicpmv47    = true;
+    hp_.vis_minicpmv47    = (hp_.vis_projector == VisionProjectorType::MiniCPMV47);
     hp_.vis_image_size    = static_cast<uint32_t>(mmproj_gguf_.get_u64("clip.vision.image_size", 448));
     hp_.vis_patch_size    = static_cast<uint32_t>(mmproj_gguf_.get_u64("clip.vision.patch_size", 14));
     hp_.vis_hidden_dim    = static_cast<uint32_t>(mmproj_gguf_.get_u64("clip.vision.embedding_length", 1152));
     hp_.vis_ffn_dim       = static_cast<uint32_t>(mmproj_gguf_.get_u64("clip.vision.feed_forward_length", 4304));
     hp_.vis_n_layers      = static_cast<uint32_t>(mmproj_gguf_.get_u64("clip.vision.block_count", 27));
     hp_.vis_n_heads       = static_cast<uint32_t>(mmproj_gguf_.get_u64("clip.vision.attention.head_count", 16));
-    hp_.vis_spatial_merge = static_cast<uint32_t>(mmproj_gguf_.get_u64("clip.vision.projector.scale_factor", 4));
+    const uint64_t def_merge = (hp_.vis_projector == VisionProjectorType::Qwen3VL || hp_.vis_projector == VisionProjectorType::LFM2) ? 2 : 4;
+    hp_.vis_spatial_merge = static_cast<uint32_t>(mmproj_gguf_.get_u64("clip.vision.projector.scale_factor",
+        mmproj_gguf_.get_u64("clip.vision.spatial_merge_size", def_merge)));
     hp_.vis_max_slice_nums= static_cast<uint32_t>(mmproj_gguf_.get_u64("clip.vision.max_slice_nums", 9));
     hp_.vis_ln_eps        = mmproj_gguf_.get_f32("clip.vision.attention.layer_norm_epsilon", 1e-6f);
 
@@ -714,29 +1007,21 @@ prt_status_t EngineImpl::bind_external_mmproj() {
     }
 
     const uint32_t proj_dim = static_cast<uint32_t>(mmproj_gguf_.get_u64("clip.vision.projection_dim", hp_.hidden_dim));
-    if (proj_dim != hp_.hidden_dim || (hp_.vis_spatial_merge != 2 && hp_.vis_spatial_merge != 4) ||
-        hp_.vis_n_layers == 0 || hp_.vis_hidden_dim == 0) {
+    if (proj_dim != hp_.hidden_dim || hp_.vis_n_layers == 0 || hp_.vis_hidden_dim == 0) {
         return PRT_ERR_CORRUPT_GGUF;
     }
 
-    vis_patch_w_     = mmproj_gguf_.find_tensor("v.patch_embd.weight");
-    vis_patch_b_     = mmproj_gguf_.find_tensor("v.patch_embd.bias");
-    vis_pos_embd_    = mmproj_gguf_.find_tensor("v.position_embd.weight");
-    vis_post_ln_w_   = mmproj_gguf_.find_tensor("v.post_ln.weight");
-    vis_post_ln_b_   = mmproj_gguf_.find_tensor("v.post_ln.bias");
-    mm_input_norm_w_ = mmproj_gguf_.find_tensor("mm.input_norm.weight");
-    mm_input_norm_b_ = mmproj_gguf_.find_tensor("mm.input_norm.bias");
-    mm_up_w_         = mmproj_gguf_.find_tensor("mm.up.weight");
-    mm_up_b_         = mmproj_gguf_.find_tensor("mm.up.bias");
-    mm_down_w_       = mmproj_gguf_.find_tensor("mm.down.weight");
-    mm_down_b_       = mmproj_gguf_.find_tensor("mm.down.bias");
-    vis_tok_embd_sep_= mmproj_gguf_.find_tensor("v.tok_embd_sep");
+    vis_patch_w_   = mmproj_gguf_.find_tensor("v.patch_embd.weight");
+    vis_patch_w1_  = mmproj_gguf_.find_tensor("v.patch_embd.weight.1");
+    vis_patch_b_   = mmproj_gguf_.find_tensor("v.patch_embd.bias");
+    vis_pos_embd_  = mmproj_gguf_.find_tensor("v.position_embd.weight");
+    vis_post_ln_w_ = mmproj_gguf_.find_tensor("v.post_ln.weight");
+    vis_post_ln_b_ = mmproj_gguf_.find_tensor("v.post_ln.bias");
+    if (!vis_patch_w_ || !vis_pos_embd_) return PRT_ERR_CORRUPT_GGUF;
 
-    if (!vis_patch_w_ || !vis_pos_embd_ || !mm_input_norm_w_ || !mm_up_w_ || !mm_down_w_) {
-        return PRT_ERR_CORRUPT_GGUF;
-    }
-
+    // Bind per-layer vision transformer blocks (handles separate Q/K/V, fused QKV, and legacy swapped ffn_up/down)
     vis_layers_.assign(hp_.vis_n_layers, VisionLayerWeights{});
+    uint32_t ds_found = 0;
     for (uint32_t l = 0; l < hp_.vis_n_layers; ++l) {
         char pfx[32];
         std::snprintf(pfx, sizeof(pfx), "v.blk.%u.", l);
@@ -750,40 +1035,94 @@ prt_status_t EngineImpl::bind_external_mmproj() {
         vw.kb    = mmproj_gguf_.find_tensor(p + "attn_k.bias");
         vw.wv    = mmproj_gguf_.find_tensor(p + "attn_v.weight");
         vw.vb    = mmproj_gguf_.find_tensor(p + "attn_v.bias");
+        vw.wqkv  = mmproj_gguf_.find_tensor(p + "attn_qkv.weight");
+        vw.qkvb  = mmproj_gguf_.find_tensor(p + "attn_qkv.bias");
         vw.wo    = mmproj_gguf_.find_tensor(p + "attn_out.weight");
         vw.ob    = mmproj_gguf_.find_tensor(p + "attn_out.bias");
         vw.ln2_w = mmproj_gguf_.find_tensor(p + "ln2.weight");
         vw.ln2_b = mmproj_gguf_.find_tensor(p + "ln2.bias");
-        vw.fc1_w = mmproj_gguf_.find_tensor(p + "ffn_up.weight");
-        vw.fc1_b = mmproj_gguf_.find_tensor(p + "ffn_up.bias");
-        vw.fc2_w = mmproj_gguf_.find_tensor(p + "ffn_down.weight");
-        vw.fc2_b = mmproj_gguf_.find_tensor(p + "ffn_down.bias");
-        if (!vw.ln1_w || !vw.wq || !vw.wk || !vw.wv || !vw.wo || !vw.ln2_w || !vw.fc1_w || !vw.fc2_w) {
+        const TensorView* f_up_w = mmproj_gguf_.find_tensor(p + "ffn_up.weight");
+        const TensorView* f_up_b = mmproj_gguf_.find_tensor(p + "ffn_up.bias");
+        const TensorView* f_dn_w = mmproj_gguf_.find_tensor(p + "ffn_down.weight");
+        const TensorView* f_dn_b = mmproj_gguf_.find_tensor(p + "ffn_down.bias");
+        // Auto-detect swapped legacy clip-converter naming (e.g. SmolVLM2 idefics3): fc1 must map vh -> vff!
+        if (f_up_w && f_dn_w && f_up_w->dims[0] != hp_.vis_hidden_dim && f_dn_w->dims[0] == hp_.vis_hidden_dim) {
+            vw.fc1_w = f_dn_w; vw.fc1_b = f_dn_b;
+            vw.fc2_w = f_up_w; vw.fc2_b = f_up_b;
+        } else {
+            vw.fc1_w = f_up_w; vw.fc1_b = f_up_b;
+            vw.fc2_w = f_dn_w; vw.fc2_b = f_dn_b;
+        }
+        const bool has_qkv = (vw.wqkv != nullptr) || (vw.wq && vw.wk && vw.wv);
+        if (!vw.ln1_w || !has_qkv || !vw.wo || !vw.ln2_w || !vw.fc1_w || !vw.fc2_w) {
             return PRT_ERR_CORRUPT_GGUF;
+        }
+        if (hp_.vis_projector == VisionProjectorType::Qwen3VL) {
+            char dsp[32];
+            std::snprintf(dsp, sizeof(dsp), "v.deepstack.%u.", l);
+            const std::string ds(dsp);
+            vw.ds_norm_w = mmproj_gguf_.find_tensor(ds + "norm.weight");
+            vw.ds_norm_b = mmproj_gguf_.find_tensor(ds + "norm.bias");
+            vw.ds_fc1_w  = mmproj_gguf_.find_tensor(ds + "fc1.weight");
+            vw.ds_fc1_b  = mmproj_gguf_.find_tensor(ds + "fc1.bias");
+            vw.ds_fc2_w  = mmproj_gguf_.find_tensor(ds + "fc2.weight");
+            vw.ds_fc2_b  = mmproj_gguf_.find_tensor(ds + "fc2.bias");
+            if (vw.has_deepstack()) ++ds_found;
         }
     }
 
-    if (hp_.vis_spatial_merge == 4) {
-        auto& vm = vit_merger_;
-        vm.ln1_w     = mmproj_gguf_.find_tensor("v.vit_merger.ln1.weight");
-        vm.ln1_b     = mmproj_gguf_.find_tensor("v.vit_merger.ln1.bias");
-        vm.wq        = mmproj_gguf_.find_tensor("v.vit_merger.attn_q.weight");
-        vm.qb        = mmproj_gguf_.find_tensor("v.vit_merger.attn_q.bias");
-        vm.wk        = mmproj_gguf_.find_tensor("v.vit_merger.attn_k.weight");
-        vm.kb        = mmproj_gguf_.find_tensor("v.vit_merger.attn_k.bias");
-        vm.wv        = mmproj_gguf_.find_tensor("v.vit_merger.attn_v.weight");
-        vm.vb        = mmproj_gguf_.find_tensor("v.vit_merger.attn_v.bias");
-        vm.wo        = mmproj_gguf_.find_tensor("v.vit_merger.attn_out.weight");
-        vm.ob        = mmproj_gguf_.find_tensor("v.vit_merger.attn_out.bias");
-        vm.ds_ln_w   = mmproj_gguf_.find_tensor("v.vit_merger.ds_ln.weight");
-        vm.ds_ln_b   = mmproj_gguf_.find_tensor("v.vit_merger.ds_ln.bias");
-        vm.ds_up_w   = mmproj_gguf_.find_tensor("v.vit_merger.ds_ffn_up.weight");
-        vm.ds_up_b   = mmproj_gguf_.find_tensor("v.vit_merger.ds_ffn_up.bias");
-        vm.ds_down_w = mmproj_gguf_.find_tensor("v.vit_merger.ds_ffn_down.weight");
-        vm.ds_down_b = mmproj_gguf_.find_tensor("v.vit_merger.ds_ffn_down.bias");
-        if (!vm.ln1_w || !vm.wq || !vm.wk || !vm.wv || !vm.wo || !vm.ds_ln_w || !vm.ds_up_w || !vm.ds_down_w) {
-            return PRT_ERR_CORRUPT_GGUF;
+    // Bind projector-specific merger weights
+    if (hp_.vis_projector == VisionProjectorType::MiniCPMV47) {
+        if (hp_.vis_spatial_merge != 2 && hp_.vis_spatial_merge != 4) return PRT_ERR_CORRUPT_GGUF;
+        mm_input_norm_w_ = mmproj_gguf_.find_tensor("mm.input_norm.weight");
+        mm_input_norm_b_ = mmproj_gguf_.find_tensor("mm.input_norm.bias");
+        mm_up_w_         = mmproj_gguf_.find_tensor("mm.up.weight");
+        mm_up_b_         = mmproj_gguf_.find_tensor("mm.up.bias");
+        mm_down_w_       = mmproj_gguf_.find_tensor("mm.down.weight");
+        mm_down_b_       = mmproj_gguf_.find_tensor("mm.down.bias");
+        vis_tok_embd_sep_= mmproj_gguf_.find_tensor("v.tok_embd_sep");
+        if (!mm_input_norm_w_ || !mm_up_w_ || !mm_down_w_) return PRT_ERR_CORRUPT_GGUF;
+
+        if (hp_.vis_spatial_merge == 4) {
+            auto& vm = vit_merger_;
+            vm.ln1_w     = mmproj_gguf_.find_tensor("v.vit_merger.ln1.weight");
+            vm.ln1_b     = mmproj_gguf_.find_tensor("v.vit_merger.ln1.bias");
+            vm.wq        = mmproj_gguf_.find_tensor("v.vit_merger.attn_q.weight");
+            vm.qb        = mmproj_gguf_.find_tensor("v.vit_merger.attn_q.bias");
+            vm.wk        = mmproj_gguf_.find_tensor("v.vit_merger.attn_k.weight");
+            vm.kb        = mmproj_gguf_.find_tensor("v.vit_merger.attn_k.bias");
+            vm.wv        = mmproj_gguf_.find_tensor("v.vit_merger.attn_v.weight");
+            vm.vb        = mmproj_gguf_.find_tensor("v.vit_merger.attn_v.bias");
+            vm.wo        = mmproj_gguf_.find_tensor("v.vit_merger.attn_out.weight");
+            vm.ob        = mmproj_gguf_.find_tensor("v.vit_merger.attn_out.bias");
+            vm.ds_ln_w   = mmproj_gguf_.find_tensor("v.vit_merger.ds_ln.weight");
+            vm.ds_ln_b   = mmproj_gguf_.find_tensor("v.vit_merger.ds_ln.bias");
+            vm.ds_up_w   = mmproj_gguf_.find_tensor("v.vit_merger.ds_ffn_up.weight");
+            vm.ds_up_b   = mmproj_gguf_.find_tensor("v.vit_merger.ds_ffn_up.bias");
+            vm.ds_down_w = mmproj_gguf_.find_tensor("v.vit_merger.ds_ffn_down.weight");
+            vm.ds_down_b = mmproj_gguf_.find_tensor("v.vit_merger.ds_ffn_down.bias");
+            if (!vm.ln1_w || !vm.wq || !vm.wk || !vm.wv || !vm.wo || !vm.ds_ln_w || !vm.ds_up_w || !vm.ds_down_w) {
+                return PRT_ERR_CORRUPT_GGUF;
+            }
         }
+    } else if (hp_.vis_projector == VisionProjectorType::Idefics3) {
+        mm_proj_w_ = mmproj_gguf_.find_tensor("mm.model.fc.weight");
+        if (!mm_proj_w_) return PRT_ERR_CORRUPT_GGUF;
+    } else if (hp_.vis_projector == VisionProjectorType::LFM2) {
+        mm_input_norm_w_ = mmproj_gguf_.find_tensor("mm.input_norm.weight");
+        mm_input_norm_b_ = mmproj_gguf_.find_tensor("mm.input_norm.bias");
+        mm_up_w_         = mmproj_gguf_.find_tensor("mm.1.weight");
+        mm_up_b_         = mmproj_gguf_.find_tensor("mm.1.bias");
+        mm_down_w_       = mmproj_gguf_.find_tensor("mm.2.weight");
+        mm_down_b_       = mmproj_gguf_.find_tensor("mm.2.bias");
+        if (!mm_up_w_ || !mm_down_w_) return PRT_ERR_CORRUPT_GGUF;
+    } else if (hp_.vis_projector == VisionProjectorType::Qwen3VL) {
+        mm_up_w_   = mmproj_gguf_.find_tensor("mm.0.weight");
+        mm_up_b_   = mmproj_gguf_.find_tensor("mm.0.bias");
+        mm_down_w_ = mmproj_gguf_.find_tensor("mm.2.weight");
+        mm_down_b_ = mmproj_gguf_.find_tensor("mm.2.bias");
+        if (!mm_up_w_ || !mm_down_w_) return PRT_ERR_CORRUPT_GGUF;
+        if (hp_.n_deepstack_layers == 0) hp_.n_deepstack_layers = ds_found;
     }
 
     return PRT_OK;
@@ -797,13 +1136,13 @@ size_t EngineImpl::recommended_session_arena_bytes(uint32_t max_batch_tokens) co
     if (hp_.hybrid_qwen35) {
         const size_t value_dim = static_cast<size_t>(hp_.ssm_n_v_heads) * hp_.ssm_head_v_dim;
         per_tok_floats += q_dim * 3 + static_cast<size_t>(hp_.ssm_conv_channels()) * 2 + value_dim * 2 + 64;
+    } else if (hp_.hybrid_lfm2) {
+        per_tok_floats += h * 4 + 64;
     }
     size_t llm_bytes = static_cast<size_t>(max_batch_tokens) * per_tok_floats * sizeof(float)
                        + static_cast<size_t>(hp_.vocab_size) * sizeof(float) * 2
                        + 6 * 1024 * 1024; // includes 4 MB AMX strip-dequant tile
-    if (hp_.vis_minicpmv47) {
-        // Aspect-ratio 56px-aligned tiles can reach ~1280 patches (e.g. 560x448 -> 40x32=1280).
-        // Reserve room for largest tile + >=20 MB AMX strip buffer (peaks ~60 MB, ~130 MB total Dirty RAM / 350 MB!).
+    if (hp_.vis_projector == VisionProjectorType::MiniCPMV47) {
         const size_t np = std::max<size_t>(hp_.total_patches_per_slice(), 1280ULL);
         const size_t vh = hp_.vis_hidden_dim;
         const size_t vff = hp_.vis_ffn_dim;
@@ -813,6 +1152,17 @@ size_t EngineImpl::recommended_session_arena_bytes(uint32_t max_batch_tokens) co
         const size_t vis_bytes   = (3ULL * 560ULL * 560ULL
                                     + std::max({scoped_attn, scoped_ffn, scoped_ds})) * sizeof(float)
                                     + 22ULL * 1024ULL * 1024ULL;
+        llm_bytes = std::max(llm_bytes, vis_bytes);
+    } else if (hp_.vis_projector == VisionProjectorType::Idefics3 ||
+               hp_.vis_projector == VisionProjectorType::LFM2 ||
+               hp_.vis_projector == VisionProjectorType::Qwen3VL) {
+        const size_t np = 1024ULL; // covers 512x512 (32x32=1024) & Qwen3-VL 448x448 (28x28=784)
+        const size_t vh = hp_.vis_hidden_dim;
+        const size_t vff = hp_.vis_ffn_dim;
+        const size_t scoped_attn = np * (vh * 7) + np * np;
+        const size_t scoped_ffn  = np * (vh * 3 + vff);
+        const size_t vis_bytes   = (3ULL * 512ULL * 512ULL + std::max(scoped_attn, scoped_ffn)) * sizeof(float)
+                                   + 22ULL * 1024ULL * 1024ULL;
         llm_bytes = std::max(llm_bytes, vis_bytes);
     } else if (hp_.has_vision) {
         const size_t np = hp_.total_patches_per_slice();
@@ -1476,6 +1826,462 @@ prt_status_t EngineImpl::encode_image_minicpmv47(
     return PRT_OK;
 }
 
+// Unified SigLIP / SigLIP2 Vision Encoder for Idefics3 (SmolVLM2-500M) and LiquidAI LFM2.5-VL:
+// Supports fixed-tile CoreML 16-Core ANE offload + CPU AMX/GCD fallback with bilinear pos-embd resize.
+prt_status_t EngineImpl::encode_image_siglip_projector(
+    const prt_image_view_t& img,
+    StaticArena& vision_arena,
+    std::vector<float>& out_visual_embeds,
+    uint32_t& out_num_visual_tokens,
+    uint32_t& out_patches_total,
+    uint32_t& out_patches_cached,
+    double& out_preprocess_ms,
+    double& out_encode_ms,
+    VisualCanvasInfo* out_canvas
+) {
+    (void)out_patches_cached;
+    const uint32_t ps = hp_.vis_patch_size;
+    const uint32_t merge = std::max(1u, hp_.vis_spatial_merge);
+    // SmolVLM2 (idefics3): native 512x512 -> 32x32 patches -> 4x4 merge = 64 visual tokens.
+    // LFM2.5-VL (lfm2): 512x512 (32x32 patches -> 2x2 merge = 256 visual tokens for crisp OCR;
+    // falls back to native 256x256 when input is tiny <= 256px).
+    uint32_t tile_sz = hp_.vis_image_size;
+    if (hp_.vis_projector == VisionProjectorType::LFM2) {
+        tile_sz = (img.width <= 256 && img.height <= 256 && !vision_accel_) ? 256u : 512u;
+    }
+    const uint32_t pos_w = tile_sz / ps;
+    const uint32_t pos_h = tile_sz / ps;
+    const uint32_t n_pos = pos_w * pos_h;
+    const uint32_t out_w = pos_w / merge;
+    const uint32_t out_h = pos_h / merge;
+    const uint32_t n_out = out_w * out_h;
+
+    out_num_visual_tokens = n_out;
+    out_patches_total = n_pos;
+    out_visual_embeds.resize(static_cast<size_t>(n_out) * hp_.hidden_dim);
+
+    VisualCanvasInfo canvas;
+    canvas.projector = hp_.vis_projector;
+    canvas.ref_nx = out_w;
+    canvas.ref_ny = out_h;
+    VisualTileMeta tm {};
+    tm.tok_w = out_w;
+    tm.tok_h = out_h;
+    canvas.tiles.push_back(tm);
+
+    StaticArena::Scope tile_scope(vision_arena);
+    float* chw = vision_arena.alloc_array<float>(3ULL * tile_sz * tile_sz);
+    if (!chw) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+
+    auto t0 = Clock::now();
+    const bool use_native_preproc = (!img.plane0_data && img.platform_native_handle);
+    if (use_native_preproc) {
+        backend_->preprocess_image_fused(img, tile_sz, tile_sz, ps, hp_.image_mean, hp_.image_inv_std, chw, nullptr);
+    } else {
+        std::vector<uint8_t> rgb;
+        resize_rgb8_bicubic(img, tile_sz, tile_sz, rgb);
+        rgb8_crop_to_chw_norm(rgb.data(), tile_sz, 0, 0, tile_sz, tile_sz, hp_.image_mean, hp_.image_inv_std, chw);
+    }
+    auto t1 = Clock::now();
+    out_preprocess_ms = elapsed_ms(t0, t1);
+
+    auto te0 = Clock::now();
+    // Fast-path: CoreML 16-Core ANE or Qualcomm QNN HTP offload
+    if (vision_accel_ && vision_accel_->is_available() &&
+        vision_accel_->encode_fixed_slice(chw, tile_sz, out_visual_embeds.data(), n_out, hp_.hidden_dim)) {
+        auto te1 = Clock::now();
+        out_encode_ms = elapsed_ms(te0, te1);
+        if (out_canvas) *out_canvas = std::move(canvas);
+        return PRT_OK;
+    }
+
+    // CPU AMX + Head-Parallel GCD SigLIP / SigLIP2 fallback
+    const uint32_t vh = hp_.vis_hidden_dim;
+    const uint32_t vff = hp_.vis_ffn_dim;
+    const uint32_t nh = hp_.vis_n_heads;
+    const uint32_t hd = vh / nh;
+    const float eps = hp_.vis_ln_eps;
+    const float attn_scale = 1.0f / std::sqrt(static_cast<float>(hd));
+
+    float* x = vision_arena.alloc_array<float>(static_cast<size_t>(n_pos) * vh);
+    if (!x) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+
+    {
+        StaticArena::Scope p_scope(vision_arena);
+        const uint32_t patch_in = 3 * ps * ps;
+        float* cols = vision_arena.alloc_array<float>(static_cast<size_t>(n_pos) * patch_in);
+        if (!cols) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+        const size_t plane = static_cast<size_t>(tile_sz) * tile_sz;
+        for (uint32_t py = 0; py < pos_h; ++py) {
+            for (uint32_t px = 0; px < pos_w; ++px) {
+                float* dst = cols + static_cast<size_t>(py * pos_w + px) * patch_in;
+                size_t k = 0;
+                for (uint32_t c = 0; c < 3; ++c) {
+                    const float* cp = chw + c * plane;
+                    for (uint32_t dy = 0; dy < ps; ++dy) {
+                        const float* row = cp + static_cast<size_t>(py * ps + dy) * tile_sz + px * ps;
+                        std::memcpy(dst + k, row, ps * sizeof(float));
+                        k += ps;
+                    }
+                }
+            }
+        }
+        backend_->matmul(vis_patch_w_->type, vis_patch_w_->data, cols, x, n_pos, vh, patch_in, vision_arena);
+        add_bias_rows_inplace(x, n_pos, vh, vis_patch_b_);
+
+        if (vis_pos_embd_ && vis_pos_embd_->type == TensorType::F32) {
+            const auto* pos_tbl = static_cast<const float*>(vis_pos_embd_->data);
+            const uint32_t src_side = static_cast<uint32_t>(std::lround(std::sqrt(static_cast<double>(vis_pos_embd_->dims[1]))));
+            if (src_side == pos_w && src_side == pos_h) {
+                vec_add_scaled_inplace(x, pos_tbl, 1.0f, static_cast<size_t>(n_pos) * vh);
+            } else {
+                float* pos_rs = vision_arena.alloc_array<float>(static_cast<size_t>(n_pos) * vh);
+                if (!pos_rs) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+                bilinear_resize_pos_embd(pos_tbl, src_side, pos_w, pos_h, vh, /*align_corners=*/false, pos_rs);
+                vec_add_scaled_inplace(x, pos_rs, 1.0f, static_cast<size_t>(n_pos) * vh);
+            }
+        }
+    }
+
+    // Scoped ViT encoder blocks
+    {
+        StaticArena::Scope l_scope(vision_arena);
+        float* norm = vision_arena.alloc_array<float>(static_cast<size_t>(n_pos) * vh);
+        float* proj = vision_arena.alloc_array<float>(static_cast<size_t>(n_pos) * vh);
+        if (!norm || !proj) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+
+        for (uint32_t l = 0; l < hp_.vis_n_layers; ++l) {
+            const auto& vw = vis_layers_[l];
+            {
+                StaticArena::Scope a_scope(vision_arena);
+                float* q = vision_arena.alloc_array<float>(static_cast<size_t>(n_pos) * vh);
+                float* k = vision_arena.alloc_array<float>(static_cast<size_t>(n_pos) * vh);
+                float* v = vision_arena.alloc_array<float>(static_cast<size_t>(n_pos) * vh);
+                if (!q || !k || !v) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+                backend_->layernorm(x, static_cast<const float*>(vw.ln1_w->data),
+                                    vw.ln1_b ? static_cast<const float*>(vw.ln1_b->data) : nullptr,
+                                    norm, n_pos, vh, eps);
+                backend_->matmul(vw.wq->type, vw.wq->data, norm, q, n_pos, vh, vh, vision_arena);
+                add_bias_rows_inplace(q, n_pos, vh, vw.qb);
+                backend_->matmul(vw.wk->type, vw.wk->data, norm, k, n_pos, vh, vh, vision_arena);
+                add_bias_rows_inplace(k, n_pos, vh, vw.kb);
+                backend_->matmul(vw.wv->type, vw.wv->data, norm, v, n_pos, vh, vh, vision_arena);
+                add_bias_rows_inplace(v, n_pos, vh, vw.vb);
+                backend_->vit_bidirectional_attn(q, k, v, norm, n_pos, nh, hd, attn_scale, vision_arena);
+                backend_->matmul(vw.wo->type, vw.wo->data, norm, proj, n_pos, vh, vh, vision_arena);
+                add_bias_rows_inplace(proj, n_pos, vh, vw.ob);
+                vec_add_scaled_inplace(x, proj, 1.0f, static_cast<size_t>(n_pos) * vh);
+            }
+            {
+                StaticArena::Scope f_scope(vision_arena);
+                float* ffn = vision_arena.alloc_array<float>(static_cast<size_t>(n_pos) * vff);
+                if (!ffn) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+                backend_->layernorm(x, static_cast<const float*>(vw.ln2_w->data),
+                                    vw.ln2_b ? static_cast<const float*>(vw.ln2_b->data) : nullptr,
+                                    norm, n_pos, vh, eps);
+                backend_->matmul(vw.fc1_w->type, vw.fc1_w->data, norm, ffn, n_pos, vff, vh, vision_arena);
+                add_bias_rows_inplace(ffn, n_pos, vff, vw.fc1_b);
+                backend_->gelu_inplace(ffn, n_pos * vff);
+                backend_->matmul(vw.fc2_w->type, vw.fc2_w->data, ffn, proj, n_pos, vh, vff, vision_arena);
+                add_bias_rows_inplace(proj, n_pos, vh, vw.fc2_b);
+                vec_add_scaled_inplace(x, proj, 1.0f, static_cast<size_t>(n_pos) * vh);
+            }
+        }
+    }
+
+    if (vis_post_ln_w_) {
+        backend_->layernorm(x, static_cast<const float*>(vis_post_ln_w_->data),
+                            vis_post_ln_b_ ? static_cast<const float*>(vis_post_ln_b_->data) : nullptr,
+                            x, n_pos, vh, eps);
+    }
+
+    // Spatial PixelShuffle / PixelUnshuffle + Projector MLP
+    {
+        StaticArena::Scope m_scope(vision_arena);
+        const uint32_t merged_dim = vh * merge * merge;
+        float* merged = vision_arena.alloc_array<float>(static_cast<size_t>(n_out) * merged_dim);
+        if (!merged) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+        patch_merge_permute_rowmajor(x, pos_w, pos_h, vh, merge, merged);
+
+        if (hp_.vis_projector == VisionProjectorType::Idefics3) {
+            backend_->matmul(mm_proj_w_->type, mm_proj_w_->data, merged, out_visual_embeds.data(),
+                             n_out, hp_.hidden_dim, merged_dim, vision_arena);
+        } else {
+            // LFM2: optional mm.input_norm (eps=1e-5) -> mm.1 -> GELU -> mm.2
+            if (mm_input_norm_w_) {
+                backend_->layernorm(merged, static_cast<const float*>(mm_input_norm_w_->data),
+                                    mm_input_norm_b_ ? static_cast<const float*>(mm_input_norm_b_->data) : nullptr,
+                                    merged, n_out, merged_dim, 1e-5f);
+            }
+            const uint32_t up_dim = static_cast<uint32_t>(mm_up_w_->dims[1]);
+            float* mid = vision_arena.alloc_array<float>(static_cast<size_t>(n_out) * up_dim);
+            if (!mid) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+            backend_->matmul(mm_up_w_->type, mm_up_w_->data, merged, mid, n_out, up_dim, merged_dim, vision_arena);
+            add_bias_rows_inplace(mid, n_out, up_dim, mm_up_b_);
+            backend_->gelu_inplace(mid, n_out * up_dim);
+            backend_->matmul(mm_down_w_->type, mm_down_w_->data, mid, out_visual_embeds.data(),
+                             n_out, hp_.hidden_dim, up_dim, vision_arena);
+            add_bias_rows_inplace(out_visual_embeds.data(), n_out, hp_.hidden_dim, mm_down_b_);
+        }
+    }
+
+    auto te1 = Clock::now();
+    out_encode_ms = elapsed_ms(te0, te1);
+    if (out_canvas) *out_canvas = std::move(canvas);
+    return PRT_OK;
+}
+
+// Qwen3-VL Vision Encoder (24-layer 2D-RoPE ViT + Temporal Conv2D Pair + 3 DeepStack Mergers):
+// Supports single-shot CoreML 16-Core ANE offload returning packed [main | ds0 | ds1 | ds2] + CPU AMX/GCD fallback.
+prt_status_t EngineImpl::encode_image_qwen3vl(
+    const prt_image_view_t& img,
+    StaticArena& vision_arena,
+    std::vector<float>& out_visual_embeds,
+    uint32_t& out_num_visual_tokens,
+    uint32_t& out_patches_total,
+    uint32_t& out_patches_cached,
+    double& out_preprocess_ms,
+    double& out_encode_ms,
+    VisualCanvasInfo* out_canvas
+) {
+    (void)out_patches_cached;
+    const uint32_t ps = hp_.vis_patch_size;   // 16
+    const uint32_t merge = std::max(1u, hp_.vis_spatial_merge); // 2
+    // Fixed 448x448 (28x28=784 patches -> 14x14=196 visual tokens) balances crisp receipt OCR,
+    // ANE compatibility, and <200 MB Dirty RAM on 4GB iPhones.
+    const uint32_t tile_sz = 448u;
+    const uint32_t pos_w = tile_sz / ps;      // 28
+    const uint32_t pos_h = tile_sz / ps;      // 28
+    const uint32_t n_pos = pos_w * pos_h;     // 784
+    const uint32_t out_w = pos_w / merge;     // 14
+    const uint32_t out_h = pos_h / merge;     // 14
+    const uint32_t n_out = out_w * out_h;     // 196
+    const uint32_t n_ds  = hp_.n_deepstack_layers;
+
+    out_num_visual_tokens = n_out;
+    out_patches_total = n_pos;
+    out_visual_embeds.resize(static_cast<size_t>(n_out) * hp_.hidden_dim);
+
+    VisualCanvasInfo canvas;
+    canvas.projector = VisionProjectorType::Qwen3VL;
+    canvas.ref_nx = out_w;
+    canvas.ref_ny = out_h;
+    canvas.n_deepstack_layers = n_ds;
+    if (n_ds > 0) canvas.deepstack_embeds.resize(static_cast<size_t>(n_out) * n_ds * hp_.hidden_dim, 0.0f);
+    VisualTileMeta tm {};
+    tm.tok_w = out_w;
+    tm.tok_h = out_h;
+    canvas.tiles.push_back(tm);
+
+    StaticArena::Scope tile_scope(vision_arena);
+    float* chw = vision_arena.alloc_array<float>(3ULL * tile_sz * tile_sz);
+    if (!chw) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+
+    auto t0 = Clock::now();
+    const bool use_native_preproc = (!img.plane0_data && img.platform_native_handle);
+    if (use_native_preproc) {
+        backend_->preprocess_image_fused(img, tile_sz, tile_sz, ps, hp_.image_mean, hp_.image_inv_std, chw, nullptr);
+    } else {
+        std::vector<uint8_t> rgb;
+        resize_rgb8_bicubic(img, tile_sz, tile_sz, rgb);
+        rgb8_crop_to_chw_norm(rgb.data(), tile_sz, 0, 0, tile_sz, tile_sz, hp_.image_mean, hp_.image_inv_std, chw);
+    }
+    auto t1 = Clock::now();
+    out_preprocess_ms = elapsed_ms(t0, t1);
+
+    auto te0 = Clock::now();
+    // Fast-path: CoreML 16-Core ANE returning packed [n_out, (1 + n_ds) * hidden_dim]
+    if (vision_accel_ && vision_accel_->is_available()) {
+        const uint32_t packed_dim = hp_.hidden_dim * (1u + n_ds);
+        std::vector<float> packed(static_cast<size_t>(n_out) * packed_dim);
+        if (vision_accel_->encode_fixed_slice(chw, tile_sz, packed.data(), n_out, packed_dim)) {
+            const size_t h = hp_.hidden_dim;
+            for (uint32_t t = 0; t < n_out; ++t) {
+                const float* src = packed.data() + static_cast<size_t>(t) * packed_dim;
+                std::memcpy(out_visual_embeds.data() + static_cast<size_t>(t) * h, src, h * sizeof(float));
+                if (n_ds > 0) {
+                    std::memcpy(canvas.deepstack_embeds.data() + static_cast<size_t>(t) * n_ds * h,
+                                src + h, static_cast<size_t>(n_ds) * h * sizeof(float));
+                }
+            }
+            auto te1 = Clock::now();
+            out_encode_ms = elapsed_ms(te0, te1);
+            if (out_canvas) *out_canvas = std::move(canvas);
+            return PRT_OK;
+        }
+    }
+
+    // CPU AMX + Head-Parallel GCD Qwen3-VL ViT fallback
+    const uint32_t vh = hp_.vis_hidden_dim;
+    const uint32_t vff = hp_.vis_ffn_dim;
+    const uint32_t nh = hp_.vis_n_heads;
+    const uint32_t hd = vh / nh;
+    const float eps = hp_.vis_ln_eps;
+    const float attn_scale = 1.0f / std::sqrt(static_cast<float>(hd));
+
+    float* x = vision_arena.alloc_array<float>(static_cast<size_t>(n_pos) * vh);
+    if (!x) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+
+    // 1. Temporal-merge Conv2D (w0 + w1 on same still frame) + bias + align_corners bilinear pos_embd,
+    //    then reorder into 2x2 window-major order (ty, tx, dy, dx) matching mtmd_graph_qwen3vl!
+    {
+        StaticArena::Scope p_scope(vision_arena);
+        const uint32_t patch_in = 3 * ps * ps;
+        float* cols = vision_arena.alloc_array<float>(static_cast<size_t>(n_pos) * patch_in);
+        float* x_grid = vision_arena.alloc_array<float>(static_cast<size_t>(n_pos) * vh);
+        float* x_tmp  = vis_patch_w1_ ? vision_arena.alloc_array<float>(static_cast<size_t>(n_pos) * vh) : nullptr;
+        if (!cols || !x_grid || (vis_patch_w1_ && !x_tmp)) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+
+        const size_t plane = static_cast<size_t>(tile_sz) * tile_sz;
+        for (uint32_t py = 0; py < pos_h; ++py) {
+            for (uint32_t px = 0; px < pos_w; ++px) {
+                float* dst = cols + static_cast<size_t>(py * pos_w + px) * patch_in;
+                size_t k = 0;
+                for (uint32_t c = 0; c < 3; ++c) {
+                    const float* cp = chw + c * plane;
+                    for (uint32_t dy = 0; dy < ps; ++dy) {
+                        const float* row = cp + static_cast<size_t>(py * ps + dy) * tile_sz + px * ps;
+                        std::memcpy(dst + k, row, ps * sizeof(float));
+                        k += ps;
+                    }
+                }
+            }
+        }
+        backend_->matmul(vis_patch_w_->type, vis_patch_w_->data, cols, x_grid, n_pos, vh, patch_in, vision_arena);
+        if (vis_patch_w1_) {
+            backend_->matmul(vis_patch_w1_->type, vis_patch_w1_->data, cols, x_tmp, n_pos, vh, patch_in, vision_arena);
+            vec_add_scaled_inplace(x_grid, x_tmp, 1.0f, static_cast<size_t>(n_pos) * vh);
+        }
+        add_bias_rows_inplace(x_grid, n_pos, vh, vis_patch_b_);
+
+        if (vis_pos_embd_ && vis_pos_embd_->type == TensorType::F32) {
+            const auto* pos_tbl = static_cast<const float*>(vis_pos_embd_->data);
+            const uint32_t src_side = static_cast<uint32_t>(std::lround(std::sqrt(static_cast<double>(vis_pos_embd_->dims[1]))));
+            float* pos_rs = vision_arena.alloc_array<float>(static_cast<size_t>(n_pos) * vh);
+            if (!pos_rs) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+            bilinear_resize_pos_embd(pos_tbl, src_side, pos_w, pos_h, vh, /*align_corners=*/true, pos_rs);
+            vec_add_scaled_inplace(x_grid, pos_rs, 1.0f, static_cast<size_t>(n_pos) * vh);
+        }
+
+        // Spatial 2x2 window reorder: (ty, tx, dy, dx) so every 4 consecutive tokens form a merged group
+        uint32_t dst_tok = 0;
+        for (uint32_t ty = 0; ty < out_h; ++ty) {
+            for (uint32_t tx = 0; tx < out_w; ++tx) {
+                for (uint32_t dy = 0; dy < merge; ++dy) {
+                    for (uint32_t dx = 0; dx < merge; ++dx) {
+                        const uint32_t src_tok = (ty * merge + dy) * pos_w + (tx * merge + dx);
+                        std::memcpy(x + static_cast<size_t>(dst_tok++) * vh,
+                                    x_grid + static_cast<size_t>(src_tok) * vh, vh * sizeof(float));
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. 24-Layer Qwen3-VL ViT with fused QKV + 2D Vision RoPE + intermediate DeepStack mergers
+    {
+        StaticArena::Scope l_scope(vision_arena);
+        float* norm = vision_arena.alloc_array<float>(static_cast<size_t>(n_pos) * vh);
+        float* proj = vision_arena.alloc_array<float>(static_cast<size_t>(n_pos) * vh);
+        if (!norm || !proj) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+
+        uint32_t ds_idx = 0;
+        for (uint32_t l = 0; l < hp_.vis_n_layers; ++l) {
+            const auto& vw = vis_layers_[l];
+            {
+                StaticArena::Scope a_scope(vision_arena);
+                float* qkv = vision_arena.alloc_array<float>(static_cast<size_t>(n_pos) * 3 * vh);
+                float* q   = vision_arena.alloc_array<float>(static_cast<size_t>(n_pos) * vh);
+                float* k   = vision_arena.alloc_array<float>(static_cast<size_t>(n_pos) * vh);
+                float* v   = vision_arena.alloc_array<float>(static_cast<size_t>(n_pos) * vh);
+                if (!qkv || !q || !k || !v) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+
+                backend_->layernorm(x, static_cast<const float*>(vw.ln1_w->data),
+                                    vw.ln1_b ? static_cast<const float*>(vw.ln1_b->data) : nullptr,
+                                    norm, n_pos, vh, eps);
+                backend_->matmul(vw.wqkv->type, vw.wqkv->data, norm, qkv, n_pos, 3 * vh, vh, vision_arena);
+                add_bias_rows_inplace(qkv, n_pos, 3 * vh, vw.qkvb);
+                for (uint32_t t = 0; t < n_pos; ++t) {
+                    const float* row = qkv + static_cast<size_t>(t) * 3 * vh;
+                    std::memcpy(q + static_cast<size_t>(t) * vh, row + 0 * vh, vh * sizeof(float));
+                    std::memcpy(k + static_cast<size_t>(t) * vh, row + 1 * vh, vh * sizeof(float));
+                    std::memcpy(v + static_cast<size_t>(t) * vh, row + 2 * vh, vh * sizeof(float));
+                }
+                apply_qwen3vl_vision_rope_2d(q, pos_w, pos_h, merge, nh, hd);
+                apply_qwen3vl_vision_rope_2d(k, pos_w, pos_h, merge, nh, hd);
+
+                backend_->vit_bidirectional_attn(q, k, v, norm, n_pos, nh, hd, attn_scale, vision_arena);
+                backend_->matmul(vw.wo->type, vw.wo->data, norm, proj, n_pos, vh, vh, vision_arena);
+                add_bias_rows_inplace(proj, n_pos, vh, vw.ob);
+                vec_add_scaled_inplace(x, proj, 1.0f, static_cast<size_t>(n_pos) * vh);
+            }
+            {
+                StaticArena::Scope f_scope(vision_arena);
+                float* ffn = vision_arena.alloc_array<float>(static_cast<size_t>(n_pos) * vff);
+                if (!ffn) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+                backend_->layernorm(x, static_cast<const float*>(vw.ln2_w->data),
+                                    vw.ln2_b ? static_cast<const float*>(vw.ln2_b->data) : nullptr,
+                                    norm, n_pos, vh, eps);
+                backend_->matmul(vw.fc1_w->type, vw.fc1_w->data, norm, ffn, n_pos, vff, vh, vision_arena);
+                add_bias_rows_inplace(ffn, n_pos, vff, vw.fc1_b);
+                backend_->gelu_inplace(ffn, n_pos * vff);
+                backend_->matmul(vw.fc2_w->type, vw.fc2_w->data, ffn, proj, n_pos, vh, vff, vision_arena);
+                add_bias_rows_inplace(proj, n_pos, vh, vw.fc2_b);
+                vec_add_scaled_inplace(x, proj, 1.0f, static_cast<size_t>(n_pos) * vh);
+            }
+            // Extract DeepStack feature if present at this layer (layers 5, 11, 17 for Qwen3-VL-2B)
+            if (vw.has_deepstack() && ds_idx < n_ds) {
+                StaticArena::Scope ds_scope(vision_arena);
+                const uint32_t m_dim = vh * merge * merge; // 4096
+                const uint32_t fc1_d = static_cast<uint32_t>(vw.ds_fc1_w->dims[1]);
+                float* ds_in  = vision_arena.alloc_array<float>(static_cast<size_t>(n_out) * m_dim);
+                float* ds_mid = vision_arena.alloc_array<float>(static_cast<size_t>(n_out) * fc1_d);
+                float* ds_out = vision_arena.alloc_array<float>(static_cast<size_t>(n_out) * hp_.hidden_dim);
+                if (!ds_in || !ds_mid || !ds_out) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+                backend_->layernorm(x, static_cast<const float*>(vw.ds_norm_w->data),
+                                    vw.ds_norm_b ? static_cast<const float*>(vw.ds_norm_b->data) : nullptr,
+                                    ds_in, n_out, m_dim, eps);
+                backend_->matmul(vw.ds_fc1_w->type, vw.ds_fc1_w->data, ds_in, ds_mid, n_out, fc1_d, m_dim, vision_arena);
+                add_bias_rows_inplace(ds_mid, n_out, fc1_d, vw.ds_fc1_b);
+                backend_->gelu_inplace(ds_mid, n_out * fc1_d);
+                backend_->matmul(vw.ds_fc2_w->type, vw.ds_fc2_w->data, ds_mid, ds_out, n_out, hp_.hidden_dim, fc1_d, vision_arena);
+                add_bias_rows_inplace(ds_out, n_out, hp_.hidden_dim, vw.ds_fc2_b);
+                const size_t h = hp_.hidden_dim;
+                for (uint32_t t = 0; t < n_out; ++t) {
+                    std::memcpy(canvas.deepstack_embeds.data() + (static_cast<size_t>(t) * n_ds + ds_idx) * h,
+                                ds_out + static_cast<size_t>(t) * h, h * sizeof(float));
+                }
+                ++ds_idx;
+            }
+        }
+    }
+
+    // 3. Final post_ln (per patch) -> zero-copy 2x2 grouped mm.0 -> GELU -> mm.2
+    if (vis_post_ln_w_) {
+        backend_->layernorm(x, static_cast<const float*>(vis_post_ln_w_->data),
+                            vis_post_ln_b_ ? static_cast<const float*>(vis_post_ln_b_->data) : nullptr,
+                            x, n_pos, vh, eps);
+    }
+    {
+        StaticArena::Scope m_scope(vision_arena);
+        const uint32_t m_dim = vh * merge * merge; // 4096
+        const uint32_t up_dim = static_cast<uint32_t>(mm_up_w_->dims[1]);
+        float* mid = vision_arena.alloc_array<float>(static_cast<size_t>(n_out) * up_dim);
+        if (!mid) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+        backend_->matmul(mm_up_w_->type, mm_up_w_->data, x, mid, n_out, up_dim, m_dim, vision_arena);
+        add_bias_rows_inplace(mid, n_out, up_dim, mm_up_b_);
+        backend_->gelu_inplace(mid, n_out * up_dim);
+        backend_->matmul(mm_down_w_->type, mm_down_w_->data, mid, out_visual_embeds.data(),
+                         n_out, hp_.hidden_dim, up_dim, vision_arena);
+        add_bias_rows_inplace(out_visual_embeds.data(), n_out, hp_.hidden_dim, mm_down_b_);
+    }
+
+    auto te1 = Clock::now();
+    out_encode_ms = elapsed_ms(te0, te1);
+    if (out_canvas) *out_canvas = std::move(canvas);
+    return PRT_OK;
+}
+
 prt_status_t EngineImpl::encode_image(
     const prt_image_view_t& img,
     StaticArena& vision_arena,
@@ -1499,8 +2305,21 @@ prt_status_t EngineImpl::encode_image(
         return PRT_ERR_INVALID_ARGUMENT;
     }
 
-    if (hp_.vis_minicpmv47) {
+    if (hp_.vis_projector == VisionProjectorType::MiniCPMV47) {
         return encode_image_minicpmv47(
+            img, vision_arena, out_visual_embeds, out_num_visual_tokens,
+            out_patches_total, out_patches_cached, out_preprocess_ms, out_encode_ms, out_canvas
+        );
+    }
+    if (hp_.vis_projector == VisionProjectorType::Idefics3 ||
+        hp_.vis_projector == VisionProjectorType::LFM2) {
+        return encode_image_siglip_projector(
+            img, vision_arena, out_visual_embeds, out_num_visual_tokens,
+            out_patches_total, out_patches_cached, out_preprocess_ms, out_encode_ms, out_canvas
+        );
+    }
+    if (hp_.vis_projector == VisionProjectorType::Qwen3VL) {
+        return encode_image_qwen3vl(
             img, vision_arena, out_visual_embeds, out_num_visual_tokens,
             out_patches_total, out_patches_cached, out_preprocess_ms, out_encode_ms, out_canvas
         );
@@ -1564,12 +2383,19 @@ prt_status_t EngineImpl::forward_llm_embeddings(
     float* out_last_logits,
     const int32_t* pos_4d,
     const uint32_t* active_logit_rows,
-    uint32_t num_active_logit_rows
+    uint32_t num_active_logit_rows,
+    const DeepStackBatchView* deepstack
 ) {
     if (hp_.hybrid_qwen35) {
         return forward_qwen35_hybrid(
             input_embeds, batch_m, start_pos, kv_cache, arena, out_last_logits,
             pos_4d, active_logit_rows, num_active_logit_rows
+        );
+    }
+    if (hp_.hybrid_lfm2) {
+        return forward_lfm2_hybrid(
+            input_embeds, batch_m, start_pos, kv_cache, arena, out_last_logits,
+            active_logit_rows, num_active_logit_rows
         );
     }
     if (batch_m == 0) return PRT_ERR_INVALID_ARGUMENT;
@@ -1652,8 +2478,15 @@ prt_status_t EngineImpl::forward_llm_embeddings(
             backend_->rmsnorm(k_buf, static_cast<const float*>(lw.k_norm->data), k_buf, batch_m * hp_.n_kv_heads, hp_.head_dim, hp_.rms_eps);
         }
 
-        backend_->rope_inplace(q_buf, batch_m, hp_.n_heads, hp_.head_dim, pos_ids, hp_.rope_theta, hp_.rope_neox);
-        backend_->rope_inplace(k_buf, batch_m, hp_.n_kv_heads, hp_.head_dim, pos_ids, hp_.rope_theta, hp_.rope_neox);
+        if (hp_.use_imrope && pos_4d) {
+            apply_interleaved_mrope(q_buf, batch_m, hp_.n_heads, hp_.head_dim, hp_.rope_dims,
+                                    hp_.rope_theta, hp_.mrope_sections, pos_4d, rope_base);
+            apply_interleaved_mrope(k_buf, batch_m, hp_.n_kv_heads, hp_.head_dim, hp_.rope_dims,
+                                    hp_.rope_theta, hp_.mrope_sections, pos_4d, rope_base);
+        } else {
+            backend_->rope_inplace(q_buf, batch_m, hp_.n_heads, hp_.head_dim, pos_ids, hp_.rope_theta, hp_.rope_neox);
+            backend_->rope_inplace(k_buf, batch_m, hp_.n_kv_heads, hp_.head_dim, pos_ids, hp_.rope_theta, hp_.rope_neox);
+        }
 
         backend_->gqa_attention_q8kv(
             l, q_buf, k_buf, v_buf, attn_out,
@@ -1669,6 +2502,17 @@ prt_status_t EngineImpl::forward_llm_embeddings(
         backend_->swiglu(gate_buf, up_buf, act_buf, batch_m * ffn);
         linear_op(lw.w_down, act_buf, proj_out, h, ffn);
         vec_add_scaled_inplace(x, proj_out, hp_.scale_depth_factor, static_cast<size_t>(batch_m) * h);
+
+        // Qwen3-VL DeepStack visual injection into early LLM layers (l = 0..n_deepstack_layers-1)
+        if (deepstack && deepstack->data && l < deepstack->n_layers) {
+            for (uint32_t k = 0; k < deepstack->count; ++k) {
+                const uint32_t m_idx = deepstack->batch_offset + k;
+                if (m_idx < batch_m) {
+                    const float* ds_vec = deepstack->data + (static_cast<size_t>(k) * deepstack->n_layers + l) * h;
+                    vec_add_scaled_inplace(x + static_cast<size_t>(m_idx) * h, ds_vec, 1.0f, h);
+                }
+            }
+        }
     }
 
     kv_cache.advance_seq_len(start_pos + batch_m);
@@ -1937,6 +2781,120 @@ prt_status_t EngineImpl::forward_qwen35_hybrid(
     return PRT_OK;
 }
 
+// ── LiquidAI LFM2 / LFM2.5-VL Hybrid Forward (Gated ShortConv + Sparse GQA) ──
+prt_status_t EngineImpl::forward_lfm2_hybrid(
+    const float* input_embeds,
+    uint32_t M,
+    uint32_t start_pos,
+    QuantizedKVCache& kv,
+    StaticArena& arena,
+    float* out_last_logits,
+    const uint32_t* active_logit_rows,
+    uint32_t num_active_logit_rows
+) {
+    if (M == 0) return PRT_ERR_INVALID_ARGUMENT;
+    if (start_pos + M > kv.max_seq_len()) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+    if (kv.num_recurrent_layers() != hp_.n_rec_layers) return PRT_ERR_INVALID_ARGUMENT;
+
+    StaticArena::Scope scope(arena);
+    const uint32_t h = hp_.hidden_dim;
+    const uint32_t ffn = hp_.ffn_dim;
+    const uint32_t nh = hp_.n_heads;
+    const uint32_t nkv = hp_.n_kv_heads;
+    const uint32_t hd = hp_.head_dim;
+    const uint32_t q_dim = nh * hd;
+    const uint32_t kv_dim = nkv * hd;
+    const uint32_t Kc = hp_.ssm_conv_kernel;
+    const float eps = hp_.rms_eps;
+    const float attn_scale = 1.0f / std::sqrt(static_cast<float>(hd));
+
+    float* x        = arena.alloc_array<float>(static_cast<size_t>(M) * h);
+    float* xn       = arena.alloc_array<float>(static_cast<size_t>(M) * h);
+    float* proj     = arena.alloc_array<float>(static_cast<size_t>(M) * h);
+    float* bcx      = arena.alloc_array<float>(static_cast<size_t>(M) * 3 * h);
+    float* conv_y   = arena.alloc_array<float>(static_cast<size_t>(M) * h);
+    float* q_buf    = arena.alloc_array<float>(static_cast<size_t>(M) * q_dim);
+    float* k_buf    = arena.alloc_array<float>(static_cast<size_t>(M) * kv_dim);
+    float* v_buf    = arena.alloc_array<float>(static_cast<size_t>(M) * kv_dim);
+    float* attn_out = arena.alloc_array<float>(static_cast<size_t>(M) * q_dim);
+    float* gate_buf = arena.alloc_array<float>(static_cast<size_t>(M) * ffn);
+    float* up_buf   = arena.alloc_array<float>(static_cast<size_t>(M) * ffn);
+    float* act_buf  = arena.alloc_array<float>(static_cast<size_t>(M) * ffn);
+    uint32_t* pos_ids = arena.alloc_array<uint32_t>(M);
+    if (!x || !xn || !proj || !bcx || !conv_y || !q_buf || !k_buf || !v_buf ||
+        !attn_out || !gate_buf || !up_buf || !act_buf || !pos_ids) {
+        return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+    }
+
+    std::memcpy(x, input_embeds, static_cast<size_t>(M) * h * sizeof(float));
+    const uint32_t rope_base = kv.current_rope_pos();
+    for (uint32_t m = 0; m < M; ++m) pos_ids[m] = rope_base + m;
+
+    auto linear = [&](const TensorView* w, const float* in, float* out, uint32_t out_d, uint32_t in_d) {
+        if (M == 1) backend_->matvec(w->type, w->data, in, out, out_d, in_d, arena);
+        else        backend_->matmul(w->type, w->data, in, out, M, out_d, in_d, arena);
+    };
+    auto linear_pair = [&](const TensorView* wa, const TensorView* wb, const float* in,
+                           float* oa, float* ob, uint32_t da, uint32_t db, uint32_t in_d) {
+        if (M == 1 && wa->type == wb->type) {
+            backend_->matvec_pair(wa->type, wa->data, wb->data, in, oa, ob, da, db, in_d, arena);
+        } else {
+            linear(wa, in, oa, da, in_d);
+            linear(wb, in, ob, db, in_d);
+        }
+    };
+
+    for (uint32_t l = 0; l < hp_.n_layers; ++l) {
+        const auto& lw = llm_layers_[l];
+        const uint32_t slot = hp_.layer_slot[l];
+        backend_->rmsnorm(x, static_cast<const float*>(lw.attn_norm->data), xn, M, h, eps);
+
+        if (hp_.is_recurrent[l]) {
+            linear(lw.sc_in_proj, xn, bcx, 3 * h, h);
+            const float* cw = static_cast<const float*>(lw.sc_conv->data);
+            float* cs = kv.conv_state(slot);
+            for (uint32_t t = 0; t < M; ++t) {
+                lfm2_shortconv_step(bcx + static_cast<size_t>(t) * 3 * h, cw, cs,
+                                    conv_y + static_cast<size_t>(t) * h, h, Kc);
+            }
+            linear(lw.sc_out_proj, conv_y, proj, h, h);
+        } else {
+            linear(lw.wq, xn, q_buf, q_dim, h);
+            linear_pair(lw.wk, lw.wv, xn, k_buf, v_buf, kv_dim, kv_dim, h);
+            backend_->rmsnorm(q_buf, static_cast<const float*>(lw.q_norm->data), q_buf, M * nh, hd, eps);
+            backend_->rmsnorm(k_buf, static_cast<const float*>(lw.k_norm->data), k_buf, M * nkv, hd, eps);
+            backend_->rope_inplace(q_buf, M, nh, hd, pos_ids, hp_.rope_theta, true);
+            backend_->rope_inplace(k_buf, M, nkv, hd, pos_ids, hp_.rope_theta, true);
+            backend_->gqa_attention_q8kv(slot, q_buf, k_buf, v_buf, attn_out,
+                                         M, start_pos, nh, nkv, hd, attn_scale, kv, arena);
+            linear(lw.wo, attn_out, proj, h, q_dim);
+        }
+        vec_add_scaled_inplace(x, proj, 1.0f, static_cast<size_t>(M) * h);
+
+        backend_->rmsnorm(x, static_cast<const float*>(lw.ffn_norm->data), xn, M, h, eps);
+        linear_pair(lw.w_gate, lw.w_up, xn, gate_buf, up_buf, ffn, ffn, h);
+        backend_->swiglu(gate_buf, up_buf, act_buf, M * ffn);
+        linear(lw.w_down, act_buf, proj, h, ffn);
+        vec_add_scaled_inplace(x, proj, 1.0f, static_cast<size_t>(M) * h);
+    }
+
+    kv.advance_seq_len(start_pos + M);
+    kv.advance_rope_pos(M);
+
+    if (out_last_logits) {
+        const float* last_hidden = x + static_cast<size_t>(M - 1) * h;
+        backend_->rmsnorm(last_hidden, static_cast<const float*>(output_norm_->data), xn, 1, h, eps);
+        if (active_logit_rows && num_active_logit_rows > 0 && num_active_logit_rows * 8u < hp_.vocab_size &&
+            tokenizer_.vocab_size() <= hp_.vocab_size) {
+            backend_->matvec_rows(output_weight_->type, output_weight_->data, xn, out_last_logits,
+                                  active_logit_rows, num_active_logit_rows, h, arena);
+        } else {
+            backend_->matvec(output_weight_->type, output_weight_->data, xn, out_last_logits, hp_.vocab_size, h, arena);
+        }
+    }
+    return PRT_OK;
+}
+
 // ── SessionImpl ─────────────────────────────────────────────────────────────
 
 SessionImpl::SessionImpl(EngineImpl& engine) : engine_(engine) {}
@@ -1945,13 +2903,26 @@ prt_status_t SessionImpl::init() {
     const auto& hp = engine_.hparams();
     const auto& pol = engine_.memory_policy();
 
-    const uint32_t kv_layers = hp.hybrid_qwen35 ? std::max(1u, hp.n_attn_layers) : hp.n_layers;
-    if (!kv_cache_.init(kv_layers, pol.default_context_tokens, hp.n_kv_heads, hp.head_dim)) {
+    const uint32_t kv_layers = (hp.hybrid_qwen35 || hp.hybrid_lfm2) ? std::max(1u, hp.n_attn_layers) : hp.n_layers;
+    uint32_t ctx_tokens = pol.default_context_tokens;
+    // On 4GB strict devices with caller-auto context, cap large 28-layer 2B models (e.g. Qwen3-VL-2B)
+    // so Q8 KV cache stays <= ~64 MB and peak Dirty RAM stays well under the 350 MB iOS Jetsam gate.
+    if (engine_.config().max_context_tokens == 0 && pol.tier == PRT_MEM_TIER_4GB_STRICT && ctx_tokens > 1024u) {
+        const size_t bytes_per_tok = static_cast<size_t>(kv_layers) * hp.n_kv_heads * (hp.head_dim / QK8_0) * sizeof(BlockQ8_0) * 2;
+        if (bytes_per_tok * ctx_tokens > 96ULL * 1024ULL * 1024ULL) {
+            ctx_tokens = 1024u;
+        }
+    }
+    if (!kv_cache_.init(kv_layers, ctx_tokens, hp.n_kv_heads, hp.head_dim)) {
         return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
     }
     if (hp.hybrid_qwen35) {
         const size_t ssm_elems = static_cast<size_t>(hp.ssm_n_v_heads) * hp.ssm_head_v_dim * hp.ssm_head_k_dim;
         if (!kv_cache_.init_recurrent(hp.n_rec_layers, hp.ssm_conv_kernel - 1, hp.ssm_conv_channels(), ssm_elems)) {
+            return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+        }
+    } else if (hp.hybrid_lfm2) {
+        if (!kv_cache_.init_recurrent(hp.n_rec_layers, hp.ssm_conv_kernel - 1, hp.hidden_dim, 0)) {
             return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
         }
     }
@@ -2015,20 +2986,32 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
     const auto& tok = engine_.tokenizer();
     const bool add_bos = tok.should_add_bos() && (kv_cache_.current_len() == 0);
     const std::string prompt_str = prompt_utf8 ? std::string(prompt_utf8) : std::string();
-    const bool is_mcpm47_vlm = (optional_canvas && optional_canvas->is_minicpmv47_canvas &&
-                                num_visual_tokens > 0 && optional_visual_embeds != nullptr);
+    const VisionProjectorType vproj = (optional_canvas && num_visual_tokens > 0 && optional_visual_embeds != nullptr)
+        ? optional_canvas->projector
+        : VisionProjectorType::None;
+    const bool is_mcpm47_vlm  = (vproj == VisionProjectorType::MiniCPMV47) ||
+                                (optional_canvas && optional_canvas->is_minicpmv47_canvas && num_visual_tokens > 0 && optional_visual_embeds != nullptr);
+    const bool is_qwen3vl_vlm = (vproj == VisionProjectorType::Qwen3VL);
+    const bool is_lfm2_vlm    = (vproj == VisionProjectorType::LFM2);
+    const bool is_idefics3_vlm= (vproj == VisionProjectorType::Idefics3);
+
+    auto split_media_placeholder = [](const std::string& s, std::string& pre, std::string& suf) -> bool {
+        for (const char* marker : {"<|image_pad|>", "<__media__>", "<image>"}) {
+            const size_t pos = s.find(marker);
+            if (pos != std::string::npos) {
+                pre = s.substr(0, pos);
+                suf = s.substr(pos + std::strlen(marker));
+                return true;
+            }
+        }
+        return false;
+    };
 
     std::vector<uint32_t> prefix_toks;
     std::vector<uint32_t> suffix_toks;
     if (is_mcpm47_vlm) {
         std::string pre_s, suf_s;
-        const size_t p_pad = prompt_str.find("<|image_pad|>");
-        const size_t p_med = prompt_str.find("<__media__>");
-        if (p_pad != std::string::npos || p_med != std::string::npos) {
-            const size_t mpos = (p_pad != std::string::npos) ? p_pad : p_med;
-            const size_t mlen = (p_pad != std::string::npos) ? 13u : 11u;
-            pre_s = prompt_str.substr(0, mpos);
-            suf_s = prompt_str.substr(mpos + mlen);
+        if (split_media_placeholder(prompt_str, pre_s, suf_s)) {
             if (pre_s.size() < 7 || pre_s.compare(pre_s.size() - 7, 7, "<image>") != 0) {
                 pre_s += "<image_id>0</image_id><image>";
             }
@@ -2045,6 +3028,62 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
             }
         }
         prefix_toks = tok.encode(pre_s, add_bos);
+        suffix_toks = tok.encode(suf_s, false);
+    } else if (is_qwen3vl_vlm) {
+        std::string pre_s, suf_s;
+        if (split_media_placeholder(prompt_str, pre_s, suf_s)) {
+            if (pre_s.find("<|vision_start|>") == std::string::npos) pre_s += "<|vision_start|>";
+            if (suf_s.find("<|vision_end|>") == std::string::npos)   suf_s = "<|vision_end|>" + suf_s;
+        } else {
+            const std::string user_hdr = "<|im_start|>user\n";
+            const size_t u_pos = prompt_str.find(user_hdr);
+            if (u_pos != std::string::npos) {
+                const size_t after = u_pos + user_hdr.size();
+                pre_s = prompt_str.substr(0, after) + "<|vision_start|>";
+                suf_s = "<|vision_end|>" + prompt_str.substr(after);
+            } else {
+                pre_s = "<|im_start|>user\n<|vision_start|>";
+                suf_s = "<|vision_end|>" + prompt_str + "<|im_end|>\n<|im_start|>assistant\n";
+            }
+        }
+        prefix_toks = tok.encode(pre_s, add_bos);
+        suffix_toks = tok.encode(suf_s, false);
+    } else if (is_lfm2_vlm) {
+        std::string pre_s, suf_s;
+        if (split_media_placeholder(prompt_str, pre_s, suf_s)) {
+            if (pre_s.find("<|image_start|>") == std::string::npos) pre_s += "<|image_start|>";
+            if (suf_s.find("<|image_end|>") == std::string::npos)   suf_s = "<|image_end|>" + suf_s;
+        } else {
+            const std::string user_hdr = "<|im_start|>user\n";
+            const size_t u_pos = prompt_str.find(user_hdr);
+            if (u_pos != std::string::npos) {
+                const size_t after = u_pos + user_hdr.size();
+                pre_s = prompt_str.substr(0, after) + "<|image_start|>";
+                suf_s = "<|image_end|>" + prompt_str.substr(after);
+            } else {
+                pre_s = "<|im_start|>user\n<|image_start|>";
+                suf_s = "<|image_end|>" + prompt_str + "<|im_end|>\n<|im_start|>assistant\n";
+            }
+        }
+        prefix_toks = tok.encode(pre_s, add_bos);
+        suffix_toks = tok.encode(suf_s, false);
+    } else if (is_idefics3_vlm) {
+        std::string pre_s, suf_s;
+        if (split_media_placeholder(prompt_str, pre_s, suf_s)) {
+            if (pre_s.find("<global-img>") == std::string::npos) pre_s += "<fake_token_around_image><global-img>";
+            if (suf_s.find("<fake_token_around_image>") == std::string::npos) suf_s = "<fake_token_around_image>" + suf_s;
+        } else if (prompt_str.find("User:") != std::string::npos) {
+            const size_t u_pos = prompt_str.find("User:");
+            const size_t after = u_pos + 5;
+            pre_s = prompt_str.substr(0, after) + "<fake_token_around_image><global-img>";
+            suf_s = "<fake_token_around_image>" + prompt_str.substr(after);
+        } else {
+            pre_s = "User:<fake_token_around_image><global-img>";
+            suf_s = "<fake_token_around_image>" + prompt_str + "<end_of_utterance>\nAssistant:";
+        }
+        // SmolVLM2 BOS token (id=1) is `<|im_start|>`: avoid doubling if caller already prefixed `<|im_start|>`.
+        const bool smol_bos = add_bos && (pre_s.compare(0, 12, "<|im_start|>") != 0);
+        prefix_toks = tok.encode(pre_s, smol_bos);
         suffix_toks = tok.encode(suf_s, false);
     } else {
         suffix_toks = tok.encode(prompt_str, add_bos);
@@ -2091,11 +3130,12 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
         std::vector<float> full_embeds(static_cast<size_t>(full_len) * hp.hidden_dim);
         std::vector<int32_t> full_pos_4d;
         uint32_t final_rope_pos = kv_cache_.current_rope_pos();
+        const uint32_t vis_start_in_full = static_cast<uint32_t>(prefix_toks.size());
 
-        if (is_mcpm47_vlm) {
+        if (is_mcpm47_vlm || is_qwen3vl_vlm) {
             full_pos_4d.reserve(static_cast<size_t>(full_len) * 4);
             size_t cur = 0;
-            // (a) Prefix text tokens (<|im_start|>user\n<image_id>0</image_id><image>)
+            // (a) Prefix text tokens
             if (!prefix_toks.empty()) {
                 engine_.embed_tokens(prefix_toks.data(), static_cast<uint32_t>(prefix_toks.size()),
                                      full_embeds.data() + cur * hp.hidden_dim);
@@ -2106,14 +3146,30 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
                 }
                 cur += prefix_toks.size();
             }
-            // (b) Visual canvas + separator suffix embeddings with exact MiniCPM-V 4.7 ZYXT IMRoPE positions
+            // (b) Visual tokens with model-native 3D/4D IMRoPE coordinates
             std::memcpy(full_embeds.data() + cur * hp.hidden_dim,
                         optional_visual_embeds,
                         static_cast<size_t>(num_visual_tokens) * hp.hidden_dim * sizeof(float));
-            const uint32_t canvas_n_pos = build_minicpmv47_canvas_positions(
-                *optional_canvas, final_rope_pos, hp.rope_section_order_zyxt, full_pos_4d
-            );
-            final_rope_pos += canvas_n_pos;
+            if (is_mcpm47_vlm) {
+                const uint32_t canvas_n_pos = build_minicpmv47_canvas_positions(
+                    *optional_canvas, final_rope_pos, hp.rope_section_order_zyxt, full_pos_4d
+                );
+                final_rope_pos += canvas_n_pos;
+            } else {
+                // Qwen3-VL 3D TYXZ IMRoPE: (pos_0, pos_0 + r, pos_0 + c, 0), advance by max(tok_w, tok_h)
+                const uint32_t tw = optional_canvas->ref_nx;
+                const uint32_t th = optional_canvas->ref_ny;
+                const int32_t p0 = static_cast<int32_t>(final_rope_pos);
+                for (uint32_t r = 0; r < th; ++r) {
+                    for (uint32_t c = 0; c < tw; ++c) {
+                        full_pos_4d.push_back(p0);
+                        full_pos_4d.push_back(p0 + static_cast<int32_t>(r));
+                        full_pos_4d.push_back(p0 + static_cast<int32_t>(c));
+                        full_pos_4d.push_back(0);
+                    }
+                }
+                final_rope_pos += std::max(tw, th);
+            }
             cur += num_visual_tokens;
             // (c) Suffix text tokens + fused initial JSON jump-ahead tokens
             if (!suffix_toks.empty()) {
@@ -2138,8 +3194,13 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
             }
         } else {
             size_t cur = 0;
+            if (!prefix_toks.empty()) {
+                engine_.embed_tokens(prefix_toks.data(), static_cast<uint32_t>(prefix_toks.size()),
+                                     full_embeds.data() + cur * hp.hidden_dim);
+                cur += prefix_toks.size();
+            }
             if (num_visual_tokens > 0 && optional_visual_embeds) {
-                std::memcpy(full_embeds.data(), optional_visual_embeds,
+                std::memcpy(full_embeds.data() + cur * hp.hidden_dim, optional_visual_embeds,
                             static_cast<size_t>(num_visual_tokens) * hp.hidden_dim * sizeof(float));
                 cur += num_visual_tokens;
             }
@@ -2157,6 +3218,8 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
         }
 
         // Chunked prefill keeps StaticArena compact (<48 MB) even for multi-slice HD images!
+        const bool has_ds = (is_qwen3vl_vlm && optional_canvas && optional_canvas->n_deepstack_layers > 0 &&
+                             !optional_canvas->deepstack_embeds.empty());
         const uint32_t* pre_sparse_ids = nullptr;
         uint32_t pre_sparse_cnt = 0;
         if (constrained) json_fsm_.sparse_candidate_tokens(pre_sparse_ids, pre_sparse_cnt);
@@ -2165,6 +3228,21 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
             const uint32_t cnt = std::min(chunk_lim, full_len - off);
             const bool is_last = (off + cnt == full_len);
             const int32_t* pos_ptr = full_pos_4d.empty() ? nullptr : (full_pos_4d.data() + static_cast<size_t>(off) * 4);
+            DeepStackBatchView ds_view {};
+            const DeepStackBatchView* ds_ptr = nullptr;
+            if (has_ds) {
+                const uint32_t ov_lo = std::max(off, vis_start_in_full);
+                const uint32_t ov_hi = std::min(off + cnt, vis_start_in_full + num_visual_tokens);
+                if (ov_lo < ov_hi) {
+                    const uint32_t vis_idx = ov_lo - vis_start_in_full;
+                    ds_view.data = optional_canvas->deepstack_embeds.data() +
+                                   static_cast<size_t>(vis_idx) * optional_canvas->n_deepstack_layers * hp.hidden_dim;
+                    ds_view.batch_offset = ov_lo - off;
+                    ds_view.count = ov_hi - ov_lo;
+                    ds_view.n_layers = optional_canvas->n_deepstack_layers;
+                    ds_ptr = &ds_view;
+                }
+            }
             prt_status_t st = engine_.forward_llm_embeddings(
                 full_embeds.data() + static_cast<size_t>(off) * hp.hidden_dim,
                 cnt,
@@ -2174,7 +3252,8 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
                 is_last ? logits : nullptr,
                 pos_ptr,
                 is_last ? pre_sparse_ids : nullptr,
-                is_last ? pre_sparse_cnt : 0u
+                is_last ? pre_sparse_cnt : 0u,
+                ds_ptr
             );
             if (st != PRT_OK) return st;
         }
@@ -2371,7 +3450,7 @@ prt_status_t SessionImpl::generate(
         user_data,
         out_text,
         out_metrics,
-        canvas.is_minicpmv47_canvas ? &canvas : nullptr
+        (canvas.projector != VisionProjectorType::None || canvas.is_minicpmv47_canvas) ? &canvas : nullptr
     );
 }
 
@@ -2778,7 +3857,7 @@ prt_status_t prt_extract_json_batch_pipelined(
                 nullptr,
                 json_out,
                 im,
-                item.canvas.is_minicpmv47_canvas ? &item.canvas : nullptr
+                (item.canvas.projector != pocketrt::VisionProjectorType::None || item.canvas.is_minicpmv47_canvas) ? &item.canvas : nullptr
             );
         }
         if (st != PRT_OK && first_err == PRT_OK) first_err = st;
