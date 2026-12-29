@@ -10,10 +10,10 @@
 
 <p>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-16a34a?style=flat-square" alt="MIT License"></a>
-  <a href="docs/BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/iOS_arm64_Delta-+287.0_KB-b04322?style=flat-square" alt="iOS Binary Delta"></a>
-  <a href="docs/BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/Android_AAR-234.4_KB_(16KB_Aligned)-0d9488?style=flat-square" alt="Android AAR Size"></a>
-  <a href="docs/BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/iPhone_13_4--VLM_ANE-86--151ms_ViT_%7C_16--117_tok%2Fs_%7C_62--115MB_RAM-0f172a?style=flat-square" alt="iPhone 13 4-Family VLM CoreML ANE Verified"></a>
-  <a href="AGENTS.md"><img src="https://img.shields.io/badge/4GB_Dirty_RAM-%3C350_MB_Gate-2563eb?style=flat-square" alt="4GB Strict Budget"></a>
+  <a href="docs/BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/iOS_arm64_Delta-+303.1_KB-b04322?style=flat-square" alt="iOS Binary Delta"></a>
+  <a href="docs/BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/Android_AAR-295.5_KB_(14_Vulkan_SPIR--V_%7C_16KB_Aligned)-0d9488?style=flat-square" alt="Android AAR Size"></a>
+  <a href="docs/BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/iPhone_13_4--VLM_ANE-85--151ms_ViT_%7C_19--135_tok%2Fs_%7C_Q4_KV_2K-0f172a?style=flat-square" alt="iPhone 13 4-Family VLM CoreML ANE Verified"></a>
+  <a href="docs/BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/Android_HW_Verified-Adreno_740_%2B_Mali--G52-1d4ed8?style=flat-square" alt="Physical Android Adreno 740 + Mali-G52 Verified"></a>
   <img src="https://img.shields.io/badge/Platforms-iOS_16%2B_%7C_Android_8%2B_%7C_macOS_%7C_Linux-475569?style=flat-square" alt="Platforms">
 </p>
 
@@ -36,7 +36,7 @@
 
 **PocketRT** is a neutral, MIT-licensed, zero-bloat C++20 heterogeneous runtime and 3-line native SDK (`Swift Package` + `Android AAR`) built to embed **0.5B–2B Vision-Language & Function-Calling models** (`Qwen3-VL`, `MiniCPM-V 4.7 / MiniCPM-OCR`, `LiquidAI LFM2.5-VL`, `SmolVLM2`) directly inside production mobile apps — even on **4GB RAM legacy devices like iPhone 13** and mid-range Android phones.
 
-Instead of bundling 350+ MB of monolithic C++ subtrees and generic ONNX runtimes, PocketRT unifies vendor-native silicon primitives (**Apple Metal, Accelerate AMX & CoreML 16-Core ANE**, **Arm KleidiAI / NEON `dotprod`**, **Khronos Vulkan 1.1+ embedded SPIR-V compute shaders**, and an optional **Qualcomm QNN Hexagon HTP** vision offload plugin) behind a single stable C ABI ([`core/include/pocket_rt.h`](core/include/pocket_rt.h)) adding only **`+287.0 KB`** to a linked iOS `arm64` app binary and **`234.4 KB`** (`546.8 KB` stripped `.so`, 16KB page-aligned) as an Android `arm64-v8a` AAR.
+Instead of bundling 350+ MB of monolithic C++ subtrees and generic ONNX runtimes, PocketRT unifies vendor-native silicon primitives (**Apple Metal, Accelerate AMX & CoreML 16-Core ANE**, **runtime `AT_HWCAP` / `FEAT_DotProd` Arm KleidiAI-NEON `SDOT`**, **14 `spirv-val`-verified Khronos Vulkan 1.1+ compute shaders with whole-model single-`VkCommandBuffer` layer fusion**, and an optional **Qualcomm QNN Hexagon HTP** vision offload plugin) behind a single stable C ABI ([`core/include/pocket_rt.h`](core/include/pocket_rt.h)) adding only **`+303.1 KB`** to a linked iOS `arm64` app binary and **`295.5 KB`** (`685.5 KB` stripped `.so`, 16KB page-aligned, zero `libvulkan.so` hard dependency) as an Android `arm64-v8a` AAR.
 
 ---
 
@@ -44,12 +44,13 @@ Instead of bundling 350+ MB of monolithic C++ subtrees and generic ONNX runtimes
 
 | Metric / Capability | Typical Lab Mobile Demos (`llama + ORT`) | **PocketRT (`v0.1.0`)** |
 | :--- | :--- | :--- |
-| **License & Commercial Rights** | Often restricted or model-locked | **100% MIT · 4-Family Multi-Model Neutral** |
-| **SDK Distribution Size** | ~369 MB (`189 MB llama + 180 MB ORT`) | **2.58 MB** universal 3-slice `.xcframework` (**143× smaller**) · **234.4 KB** Android `arm64-v8a` `.aar` (`546.8 KB` `.so`) |
-| **Linked iOS `arm64` App Delta** | Tens of MBs | **`+287.0 KB` (`+0.280 MB`)** with separated `.dSYM` |
-| **4GB iPhone 13 Multi-VLM + 16-Core ANE Verified** | Single-model demos or Jetsam crash on 2B VLMs | **All 4 distinct VLM families verified live on the same 4GB iPhone 13 with `0` decode `malloc`s: `MiniCPM-V-4.7-1B` (`149 ms` ANE, `51 eff tok/s`, `104 MB` RAM), `Qwen3-VL-2B-Instruct` (`1.83 GB` mmap, `147 ms` ANE = `16.7×` faster, `115 MB` RAM!), `LiquidAI/LFM2.5-VL-450M` (`86 ms` ANE, `117 eff tok/s`, `70 MB` RAM), and `SmolVLM2-500M` (`89 ms` ANE, `82 eff tok/s`, `62 MB` RAM)** |
-| **Structured JSON & Tool Calls** | Token-by-token full-vocab logit masking | **Jump-Ahead Compressed FSM + Sparse FSM-Masked LM Head (`matvec_rows`) (`1.26×–2.97×` faster, up to `4.87×` fewer weight reads, bit-exact logits)** |
-| **Heterogeneous Vision Split** | Monolithic GPU or CPU execution | **Unified Apple 16-Core ANE exporter (`86–151 ms` on A15 / `45–97 ms` on M5 Max across SigLIP, Idefics3, LFM2, & Qwen3-VL DeepStack) / AMX / QNN + Dynamic LLM on Metal / Vulkan 1.1 SPIR-V / KleidiAI** |
+| **License & Commercial Rights** | Often restricted or model-locked | **100% MIT · 4-Family Multi-Model Neutral · Modular C++20 Core** |
+| **SDK Distribution Size** | ~369 MB (`189 MB llama + 180 MB ORT`) | **2.79 MB** universal 3-slice `.xcframework` (**132× smaller**) · **295.5 KB** Android `arm64-v8a` `.aar` (`685.5 KB` `.so`) · **729 KB** full iOS SwiftUI Showcase App |
+| **Linked iOS `arm64` App Delta** | Tens of MBs | **`+303.1 KB` (`+0.296 MB`)** with separated `.dSYM` & runtime `FEAT_DotProd` `SDOT` |
+| **4GB iPhone 13 Multi-VLM + 16-Core ANE + `Q4_0` KV Verified** | Single-model demos or Jetsam crash on 2B VLMs | **All 4 distinct VLM families verified live on the same 4GB iPhone 13 with `0` decode `malloc`s: `LiquidAI/LFM2.5-VL-450M` (`85 ms` ANE, `105.1 tok/s` Q&A / `135.2 eff tok/s` JSON, `72 MB` RAM), `SmolVLM2-500M` (`89 ms` ANE, `73.1 / 99.4 tok/s`, `62 MB` RAM), `MiniCPM-V-4.7-1B` (`149 ms` ANE, `56.4 eff tok/s`, `105 MB` RAM), and `Qwen3-VL-2B-Instruct` (`1.83 GB` mmap, `151 ms` ANE = `16.8×` faster, auto `Q4_0` 4-bit KV @ `2,048` ctx, `19.0 eff tok/s`, `115.6 MB` RAM!)** |
+| **Physical Android Verified (Adreno 740 + Mali-G52)** | Locked to latest flagship Snapdragon NPU only | **Verified on Xiaomi Redmi K70 (`SM8550` / Adreno 740, `3.24×` layer-fused Vulkan Jump-Ahead, `2.10×` Q4_0 HW BW, `1,433.8 tok/s` DotProd CPU) & low-end RK3568 (`Mali-G52`, 3.4GB, `8.63×` NV12 Vulkan preprocess = `8.31 ms/frame`), `17.2 MB` Dirty RAM, `0` decode allocs** |
+| **Production Hardening** | Crashes on large photos, KV leaks, no cancel | **`Q4_0` 4-bit KV cache (`-47.1%` KV RAM, `cos=0.9995`), atomic `prt_session_cancel()`, `4096×3072+` oversized image clamp, `onTrimMemory` / foreground GPU guard, & 20-turn zero-contamination session isolation** |
+| **Structured JSON & Tool Calls** | Token-by-token full-vocab logit masking | **Jump-Ahead Compressed FSM + Sparse FSM-Masked LM Head (`matvec_rows`) (`1.26×–3.24×` faster, up to `6.09×` fewer weight reads, bit-exact logits)** |
 
 ---
 
@@ -101,7 +102,7 @@ PocketEngine(
 ## Build, Verify & Audit Locally
 
 ```bash
-# 1. Run 5-part Differential Numerical Oracle (FP32 Ref vs KleidiAI-NEON vs Metal),
+# 1. Run 6-part Differential Numerical Oracle (FP32 Ref vs KleidiAI-NEON vs Metal/Vulkan + Q4_0 KV + Cancel + Oversized Clamp + 20-Turn Isolation),
 #    Hardware Roofline Benchmark, and Swift Package XCTests:
 ./scripts/run_tests_and_bench.sh
 
@@ -113,10 +114,13 @@ PocketEngine(
 # 3. Export & compile ANY supported mmproj (MiniCPM-V-4.7 / Qwen3-VL / LFM2.5-VL / SmolVLM2) to Apple 16-Core ANE (.mlmodelc):
 python3 tools/export_coreml_ane.py --mmproj mmproj.gguf --out Vision_ANE.mlpackage --quant lut8 --compile
 
-# 4. Sign, install, and run live hardware Roofline, CoreML ANE & Jetsam verification on USB iPhone:
+# 4. Build, sign, and launch the 729 KB SwiftUI Showcase App (Live NV12 Camera HUD, Offline JSON OCR, 30s Roofline Poster) on USB iPhone:
+./scripts/run_showcase_ios.sh <DEVICE_UDID>
+
+# 5. Run the automated 7-model / 4-VLM hardware gate on USB iPhone:
 ./scripts/run_on_iphone.sh <DEVICE_UDID>
 
-# 5. Cross-compile Android arm64-v8a (16KB page-aligned libpocketrt_jni.so + Vulkan 1.1 SPIR-V + AAR)
+# 6. Cross-compile Android arm64-v8a (14 Vulkan 1.1 SPIR-V shaders + runtime AT_HWCAP DotProd + 16KB aligned AAR)
 #    and run live verification on a USB-connected Android device:
 ./scripts/build_android_aar.sh
 ./scripts/run_on_android.sh --models-dir <path_to_gguf_models>

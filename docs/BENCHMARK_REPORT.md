@@ -2,38 +2,44 @@
 
 All measurements below are reproducible via `./scripts/run_tests_and_bench.sh`, `./scripts/build_xcframework.sh`, `./scripts/audit_binary_size.sh`, `./scripts/run_on_iphone.sh <UDID>`, `./scripts/build_android_aar.sh`, and `./scripts/run_on_android.sh`.
 
-- **Physical Mobile Test Hardware**: **iPhone 13 (`iPhone14,5`, Apple A15 Bionic, 6 cores, 3.58 GB usable LPDDR4X RAM, 34.1 GB/s theoretical peak DRAM bandwidth, iOS 27.2.1)**
+- **Physical Mobile Test Hardware (3 Real Devices across iOS + Qualcomm Adreno + ARM Mali)**:
+  1. **iPhone 13** (`iPhone14,5`, Apple A15 Bionic, 6 cores, 3.58 GB usable LPDDR4X RAM, 34.1 GB/s peak DRAM BW, iOS 27.2.1)
+  2. **Xiaomi Redmi K70** (Snapdragon 8 Gen 2 / `SM8550`, Adreno 740 GPU, Android 16)
+  3. **RK3568** (4× Cortex-A55, ARM Mali-G52 GPU, 3.4 GB RAM, Android 11)
 - **Host Workstation Hardware**: **Apple M5 Max** (18 logical cores, 64.0 GB Unified Memory)
-- **Toolchain**: Apple Clang / Xcode 27.3 (`MacOSX27.3.sdk`, `iPhoneOS27.3.sdk`, `iPhoneSimulator27.3.sdk`, deployment target `arm64-apple-ios16.4` / `arm64-apple-macos13.3`) · Android NDK `28.2.13676358` (`aarch64-linux-android26-clang++ -march=armv8.2-a+dotprod+fp16`, `glslc --target-env=vulkan1.1 -O`)
+- **Toolchain**: Apple Clang / Xcode 27.3 (`arm64-apple-ios16.4` + isolated runtime `FEAT_DotProd` TU) · Android NDK `28.2.13676358` (`aarch64-linux-android26-clang++ -march=armv8-a` baseline + isolated `-march=armv8.2-a+dotprod` runtime `AT_HWCAP` TU, `glslc --target-env=vulkan1.1 -O`, `spirv-val`)
 
 ---
 
-## 1. Binary Size Audit (`./scripts/audit_binary_size.sh` & `./scripts/build_android_aar.sh`)
+## 1. Binary Size Audit (`./scripts/audit_binary_size.sh`, `./scripts/build_android_aar.sh` & `./scripts/run_showcase_ios.sh`)
 
 | Artifact Tier | Baseline (`llama.xcframework + onnxruntime.xcframework`) | **PocketRT (`POCKETRT_SLIM=ON`)** | Reduction |
 | :--- | :--- | :--- | :--- |
-| **1. Universal Apple `.xcframework` Disk Size** | ~369.00 MB (`189 MB + 180 MB`) | **2.58 MB** (`ios-arm64` + `ios-sim` + `macos-arm64`) | **143× smaller** |
-| **2. Single-Slice `ios-arm64` Library** | Multi-ten MB unstripped static archive | **`854.2 KB`** (`.a`) / **`352.2 KB`** (`.dylib`, `.dSYM` separated) | **>98% smaller** |
-| **3. Linked iOS `arm64` Mach-O App Binary Delta** | Prohibitive for size-sensitive mobile apps | **`+287.0 KB` (`+0.280 MB`)** (`48.5 KB` blank → `335.6 KB` linked) | **21.4× under 6 MB budget** |
-| **4. Android `arm64-v8a` Stripped JNI `.so` (`c++_static`)** | Tens of MBs (`libllama.so + libonnxruntime.so`) | **`546.8 KB` (`0.534 MB`)** (16KB page aligned `0x4000`, embedded Vulkan 1.1 SPIR-V) | **>98% smaller** |
-| **5. Android Packaged `PocketRT-arm64-v8a.aar`** | Tens of MBs | **`234.4 KB` (`0.229 MB`)** compressed APK delta | **Android 15/16+ 16KB ready** |
+| **1. Universal Apple `.xcframework` Disk Size** | ~369.00 MB (`189 MB + 180 MB`) | **2.79 MB** (`ios-arm64` + `ios-sim` + `macos-arm64`) | **132× smaller** |
+| **2. Single-Slice `ios-arm64` Library** | Multi-ten MB unstripped static archive | **`920.2 KB`** (`.a`) / **`368.4 KB`** (`.dylib`, `.dSYM` separated) | **>98% smaller** |
+| **3. Linked iOS `arm64` Mach-O App Binary Delta** | Prohibitive for size-sensitive mobile apps | **`+303.1 KB` (`+0.296 MB`)** (`48.5 KB` blank → `351.6 KB` linked) | **19.8× under 6 MB budget** |
+| **4. Complete Installable iOS SwiftUI Showcase App (`PocketRTShowcase.app`)** | 50+ MB consumer mobile AI apps | **`729 KB` (`0.71 MB`)** total stripped Mach-O binary (Camera HUD + JSON OCR + Roofline Poster + Engine!) | **75× smaller** |
+| **5. Android `arm64-v8a` Stripped JNI `.so` (`c++_static`)** | Tens of MBs (`libllama.so + libonnxruntime.so`) | **`685.5 KB` (`0.669 MB`)** (14 `spirv-val` SPIR-V shaders + whole-model Vulkan graph + runtime DotProd, 16KB aligned `0x4000`) | **>98% smaller** |
+| **6. Android Packaged `PocketRT-arm64-v8a.aar`** | Tens of MBs | **`295.5 KB` (`0.289 MB`)** compressed APK delta | **Android 15/16+ 16KB ready** |
 
 ---
 
 ## 2. Physical 4GB iPhone 13 (`iPhone14,5`, Apple A15 Bionic) Live Real-Model & Multimodal VLM Verification (`./scripts/run_on_iphone.sh`)
 
-### 2A. Four-Family Multi-Model Neutral VLM Matrix Live on Physical 4GB iPhone 13 (Apple A15 Bionic + CoreML 16-Core ANE)
+### 2A. Four-Family Multi-Model Neutral VLM Matrix Live on Physical 4GB iPhone 13 (Runtime `FEAT_DotProd` `SDOT` + CoreML 16-Core ANE + `Q4_0` 4-Bit KV)
 
 Executed back-to-back inside a single process on the physical USB-connected **4GB iPhone 13 (`iPhone14,5`, 3.58 GB usable RAM, iOS 27.2.1)** with `PRT_MEM_TIER_AUTO` (`4GB_STRICT` `<350 MB` Dirty RAM gate), reading the real Starbucks receipt image (`test_receipt.png`) across **4 completely different VLM families & labs** — all exported via unified [`tools/export_coreml_ane.py`](../tools/export_coreml_ane.py) (`lut8` 4D `NCHW` ANE bundles) with `0` decode heap allocations and `100% VALID` JSON:
 
-| Official VLM Family (Lab · LLM Arch + Vision Projector) | Clean `mmap` | CPU AMX+GCD Vision | **16-Core ANE Vision** | **ANE Speedup** | Receipt Q&A Decode | **Jump-Ahead JSON Decode** | **Peak iOS Dirty RAM** |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`openbmb/MiniCPM-V-4.7-1B`** (`qwen35` DeltaNet + 27L SigLIP `vit_merger`) | `1,662.5 MB` | `779.1 ms` | **`149.1–151.0 ms`** | **`5.2×`** | `40.7 tok/s` | **`50.7 eff tok/s`** | **`104.39 MB`** |
-| **`HuggingFaceTB/SmolVLM2-500M`** (`llama` + 12L `idefics3` 4×4 PixelShuffle) | `605.1 MB` | `387.9 ms` | **`88.9 ms`** *(warm `96.1`)* | **`4.36×`** | **`68.1 tok/s`** | **`79.2–82.0 eff tok/s`** | **`61.69 MB`** |
-| **`LiquidAI/LFM2.5-VL-450M`** (`lfm2` ShortConv + 12L `lfm2` SigLIP2) | `387.2 MB` | `397.5 ms` | **`86.4 ms`** *(warm `90.2`)* | **`4.60×`** | **`92.3 tok/s`** | **`117.0 eff tok/s`** | **`70.02 MB`** |
-| **`Qwen/Qwen3-VL-2B-Instruct`** (`qwen3vl` `Q4_K_M` + 24L 2D-RoPE ViT + 3 DeepStack) | **`1,831.8 MB`** | `2,444.0 ms` | **`146.6 ms`** *(warm `192.1`)* | **`16.7×`** | `12.6 tok/s` | **`16.3 eff tok/s`** | **`115.44 MB`** |
+| Official VLM Family (Lab · LLM Arch + Vision Projector) | Clean `mmap` | KV Cache | CPU AMX+GCD Vision | **16-Core ANE Vision** | **ANE Speedup** | Receipt Q&A Decode | **Jump-Ahead JSON Decode** | **Peak iOS Dirty RAM** |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`LiquidAI/LFM2.5-VL-450M`** (`lfm2` ShortConv + 12L `lfm2` SigLIP2) | `387.2 MB` | `Q8_0` (`2K`) | `396.3 ms` | **`85.0 ms`** *(warm `91.8`)* | **`4.66×`** | **`105.1 tok/s`** | **`135.2 eff tok/s`** | **`72.42 MB`** |
+| **`HuggingFaceTB/SmolVLM2-500M`** (`llama` + 12L `idefics3` 4×4 PixelShuffle) | `605.1 MB` | `Q8_0` (`2K`) | `372.8 ms` | **`87.0–88.7 ms`** | **`4.29×`** | **`73.1 tok/s`** | **`99.4 eff tok/s`** | **`61.88 MB`** |
+| **`openbmb/MiniCPM-V-4.7-1B`** (`qwen35` DeltaNet + 27L SigLIP `vit_merger`) | `1,662.5 MB` | `Q8_0` (`2K`) | `779.1 ms` | **`149.1–162.8 ms`** | **`5.2×`** | **`40.7 tok/s`** | **`56.4 eff tok/s`** | **`104.63 MB`** |
+| **`Qwen/Qwen3-VL-2B-Instruct`** (`qwen3vl` `Q4_K_M` + 24L 2D-RoPE ViT + 3 DeepStack) | **`1,831.8 MB`** | **`Q4_0` Auto (`2K`, -47% RAM)** | `2,535.4 ms` | **`151.3 ms`** *(warm `178.8`)* | **`16.8×`** | **`14.5 tok/s`** | **`19.0 eff tok/s`** | **`115.60 MB`** |
 
-> **Milestone**: A full **2-billion-parameter multimodal model (`Qwen3-VL-2B-Instruct-Q4_K_M` + `mmproj` = `1.83 GB` weights + 3 DeepStack visual layers)** runs end-to-end on a **5-year-old 4GB iPhone 13** at **`146.6 ms` ANE Vision** and only **`115.44 MB / 350.0 MB` Peak Dirty RAM** (33% of iOS Jetsam ceiling) with **`0` decode heap allocations**!
+> **Milestones**:
+> - Enabling runtime `sysctl("hw.optional.arm.FEAT_DotProd")` `SDOT` on `ios-arm64` boosted every model on A15 by **`+10% to +22%`**, pushing **`LFM2.5-VL-450M` past `105.1 tok/s` Q&A (`135.2 eff tok/s` JSON)** and A15 1B-FFN `Q4_0` GEMV to **`0.094 ms` (`46.83 GB/s`)**!
+> - Auto **`Q4_0` 4-bit KV Cache (`-47.1%` KV RAM, `cos=0.999496` vs `Q8_0`)** doubled `Qwen3-VL-2B-Instruct`'s context on 4GB iPhone 13 from `1,024` → **`2,048` tokens** (and up to `4,096` tokens) while holding Peak Dirty RAM at **`115.60 MB / 350.0 MB`** (33% of iOS Jetsam ceiling) with **`0` decode heap allocations**!
 
 #### 2A-1. Apple CoreML 16-Core ANE Vision Offload Details on Physical 4GB iPhone 13 (`MiniCPM-V-4.7-1B`)
 
@@ -103,9 +109,11 @@ Validated against unoptimized FP32 scalar reference (`CPU-FP32-Reference-Oracle`
 | `Q8_0` Batched MatMul (`34B / 32-elem block`) | `1.000000` | `1.000000` | `1.53e-05` | PASS |
 | `Q4_0` Batched MatMul (`18B / 32-elem block`) | `1.000000` | `1.000000` | `1.53e-05` | PASS |
 | `Q4_K` Super-Block MatMul (`144B / 256-elem`) | `1.000000` | `1.000000` | `7.63e-06` | PASS |
+| `Q4_0` 4-Bit KV Cache GQA Attention (`-47.1%` KV RAM) | `1.000000` (`Ref==NEON`) | `0.999496` (`vs Q8_0`) | — | PASS |
 | Fused `matvec_pair`, Sparse `matvec_rows`, DeltaNet (`conv1d`, `gated_rmsnorm`), & ViT Attn | `>0.9999` / `<1e-5` | Delegated | `<1e-5` | PASS |
 | `NV12 -> CHW` Fused GPU Preprocess + Patch Hashes | Exact | Exact (16/16 hashes) | `3.28e-05` | PASS |
-| End-to-End ViT + GQA LLM Greedy Token Parity | Exact | Exact (`Ref == Metal`) | `0` decode heap allocs | PASS |
+| Production Hardening: Atomic `prt_session_cancel()`, `4096×3072` Image Clamp, & 20-Turn Isolation | Exact | 20/20 deterministic turns | `0` decode heap allocs | PASS |
+| End-to-End ViT + GQA LLM Greedy Token Parity | Exact | Exact (`Ref == GPU`) | `0` decode heap allocs | PASS |
 
 ---
 
@@ -132,18 +140,35 @@ Validated against unoptimized FP32 scalar reference (`CPU-FP32-Reference-Oracle`
 
 ---
 
-## 5. Android `arm64-v8a` Native SDK / AAR & Khronos Vulkan 1.1+ Verification (`./scripts/build_android_aar.sh`)
+## 5. Physical Android Hardware Verification (Qualcomm Adreno 740 + ARM Mali-G52) & `arm64-v8a` SDK Audit
 
-Cross-compiled and ELF-audited on macOS using **Android NDK `28.2.13676358`** (`aarch64-linux-android26-clang++ -march=armv8.2-a+dotprod+fp16`, `0` compiler warnings, `0` errors):
+### 5A. Live Physical Android Device Benchmarks (Verified via `adb` in PR #17 by `@xwhder`)
+
+Verified end-to-end across **both Qualcomm Adreno and low-end ARM Mali** Android devices with **14 `spirv-val`-verified Vulkan 1.1+ SPIR-V shaders (93.4 KB)**, whole-model single-`VkCommandBuffer` layer fusion, runtime `AT_HWCAP` `HWCAP_ASIMDDP` `SDOT` (safe on ARMv8.0), and `cpufreq` `big.LITTLE` `sched_setaffinity` pinning:
+
+| Physical Android Device | Metric | Baseline | **PocketRT (Vulkan 1.1+ Layer-Fused + Runtime DotProd)** |
+| :--- | :--- | :--- | :--- |
+| **Xiaomi Redmi K70 (`SM8550` · Snapdragon 8 Gen 2 · Adreno 740 · Android 16)** | `Capabilities` | `DotProd=0 I8MM=0` | **`DotProd=1 I8MM=1 Vulkan=1`** |
+| **SM8550 (Adreno 740)** | `Q4_0` 16-op Vulkan HW (`subgroupAdd`) | `0.696 ms` (`6.31 GB/s`) | **`0.331 ms` (`13.27 GB/s`, `2.10×`)** |
+| **SM8550 (Adreno 740)** | `Bench 3` CPU Standard FSM | `178.56 ms` (`767 tok/s`) | **`134.84 ms` (`1,016.1 tok/s`)** |
+| **SM8550 (Adreno 740)** | `Bench 3` CPU Jump-Ahead FSM | `358.62 ms` (`0.49×`) | **`95.55 ms` (`1,433.8 tok/s`, `1.41×` speedup)** |
+| **SM8550 (Adreno 740)** | `Bench 3` Vulkan Layer-Fused `1CmdBuf` | `1,157.36 ms` | **`356.92 ms` (`3.24×` speedup)** |
+| **SM8550 (Adreno 740)** | Oracle + 4GB Strict Gate (`/proc/self/smaps_rollup`) | — | **`5/5 PASS (cos=1.000000)` · Dirty RAM `17.2 MB / 350 MB` · `0` decode allocs** |
+| **RK3568 (`4× Cortex-A55` · Mali-G52 · 3.4 GB · Android 11)** | `1080p NV12 → 448×448` + 1,024 FNV-1a Hashes | `71.739 ms/frame` | **`8.314 ms/frame` (`8.63×` speedup on Mali-G52!)** |
+| **RK3568 (Mali-G52)** | `Bench 3` CPU Jump-Ahead FSM | `1,909.11 ms` (`0.69×`) | **`611.00 ms` (`224.2 tok/s`, `1.42×` speedup)** |
+| **RK3568 (Mali-G52)** | `Bench 3` Vulkan Layer-Fused `1CmdBuf` | `3,744.00 ms` | **`2,886.51 ms` (`1.30×` speedup)** |
+| **RK3568 (Mali-G52)** | Oracle + 4GB Strict Gate | — | **`5/5 PASS (cos=1.000000)` · Dirty RAM `17.1 MB / 350 MB` · `0` decode allocs** |
+
+### 5B. Android `arm64-v8a` Binary, ELF & JNI Audit (`./scripts/build_android_aar.sh` & GitHub Actions `android-ndk-arm64-size-gate`)
+
+Cross-compiled and ELF-audited using **Android NDK `28.2.13676358`** (`-march=armv8-a` ARMv8.0-safe baseline + isolated `-march=armv8.2-a+dotprod` runtime `AT_HWCAP` TU, `0` compiler warnings, `0` errors):
 
 | Android `arm64-v8a` Artifact & Audit Gate | Verified Result | Details |
 | :--- | :--- | :--- |
-| **Stripped JNI Library (`libpocketrt_jni.so`)** | **`546.8 KB` (`0.534 MB`)** | `c++_static`, `-Oz` slim glue + `-O3` KleidiAI-NEON/Vulkan compute, hidden visibility, `--gc-sections` |
-| **Packaged AAR (`PocketRT-arm64-v8a.aar`)** | **`234.4 KB` (`0.229 MB`)** | Ready-to-drop Android AAR with `jni/arm64-v8a/libpocketrt_jni.so`, `AndroidManifest.xml`, `proguard.txt`, `classes.jar` |
-| **Standalone ADB Device Benchmark (`pocketrt_android_bench`)** | **`752.9 KB` (`0.735 MB`)** | Runs differential oracle (FP32 Ref vs KleidiAI-NEON vs Vulkan 1.1), Roofline GEMV, Jump-Ahead FSM, and real GGUF/VLM benchmarks over ADB |
-| **Android 15/16+ 16 KB ELF Page Alignment (`llvm-readelf -l`)** | **PASS (`4/4` `PT_LOAD` segments `Align = 0x4000`)** | Linked with `-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384` |
-| **Dynamic Link Dependencies (`llvm-readelf -d`)** | **Zero external/3rd-party `.so` dependencies** | Links ONLY Android NDK system libs (`libdl`, `liblog`, `libandroid`, `libjnigraphics`, `libm`, `libc`); `libvulkan.so` loaded dynamically at runtime via `dlopen` (`VK_NO_PROTOTYPES`) |
-| **JNI Symbol Exports (`llvm-nm -D`)** | **8/8 `Java_org_pocketrt_PocketNative_*` exported** | Full iOS Kotlin/JNI parity (`nativeCreate` with `mmprojPath`, `nativeGenerate`, `nativeExtractJson`, `nativeRouteToolCall`, `nativeMemoryStats`, `nativeProbeCapabilitiesJson`, `nativeVersion`, `nativeDestroy`) |
-| **Embedded Vulkan 1.1+ SPIR-V Compute Shaders** | **4 GLSL 4.50 shaders (`glslc --target-env=vulkan1.1 -O`)** | `q4_0_matmul.comp`, `q8_0_matmul.comp`, `f32_matmul.comp`, `preprocess_image.comp` — pure Vulkan 1.1 Core (zero extensions, portable across Qualcomm Adreno & Arm Mali) |
-
-> **Honest status on Live Physical Android Device Throughput**: No physical Android phone was attached over USB during this workstation build (`adb devices -l` empty), so live Snapdragon/Dimensity GPU/CPU `tok/s` and `RssAnon` numbers are intentionally omitted rather than estimated. Connect any `arm64-v8a` Android 8+ device with USB debugging enabled and run `./scripts/run_on_android.sh --models-dir <path_to_gguf_models>` to execute the full Vulkan + KleidiAI-NEON + real-model hardware benchmark automatically.
+| **Stripped JNI Library (`libpocketrt_jni.so`)** | **`685.5 KB` (`0.669 MB`)** | `c++_static`, `-Oz` slim glue + `-O3` KleidiAI-NEON/DotProd/Vulkan compute, hidden visibility, `--gc-sections` |
+| **Packaged AAR (`PocketRT-arm64-v8a.aar`)** | **`295.5 KB` (`0.289 MB`)** | Ready-to-drop Android AAR with `jni/arm64-v8a/libpocketrt_jni.so`, `AndroidManifest.xml`, `prefab`, `classes.jar` |
+| **Standalone ADB Device Binaries** | **`888.0 KB`** (`pocketrt_android_bench`) + `test_oracle_and_runtime` + `bench_roofline` | Runs 6/6 Oracle, Roofline GEMV, Jump-Ahead FSM, and real 4-VLM GGUF benchmarks over ADB |
+| **Android 15/16+ 16 KB ELF Page Alignment (`llvm-readelf -l`)** | **PASS (`4/4` `PT_LOAD` segments strictly `Align = 0x4000`)** | Enforced locally & on GitHub Actions CI (`-Wl,-z,max-page-size=16384`) |
+| **Dynamic Link Dependencies (`llvm-readelf -d`)** | **Zero external/3rd-party `.so` dependencies (`0` `libvulkan.so`)** | Links ONLY NDK system libs (`libdl`, `liblog`, `libandroid`, `libjnigraphics`, `libm`, `libc`); `libvulkan.so` loaded dynamically via `dlopen` (`VK_NO_PROTOTYPES`) |
+| **JNI Symbol Exports (`llvm-readelf --dyn-syms`)** | **16/16 `Java_org_pocketrt_PocketNative_*` exported** | Full Session reuse (`pinSystemPrefix`, `resetSession`, `cancel`, `clearCancel`), zero-copy CameraX `extractNv12`, `generate`, `extract`, `routeToolCall`, `notifyForeground`, `onTrimMemory` |
+| **Embedded Vulkan 1.1+ SPIR-V Compute Shaders** | **14 `spirv-val`-verified GLSL 4.50 shaders (`93.40 KB`)** | `image_preprocess`, `patch_hash` (`uvec2` 64-bit FNV-1a), `q4_0`/`q4_0_sg`/`q8_0`/`q4_k`/`f32_matmul`, `rmsnorm`, `layernorm`, `rope`, `elementwise`, `gqa_attention_q8kv`, `vec_add_bias`, race-free paired-block `kv_write_q8` |
