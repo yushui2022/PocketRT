@@ -10,6 +10,31 @@
 #  include <android/log.h>
 #endif
 
+namespace {
+
+void write_metrics(JNIEnv* env, jdoubleArray outMetricsArray, const prt_perf_metrics_t& metrics) {
+    if (!outMetricsArray) return;
+    const jsize len = env->GetArrayLength(outMetricsArray);
+    if (len < 8) return;
+    jdouble mvals[11] = {
+        metrics.vision_preprocess_ms,
+        metrics.vision_encode_ms,
+        metrics.prefill_ms,
+        metrics.decode_ms,
+        static_cast<jdouble>(metrics.generated_tokens_total),
+        static_cast<jdouble>(metrics.jump_ahead_tokens_fast),
+        metrics.effective_tokens_per_sec,
+        metrics.effective_bandwidth_gbps,
+        static_cast<jdouble>(metrics.model_forward_steps),
+        static_cast<jdouble>(metrics.visual_patches_total),
+        static_cast<jdouble>(metrics.visual_patches_cached)
+    };
+    const jsize copy_len = len >= 11 ? 11 : 8;
+    env->SetDoubleArrayRegion(outMetricsArray, 0, copy_len, mvals);
+}
+
+} // namespace
+
 extern "C" {
 
 JNIEXPORT jstring JNICALL
@@ -58,6 +83,43 @@ Java_org_pocketrt_PocketNative_nativeDestroyEngine(JNIEnv*, jclass, jlong engine
     if (engine) prt_engine_destroy(engine);
 }
 
+JNIEXPORT void JNICALL
+Java_org_pocketrt_PocketNative_nativeSetForeground(JNIEnv*, jclass, jlong engineHandle, jboolean isForeground) {
+    auto* engine = reinterpret_cast<prt_engine_t*>(engineHandle);
+    if (engine) prt_engine_notify_app_foreground(engine, isForeground == JNI_TRUE);
+}
+
+JNIEXPORT jlong JNICALL
+Java_org_pocketrt_PocketNative_nativeCreateSession(JNIEnv*, jclass, jlong engineHandle) {
+    auto* engine = reinterpret_cast<prt_engine_t*>(engineHandle);
+    if (!engine) return 0;
+    prt_session_t* session = nullptr;
+    if (prt_session_create(engine, &session) != PRT_OK || !session) return 0;
+    return reinterpret_cast<jlong>(session);
+}
+
+JNIEXPORT void JNICALL
+Java_org_pocketrt_PocketNative_nativeResetSession(JNIEnv*, jclass, jlong sessionHandle, jboolean keepPinnedPrefix) {
+    auto* session = reinterpret_cast<prt_session_t*>(sessionHandle);
+    if (session) prt_session_reset(session, keepPinnedPrefix == JNI_TRUE);
+}
+
+JNIEXPORT void JNICALL
+Java_org_pocketrt_PocketNative_nativeDestroySession(JNIEnv*, jclass, jlong sessionHandle) {
+    auto* session = reinterpret_cast<prt_session_t*>(sessionHandle);
+    if (session) prt_session_destroy(session);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_org_pocketrt_PocketNative_nativePinSystemPrefix(JNIEnv* env, jclass, jlong sessionHandle, jstring jSystemPrompt) {
+    auto* session = reinterpret_cast<prt_session_t*>(sessionHandle);
+    if (!session || !jSystemPrompt) return JNI_FALSE;
+    const char* cstr = env->GetStringUTFChars(jSystemPrompt, nullptr);
+    prt_status_t st = prt_session_pin_system_prefix(session, cstr);
+    env->ReleaseStringUTFChars(jSystemPrompt, cstr);
+    return (st == PRT_OK) ? JNI_TRUE : JNI_FALSE;
+}
+
 JNIEXPORT jlongArray JNICALL
 Java_org_pocketrt_PocketNative_nativeGetMemoryStats(JNIEnv* env, jclass, jlong engineHandle) {
     auto* engine = reinterpret_cast<prt_engine_t*>(engineHandle);
@@ -81,6 +143,7 @@ Java_org_pocketrt_PocketNative_nativeExtractJsonBitmap(
     JNIEnv* env,
     jclass,
     jlong engineHandle,
+    jlong sessionHandle,
     jobject jBitmap,
     jstring jInstruction,
     jstring jSchema,
@@ -89,8 +152,12 @@ Java_org_pocketrt_PocketNative_nativeExtractJsonBitmap(
     auto* engine = reinterpret_cast<prt_engine_t*>(engineHandle);
     if (!engine || !jSchema) return nullptr;
 
-    prt_session_t* session = nullptr;
-    if (prt_session_create(engine, &session) != PRT_OK || !session) return nullptr;
+    prt_session_t* session = reinterpret_cast<prt_session_t*>(sessionHandle);
+    bool own_session = false;
+    if (!session) {
+        if (prt_session_create(engine, &session) != PRT_OK || !session) return nullptr;
+        own_session = true;
+    }
 
     const char* inst_cstr = jInstruction ? env->GetStringUTFChars(jInstruction, nullptr) : nullptr;
     const char* schema_cstr = env->GetStringUTFChars(jSchema, nullptr);
@@ -116,7 +183,7 @@ Java_org_pocketrt_PocketNative_nativeExtractJsonBitmap(
     (void)jBitmap;
 #endif
 
-    std::vector<char> out_buf(16384, '\0');
+    std::vector<char> out_buf(65536, '\0');
     size_t out_len = 0;
     prt_perf_metrics_t metrics {};
 
@@ -138,22 +205,80 @@ Java_org_pocketrt_PocketNative_nativeExtractJsonBitmap(
 #endif
     env->ReleaseStringUTFChars(jSchema, schema_cstr);
     if (inst_cstr) env->ReleaseStringUTFChars(jInstruction, inst_cstr);
-    prt_session_destroy(session);
+    if (own_session) prt_session_destroy(session);
 
-    if (outMetricsArray && env->GetArrayLength(outMetricsArray) >= 8) {
-        jdouble mvals[8] = {
-            metrics.vision_preprocess_ms,
-            metrics.vision_encode_ms,
-            metrics.prefill_ms,
-            metrics.decode_ms,
-            static_cast<jdouble>(metrics.generated_tokens_total),
-            static_cast<jdouble>(metrics.jump_ahead_tokens_fast),
-            metrics.effective_tokens_per_sec,
-            metrics.effective_bandwidth_gbps
-        };
-        env->SetDoubleArrayRegion(outMetricsArray, 0, 8, mvals);
+    write_metrics(env, outMetricsArray, metrics);
+    if (st != PRT_OK) return nullptr;
+    return env->NewStringUTF(out_buf.data());
+}
+
+JNIEXPORT jstring JNICALL
+Java_org_pocketrt_PocketNative_nativeExtractJsonNv12(
+    JNIEnv* env,
+    jclass,
+    jlong engineHandle,
+    jlong sessionHandle,
+    jobject yDirectBuf,
+    jint yStride,
+    jobject uvDirectBuf,
+    jint uvStride,
+    jint width,
+    jint height,
+    jstring jInstruction,
+    jstring jSchema,
+    jdoubleArray outMetricsArray
+) {
+    auto* engine = reinterpret_cast<prt_engine_t*>(engineHandle);
+    if (!engine || !jSchema || !yDirectBuf || !uvDirectBuf || width <= 0 || height <= 0) return nullptr;
+
+    const auto* y_ptr = static_cast<const uint8_t*>(env->GetDirectBufferAddress(yDirectBuf));
+    const auto* uv_ptr = static_cast<const uint8_t*>(env->GetDirectBufferAddress(uvDirectBuf));
+    if (!y_ptr || !uv_ptr) return nullptr;
+
+    const jlong y_cap = env->GetDirectBufferCapacity(yDirectBuf);
+    const jlong uv_cap = env->GetDirectBufferCapacity(uvDirectBuf);
+    const uint32_t ys = yStride > 0 ? static_cast<uint32_t>(yStride) : static_cast<uint32_t>(width);
+    const uint32_t uvs = uvStride > 0 ? static_cast<uint32_t>(uvStride) : static_cast<uint32_t>(width);
+    const uint32_t w = static_cast<uint32_t>(width);
+    const uint32_t h = static_cast<uint32_t>(height);
+    if (y_cap < static_cast<jlong>(ys) * h || uv_cap < static_cast<jlong>(uvs) * ((h + 1u) / 2u)) {
+        return nullptr;
     }
 
+    prt_session_t* session = reinterpret_cast<prt_session_t*>(sessionHandle);
+    bool own_session = false;
+    if (!session) {
+        if (prt_session_create(engine, &session) != PRT_OK || !session) return nullptr;
+        own_session = true;
+    }
+
+    const char* inst_cstr = jInstruction ? env->GetStringUTFChars(jInstruction, nullptr) : nullptr;
+    const char* schema_cstr = env->GetStringUTFChars(jSchema, nullptr);
+
+    prt_image_view_t img_view {};
+    img_view.format = PRT_PIXEL_NV12;
+    img_view.width = w;
+    img_view.height = h;
+    img_view.stride_bytes = ys;
+    img_view.plane0_data = y_ptr;
+    img_view.plane1_data = uv_ptr;
+    img_view.plane1_stride_bytes = uvs;
+
+    std::vector<char> out_buf(65536, '\0');
+    size_t out_len = 0;
+    prt_perf_metrics_t metrics {};
+
+    prt_status_t st = prt_extract_json(
+        session, &img_view,
+        inst_cstr ? inst_cstr : "Extract structured JSON.",
+        schema_cstr, out_buf.data(), out_buf.size(), &out_len, &metrics
+    );
+
+    env->ReleaseStringUTFChars(jSchema, schema_cstr);
+    if (inst_cstr) env->ReleaseStringUTFChars(jInstruction, inst_cstr);
+    if (own_session) prt_session_destroy(session);
+
+    write_metrics(env, outMetricsArray, metrics);
     if (st != PRT_OK) return nullptr;
     return env->NewStringUTF(out_buf.data());
 }
@@ -163,6 +288,7 @@ Java_org_pocketrt_PocketNative_nativeRouteToolCall(
     JNIEnv* env,
     jclass,
     jlong engineHandle,
+    jlong sessionHandle,
     jstring jQuery,
     jstring jToolsJson,
     jdoubleArray outMetricsArray
@@ -170,13 +296,17 @@ Java_org_pocketrt_PocketNative_nativeRouteToolCall(
     auto* engine = reinterpret_cast<prt_engine_t*>(engineHandle);
     if (!engine || !jQuery || !jToolsJson) return nullptr;
 
-    prt_session_t* session = nullptr;
-    if (prt_session_create(engine, &session) != PRT_OK || !session) return nullptr;
+    prt_session_t* session = reinterpret_cast<prt_session_t*>(sessionHandle);
+    bool own_session = false;
+    if (!session) {
+        if (prt_session_create(engine, &session) != PRT_OK || !session) return nullptr;
+        own_session = true;
+    }
 
     const char* query_cstr = env->GetStringUTFChars(jQuery, nullptr);
     const char* tools_cstr = env->GetStringUTFChars(jToolsJson, nullptr);
 
-    std::vector<char> out_buf(16384, '\0');
+    std::vector<char> out_buf(65536, '\0');
     size_t out_len = 0;
     prt_perf_metrics_t metrics {};
 
@@ -187,19 +317,9 @@ Java_org_pocketrt_PocketNative_nativeRouteToolCall(
 
     env->ReleaseStringUTFChars(jToolsJson, tools_cstr);
     env->ReleaseStringUTFChars(jQuery, query_cstr);
-    prt_session_destroy(session);
+    if (own_session) prt_session_destroy(session);
 
-    if (outMetricsArray && env->GetArrayLength(outMetricsArray) >= 8) {
-        jdouble mvals[8] = {
-            0.0, 0.0, metrics.prefill_ms, metrics.decode_ms,
-            static_cast<jdouble>(metrics.generated_tokens_total),
-            static_cast<jdouble>(metrics.jump_ahead_tokens_fast),
-            metrics.effective_tokens_per_sec,
-            metrics.effective_bandwidth_gbps
-        };
-        env->SetDoubleArrayRegion(outMetricsArray, 0, 8, mvals);
-    }
-
+    write_metrics(env, outMetricsArray, metrics);
     if (st != PRT_OK) return nullptr;
     return env->NewStringUTF(out_buf.data());
 }
