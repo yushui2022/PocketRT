@@ -1,6 +1,12 @@
 <div align="center">
 
-# PocketRT
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/pocketrt-logo-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="assets/pocketrt-logo-light.svg" />
+  <img alt="PocketRT — 跨平台超轻量异构端侧推理运行时" src="assets/pocketrt-logo-light.svg" width="348" />
+</picture>
+
+<br />
 
 **面向 iOS 与 Android 的跨平台超轻量异构多模态与结构化推理运行时**
 
