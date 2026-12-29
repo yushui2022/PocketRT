@@ -66,6 +66,8 @@ public struct PocketPerfMetrics: Sendable {
     public let effectiveTokensPerSec: Double
     public let singleStepTokensPerSec: Double
     public let effectiveBandwidthGBps: Double
+    public let speculativeTokensDrafted: UInt32
+    public let speculativeTokensAccepted: UInt32
 
     init(_ c: prt_perf_metrics_t) {
         self.visionPreprocessMs = c.vision_preprocess_ms
@@ -82,6 +84,8 @@ public struct PocketPerfMetrics: Sendable {
         self.effectiveTokensPerSec = c.effective_tokens_per_sec
         self.singleStepTokensPerSec = c.single_step_tokens_per_sec
         self.effectiveBandwidthGBps = c.effective_bandwidth_gbps
+        self.speculativeTokensDrafted = c.speculative_tokens_drafted
+        self.speculativeTokensAccepted = c.speculative_tokens_accepted
     }
 }
 

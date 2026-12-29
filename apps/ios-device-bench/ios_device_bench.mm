@@ -968,6 +968,84 @@ static void bench_printf(BenchAppDelegate* app, NSMutableString* fullLog, const 
             }
         }
 
+        // 10. Lossless Speculative Decoding A/B Ablation (Standard M=1 vs M=4 SDOT Verify) LIVE ON 4GB IPHONE 13!
+        {
+            struct SpecModelBench {
+                const char* label;
+                const char* file;
+                const char* prompt;
+            };
+            const SpecModelBench spec_models[] = {
+                {"Qwen2.5-0.5B-Instruct (Pure Attention · Q4_0)",
+                 "qwen2.5-0.5b-instruct-q4_0.gguf",
+                 "<|im_start|>user\nCopy the exact following invoice record verbatim without changing any word:\n"
+                 "Store: STARBUCKS COFFEE Shanghai Xuhui Store #042 | Date: 2026-12-29 14:35 | Items: Iced Americano Grande 36.00 CNY, Matcha Latte Grande 49.50 CNY | Total: 85.50 CNY | Status: PAID.<|im_end|>\n"
+                 "<|im_start|>assistant\n"},
+                {"LiquidAI/LFM2.5-VL-450M (Hybrid ShortConv · Q4_0)",
+                 "LFM2.5-VL-450M-Q4_0.gguf",
+                 "<|im_start|>user\nRepeat the exact following receipt text word for word:\n"
+                 "Store: STARBUCKS COFFEE Shanghai Xuhui Store #042 | Date: 2026-12-29 14:35 | Items: Iced Americano Grande 36.00 CNY, Matcha Latte Grande 49.50 CNY | Total: 85.50 CNY | Status: PAID.<|im_end|>\n"
+                 "<|im_start|>assistant\n"},
+                {"MiniCPM-V-4.7-1B (Hybrid DeltaNet · Q4_0)",
+                 "MiniCPM-V-4_7-1B-Q4_0.gguf",
+                 "<|im_start|>user\nRepeat the exact following receipt record word for word:\n"
+                 "Store: STARBUCKS COFFEE Shanghai Xuhui Store #042 | Date: 2026-12-29 14:35 | Items: Iced Americano Grande 36.00 CNY, Matcha Latte Grande 49.50 CNY | Total: 85.50 CNY | Status: PAID.<|im_end|>\n"
+                 "<|im_start|>assistant\n<think>\n\n</think>\n\n"},
+            };
+
+            bench_printf(self, report, "");
+            bench_printf(self, report, "[SPECULATIVE DECODE A/B] Lossless M=4 SDOT Verify vs Standard M=1 LIVE ON 4GB IPHONE 13:");
+            for (const auto& sm : spec_models) {
+                NSString* mp = [docsDir stringByAppendingPathComponent:[NSString stringWithUTF8String:sm.file]];
+                if (![[NSFileManager defaultManager] fileExistsAtPath:mp]) continue;
+
+                prt_engine_config_t sc = prt_default_engine_config();
+                sc.backend = PRT_BACKEND_KLEIDIAI_CPU;
+                sc.memory_tier = PRT_MEM_TIER_AUTO;
+                prt_engine_t* seng = nullptr;
+                prt_session_t* ssess = nullptr;
+                if (prt_engine_create([mp UTF8String], &sc, &seng) != PRT_OK ||
+                    prt_session_create(seng, &ssess) != PRT_OK) {
+                    if (seng) prt_engine_destroy(seng);
+                    all_pass = false;
+                    continue;
+                }
+
+                char b_std[2048] = {0}, b_spec[2048] = {0};
+                prt_perf_metrics_t m_std {}, m_spec {};
+                prt_generation_options_t o_std = prt_default_generation_options();
+                o_std.max_new_tokens = 64;
+                o_std.temperature = 0.0f;
+                o_std.enable_speculative_decode = false;
+
+                // Warm once then measure Standard M=1 vs Speculative M=4 cleanly
+                prt_session_reset(ssess, false);
+                prt_status_t st1 = prt_session_generate(ssess, sm.prompt, nullptr, &o_std, nullptr, nullptr, b_std, sizeof(b_std), nullptr, &m_std);
+
+                DecodeAllocationTracker::reset_violations();
+                prt_generation_options_t o_spec = o_std;
+                o_spec.enable_speculative_decode = true;
+                o_spec.speculative_draft_tokens = 3;
+                prt_session_reset(ssess, false);
+                prt_status_t st2 = prt_session_generate(ssess, sm.prompt, nullptr, &o_spec, nullptr, nullptr, b_spec, sizeof(b_spec), nullptr, &m_spec);
+
+                const bool exact_match = (st1 == PRT_OK && st2 == PRT_OK && std::string(b_std) == std::string(b_spec));
+                const uint64_t spec_allocs = DecodeAllocationTracker::violation_count();
+                if (!exact_match || spec_allocs != 0) all_pass = false;
+                const double speedup = (m_std.effective_tokens_per_sec > 0.0)
+                    ? (m_spec.effective_tokens_per_sec / m_std.effective_tokens_per_sec) : 0.0;
+                bench_printf(self, report, "  %-50s | Parity: %s | Allocs: %llu",
+                             sm.label, exact_match ? "EXACT BIT-MATCH" : "MISMATCH!", (unsigned long long)spec_allocs);
+                bench_printf(self, report, "    Std M=1 : %5.1f tok/s (%u steps) -> Spec M=4 : %5.1f tok/s (%u steps, %.2fx speedup | Accepted %u/%u)",
+                             m_std.effective_tokens_per_sec, m_std.model_forward_steps,
+                             m_spec.effective_tokens_per_sec, m_spec.model_forward_steps,
+                             speedup, m_spec.speculative_tokens_accepted, m_spec.speculative_tokens_drafted);
+
+                prt_session_destroy(ssess);
+                prt_engine_destroy(seng);
+            }
+        }
+
         bench_printf(self, report, "");
         bench_printf(self, report, "RESULT: %s", all_pass ? "ALL POCKETRT IPHONE 13 HARDWARE GATES PASSED!" : "SOME CHECKS FAILED");
 
