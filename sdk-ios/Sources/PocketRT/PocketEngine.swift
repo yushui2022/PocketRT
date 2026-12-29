@@ -97,6 +97,7 @@ public struct PocketToolCall: Codable, Sendable, Equatable {
 /// Thread-safe, ultra-lightweight (<6 MB app binary delta) multimodal & structured inference engine.
 public final class PocketEngine: @unchecked Sendable {
     private let handle: OpaquePointer
+    private var sharedSession: OpaquePointer?
     private let queue = DispatchQueue(label: "org.pocketrt.engine", qos: .userInitiated)
 
     public static var version: String {
@@ -148,7 +149,67 @@ public final class PocketEngine: @unchecked Sendable {
     }
 
     deinit {
+        if let s = sharedSession { prt_session_destroy(s) }
         prt_engine_destroy(handle)
+    }
+
+    /// Reset the reusable multi-turn conversation session and reclaim unused KV pages.
+    public func resetConversation(keepPinnedPrefix: Bool = false) {
+        queue.sync {
+            if let s = sharedSession {
+                prt_session_reset(s, keepPinnedPrefix)
+                prt_session_trim_unused_kv(s)
+            }
+        }
+    }
+
+    /// Thread-safe atomic cancellation for an active `generate` call.
+    public func cancelActive() {
+        if let s = sharedSession {
+            prt_session_cancel(s)
+        }
+    }
+
+    /// General text / multimodal generation (set `continueConversation: true` for incremental multi-turn KV reuse!).
+    public func generate(
+        prompt: String,
+        maxNewTokens: UInt32 = 256,
+        temperature: Float = 0.0,
+        continueConversation: Bool = false
+    ) async throws -> (text: String, metrics: PocketPerfMetrics) {
+        try await withCheckedThrowingContinuation { cont in
+            queue.async {
+                if self.sharedSession == nil {
+                    var s: OpaquePointer?
+                    let sCode = prt_session_create(self.handle, &s)
+                    guard sCode == PRT_OK, let valid = s else {
+                        cont.resume(throwing: PocketRTError.status(sCode, String(cString: prt_status_message(sCode))))
+                        return
+                    }
+                    self.sharedSession = valid
+                }
+                guard let sess = self.sharedSession else { return }
+                prt_session_clear_cancel(sess)
+
+                var opts = prt_default_generation_options()
+                opts.max_new_tokens = maxNewTokens
+                opts.temperature = temperature
+                opts.continue_conversation = continueConversation
+
+                var outBuf = [CChar](repeating: 0, count: 65536)
+                var outLen: Int = 0
+                var cMetrics = prt_perf_metrics_t()
+
+                let code = prompt.withCString { pCStr in
+                    prt_session_generate(sess, pCStr, nil, &opts, nil, nil, &outBuf, outBuf.count, &outLen, &cMetrics)
+                }
+                if code == PRT_OK {
+                    cont.resume(returning: (String(cString: outBuf), PocketPerfMetrics(cMetrics)))
+                } else {
+                    cont.resume(throwing: PocketRTError.status(code, String(cString: prt_status_message(code))))
+                }
+            }
+        }
     }
 
     /// Notify foreground/background transitions on iOS so Metal GPU never submits in background.

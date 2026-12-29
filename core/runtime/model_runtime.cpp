@@ -1133,6 +1133,7 @@ bool SessionImpl::maybe_evict_sliding_window(uint32_t needed_slots) noexcept {
 
 void SessionImpl::reset(bool keep_pinned_prefix) noexcept {
     kv_cache_.clear(keep_pinned_prefix);
+    has_pending_unfed_token_ = false;
     if (!keep_pinned_prefix) {
         engine_.backend().invalidate_llm_graph(&kv_cache_);
         draft_provider_.reset();
@@ -1150,6 +1151,7 @@ void SessionImpl::reset(bool keep_pinned_prefix) noexcept {
 prt_status_t SessionImpl::pin_system_prefix(const char* system_prompt_utf8) {
     if (!system_prompt_utf8) return PRT_ERR_INVALID_ARGUMENT;
     kv_cache_.clear(false);
+    has_pending_unfed_token_ = false;
     arena_.reset();
 
     auto toks = engine_.tokenizer().encode(system_prompt_utf8, true);
@@ -1183,7 +1185,10 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
     const VisualCanvasInfo* optional_canvas
 ) {
     out_text.clear();
-    kv_cache_.clear(true); // rewind to pinned prefix if present!
+    if (!opts.continue_conversation) {
+        kv_cache_.clear(true); // rewind to pinned prefix if present!
+        has_pending_unfed_token_ = false;
+    }
 
     const auto& hp = engine_.hparams();
     const auto& tok = engine_.tokenizer();
@@ -1295,9 +1300,14 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
         }
     }
 
+    const uint32_t new_prompt_toks = static_cast<uint32_t>(prefix_toks.size() + suffix_toks.size());
+    if (opts.continue_conversation && has_pending_unfed_token_) {
+        prefix_toks.insert(prefix_toks.begin(), pending_unfed_token_);
+        has_pending_unfed_token_ = false;
+    }
     const uint32_t total_prompt_toks = static_cast<uint32_t>(prefix_toks.size() + suffix_toks.size());
     const uint32_t total_prefill = num_visual_tokens + total_prompt_toks;
-    metrics.prompt_tokens = total_prompt_toks;
+    metrics.prompt_tokens = new_prompt_toks;
     metrics.visual_tokens = num_visual_tokens;
 
     if (kv_cache_.current_len() + total_prefill >= kv_cache_.max_seq_len() &&
@@ -1496,7 +1506,7 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
         3u, opts.speculative_draft_tokens > 0 ? opts.speculative_draft_tokens : 3u
     );
     if (use_spec) {
-        draft_provider_.reset();
+        if (!opts.continue_conversation) draft_provider_.reset();
         if (!prefix_toks.empty()) draft_provider_.observe_tokens(prefix_toks.data(), prefix_toks.size());
         if (!suffix_toks.empty()) draft_provider_.observe_tokens(suffix_toks.data(), suffix_toks.size());
     }
@@ -1647,6 +1657,8 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
         const std::string& piece = tok.decode_token(next_id);
         out_text += piece;
         ++metrics.generated_tokens_total;
+        has_pending_unfed_token_ = true;
+        pending_unfed_token_ = next_id;
         if (callback && !callback(piece.c_str(), next_id, false, user_data)) {
             return PRT_ERR_CANCELLED;
         }
@@ -1758,6 +1770,7 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
                         }
                     }
                     if (vst != PRT_OK) return vst;
+                    has_pending_unfed_token_ = false;
 
                     bool hit_eos = false;
                     for (uint32_t i = 0; i < accepted; ++i) {
@@ -1826,6 +1839,7 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
                 nullptr, sparse_ids, sparse_cnt
             );
             if (st != PRT_OK) return st;
+            has_pending_unfed_token_ = false;
             ++metrics.model_forward_steps;
         }
     }
@@ -2004,6 +2018,7 @@ prt_generation_options_t prt_default_generation_options(void) {
     opts.enable_jump_ahead_fsm = true;
     opts.enable_speculative_decode = true;
     opts.speculative_draft_tokens = 3;
+    opts.continue_conversation = false;
     return opts;
 }
 

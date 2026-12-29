@@ -1,0 +1,83 @@
+# PocketRT Verified Model Catalog (`MODELS.md`)
+
+**PocketRT is strictly a Zero-Network Runtime**: it ships zero HTTP clients, requires zero network permissions (`INTERNET` / ATS), and reads standard **HuggingFace GGUF** weights directly from local storage via read-only `mmap`.
+
+Developers and commercial apps download or self-host the verified weights below (via your own CDN/OSS/Cloudflare R2, Apple Background Assets / On-Demand Resources, or Google Play Asset Delivery) and pass local file paths straight into `PocketEngine`.
+
+---
+
+## 1. Verified Multimodal Vision-Language Models (4 Independent VLM Families)
+
+All four VLM families below are verified end-to-end on a physical **4GB iPhone 13** (`0` decode heap allocations, `100% VALID` structured JSON) and **Apple M5 Max**:
+
+| Model Family & Architecture | Official HuggingFace Repo | GGUF + `mmproj` Filenames | Disk Size | 4GB Auto Ctx / Peak RAM | 8GB+ Auto Ctx | Best Use Case |
+| :--- | :--- | :--- | :---: | :---: | :---: | :--- |
+| **`LiquidAI/LFM2.5-VL-450M`**<br>(`lfm2` ShortConv + 12L SigLIP2) | [`LiquidAI/LFM2.5-VL-450M-GGUF`](https://huggingface.co/LiquidAI/LFM2.5-VL-450M-GGUF) | `LFM2.5-VL-450M-Q4_0.gguf`<br>`mmproj-LFM2.5-VL-450m-F16.gguf` | `209 MB` + `180 MB` | **`16K`** (`Q8_0`) / **`47.6 MB`** | **`64K`** | Fastest real-time camera HUD (`107.5 / 141.6 tok/s`, `84 ms` ANE) |
+| **`HuggingFaceTB/SmolVLM2-500M`**<br>(`llama` + 12L Idefics3 4×4 PixelShuffle) | [`ggml-org/SmolVLM2-500M-Video-Instruct-GGUF`](https://huggingface.co/ggml-org/SmolVLM2-500M-Video-Instruct-GGUF) | `SmolVLM2-500M-Video-Instruct-Q8_0.gguf`<br>`mmproj-SmolVLM2-500M-Video-Instruct-f16.gguf` | `417 MB` + `190 MB` | **`4K`** (`Q8_0`) / **`33.4 MB`** | **`8K`** *(full)* | Lowest RAM footprint (`33.4 MB`), fast 64-tok visual captioning |
+| **`openbmb/MiniCPM-V-4.7-1B`**<br>(`qwen35` 18L DeltaNet + 6L Attn + 27L SigLIP) | [`openbmb/MiniCPM-V-4.7-1B-gguf`](https://huggingface.co/openbmb/MiniCPM-V-4.7-1B-gguf) | `MiniCPM-V-4_7-1B-Q4_0.gguf`<br>`mmproj-model-f16.gguf` | `614 MB` + `1.0 GB` | **`16K`** (`Q8_0`) / **`32K`** (`Q4_0`) / **`89.6 MB`** | **`64K`** | Bilingual ZH/EN dense OCR, HD multi-slice docs & 32K long context |
+| **`Qwen/Qwen3-VL-2B-Instruct`**<br>(`qwen3vl` 28L GQA + 24L 2D-RoPE ViT + 3 DeepStack) | [`Qwen/Qwen3-VL-2B-Instruct-GGUF`](https://huggingface.co/Qwen/Qwen3-VL-2B-Instruct-GGUF) | `Qwen3VL-2B-Instruct-Q4_K_M.gguf`<br>`mmproj-Qwen3VL-2B-Instruct-F16.gguf` | `1.0 GB` + `781 MB` | **`4K`** (`Q4_0` auto) / **`74.2 MB`** | **`16K`** | Highest visual reasoning & complex document extraction quality |
+
+---
+
+## 2. Verified Text / Function-Calling / Tool-Router Models
+
+| Model | Official HuggingFace Repo | Filename | Disk Size | 4GB Auto Ctx / Peak RAM | 4GB iPhone 13 Speed | Best Use Case |
+| :--- | :--- | :--- | :---: | :---: | :---: | :--- |
+| **`Qwen/Qwen2.5-0.5B-Instruct`** | [`Qwen/Qwen2.5-0.5B-Instruct-GGUF`](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF) | `qwen2.5-0.5b-instruct-q4_0.gguf` | `409 MB` | **`16K`** (`Q8_0`) / **`39.4 MB`** | **`82.3 tok/s`** · **`191.5 eff tok/s`** Tool Call | Ultra-fast `<300 ms` offline intent & tool router |
+| **`Qwen/Qwen3-0.6B`** | [`Qwen/Qwen3-0.6B-GGUF`](https://huggingface.co/Qwen/Qwen3-0.6B-GGUF) | `Qwen3-0.6B-Q8_0.gguf` | `610 MB` | **`4K`** (`Q4_0` auto) / **`38.7 MB`** | **`47.6 tok/s`** · **`101.8 eff tok/s`** JSON | QK-Norm reasoning + schema-bounded JSON |
+| **`openbmb/MiniCPM5-1B`** | [`openbmb/MiniCPM5-1B-gguf`](https://huggingface.co/openbmb/MiniCPM5-1B-gguf) | `MiniCPM5-1B-Q8_0.gguf` | `1.1 GB` | **`8K`** (`Q8_0`) / **`41.1 MB`** | **`31.6 tok/s`** · **`72.2 eff tok/s`** Tool Call | Strong Chinese/English on-device assistant |
+
+---
+
+## 3. One-Line Download Commands (Global HuggingFace & China Mirror)
+
+Set `HF_ENDPOINT=https://hf-mirror.com` before running `huggingface-cli` if downloading from mainland China:
+
+```bash
+# Optional for China users:
+export HF_ENDPOINT=https://hf-mirror.com
+
+# 1. LiquidAI LFM2.5-VL-450M (Recommended starter — 389 MB total, 107+ tok/s on iPhone 13)
+huggingface-cli download LiquidAI/LFM2.5-VL-450M-GGUF \
+  LFM2.5-VL-450M-Q4_0.gguf mmproj-LFM2.5-VL-450m-F16.gguf --local-dir ./models
+
+# 2. HuggingFace SmolVLM2-500M
+huggingface-cli download ggml-org/SmolVLM2-500M-Video-Instruct-GGUF \
+  SmolVLM2-500M-Video-Instruct-Q8_0.gguf mmproj-SmolVLM2-500M-Video-Instruct-f16.gguf --local-dir ./models
+
+# 3. OpenBMB MiniCPM-V-4.7-1B (ZH/EN OCR + 32K Long Context)
+huggingface-cli download openbmb/MiniCPM-V-4.7-1B-gguf \
+  MiniCPM-V-4_7-1B-Q4_0.gguf mmproj-model-f16.gguf --local-dir ./models
+
+# 4. Qwen3-VL-2B-Instruct (2B VLM running inside 74 MB Dirty RAM on 4GB iPhone 13)
+huggingface-cli download Qwen/Qwen3-VL-2B-Instruct-GGUF \
+  Qwen3VL-2B-Instruct-Q4_K_M.gguf mmproj-Qwen3VL-2B-Instruct-F16.gguf --local-dir ./models
+
+# 5. Text / Tool-Calling Models
+huggingface-cli download Qwen/Qwen2.5-0.5B-Instruct-GGUF qwen2.5-0.5b-instruct-q4_0.gguf --local-dir ./models
+huggingface-cli download Qwen/Qwen3-0.6B-GGUF Qwen3-0.6B-Q8_0.gguf --local-dir ./models
+huggingface-cli download openbmb/MiniCPM5-1B-gguf MiniCPM5-1B-Q8_0.gguf --local-dir ./models
+```
+
+---
+
+## 4. Optional iOS 16-Core Apple Neural Engine (CoreML ANE) Export
+
+On iOS, compiling the vision `mmproj` to a 4D `NCHW` `lut8` CoreML `.mlmodelc` bundle accelerates image encoding by **`4.4× – 17.4×`** (`83 – 149 ms` on iPhone 13) while reducing Dirty RAM by `18 – 30 MB`:
+
+```bash
+# Unified 4-family exporter (auto-detects architecture from mmproj GGUF metadata)
+python3 tools/export_coreml_ane.py --mmproj models/mmproj-LFM2.5-VL-450m-F16.gguf --out models/LFM25_ViT_512_ANE.mlpackage --quant lut8 --compile
+python3 tools/export_coreml_ane.py --mmproj models/mmproj-SmolVLM2-500M-Video-Instruct-f16.gguf --out models/SmolVLM2_ViT_512_ANE.mlpackage --quant lut8 --compile
+python3 tools/export_coreml_ane.py --mmproj models/mmproj-model-f16.gguf --out models/MiniCPMV47_ViT_448_ANE.mlpackage --quant lut8 --compile
+python3 tools/export_coreml_ane.py --mmproj models/mmproj-Qwen3VL-2B-Instruct-F16.gguf --out models/Qwen3VL_2B_ViT_448_ANE.mlpackage --quant lut8 --compile
+```
+
+---
+
+## 5. Production App Distribution Best Practices (Zero-Network SDK)
+
+Do **not** bundle `.gguf` files directly inside your `.ipa` / `.apk`. Recommended production hosting options:
+- **Apple iOS**: **Background Assets** / **On-Demand Resources (ODR)** (free App Store CDN hosting, background download right after install).
+- **Android**: **Google Play Asset Delivery (PAD)** (free Play CDN delivery for up to 2GB+ on-demand asset packs).
+- **Self-Hosted / Enterprise**: **Cloudflare R2** (zero egress fees), AWS S3, Aliyun OSS, or Tencent COS with SHA-256 verification before handing the local file path to `PocketEngine`.

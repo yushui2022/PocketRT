@@ -172,6 +172,7 @@ typedef struct prt_generation_options_s {
     bool enable_jump_ahead_fsm;         /* Default true when json_schema != NULL  */
     bool enable_speculative_decode;     /* Default true: lossless N-gram verify   */
     uint32_t speculative_draft_tokens;  /* 0 = auto (3 drafts -> M=4 SDOT GEMM)   */
+    bool continue_conversation;         /* Default false: reset KV to prefix; true: incremental multi-turn */
 } prt_generation_options_t;
 
 /* Return false from callback to abort generation early. */

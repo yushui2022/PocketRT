@@ -449,6 +449,8 @@ private:
     float* rec_verify_save_mmap_ = nullptr; // demand-paged anonymous mmap for qwen35 DeltaNet rollback
     size_t rec_verify_save_bytes_ = 0;
     uint32_t prefill_chunk_limit_ = 128;
+    bool has_pending_unfed_token_ = false;
+    uint32_t pending_unfed_token_ = 0;
     std::atomic<bool> cancel_requested_{false};
 };
 
