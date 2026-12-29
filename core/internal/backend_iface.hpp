@@ -1,0 +1,161 @@
+#pragma once
+
+#include "../include/pocket_rt.h"
+#include "quant_types.hpp"
+#include <cstdint>
+#include <cstddef>
+#include <memory>
+
+namespace pocketrt {
+
+class QuantizedKVCache;
+class StaticArena;
+
+// Pluggable Hardware Execution Interface (Metal / Vulkan / Arm KleidiAI-NEON / FP32 Reference)
+class ComputeBackend {
+public:
+    virtual ~ComputeBackend() = default;
+
+    virtual prt_backend_type_t type() const noexcept = 0;
+    virtual const char* name() const noexcept = 0;
+
+    // Optional zero-copy registration for page-aligned mmap GGUF weight region
+    // (e.g., Metal newBufferWithBytesNoCopy on Unified Memory).
+    virtual void register_mmap_weights(const void* base_ptr, size_t byte_len) {
+        (void)base_ptr;
+        (void)byte_len;
+    }
+
+    // Notify foreground/background state (iOS GPU guard)
+    virtual void set_app_foreground(bool is_foreground) noexcept {
+        (void)is_foreground;
+    }
+
+    // M = 1 decode matrix-vector multiply: y[out_dim] = W[out_dim, in_dim] * x[in_dim]
+    virtual void matvec(
+        TensorType w_type,
+        const void* w_data,
+        const float* x,
+        float* y,
+        uint32_t out_dim,
+        uint32_t in_dim,
+        StaticArena& scratch
+    ) = 0;
+
+    // M >= 1 batched matrix multiply (Prefill, ViT, & Jump-Ahead Micro-Prefill):
+    // Y[batch_m, out_dim] = X[batch_m, in_dim] * W^T[in_dim, out_dim]
+    virtual void matmul(
+        TensorType w_type,
+        const void* w_data,
+        const float* x,
+        float* y,
+        uint32_t batch_m,
+        uint32_t out_dim,
+        uint32_t in_dim,
+        StaticArena& scratch
+    ) = 0;
+
+    virtual void rmsnorm(
+        const float* x,
+        const float* weight,
+        float* y,
+        uint32_t batch_m,
+        uint32_t dim,
+        float eps
+    ) = 0;
+
+    virtual void layernorm(
+        const float* x,
+        const float* weight,
+        const float* bias,
+        float* y,
+        uint32_t batch_m,
+        uint32_t dim,
+        float eps
+    ) = 0;
+
+    virtual void rope_inplace(
+        float* qk,
+        uint32_t batch_m,
+        uint32_t num_heads,
+        uint32_t head_dim,
+        const uint32_t* pos_ids,
+        float rope_theta,
+        bool neox_style
+    ) = 0;
+
+    // out[i] = silu(gate[i]) * up[i]
+    virtual void swiglu(
+        const float* gate,
+        const float* up,
+        float* out,
+        uint32_t n
+    ) = 0;
+
+    virtual void gelu_inplace(
+        float* x,
+        uint32_t n
+    ) = 0;
+
+    // Causal Grouped-Query Attention reading directly from Q8_0 QuantizedKVCache.
+    // Appends the new [batch_m, n_kv_heads, head_dim] K/V slices at start_pos..start_pos+batch_m-1.
+    virtual void gqa_attention_q8kv(
+        uint32_t layer_idx,
+        const float* q,
+        const float* k_new,
+        const float* v_new,
+        float* attn_out,
+        uint32_t batch_m,
+        uint32_t start_pos,
+        uint32_t n_heads,
+        uint32_t n_kv_heads,
+        uint32_t head_dim,
+        float scale,
+        QuantizedKVCache& kv_cache,
+        StaticArena& scratch
+    ) = 0;
+
+    // Fused zero-copy image preprocessing:
+    // Converts RGBA/BGRA/RGB/NV12 -> resized [target_h, target_w, 3] RGB normalized float tensor
+    // and computes 64-bit patch hashes for each (patch_size x patch_size) patch for template caching.
+    virtual void preprocess_image_fused(
+        const prt_image_view_t& src,
+        uint32_t target_w,
+        uint32_t target_h,
+        uint32_t patch_size,
+        const float mean_rgb[3],
+        const float inv_std_rgb[3],
+        float* out_chw_rgb,
+        uint64_t* out_patch_hashes
+    ) = 0;
+};
+
+// Optional Fixed-Shape NPU Vision Offload Interface (Apple CoreML ANE / Qualcomm QNN HTP Plugin)
+class VisionAccelerator {
+public:
+    virtual ~VisionAccelerator() = default;
+    virtual prt_vision_accel_t type() const noexcept = 0;
+    virtual const char* name() const noexcept = 0;
+    virtual bool is_available() const noexcept = 0;
+
+    // Encode a preprocessed [3, image_size, image_size] CHW normalized image slice
+    // directly into [num_visual_tokens, llm_hidden_dim] projected visual embeddings on NPU.
+    virtual bool encode_fixed_slice(
+        const float* chw_rgb,
+        uint32_t image_size,
+        float* out_visual_embeds,
+        uint32_t num_visual_tokens,
+        uint32_t llm_hidden_dim
+    ) = 0;
+};
+
+// Factory declarations
+std::unique_ptr<ComputeBackend> create_cpu_ref_backend();
+std::unique_ptr<ComputeBackend> create_kleidiai_cpu_backend(uint32_t num_threads = 0);
+std::unique_ptr<ComputeBackend> create_metal_backend(ComputeBackend* cpu_fallback);
+std::unique_ptr<ComputeBackend> create_vulkan_backend(ComputeBackend* cpu_fallback);
+
+std::unique_ptr<VisionAccelerator> create_coreml_ane_accelerator(const char* mlmodelc_path);
+std::unique_ptr<VisionAccelerator> create_qnn_htp_plugin_accelerator(const char* plugin_so_path);
+
+} // namespace pocketrt
