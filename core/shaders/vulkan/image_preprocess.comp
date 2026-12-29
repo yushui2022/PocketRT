@@ -1,0 +1,88 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// PocketRT Android / Linux Vulkan 1.1+ Compute Shader:
+// Fused Zero-Copy Image Resize + NV12/RGBA/BGRA Color Conversion + Normalization.
+// Subgroup-size agnostic across Qualcomm Adreno (wave=64) and MediaTek ARM Mali (wave=16).
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer Plane0Buf { uint plane0_words[]; };
+layout(std430, binding = 1) readonly buffer Plane1Buf { uint plane1_words[]; };
+layout(std430, binding = 2) writeonly buffer OutChwBuf { float out_chw[]; };
+
+layout(push_constant) uniform PreprocessPush {
+    uint src_w;
+    uint src_h;
+    uint src_stride;
+    uint uv_stride;
+    uint dst_w;
+    uint dst_h;
+    uint format;
+    float mean_r;
+    float mean_g;
+    float mean_b;
+    float inv_std_r;
+    float inv_std_g;
+    float inv_std_b;
+} pc;
+
+uint read_u8_p0(uint byte_idx) {
+    uint word = plane0_words[byte_idx >> 2];
+    return (word >> ((byte_idx & 3u) * 8u)) & 0xFFu;
+}
+
+uint read_u8_p1(uint byte_idx) {
+    uint word = plane1_words[byte_idx >> 2];
+    return (word >> ((byte_idx & 3u) * 8u)) & 0xFFu;
+}
+
+vec3 fetch_rgb01(uint sx, uint sy) {
+    sx = min(sx, pc.src_w - 1u);
+    sy = min(sy, pc.src_h - 1u);
+    if (pc.format == 3u) {
+        float y = float(read_u8_p0(sy * pc.src_stride + sx));
+        uint uv_x = sx & ~1u;
+        uint uv_y = sy >> 1;
+        float u = float(read_u8_p1(uv_y * pc.uv_stride + uv_x)) - 128.0;
+        float v = float(read_u8_p1(uv_y * pc.uv_stride + uv_x + 1u)) - 128.0;
+        return clamp(vec3(
+            (y + 1.402 * v) / 255.0,
+            (y - 0.344136 * u - 0.714136 * v) / 255.0,
+            (y + 1.772 * u) / 255.0
+        ), vec3(0.0), vec3(1.0));
+    } else if (pc.format == 1u) {
+        uint base = sy * pc.src_stride + sx * 4u;
+        return vec3(read_u8_p0(base + 2u), read_u8_p0(base + 1u), read_u8_p0(base)) / 255.0;
+    } else if (pc.format == 2u) {
+        uint base = sy * pc.src_stride + sx * 3u;
+        return vec3(read_u8_p0(base), read_u8_p0(base + 1u), read_u8_p0(base + 2u)) / 255.0;
+    } else {
+        uint base = sy * pc.src_stride + sx * 4u;
+        return vec3(read_u8_p0(base), read_u8_p0(base + 1u), read_u8_p0(base + 2u)) / 255.0;
+    }
+}
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.dst_w || gid.y >= pc.dst_h) return;
+
+    float fy = ((float(gid.y) + 0.5) * float(pc.src_h) / float(pc.dst_h)) - 0.5;
+    float fx = ((float(gid.x) + 0.5) * float(pc.src_w) / float(pc.dst_w)) - 0.5;
+    int y0 = clamp(int(floor(fy)), 0, int(pc.src_h) - 1);
+    int y1 = min(y0 + 1, int(pc.src_h) - 1);
+    int x0 = clamp(int(floor(fx)), 0, int(pc.src_w) - 1);
+    int x1 = min(x0 + 1, int(pc.src_w) - 1);
+    float wy = clamp(fy - float(y0), 0.0, 1.0);
+    float wx = clamp(fx - float(x0), 0.0, 1.0);
+
+    vec3 top = mix(fetch_rgb01(uint(x0), uint(y0)), fetch_rgb01(uint(x1), uint(y0)), wx);
+    vec3 bot = mix(fetch_rgb01(uint(x0), uint(y1)), fetch_rgb01(uint(x1), uint(y1)), wx);
+    vec3 rgb = mix(top, bot, wy);
+
+    uint plane = pc.dst_w * pc.dst_h;
+    uint idx = gid.y * pc.dst_w + gid.x;
+    out_chw[idx]              = (rgb.r - pc.mean_r) * pc.inv_std_r;
+    out_chw[plane + idx]      = (rgb.g - pc.mean_g) * pc.inv_std_g;
+    out_chw[2u * plane + idx] = (rgb.b - pc.mean_b) * pc.inv_std_b;
+}
