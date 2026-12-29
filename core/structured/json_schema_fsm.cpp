@@ -1,0 +1,743 @@
+#include "json_schema_fsm.hpp"
+#include <cctype>
+#include <cstdlib>
+#include <cmath>
+#include <algorithm>
+#include <numeric>
+
+namespace pocketrt {
+
+// ── Minimal Strict JSON Parser ──────────────────────────────────────────────
+
+namespace {
+
+struct JsonParser {
+    const std::string& s;
+    size_t p = 0;
+
+    void skip_ws() {
+        while (p < s.size() && (s[p] == ' ' || s[p] == '\t' || s[p] == '\r' || s[p] == '\n')) ++p;
+    }
+
+    bool parse_string(std::string& out) {
+        skip_ws();
+        if (p >= s.size() || s[p] != '"') return false;
+        ++p;
+        out.clear();
+        while (p < s.size()) {
+            char c = s[p++];
+            if (c == '"') return true;
+            if (c == '\\') {
+                if (p >= s.size()) return false;
+                char esc = s[p++];
+                switch (esc) {
+                    case '"': out.push_back('"'); break;
+                    case '\\': out.push_back('\\'); break;
+                    case '/': out.push_back('/'); break;
+                    case 'b': out.push_back('\b'); break;
+                    case 'f': out.push_back('\f'); break;
+                    case 'n': out.push_back('\n'); break;
+                    case 'r': out.push_back('\r'); break;
+                    case 't': out.push_back('\t'); break;
+                    case 'u': {
+                        if (p + 4 > s.size()) return false;
+                        unsigned int cp = 0;
+                        for (int k = 0; k < 4; ++k) {
+                            char h = s[p++];
+                            cp <<= 4;
+                            if (h >= '0' && h <= '9') cp |= static_cast<unsigned>(h - '0');
+                            else if (h >= 'a' && h <= 'f') cp |= static_cast<unsigned>(h - 'a' + 10);
+                            else if (h >= 'A' && h <= 'F') cp |= static_cast<unsigned>(h - 'A' + 10);
+                            else return false;
+                        }
+                        if (cp < 0x80) {
+                            out.push_back(static_cast<char>(cp));
+                        } else if (cp < 0x800) {
+                            out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+                            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                        } else {
+                            out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+                            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+                            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                        }
+                        break;
+                    }
+                    default: return false;
+                }
+            } else {
+                if (static_cast<uint8_t>(c) < 0x20) return false;
+                out.push_back(c);
+            }
+        }
+        return false;
+    }
+
+    bool parse_value(JsonNode& node) {
+        skip_ws();
+        if (p >= s.size()) return false;
+        char c = s[p];
+        if (c == '"') {
+            node.kind = JsonNode::Kind::STRING;
+            return parse_string(node.str_val);
+        }
+        if (c == '{') {
+            ++p;
+            node.kind = JsonNode::Kind::OBJECT;
+            node.obj_fields.clear();
+            skip_ws();
+            if (p < s.size() && s[p] == '}') {
+                ++p;
+                return true;
+            }
+            while (p < s.size()) {
+                std::string key;
+                if (!parse_string(key)) return false;
+                skip_ws();
+                if (p >= s.size() || s[p] != ':') return false;
+                ++p;
+                JsonNode val;
+                if (!parse_value(val)) return false;
+                node.obj_fields.emplace_back(std::move(key), std::move(val));
+                skip_ws();
+                if (p < s.size() && s[p] == ',') {
+                    ++p;
+                    continue;
+                }
+                if (p < s.size() && s[p] == '}') {
+                    ++p;
+                    return true;
+                }
+                return false;
+            }
+            return false;
+        }
+        if (c == '[') {
+            ++p;
+            node.kind = JsonNode::Kind::ARRAY;
+            node.arr_items.clear();
+            skip_ws();
+            if (p < s.size() && s[p] == ']') {
+                ++p;
+                return true;
+            }
+            while (p < s.size()) {
+                JsonNode item;
+                if (!parse_value(item)) return false;
+                node.arr_items.push_back(std::move(item));
+                skip_ws();
+                if (p < s.size() && s[p] == ',') {
+                    ++p;
+                    continue;
+                }
+                if (p < s.size() && s[p] == ']') {
+                    ++p;
+                    return true;
+                }
+                return false;
+            }
+            return false;
+        }
+        if (s.compare(p, 4, "true") == 0) {
+            node.kind = JsonNode::Kind::BOOL;
+            node.bool_val = true;
+            p += 4;
+            return true;
+        }
+        if (s.compare(p, 5, "false") == 0) {
+            node.kind = JsonNode::Kind::BOOL;
+            node.bool_val = false;
+            p += 5;
+            return true;
+        }
+        if (s.compare(p, 4, "null") == 0) {
+            node.kind = JsonNode::Kind::NUL;
+            p += 4;
+            return true;
+        }
+        if (c == '-' || (c >= '0' && c <= '9')) {
+            const char* start = s.c_str() + p;
+            char* endptr = nullptr;
+            double v = std::strtod(start, &endptr);
+            if (endptr == start) return false;
+            node.kind = JsonNode::Kind::NUMBER;
+            node.num_val = v;
+            p = static_cast<size_t>(endptr - s.c_str());
+            return true;
+        }
+        return false;
+    }
+};
+
+std::string escape_json_key(const std::string& k) {
+    std::string out;
+    out.reserve(k.size() + 2);
+    for (char c : k) {
+        if (c == '"' || c == '\\') out.push_back('\\');
+        out.push_back(c);
+    }
+    return out;
+}
+
+} // namespace
+
+const JsonNode* JsonNode::find(const std::string& key) const {
+    if (kind != Kind::OBJECT) return nullptr;
+    for (const auto& kv : obj_fields) {
+        if (kv.first == key) return &kv.second;
+    }
+    return nullptr;
+}
+
+std::string JsonNode::get_str(const std::string& key, const std::string& def) const {
+    const JsonNode* n = find(key);
+    return (n && n->kind == Kind::STRING) ? n->str_val : def;
+}
+
+int64_t JsonNode::get_int(const std::string& key, int64_t def) const {
+    const JsonNode* n = find(key);
+    return (n && n->kind == Kind::NUMBER) ? static_cast<int64_t>(n->num_val) : def;
+}
+
+bool parse_json_strict(const std::string& src, JsonNode& out_root) {
+    JsonParser parser{src, 0};
+    if (!parser.parse_value(out_root)) return false;
+    parser.skip_ws();
+    return parser.p == src.size();
+}
+
+// ── JumpAheadJsonDecoder ────────────────────────────────────────────────────
+
+std::shared_ptr<SchemaValueSpec> JumpAheadJsonDecoder::build_spec_from_node(const JsonNode& node) {
+    auto spec = std::make_shared<SchemaValueSpec>();
+    if (const JsonNode* en = node.find("enum"); en && en->kind == JsonNode::Kind::ARRAY && !en->arr_items.empty()) {
+        spec->kind = SchemaValueSpec::Kind::ENUM_STRING;
+        for (const auto& it : en->arr_items) {
+            if (it.kind == JsonNode::Kind::STRING) {
+                spec->enum_values.push_back("\"" + escape_json_key(it.str_val) + "\"");
+            }
+        }
+        if (!spec->enum_values.empty()) return spec;
+    }
+
+    const std::string t = node.get_str("type", "object");
+    if (t == "object") {
+        spec->kind = SchemaValueSpec::Kind::OBJECT;
+        if (const JsonNode* props = node.find("properties"); props && props->kind == JsonNode::Kind::OBJECT) {
+            for (const auto& kv : props->obj_fields) {
+                spec->fields.emplace_back(kv.first, build_spec_from_node(kv.second));
+            }
+        }
+    } else if (t == "array") {
+        spec->kind = SchemaValueSpec::Kind::ARRAY;
+        int64_t mi = node.get_int("maxItems", 4);
+        spec->max_items = static_cast<uint32_t>(std::clamp<int64_t>(mi, 1, 16));
+        if (const JsonNode* items = node.find("items")) {
+            spec->array_item = build_spec_from_node(*items);
+        } else {
+            auto s = std::make_shared<SchemaValueSpec>();
+            s->kind = SchemaValueSpec::Kind::STRING;
+            spec->array_item = s;
+        }
+    } else if (t == "integer") {
+        spec->kind = SchemaValueSpec::Kind::INTEGER;
+    } else if (t == "number") {
+        spec->kind = SchemaValueSpec::Kind::NUMBER;
+    } else if (t == "boolean") {
+        spec->kind = SchemaValueSpec::Kind::BOOLEAN;
+    } else {
+        spec->kind = SchemaValueSpec::Kind::STRING;
+        int64_t ml = node.get_int("maxLength", 48);
+        spec->max_length = static_cast<uint32_t>(std::clamp<int64_t>(ml, 1, 256));
+    }
+    return spec;
+}
+
+bool JumpAheadJsonDecoder::compile_json_schema(const std::string& schema_json, const Tokenizer& tokenizer) {
+    JsonNode root;
+    if (!parse_json_strict(schema_json, root) || root.kind != JsonNode::Kind::OBJECT) {
+        return false;
+    }
+    tokenizer_ = &tokenizer;
+    is_tool_mode_ = false;
+    tools_.clear();
+    root_spec_ = build_spec_from_node(root);
+    reset();
+    return true;
+}
+
+bool JumpAheadJsonDecoder::compile_tool_catalog(const std::string& tools_json, const Tokenizer& tokenizer) {
+    JsonNode root;
+    if (!parse_json_strict(tools_json, root) || root.kind != JsonNode::Kind::ARRAY || root.arr_items.empty()) {
+        return false;
+    }
+    tokenizer_ = &tokenizer;
+    is_tool_mode_ = true;
+    tools_.clear();
+    for (const auto& item : root.arr_items) {
+        const JsonNode* fn = item.find("function") ? item.find("function") : &item;
+        std::string name = fn->get_str("name");
+        if (name.empty()) continue;
+        ToolEntry te;
+        te.name = name;
+        if (const JsonNode* params = fn->find("parameters")) {
+            te.params_spec = build_spec_from_node(*params);
+        } else {
+            te.params_spec = std::make_shared<SchemaValueSpec>();
+            te.params_spec->kind = SchemaValueSpec::Kind::OBJECT;
+        }
+        tools_.push_back(std::move(te));
+    }
+    if (tools_.empty()) return false;
+    root_spec_.reset();
+    reset();
+    return true;
+}
+
+void JumpAheadJsonDecoder::reset() {
+    stack_.clear();
+    pending_literal_.clear();
+    pending_literal_tokens_.clear();
+    pending_tok_cursor_ = 0;
+    emitted_json_.clear();
+    finished_ = false;
+
+    if (is_tool_mode_) {
+        Frame f;
+        f.phase = Frame::Phase::TOOL_SELECT_NAME;
+        stack_.push_back(f);
+        if (tools_.size() == 1) {
+            // Single tool in catalog -> even the tool name is 100% deterministic jump-ahead!
+            enqueue_literal("{\"tool\":\"" + escape_json_key(tools_[0].name) + "\",\"arguments\":");
+            stack_.back().phase = Frame::Phase::TOOL_ARGS_VALUE;
+            Frame arg_f;
+            arg_f.spec = tools_[0].params_spec.get();
+            arg_f.phase = Frame::Phase::ENTER;
+            stack_.push_back(arg_f);
+        } else {
+            enqueue_literal("{\"tool\":");
+        }
+    } else if (root_spec_) {
+        Frame f;
+        f.spec = root_spec_.get();
+        f.phase = Frame::Phase::ENTER;
+        stack_.push_back(f);
+    }
+    advance_deterministic_transitions();
+}
+
+void JumpAheadJsonDecoder::enqueue_literal(const std::string& lit) {
+    pending_literal_ += lit;
+}
+
+void JumpAheadJsonDecoder::advance_deterministic_transitions() {
+    while (!stack_.empty()) {
+        Frame& top = stack_.back();
+        if (top.phase == Frame::Phase::TOOL_SELECT_NAME) {
+            // Needs model choice among tools_[0..N-1]
+            break;
+        }
+        if (top.phase == Frame::Phase::TOOL_ARGS_VALUE) {
+            enqueue_literal("}");
+            stack_.pop_back();
+            continue;
+        }
+        if (!top.spec) {
+            stack_.pop_back();
+            continue;
+        }
+        const SchemaValueSpec& sp = *top.spec;
+        if (top.phase == Frame::Phase::ENTER) {
+            if (sp.kind == SchemaValueSpec::Kind::OBJECT) {
+                if (sp.fields.empty()) {
+                    enqueue_literal("{}");
+                    stack_.pop_back();
+                    continue;
+                }
+                enqueue_literal("{");
+                top.field_idx = 0;
+                top.phase = Frame::Phase::OBJ_FIELD_PREFIX;
+                continue;
+            }
+            if (sp.kind == SchemaValueSpec::Kind::ARRAY) {
+                enqueue_literal("[");
+                top.elem_count = 0;
+                top.phase = Frame::Phase::ARR_ELEM_VALUE;
+                Frame child;
+                child.spec = sp.array_item.get();
+                child.phase = Frame::Phase::ENTER;
+                stack_.push_back(child);
+                continue;
+            }
+            if (sp.kind == SchemaValueSpec::Kind::STRING) {
+                enqueue_literal("\"");
+                top.prim_buf.clear();
+                top.str_escaped = false;
+                top.phase = Frame::Phase::PRIMITIVE_ACTIVE;
+                break;
+            }
+            if (sp.kind == SchemaValueSpec::Kind::ENUM_STRING && sp.enum_values.size() == 1) {
+                enqueue_literal(sp.enum_values[0]);
+                stack_.pop_back();
+                continue;
+            }
+            top.prim_buf.clear();
+            top.num_has_dot = false;
+            top.num_has_digit = false;
+            top.phase = Frame::Phase::PRIMITIVE_ACTIVE;
+            break;
+        }
+        if (top.phase == Frame::Phase::OBJ_FIELD_PREFIX) {
+            const auto& fld = sp.fields[top.field_idx];
+            enqueue_literal("\"" + escape_json_key(fld.first) + "\":");
+            top.phase = Frame::Phase::OBJ_AFTER_FIELD;
+            Frame child;
+            child.spec = fld.second.get();
+            child.phase = Frame::Phase::ENTER;
+            stack_.push_back(child);
+            continue;
+        }
+        if (top.phase == Frame::Phase::OBJ_AFTER_FIELD) {
+            ++top.field_idx;
+            if (top.field_idx < sp.fields.size()) {
+                enqueue_literal(",");
+                top.phase = Frame::Phase::OBJ_FIELD_PREFIX;
+            } else {
+                enqueue_literal("}");
+                stack_.pop_back();
+            }
+            continue;
+        }
+        if (top.phase == Frame::Phase::ARR_ELEM_VALUE) {
+            // Child value just popped! Move to ARR_AFTER_ELEM choice (',' or ']')
+            ++top.elem_count;
+            if (top.elem_count >= sp.max_items) {
+                enqueue_literal("]");
+                stack_.pop_back();
+                continue;
+            }
+            top.phase = Frame::Phase::ARR_AFTER_ELEM;
+            break;
+        }
+        if (top.phase == Frame::Phase::ARR_AFTER_ELEM || top.phase == Frame::Phase::PRIMITIVE_ACTIVE) {
+            break;
+        }
+        break;
+    }
+
+    if (!pending_literal_.empty() && pending_tok_cursor_ == pending_literal_tokens_.size()) {
+        pending_literal_tokens_ = tokenizer_->encode(pending_literal_, false);
+        pending_tok_cursor_ = 0;
+        pending_literal_.clear();
+    }
+    if (stack_.empty() && pending_tok_cursor_ >= pending_literal_tokens_.size()) {
+        finished_ = true;
+    }
+}
+
+std::vector<uint32_t> JumpAheadJsonDecoder::pop_jump_ahead_tokens(bool enable_jump_ahead) {
+    std::vector<uint32_t> out;
+    if (pending_tok_cursor_ >= pending_literal_tokens_.size()) {
+        return out;
+    }
+    if (enable_jump_ahead) {
+        out.assign(pending_literal_tokens_.begin() + static_cast<ptrdiff_t>(pending_tok_cursor_),
+                   pending_literal_tokens_.end());
+        pending_tok_cursor_ = pending_literal_tokens_.size();
+    } else {
+        out.push_back(pending_literal_tokens_[pending_tok_cursor_++]);
+    }
+    for (uint32_t id : out) {
+        emitted_json_ += tokenizer_->decode_token(id);
+    }
+    if (pending_tok_cursor_ >= pending_literal_tokens_.size()) {
+        pending_literal_tokens_.clear();
+        pending_tok_cursor_ = 0;
+        if (stack_.empty()) finished_ = true;
+    }
+    return out;
+}
+
+bool JumpAheadJsonDecoder::try_apply_char(
+    std::vector<Frame>& st,
+    std::string& out_auto_suffix,
+    char c
+) const {
+    if (st.empty()) return false;
+    Frame& top = st.back();
+
+    // Multi-tool name selection: matches `"<tool_name>"`
+    if (top.phase == Frame::Phase::TOOL_SELECT_NAME) {
+        top.prim_buf.push_back(c);
+        bool any_prefix = false;
+        for (const auto& te : tools_) {
+            const std::string quoted = "\"" + escape_json_key(te.name) + "\"";
+            if (quoted.rfind(top.prim_buf, 0) == 0) {
+                any_prefix = true;
+                if (top.prim_buf.size() == quoted.size()) {
+                    top.phase = Frame::Phase::TOOL_ARGS_VALUE;
+                    out_auto_suffix += ",\"arguments\":";
+                    Frame arg_f;
+                    arg_f.spec = te.params_spec.get();
+                    arg_f.phase = Frame::Phase::ENTER;
+                    st.push_back(arg_f);
+                    return true;
+                }
+            }
+        }
+        return any_prefix;
+    }
+
+    // Array continuation choice: ',' or ']'
+    if (top.phase == Frame::Phase::ARR_AFTER_ELEM) {
+        if (c == ']') {
+            st.pop_back();
+            return true;
+        }
+        if (c == ',') {
+            top.phase = Frame::Phase::ARR_ELEM_VALUE;
+            Frame child;
+            child.spec = top.spec->array_item.get();
+            child.phase = Frame::Phase::ENTER;
+            st.push_back(child);
+            return true;
+        }
+        return false;
+    }
+
+    if (top.phase != Frame::Phase::PRIMITIVE_ACTIVE || !top.spec) return false;
+    const SchemaValueSpec& sp = *top.spec;
+
+    switch (sp.kind) {
+        case SchemaValueSpec::Kind::STRING: {
+            const uint8_t uc = static_cast<uint8_t>(c);
+            if (uc < 0x20) return false; // JSON strings forbid raw control chars (\n, \t, etc.)
+            if (top.str_escaped) {
+                if (c != '"' && c != '\\' && c != '/' && c != 'n' && c != 't' && c != 'r') return false;
+                top.str_escaped = false;
+                top.prim_buf.push_back(c);
+                return top.prim_buf.size() <= sp.max_length;
+            }
+            if (c == '\\') {
+                if (top.prim_buf.size() + 2 > sp.max_length) return false;
+                top.str_escaped = true;
+                return true;
+            }
+            if (c == '"') {
+                st.pop_back();
+                return true;
+            }
+            if (top.prim_buf.size() >= sp.max_length) return false;
+            top.prim_buf.push_back(c);
+            return true;
+        }
+        case SchemaValueSpec::Kind::ENUM_STRING: {
+            top.prim_buf.push_back(c);
+            bool any_prefix = false;
+            for (const auto& ev : sp.enum_values) {
+                if (ev.rfind(top.prim_buf, 0) == 0) {
+                    any_prefix = true;
+                    if (top.prim_buf.size() == ev.size()) {
+                        st.pop_back();
+                        return true;
+                    }
+                }
+            }
+            return any_prefix;
+        }
+        case SchemaValueSpec::Kind::BOOLEAN: {
+            top.prim_buf.push_back(c);
+            const std::string kTrue = "true", kFalse = "false";
+            if (kTrue.rfind(top.prim_buf, 0) == 0) {
+                if (top.prim_buf.size() == kTrue.size()) st.pop_back();
+                return true;
+            }
+            if (kFalse.rfind(top.prim_buf, 0) == 0) {
+                if (top.prim_buf.size() == kFalse.size()) st.pop_back();
+                return true;
+            }
+            return false;
+        }
+        case SchemaValueSpec::Kind::INTEGER:
+        case SchemaValueSpec::Kind::NUMBER: {
+            // Delimiter terminates a valid number and must match the enclosing container's next delimiter!
+            if (c == ',' || c == '}' || c == ']') {
+                if (!top.num_has_digit || top.prim_buf.back() == '.' || top.prim_buf.back() == '-') return false;
+                // Check enclosing container expects this delimiter
+                if (st.size() < 2) return false;
+                const Frame& parent = st[st.size() - 2];
+                if (parent.phase == Frame::Phase::OBJ_AFTER_FIELD) {
+                    const bool has_more = (parent.field_idx + 1 < parent.spec->fields.size());
+                    if (has_more && c == ',') {
+                        st.pop_back(); // pop primitive
+                        // Consume ',' directly on parent so next deterministic key queues cleanly!
+                        Frame& p_mut = st.back();
+                        ++p_mut.field_idx;
+                        p_mut.phase = Frame::Phase::OBJ_FIELD_PREFIX;
+                        return true;
+                    }
+                    if (!has_more && c == '}') {
+                        st.pop_back(); // pop primitive
+                        st.pop_back(); // pop finished object!
+                        return true;
+                    }
+                    return false;
+                }
+                if (parent.phase == Frame::Phase::ARR_ELEM_VALUE) {
+                    if (c == ']') {
+                        st.pop_back();
+                        st.pop_back();
+                        return true;
+                    }
+                    if (c == ',' && (parent.elem_count + 1 < parent.spec->max_items)) {
+                        st.pop_back();
+                        Frame& p_mut = st.back();
+                        ++p_mut.elem_count;
+                        Frame child;
+                        child.spec = p_mut.spec->array_item.get();
+                        child.phase = Frame::Phase::ENTER;
+                        st.push_back(child);
+                        return true;
+                    }
+                    return false;
+                }
+                return false;
+            }
+
+            if (top.prim_buf.size() >= 18) return false;
+            if (c == '-') {
+                if (!top.prim_buf.empty()) return false;
+                top.prim_buf.push_back(c);
+                return true;
+            }
+            if (c == '.') {
+                if (sp.kind == SchemaValueSpec::Kind::INTEGER || top.num_has_dot || !top.num_has_digit) return false;
+                top.num_has_dot = true;
+                top.prim_buf.push_back(c);
+                return true;
+            }
+            if (c >= '0' && c <= '9') {
+                // Disallow leading zeros like `01`
+                if (top.prim_buf == "0" || top.prim_buf == "-0") return false;
+                top.num_has_digit = true;
+                top.prim_buf.push_back(c);
+                return true;
+            }
+            return false;
+        }
+        default:
+            return false;
+    }
+}
+
+bool JumpAheadJsonDecoder::try_apply_piece(
+    std::vector<Frame>& st,
+    std::string& out_auto_suffix,
+    const std::string& piece
+) const {
+    if (piece.empty()) return false;
+    // Reject malformed/partial raw UTF-8 byte tokens inside JSON strings so output is 100% valid UTF-8
+    for (size_t u = 0; u < piece.size();) {
+        const uint8_t b0 = static_cast<uint8_t>(piece[u]);
+        if (b0 < 0x80u) {
+            ++u;
+        } else if ((b0 & 0xE0u) == 0xC0u && b0 >= 0xC2u && u + 1 < piece.size() &&
+                   (static_cast<uint8_t>(piece[u + 1]) & 0xC0u) == 0x80u) {
+            u += 2;
+        } else if ((b0 & 0xF0u) == 0xE0u && u + 2 < piece.size() &&
+                   (static_cast<uint8_t>(piece[u + 1]) & 0xC0u) == 0x80u &&
+                   (static_cast<uint8_t>(piece[u + 2]) & 0xC0u) == 0x80u) {
+            u += 3;
+        } else if ((b0 & 0xF8u) == 0xF0u && b0 <= 0xF4u && u + 3 < piece.size() &&
+                   (static_cast<uint8_t>(piece[u + 1]) & 0xC0u) == 0x80u &&
+                   (static_cast<uint8_t>(piece[u + 2]) & 0xC0u) == 0x80u &&
+                   (static_cast<uint8_t>(piece[u + 3]) & 0xC0u) == 0x80u) {
+            u += 4;
+        } else {
+            return false;
+        }
+    }
+
+    for (size_t i = 0; i < piece.size(); ++i) {
+        if (!try_apply_char(st, out_auto_suffix, piece[i])) return false;
+        // Note: if the primitive completed mid-piece and the next frame requires deterministic setup,
+        // disallow multi-field spanning pieces so jump-ahead handles deterministic keys cleanly.
+        if (i + 1 < piece.size() && (st.empty() || st.back().phase == Frame::Phase::ENTER ||
+                                      st.back().phase == Frame::Phase::OBJ_FIELD_PREFIX ||
+                                      st.back().phase == Frame::Phase::OBJ_AFTER_FIELD ||
+                                      st.back().phase == Frame::Phase::TOOL_ARGS_VALUE)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool JumpAheadJsonDecoder::select_next_value_token(
+    const float* logits,
+    uint32_t vocab_size,
+    float temperature,
+    uint32_t rng_step,
+    uint32_t& out_token_id
+) {
+    if (finished_ || !tokenizer_ || vocab_size == 0) return false;
+
+    // Sort candidate token indices by descending logit score
+    std::vector<uint32_t> order(vocab_size);
+    std::iota(order.begin(), order.end(), 0u);
+    std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+        return logits[a] > logits[b];
+    });
+
+    struct ValidCandidate {
+        uint32_t id;
+        float logit;
+        std::vector<Frame> next_stack;
+        std::string auto_suffix;
+    };
+    std::vector<ValidCandidate> valid;
+    const size_t need_k = (temperature <= 1e-5f) ? 1 : 16;
+    valid.reserve(need_k);
+
+    for (uint32_t id : order) {
+        const std::string& piece = tokenizer_->decode_token(id);
+        if (piece.empty()) continue;
+        std::vector<Frame> st_copy = stack_;
+        std::string auto_suffix;
+        if (try_apply_piece(st_copy, auto_suffix, piece)) {
+            valid.push_back(ValidCandidate{id, logits[id], std::move(st_copy), std::move(auto_suffix)});
+            if (valid.size() >= need_k) break;
+        }
+    }
+
+    if (valid.empty()) return false;
+
+    size_t chosen = 0;
+    if (temperature > 1e-5f && valid.size() > 1) {
+        float max_l = valid[0].logit;
+        float sum = 0.0f;
+        std::vector<float> probs(valid.size());
+        for (size_t i = 0; i < valid.size(); ++i) {
+            probs[i] = std::exp((valid[i].logit - max_l) / temperature);
+            sum += probs[i];
+        }
+        // Deterministic xorshift from rng_step
+        uint32_t x = rng_step * 2654435761u + 1013904223u;
+        x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+        const float r = (static_cast<float>(x & 0xFFFFFFu) / static_cast<float>(0x1000000u)) * sum;
+        float acc = 0.0f;
+        for (size_t i = 0; i < valid.size(); ++i) {
+            acc += probs[i];
+            if (r <= acc) { chosen = i; break; }
+        }
+    }
+
+    out_token_id = valid[chosen].id;
+    emitted_json_ += tokenizer_->decode_token(out_token_id);
+    stack_ = std::move(valid[chosen].next_stack);
+    if (!valid[chosen].auto_suffix.empty()) {
+        enqueue_literal(valid[chosen].auto_suffix);
+    }
+    advance_deterministic_transitions();
+    return true;
+}
+
+} // namespace pocketrt

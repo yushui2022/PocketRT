@@ -1,0 +1,214 @@
+#pragma once
+
+#include "../include/pocket_rt.h"
+#include "../internal/backend_iface.hpp"
+#include "gguf_loader.hpp"
+#include "memory_budget.hpp"
+#include "tokenizer.hpp"
+#include "../structured/json_schema_fsm.hpp"
+#include "../vision/image_pipeline.hpp"
+
+#include <memory>
+#include <string>
+#include <vector>
+#include <atomic>
+
+namespace pocketrt {
+
+struct ModelHyperparams {
+    prt_model_family_t family = PRT_FAMILY_UNKNOWN;
+    std::string arch_name;
+
+    // LLM Backbone
+    uint32_t vocab_size = 0;
+    uint32_t hidden_dim = 0;
+    uint32_t ffn_dim = 0;
+    uint32_t n_layers = 0;
+    uint32_t n_heads = 0;
+    uint32_t n_kv_heads = 0;
+    uint32_t head_dim = 0;
+    float rms_eps = 1e-5f;
+    float rope_theta = 10000.0f;
+    bool rope_neox = true;
+    float scale_emb = 1.0f;
+    float scale_depth_factor = 1.0f; // MiniCPM muP residual scale: scale_depth / sqrt(n_layers)
+    float logit_scale = 1.0f;        // MiniCPM muP output scale: 1 / (hidden_dim / dim_model_base)
+
+    // Vision Tower + Projector (optional; has_vision = true when present)
+    bool has_vision = false;
+    uint32_t vis_image_size = 224;
+    uint32_t vis_patch_size = 14;
+    uint32_t vis_hidden_dim = 0;
+    uint32_t vis_ffn_dim = 0;
+    uint32_t vis_n_layers = 0;
+    uint32_t vis_n_heads = 0;
+    uint32_t vis_spatial_merge = 2; // merges (merge x merge) patches into 1 LLM visual token
+    float vis_ln_eps = 1e-6f;
+    float image_mean[3] = {0.5f, 0.5f, 0.5f};
+    float image_inv_std[3] = {2.0f, 2.0f, 2.0f};
+
+    uint32_t patches_per_side() const noexcept { return vis_image_size / vis_patch_size; }
+    uint32_t total_patches_per_slice() const noexcept {
+        uint32_t s = patches_per_side();
+        return s * s;
+    }
+    uint32_t visual_tokens_per_slice() const noexcept {
+        uint32_t m = vis_spatial_merge > 0 ? vis_spatial_merge : 1;
+        return total_patches_per_slice() / (m * m);
+    }
+};
+
+struct LLMLayerWeights {
+    const TensorView* attn_norm = nullptr;
+    const TensorView* wq = nullptr;
+    const TensorView* wk = nullptr;
+    const TensorView* wv = nullptr;
+    const TensorView* wo = nullptr;
+    const TensorView* ffn_norm = nullptr;
+    const TensorView* w_gate = nullptr;
+    const TensorView* w_up = nullptr;
+    const TensorView* w_down = nullptr;
+};
+
+struct VisionLayerWeights {
+    const TensorView* ln1_w = nullptr;
+    const TensorView* ln1_b = nullptr;
+    const TensorView* wq = nullptr;
+    const TensorView* wk = nullptr;
+    const TensorView* wv = nullptr;
+    const TensorView* wo = nullptr;
+    const TensorView* ln2_w = nullptr;
+    const TensorView* ln2_b = nullptr;
+    const TensorView* fc1_w = nullptr;
+    const TensorView* fc2_w = nullptr;
+};
+
+class EngineImpl {
+public:
+    EngineImpl() = default;
+    ~EngineImpl() = default;
+
+    prt_status_t init(const char* gguf_path, const prt_engine_config_t& cfg);
+
+    const ModelHyperparams& hparams() const noexcept { return hp_; }
+    const Tokenizer& tokenizer() const noexcept { return tokenizer_; }
+    const ResolvedMemoryPolicy& memory_policy() const noexcept { return mem_policy_; }
+    ComputeBackend& backend() noexcept { return *backend_; }
+    const ComputeBackend& backend() const noexcept { return *backend_; }
+    VisionAccelerator* vision_accel() noexcept { return vision_accel_.get(); }
+    SharedTemplatePatchCache& patch_cache() noexcept { return patch_cache_; }
+
+    uint64_t weight_bytes() const noexcept { return gguf_.tensor_data_bytes(); }
+    size_t recommended_session_arena_bytes(uint32_t max_batch_tokens) const noexcept;
+
+    void notify_app_foreground(bool fg) noexcept {
+        is_foreground_.store(fg, std::memory_order_relaxed);
+        if (backend_) backend_->set_app_foreground(fg);
+    }
+
+    // Encode an image into [total_visual_tokens, hp_.hidden_dim] float embeddings.
+    // Thread-safe when given a caller-owned scratch arena (enables NPU/Vision + GPU/LLM overlap!).
+    prt_status_t encode_image(
+        const prt_image_view_t& img,
+        StaticArena& vision_arena,
+        std::vector<float>& out_visual_embeds,
+        uint32_t& out_num_visual_tokens,
+        uint32_t& out_patches_total,
+        uint32_t& out_patches_cached,
+        double& out_preprocess_ms,
+        double& out_encode_ms
+    );
+
+    // Lookup token embeddings into dst [n_tokens, hidden_dim]
+    void embed_tokens(const uint32_t* token_ids, uint32_t n_tokens, float* dst_embeds) const;
+
+    // Run Transformer LLM backbone on [batch_m, hidden_dim] input embeddings,
+    // updating `kv_cache` at `start_pos..start_pos + batch_m - 1`, and writing
+    // next-token logits [vocab_size] for the final position (`batch_m - 1`).
+    prt_status_t forward_llm_embeddings(
+        const float* input_embeds,
+        uint32_t batch_m,
+        uint32_t start_pos,
+        QuantizedKVCache& kv_cache,
+        StaticArena& arena,
+        float* out_last_logits
+    );
+
+private:
+    prt_status_t parse_hyperparams_and_bind_weights();
+    void encode_single_slice_vit(
+        const float* chw_rgb,
+        const uint64_t* patch_hashes,
+        StaticArena& arena,
+        float* out_slice_embeds,
+        uint32_t& inout_cached_count
+    );
+
+    prt_engine_config_t config_{};
+    ResolvedMemoryPolicy mem_policy_{};
+    GGUFModelFile gguf_;
+    Tokenizer tokenizer_;
+    ModelHyperparams hp_{};
+
+    // Bound LLM tensors
+    const TensorView* tok_embd_ = nullptr;
+    const TensorView* output_norm_ = nullptr;
+    const TensorView* output_weight_ = nullptr;
+    std::vector<LLMLayerWeights> llm_layers_;
+
+    // Bound Vision tensors
+    const TensorView* vis_patch_w_ = nullptr;
+    const TensorView* vis_pos_embd_ = nullptr;
+    std::vector<VisionLayerWeights> vis_layers_;
+    const TensorView* mm_proj_w_ = nullptr;
+
+    std::unique_ptr<ComputeBackend> cpu_fallback_;
+    std::unique_ptr<ComputeBackend> backend_;
+    std::unique_ptr<VisionAccelerator> vision_accel_;
+    SharedTemplatePatchCache patch_cache_{2048};
+    std::atomic<bool> is_foreground_{true};
+};
+
+class SessionImpl {
+public:
+    explicit SessionImpl(EngineImpl& engine);
+
+    prt_status_t init();
+    void reset(bool keep_pinned_prefix) noexcept;
+    EngineImpl& engine() noexcept { return engine_; }
+    const QuantizedKVCache& kv_cache() const noexcept { return kv_cache_; }
+    const StaticArena& arena() const noexcept { return arena_; }
+
+    prt_status_t pin_system_prefix(const char* system_prompt_utf8);
+
+    prt_status_t generate_with_preencoded_vision(
+        const char* prompt_utf8,
+        const float* optional_visual_embeds,
+        uint32_t num_visual_tokens,
+        const prt_generation_options_t& opts,
+        bool is_tool_catalog_schema,
+        prt_token_callback_fn callback,
+        void* user_data,
+        std::string& out_text,
+        prt_perf_metrics_t& inout_metrics
+    );
+
+    prt_status_t generate(
+        const char* prompt_utf8,
+        const prt_image_view_t* optional_image,
+        const prt_generation_options_t& opts,
+        bool is_tool_catalog_schema,
+        prt_token_callback_fn callback,
+        void* user_data,
+        std::string& out_text,
+        prt_perf_metrics_t& out_metrics
+    );
+
+private:
+    EngineImpl& engine_;
+    QuantizedKVCache kv_cache_;
+    StaticArena arena_;
+    JumpAheadJsonDecoder json_fsm_;
+};
+
+} // namespace pocketrt
