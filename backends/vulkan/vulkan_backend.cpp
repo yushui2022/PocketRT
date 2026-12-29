@@ -725,7 +725,7 @@ public:
         QuantizedKVCache& kv_cache,
         StaticArena& scratch
     ) override {
-        if (!gpu_usable() || pipe_gqa_ == VK_NULL_HANDLE || batch_m == 0 || n_heads == 0 ||
+        if (kv_cache.is_q4_kv() || !gpu_usable() || pipe_gqa_ == VK_NULL_HANDLE || batch_m == 0 || n_heads == 0 ||
             n_kv_heads == 0 || head_dim == 0 || head_dim > 512 || (head_dim % 32u) != 0 ||
             (hybrid_dispatch_ && static_cast<size_t>(batch_m) * n_heads * (start_pos + batch_m) < 4096)) {
             fallback_->gqa_attention_q8kv(

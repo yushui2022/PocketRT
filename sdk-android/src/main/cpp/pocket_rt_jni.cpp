@@ -136,6 +136,18 @@ Java_org_pocketrt_PocketNative_nativeDestroySession(JNIEnv*, jclass, jlong sessi
     if (session) prt_session_destroy(session);
 }
 
+JNIEXPORT void JNICALL
+Java_org_pocketrt_PocketNative_nativeCancelSession(JNIEnv*, jclass, jlong sessionHandle) {
+    auto* session = reinterpret_cast<prt_session_t*>(sessionHandle);
+    if (session) prt_session_cancel(session);
+}
+
+JNIEXPORT void JNICALL
+Java_org_pocketrt_PocketNative_nativeClearCancelSession(JNIEnv*, jclass, jlong sessionHandle) {
+    auto* session = reinterpret_cast<prt_session_t*>(sessionHandle);
+    if (session) prt_session_clear_cancel(session);
+}
+
 JNIEXPORT jboolean JNICALL
 Java_org_pocketrt_PocketNative_nativePinSystemPrefix(JNIEnv* env, jclass, jlong sessionHandle, jstring jSystemPrompt) {
     auto* session = reinterpret_cast<prt_session_t*>(sessionHandle);

@@ -217,7 +217,8 @@ bool QuantizedKVCache::init(
     uint32_t num_layers,
     uint32_t max_seq_len,
     uint32_t num_kv_heads,
-    uint32_t head_dim
+    uint32_t head_dim,
+    prt_kv_quant_t kv_quant
 ) {
     if (num_layers == 0 || max_seq_len == 0 || num_kv_heads == 0 || head_dim == 0 || (head_dim % QK8_0) != 0) {
         return false;
@@ -231,11 +232,22 @@ bool QuantizedKVCache::init(
     pinned_len_ = 0;
     rope_pos_ = 0;
     pinned_rope_pos_ = 0;
+    kv_quant_ = (kv_quant == PRT_KV_QUANT_Q4_0) ? PRT_KV_QUANT_Q4_0 : PRT_KV_QUANT_Q8_0;
 
     const size_t total_blocks = static_cast<size_t>(num_layers) * max_seq_len * num_kv_heads * blocks_per_head_;
-    k_storage_.assign(total_blocks, BlockQ8_0{});
-    v_storage_.assign(total_blocks, BlockQ8_0{});
-    total_bytes_ = total_blocks * sizeof(BlockQ8_0) * 2;
+    k_storage_.clear();
+    v_storage_.clear();
+    k_storage_q4_.clear();
+    v_storage_q4_.clear();
+    if (kv_quant_ == PRT_KV_QUANT_Q4_0) {
+        k_storage_q4_.assign(total_blocks, BlockQ4_0{});
+        v_storage_q4_.assign(total_blocks, BlockQ4_0{});
+        total_bytes_ = total_blocks * sizeof(BlockQ4_0) * 2;
+    } else {
+        k_storage_.assign(total_blocks, BlockQ8_0{});
+        v_storage_.assign(total_blocks, BlockQ8_0{});
+        total_bytes_ = total_blocks * sizeof(BlockQ8_0) * 2;
+    }
     return true;
 }
 
@@ -284,8 +296,13 @@ bool QuantizedKVCache::write_kv_batch(
         const float* v_row = v_fp32 + m * kv_stride;
         for (uint32_t h = 0; h < num_kv_heads_; ++h) {
             const size_t blk_idx = ((static_cast<size_t>(layer_idx) * max_seq_len_ + pos) * num_kv_heads_ + h) * blocks_per_head_;
-            quantize_row_q8_0(k_row + h * head_dim_, k_storage_.data() + blk_idx, head_dim_);
-            quantize_row_q8_0(v_row + h * head_dim_, v_storage_.data() + blk_idx, head_dim_);
+            if (kv_quant_ == PRT_KV_QUANT_Q4_0) {
+                quantize_row_q4_0(k_row + h * head_dim_, k_storage_q4_.data() + blk_idx, head_dim_);
+                quantize_row_q4_0(v_row + h * head_dim_, v_storage_q4_.data() + blk_idx, head_dim_);
+            } else {
+                quantize_row_q8_0(k_row + h * head_dim_, k_storage_.data() + blk_idx, head_dim_);
+                quantize_row_q8_0(v_row + h * head_dim_, v_storage_.data() + blk_idx, head_dim_);
+            }
         }
     }
     return true;

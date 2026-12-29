@@ -665,6 +665,144 @@ void test_pipelined_album_batch_and_patch_cache() {
     ::unlink(gguf_path.c_str());
 }
 
+void test_production_hardening_q4kv_cancel_oversized_isolation() {
+    std::printf("[6/6] Production Hardening (Q4_0 4-bit KV, Atomic Cancel, Oversized 4096x3072 Clamp, 20-Turn Isolation)...\n");
+
+    // 6A. Q4_0 4-bit KV Cache GQA differential parity & 47% RAM reduction
+    {
+        auto ref = create_cpu_ref_backend();
+        auto neon = create_kleidiai_cpu_backend(2);
+        StaticArena arena;
+        CHECK(arena.init(8 * 1024 * 1024), "Arena init failed");
+
+        const uint32_t layers = 4, seq = 64, n_heads = 4, n_kv = 2, hd = 64, m_op = 4;
+        QuantizedKVCache kv_q8_ref, kv_q4_ref, kv_q4_neon;
+        CHECK(kv_q8_ref.init(layers, seq, n_kv, hd, PRT_KV_QUANT_Q8_0), "Q8 KV init failed");
+        CHECK(kv_q4_ref.init(layers, seq, n_kv, hd, PRT_KV_QUANT_Q4_0), "Q4 ref KV init failed");
+        CHECK(kv_q4_neon.init(layers, seq, n_kv, hd, PRT_KV_QUANT_Q4_0), "Q4 neon KV init failed");
+
+        const double kv_ratio = static_cast<double>(kv_q4_ref.allocated_bytes()) / static_cast<double>(kv_q8_ref.allocated_bytes());
+        CHECK(kv_ratio < 0.55, "Expected Q4_0 KV to cut RAM by ~47%%, got ratio=%.3f", kv_ratio);
+
+        auto k_pre = make_det_floats(24 * n_kv * hd, 0.5f, 71);
+        auto v_pre = make_det_floats(24 * n_kv * hd, 0.5f, 72);
+        kv_q8_ref.write_kv_batch(0, 0, 24, k_pre.data(), v_pre.data());
+        kv_q4_ref.write_kv_batch(0, 0, 24, k_pre.data(), v_pre.data());
+        kv_q4_neon.write_kv_batch(0, 0, 24, k_pre.data(), v_pre.data());
+
+        auto q_new = make_det_floats(m_op * n_heads * hd, 0.6f, 73);
+        auto k_new = make_det_floats(m_op * n_kv * hd, 0.6f, 74);
+        auto v_new = make_det_floats(m_op * n_kv * hd, 0.6f, 75);
+        std::vector<float> o_q8(m_op * n_heads * hd), o_q4_ref(m_op * n_heads * hd), o_q4_neon(m_op * n_heads * hd);
+        const float attn_scale = 1.0f / std::sqrt(static_cast<float>(hd));
+
+        ref->gqa_attention_q8kv(0, q_new.data(), k_new.data(), v_new.data(), o_q8.data(), m_op, 24, n_heads, n_kv, hd, attn_scale, kv_q8_ref, arena);
+        ref->gqa_attention_q8kv(0, q_new.data(), k_new.data(), v_new.data(), o_q4_ref.data(), m_op, 24, n_heads, n_kv, hd, attn_scale, kv_q4_ref, arena);
+        neon->gqa_attention_q8kv(0, q_new.data(), k_new.data(), v_new.data(), o_q4_neon.data(), m_op, 24, n_heads, n_kv, hd, attn_scale, kv_q4_neon, arena);
+
+        const double cos_ref_neon = cosine_similarity(o_q4_ref.data(), o_q4_neon.data(), o_q4_ref.size());
+        const double cos_q4_vs_q8 = cosine_similarity(o_q8.data(), o_q4_neon.data(), o_q8.size());
+        CHECK(cos_ref_neon > 0.999, "Q4_0 KV Ref vs NEON cos=%.6f < 0.999", cos_ref_neon);
+        CHECK(cos_q4_vs_q8 > 0.99,  "Q4_0 KV vs Q8_0 KV cos=%.6f < 0.99", cos_q4_vs_q8);
+        std::printf("  PASS Q4_0 4-bit KV   | RAM %.1f%% of Q8_0 (-%.1f%%) | Ref==NEON cos=%.6f | vs Q8 cos=%.6f\n",
+                    kv_ratio * 100.0, (1.0 - kv_ratio) * 100.0, cos_ref_neon, cos_q4_vs_q8);
+    }
+
+    const std::string gguf_path = get_tmp_path("pocketrt_harden_test.gguf");
+    CHECK(build_test_multimodal_gguf(gguf_path, "minicpmv"), "Failed to write hardening test GGUF");
+
+    prt_engine_config_t cfg = prt_default_engine_config();
+    cfg.backend = PRT_BACKEND_KLEIDIAI_CPU;
+    cfg.memory_tier = PRT_MEM_TIER_4GB_STRICT;
+    cfg.kv_quant = PRT_KV_QUANT_Q4_0;
+    cfg.max_context_tokens = 256;
+
+    prt_engine_t* eng = nullptr;
+    CHECK(prt_engine_create(gguf_path.c_str(), &cfg, &eng) == PRT_OK, "Q4_0 KV engine create failed");
+    prt_session_t* sess = nullptr;
+    CHECK(prt_session_create(eng, &sess) == PRT_OK, "Q4_0 KV session create failed");
+
+    // 6B. Atomic prt_session_cancel() mid-generation + clean recovery
+    {
+        struct CancelCtx { prt_session_t* sess; uint32_t seen; } cctx {sess, 0};
+        auto cancel_cb = [](const char*, uint32_t, bool, void* ud) -> bool {
+            auto* c = static_cast<CancelCtx*>(ud);
+            if (++c->seen >= 2) prt_session_cancel(c->sess);
+            return true;
+        };
+        prt_generation_options_t opts = prt_default_generation_options();
+        opts.max_new_tokens = 24;
+        char buf[1024] = {0};
+        size_t len = 0;
+        prt_perf_metrics_t pm {};
+        prt_status_t st = prt_session_generate(sess, "Cancel test:", nullptr, &opts, cancel_cb, &cctx, buf, sizeof(buf), &len, &pm);
+        CHECK(st == PRT_ERR_CANCELLED, "Expected PRT_ERR_CANCELLED on atomic cancel, got %d", static_cast<int>(st));
+
+        // Clear cancel and verify clean subsequent generation with zero corruption
+        prt_session_clear_cancel(sess);
+        prt_session_reset(sess, false);
+        opts.max_new_tokens = 8;
+        st = prt_session_generate(sess, "Recovery test:", nullptr, &opts, nullptr, nullptr, buf, sizeof(buf), &len, &pm);
+        CHECK(st == PRT_OK && len > 0, "Recovery generation after cancel failed (st=%d, len=%zu)", static_cast<int>(st), len);
+        std::printf("  PASS Atomic Cancel   | Aborted cleanly after %u tokens -> recovered (len=%zu)\n", cctx.seen, len);
+    }
+
+    // 6C. Oversized 4096x3072 camera image clamp guard (zero OOM / zero hang)
+    {
+        std::vector<uint8_t> big_img(4096u * 3072u * 4u, 140u);
+        prt_image_view_t big_view {};
+        big_view.format = PRT_PIXEL_RGBA8888;
+        big_view.width = 4096;
+        big_view.height = 3072;
+        big_view.stride_bytes = 4096 * 4;
+        big_view.plane0_data = big_img.data();
+
+        prt_session_reset(sess, false);
+        char jbuf[1024] = {0};
+        size_t jlen = 0;
+        prt_perf_metrics_t jpm {};
+        const char* schema = R"({"type":"object","properties":{"ok":{"type":"boolean"}}})";
+        prt_status_t st = prt_extract_json(sess, &big_view, "Check:", schema, jbuf, sizeof(jbuf), &jlen, &jpm);
+        JsonNode parsed;
+        CHECK(st == PRT_OK && parse_json_strict(jbuf, parsed), "Oversized 4096x3072 image extract failed: st=%d out=%s", static_cast<int>(st), jbuf);
+
+        // Also verify invalid zero/excessive dimensions fail gracefully without crashing
+        prt_image_view_t bad_view = big_view;
+        bad_view.width = 32768;
+        CHECK(prt_extract_json(sess, &bad_view, "Check:", schema, jbuf, sizeof(jbuf), &jlen, &jpm) == PRT_ERR_INVALID_ARGUMENT,
+              "Expected PRT_ERR_INVALID_ARGUMENT for 32768px image");
+        std::printf("  PASS Oversized Clamp | 4096x3072 RGBA safely clamped -> valid JSON=%s\n", jbuf);
+    }
+
+    // 6D. 20-Turn Sequential Session Isolation (zero cross-session KV pollution & 0 decode allocs)
+    {
+        DecodeAllocationTracker::reset_violations();
+        prt_session_reset(sess, false);
+        CHECK(prt_session_pin_system_prefix(sess, "System: receipt extractor.") == PRT_OK, "Prefix pin failed");
+        prt_generation_options_t opts = prt_default_generation_options();
+        opts.max_new_tokens = 10;
+        opts.temperature = 0.0f;
+
+        std::string baseline;
+        for (int turn = 0; turn < 20; ++turn) {
+            prt_session_reset(sess, true); // keep pinned prefix, clear turn KV
+            char buf[512] = {0};
+            size_t len = 0;
+            prt_perf_metrics_t pm {};
+            CHECK(prt_session_generate(sess, "Item A 12 CNY", nullptr, &opts, nullptr, nullptr, buf, sizeof(buf), &len, &pm) == PRT_OK,
+                  "Turn %d generate failed", turn);
+            if (turn == 0) baseline = buf;
+            else CHECK(baseline == std::string(buf), "KV contamination detected on turn %d!", turn);
+        }
+        CHECK(DecodeAllocationTracker::violation_count() == 0, "Decode alloc violation during 20-turn isolation test!");
+        std::printf("  PASS 20-Turn Isolation| 20/20 bit-identical deterministic turns | Decode Allocs = 0\n");
+    }
+
+    prt_session_destroy(sess);
+    prt_engine_destroy(eng);
+    ::unlink(gguf_path.c_str());
+}
+
 } // namespace
 
 int main() {
@@ -674,9 +812,10 @@ int main() {
     test_end_to_end_backends_and_memory_budget();
     test_jump_ahead_json_and_tool_calling();
     test_pipelined_album_batch_and_patch_cache();
+    test_production_hardening_q4kv_cancel_oversized_isolation();
 
     if (g_failures == 0) {
-        std::printf("\nALL 5 POCKETRT ORACLE & RUNTIME SUITES PASSED (0 failures).\n");
+        std::printf("\nALL 6 POCKETRT ORACLE & RUNTIME SUITES PASSED (0 failures).\n");
         return 0;
     }
     std::fprintf(stderr, "\nFAILED with %d error(s).\n", g_failures);

@@ -28,6 +28,16 @@ std::vector<ImageSliceCrop> plan_dynamic_hd_slices(
 // Extract a sub-crop view without copying pixels
 prt_image_view_t make_subcrop_view(const prt_image_view_t& src, const ImageSliceCrop& crop);
 
+// Validate dimensions/pointers and safely downsample oversized CPU images (> max_side on either edge)
+// into a bounded RGBA8888 buffer so 12MP-48MP camera captures never OOM or hang mobile GPUs.
+// Returns false on invalid dimensions or missing pixel buffers.
+bool sanitize_and_clamp_image(
+    const prt_image_view_t& src,
+    uint32_t max_side,
+    std::vector<uint8_t>& owned_rgba_buf,
+    prt_image_view_t& out_view
+);
+
 // Thread-safe Shared-Template Patch Cache:
 // Across an album batch of receipts / app screenshots, repeated UI headers/navbars
 // hit the same (patch_slot, 64-bit patch hash) and reuse pre-projected visual embeddings.

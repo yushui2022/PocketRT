@@ -1,0 +1,466 @@
+#include "runtime_helpers.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+
+namespace pocketrt {
+
+prt_status_t EngineImpl::parse_hyperparams_and_bind_weights() {
+    hp_ = ModelHyperparams{};
+    const std::string arch = gguf_.get_string("general.architecture", "llama");
+    hp_.arch_name = arch;
+
+    if (arch.find("minicpm") != std::string::npos) {
+        hp_.family = PRT_FAMILY_MINICPM_V;
+    } else if (arch.find("qwen") != std::string::npos) {
+        hp_.family = PRT_FAMILY_QWEN3_VL;
+    } else if (arch.find("lfm") != std::string::npos) {
+        hp_.family = PRT_FAMILY_LFM2_VL;
+    } else if (arch.find("smolvlm") != std::string::npos || arch.find("gemma") != std::string::npos) {
+        hp_.family = PRT_FAMILY_SMOLVLM2;
+    } else if (arch == "llama" || arch == "pocketrt_vlm") {
+        hp_.family = PRT_FAMILY_MINICPM_V;
+    } else {
+        return PRT_ERR_UNSUPPORTED_ARCH;
+    }
+
+    auto key = [&](const std::string& suffix) { return arch + "." + suffix; };
+
+    tok_embd_ = gguf_.find_tensor("token_embd.weight");
+    output_norm_ = gguf_.find_tensor("output_norm.weight");
+    if (!output_norm_) output_norm_ = gguf_.find_tensor("token_embd_norm.weight"); // LiquidAI LFM2
+    output_weight_ = gguf_.find_tensor("output.weight");
+    if (!output_weight_) output_weight_ = tok_embd_; // tied embeddings (MiniCPM / Qwen / LFM2 / SmolVLM)
+
+    if (!tok_embd_ || !output_norm_ || !output_weight_) {
+        return PRT_ERR_CORRUPT_GGUF;
+    }
+
+    hp_.hidden_dim = static_cast<uint32_t>(gguf_.get_u64(key("embedding_length"), tok_embd_->dims[0]));
+    hp_.vocab_size = static_cast<uint32_t>(tok_embd_->dims[1]);
+    hp_.n_layers   = static_cast<uint32_t>(gguf_.get_u64(key("block_count"), 0));
+    hp_.ffn_dim    = static_cast<uint32_t>(gguf_.get_u64(key("feed_forward_length"), hp_.hidden_dim * 4));
+    hp_.n_heads    = static_cast<uint32_t>(gguf_.get_u64(key("attention.head_count"), 1));
+    hp_.n_kv_heads = static_cast<uint32_t>(gguf_.get_u64(key("attention.head_count_kv"), hp_.n_heads));
+    if (const auto* kv_arr = gguf_.get_int_array(key("attention.head_count_kv")); kv_arr && !kv_arr->empty()) {
+        uint32_t max_kv = 0;
+        for (int64_t v : *kv_arr) if (v > 0) max_kv = std::max(max_kv, static_cast<uint32_t>(v));
+        if (max_kv > 0) hp_.n_kv_heads = max_kv;
+    }
+    hp_.head_dim   = static_cast<uint32_t>(gguf_.get_u64(key("attention.key_length"), hp_.hidden_dim / std::max(1u, hp_.n_heads)));
+    hp_.rms_eps    = gguf_.get_f32(key("attention.layer_norm_rms_epsilon"), 1e-5f);
+    hp_.rope_theta = gguf_.get_f32(key("rope.freq_base"), 10000.0f);
+    hp_.scale_emb  = gguf_.get_f32(key("embedding_scale"), 1.0f);
+
+    // llama.cpp converters permute Q/K for LLaMA-family & MiniCPM checkpoints -> interleaved (NORM) RoPE;
+    // Qwen2 / Qwen2.5 / Qwen3 / Qwen3-VL / Qwen3.5 / LFM2 keep rotate-half (NEOX) RoPE.
+    hp_.rope_neox = !(arch == "llama" || arch == "minicpm" || arch == "pocketrt_vlm");
+
+    // Qwen3-VL 3D IMRoPE + DeepStack visual injection metadata
+    if (arch == "qwen3vl") {
+        hp_.use_imrope = true;
+        hp_.rope_section_order_zyxt = false;
+        hp_.n_deepstack_layers = static_cast<uint32_t>(gguf_.get_u64(key("n_deepstack_layers"), 0));
+        if (const auto* secs = gguf_.get_int_array(key("rope.dimension_sections")); secs && secs->size() >= 3) {
+            for (size_t i = 0; i < 4; ++i) hp_.mrope_sections[i] = (i < secs->size()) ? static_cast<int32_t>((*secs)[i]) : 0;
+        } else {
+            hp_.mrope_sections[0] = 24; hp_.mrope_sections[1] = 20; hp_.mrope_sections[2] = 20; hp_.mrope_sections[3] = 0;
+        }
+    }
+
+    // GGUF `residual_scale` already equals scale_depth / sqrt(n_layers) (see llama.cpp convert_hf_to_gguf MiniCPM)
+    const float residual_scale = gguf_.get_f32(key("residual_scale"), 0.0f);
+    if (residual_scale > 0.0f) {
+        hp_.scale_depth_factor = residual_scale;
+    }
+    // GGUF `logit_scale` = hidden_size / dim_model_base; logits are multiplied by its reciprocal
+    const float gguf_logit_scale = gguf_.get_f32(key("logit_scale"), 0.0f);
+    const float dim_model_base = gguf_.get_f32(key("dim_model_base"), 0.0f);
+    if (gguf_logit_scale > 0.0f) {
+        hp_.logit_scale = 1.0f / gguf_logit_scale;
+    } else if (dim_model_base > 0.0f && hp_.hidden_dim > 0) {
+        hp_.logit_scale = 1.0f / (static_cast<float>(hp_.hidden_dim) / dim_model_base);
+    }
+
+    if (hp_.n_layers == 0 || hp_.hidden_dim == 0 || (hp_.head_dim % QK8_0) != 0) {
+        return PRT_ERR_CORRUPT_GGUF;
+    }
+
+    if (arch == "qwen35") {
+        prt_status_t hst = bind_qwen35_hybrid_layers();
+        if (hst != PRT_OK) return hst;
+    } else if (arch == "lfm2") {
+        prt_status_t hst = bind_lfm2_hybrid_layers();
+        if (hst != PRT_OK) return hst;
+    } else {
+    llm_layers_.resize(hp_.n_layers);
+    for (uint32_t l = 0; l < hp_.n_layers; ++l) {
+        char pfx[32];
+        std::snprintf(pfx, sizeof(pfx), "blk.%u.", l);
+        std::string p(pfx);
+        auto& lw = llm_layers_[l];
+        lw.attn_norm = gguf_.find_tensor(p + "attn_norm.weight");
+        lw.wq        = gguf_.find_tensor(p + "attn_q.weight");
+        lw.wk        = gguf_.find_tensor(p + "attn_k.weight");
+        lw.wv        = gguf_.find_tensor(p + "attn_v.weight");
+        lw.bq        = gguf_.find_tensor(p + "attn_q.bias");
+        lw.bk        = gguf_.find_tensor(p + "attn_k.bias");
+        lw.bv        = gguf_.find_tensor(p + "attn_v.bias");
+        lw.q_norm    = gguf_.find_tensor(p + "attn_q_norm.weight");
+        lw.k_norm    = gguf_.find_tensor(p + "attn_k_norm.weight");
+        lw.wo        = gguf_.find_tensor(p + "attn_output.weight");
+        lw.ffn_norm  = gguf_.find_tensor(p + "ffn_norm.weight");
+        lw.w_gate    = gguf_.find_tensor(p + "ffn_gate.weight");
+        lw.w_up      = gguf_.find_tensor(p + "ffn_up.weight");
+        lw.w_down    = gguf_.find_tensor(p + "ffn_down.weight");
+        if (!lw.attn_norm || !lw.wq || !lw.wk || !lw.wv || !lw.wo ||
+            !lw.ffn_norm || !lw.w_gate || !lw.w_up || !lw.w_down) {
+            return PRT_ERR_CORRUPT_GGUF;
+        }
+    }
+    } // non-hybrid
+
+    // Bind optional embedded Vision Tower + Spatial Merge Projector
+    vis_patch_w_  = gguf_.find_tensor("v.patch_embd.weight");
+    vis_pos_embd_ = gguf_.find_tensor("v.position_embd.weight");
+    mm_proj_w_    = gguf_.find_tensor("mm.0.weight");
+    if (vis_patch_w_ && mm_proj_w_) {
+        hp_.has_vision       = true;
+        hp_.vis_projector    = VisionProjectorType::EmbeddedLegacy;
+        hp_.vis_image_size   = static_cast<uint32_t>(gguf_.get_u64("vision.image_size", 224));
+        hp_.vis_patch_size   = static_cast<uint32_t>(gguf_.get_u64("vision.patch_size", 14));
+        hp_.vis_hidden_dim   = static_cast<uint32_t>(gguf_.get_u64("vision.embedding_length", vis_patch_w_->dims[1]));
+        hp_.vis_ffn_dim      = static_cast<uint32_t>(gguf_.get_u64("vision.feed_forward_length", hp_.vis_hidden_dim * 4));
+        hp_.vis_n_layers     = static_cast<uint32_t>(gguf_.get_u64("vision.block_count", 0));
+        hp_.vis_n_heads      = static_cast<uint32_t>(gguf_.get_u64("vision.attention.head_count", 4));
+        hp_.vis_spatial_merge= static_cast<uint32_t>(gguf_.get_u64("vision.spatial_merge_size", 2));
+        hp_.vis_ln_eps       = gguf_.get_f32("vision.layer_norm_epsilon", 1e-6f);
+
+        if (const auto* m = gguf_.get_float_array("vision.image_mean"); m && m->size() == 3) {
+            for (int c = 0; c < 3; ++c) hp_.image_mean[c] = (*m)[c];
+        }
+        if (const auto* s = gguf_.get_float_array("vision.image_std"); s && s->size() == 3) {
+            for (int c = 0; c < 3; ++c) hp_.image_inv_std[c] = (*s)[c] > 0.0f ? (1.0f / (*s)[c]) : 1.0f;
+        }
+
+        vis_layers_.resize(hp_.vis_n_layers);
+        for (uint32_t l = 0; l < hp_.vis_n_layers; ++l) {
+            char pfx[32];
+            std::snprintf(pfx, sizeof(pfx), "v.blk.%u.", l);
+            std::string p(pfx);
+            auto& vw = vis_layers_[l];
+            vw.ln1_w = gguf_.find_tensor(p + "ln1.weight");
+            vw.ln1_b = gguf_.find_tensor(p + "ln1.bias");
+            vw.wq    = gguf_.find_tensor(p + "attn_q.weight");
+            vw.wk    = gguf_.find_tensor(p + "attn_k.weight");
+            vw.wv    = gguf_.find_tensor(p + "attn_v.weight");
+            vw.wo    = gguf_.find_tensor(p + "attn_out.weight");
+            vw.ln2_w = gguf_.find_tensor(p + "ln2.weight");
+            vw.ln2_b = gguf_.find_tensor(p + "ln2.bias");
+            vw.fc1_w = gguf_.find_tensor(p + "ffn_up.weight");
+            vw.fc2_w = gguf_.find_tensor(p + "ffn_down.weight");
+            if (!vw.ln1_w || !vw.wq || !vw.wk || !vw.wv || !vw.wo || !vw.ln2_w || !vw.fc1_w || !vw.fc2_w) {
+                return PRT_ERR_CORRUPT_GGUF;
+            }
+        }
+    }
+
+    return PRT_OK;
+}
+
+prt_status_t EngineImpl::bind_qwen35_hybrid_layers() {
+    const std::string a = "qwen35.";
+    hp_.hybrid_qwen35   = true;
+    hp_.rope_neox       = true;
+    hp_.rope_dims       = static_cast<uint32_t>(gguf_.get_u64(a + "rope.dimension_count", hp_.head_dim));
+    if (const auto* secs = gguf_.get_int_array(a + "rope.dimension_sections"); secs && secs->size() >= 3) {
+        for (size_t i = 0; i < 4; ++i) hp_.mrope_sections[i] = (i < secs->size()) ? static_cast<int32_t>((*secs)[i]) : 0;
+    }
+    hp_.rope_section_order_zyxt = (gguf_.get_string(a + "rope.section_order", "tyxz") == "zyxt");
+    hp_.ssm_conv_kernel = static_cast<uint32_t>(gguf_.get_u64(a + "ssm.conv_kernel", 4));
+    hp_.ssm_head_k_dim  = static_cast<uint32_t>(gguf_.get_u64(a + "ssm.state_size", 128));
+    hp_.ssm_n_k_heads   = static_cast<uint32_t>(gguf_.get_u64(a + "ssm.group_count", 16));
+    hp_.ssm_n_v_heads   = static_cast<uint32_t>(gguf_.get_u64(a + "ssm.time_step_rank", 16));
+    const uint32_t inner = static_cast<uint32_t>(gguf_.get_u64(a + "ssm.inner_size", hp_.ssm_n_v_heads * hp_.ssm_head_k_dim));
+    hp_.ssm_head_v_dim  = inner / std::max(1u, hp_.ssm_n_v_heads);
+    if (hp_.ssm_head_v_dim != hp_.ssm_head_k_dim || (hp_.ssm_n_v_heads % hp_.ssm_n_k_heads) != 0 ||
+        (hp_.rope_dims % 2) != 0 || hp_.rope_dims > hp_.head_dim) {
+        return PRT_ERR_UNSUPPORTED_ARCH;
+    }
+
+    // Recurrent layer map: explicit bool array, else every `full_attention_interval`-th layer is full attention
+    hp_.is_recurrent.assign(hp_.n_layers, 0);
+    const auto* rec = gguf_.get_int_array(a + "attention.recurrent_layers");
+    const uint32_t interval = static_cast<uint32_t>(gguf_.get_u64(a + "full_attention_interval", 4));
+    for (uint32_t l = 0; l < hp_.n_layers; ++l) {
+        hp_.is_recurrent[l] = (rec && l < rec->size()) ? ((*rec)[l] != 0) : (((l + 1) % interval) != 0);
+    }
+    hp_.layer_slot.assign(hp_.n_layers, 0);
+    hp_.n_rec_layers = hp_.n_attn_layers = 0;
+    for (uint32_t l = 0; l < hp_.n_layers; ++l) {
+        hp_.layer_slot[l] = hp_.is_recurrent[l] ? hp_.n_rec_layers++ : hp_.n_attn_layers++;
+    }
+
+    llm_layers_.assign(hp_.n_layers, LLMLayerWeights{});
+    for (uint32_t l = 0; l < hp_.n_layers; ++l) {
+        char pfx[32];
+        std::snprintf(pfx, sizeof(pfx), "blk.%u.", l);
+        const std::string p(pfx);
+        auto& lw = llm_layers_[l];
+        lw.attn_norm      = gguf_.find_tensor(p + "attn_norm.weight");
+        lw.post_attn_norm = gguf_.find_tensor(p + "post_attention_norm.weight");
+        lw.w_gate         = gguf_.find_tensor(p + "ffn_gate.weight");
+        lw.w_up           = gguf_.find_tensor(p + "ffn_up.weight");
+        lw.w_down         = gguf_.find_tensor(p + "ffn_down.weight");
+        if (!lw.attn_norm || !lw.post_attn_norm || !lw.w_gate || !lw.w_up || !lw.w_down) return PRT_ERR_CORRUPT_GGUF;
+        if (hp_.is_recurrent[l]) {
+            lw.ssm_qkv     = gguf_.find_tensor(p + "attn_qkv.weight");
+            lw.ssm_z       = gguf_.find_tensor(p + "attn_gate.weight");
+            lw.ssm_alpha   = gguf_.find_tensor(p + "ssm_alpha.weight");
+            lw.ssm_beta    = gguf_.find_tensor(p + "ssm_beta.weight");
+            lw.ssm_a       = gguf_.find_tensor(p + "ssm_a");
+            lw.ssm_dt_bias = gguf_.find_tensor(p + "ssm_dt.bias");
+            lw.ssm_conv1d  = gguf_.find_tensor(p + "ssm_conv1d.weight");
+            lw.ssm_norm    = gguf_.find_tensor(p + "ssm_norm.weight");
+            lw.ssm_out     = gguf_.find_tensor(p + "ssm_out.weight");
+            if (!lw.ssm_qkv || !lw.ssm_z || !lw.ssm_alpha || !lw.ssm_beta || !lw.ssm_a || !lw.ssm_dt_bias ||
+                !lw.ssm_conv1d || !lw.ssm_norm || !lw.ssm_out ||
+                lw.ssm_a->type != TensorType::F32 || lw.ssm_dt_bias->type != TensorType::F32 ||
+                lw.ssm_conv1d->type != TensorType::F32 || lw.ssm_norm->type != TensorType::F32) {
+                return PRT_ERR_CORRUPT_GGUF;
+            }
+        } else {
+            lw.wq     = gguf_.find_tensor(p + "attn_q.weight");
+            lw.wk     = gguf_.find_tensor(p + "attn_k.weight");
+            lw.wv     = gguf_.find_tensor(p + "attn_v.weight");
+            lw.wo     = gguf_.find_tensor(p + "attn_output.weight");
+            lw.q_norm = gguf_.find_tensor(p + "attn_q_norm.weight");
+            lw.k_norm = gguf_.find_tensor(p + "attn_k_norm.weight");
+            if (!lw.wq || !lw.wk || !lw.wv || !lw.wo || !lw.q_norm || !lw.k_norm) return PRT_ERR_CORRUPT_GGUF;
+        }
+    }
+    return PRT_OK;
+}
+
+prt_status_t EngineImpl::bind_lfm2_hybrid_layers() {
+    const std::string a = "lfm2.";
+    hp_.hybrid_lfm2    = true;
+    hp_.rope_neox      = true;
+    hp_.ssm_conv_kernel = static_cast<uint32_t>(gguf_.get_u64(a + "shortconv.l_cache", 3));
+    if (hp_.ssm_conv_kernel < 2) return PRT_ERR_UNSUPPORTED_ARCH;
+
+    const auto* kv_arr = gguf_.get_int_array(a + "attention.head_count_kv");
+    hp_.is_recurrent.assign(hp_.n_layers, 0);
+    hp_.layer_slot.assign(hp_.n_layers, 0);
+    hp_.n_rec_layers = 0;
+    hp_.n_attn_layers = 0;
+    for (uint32_t l = 0; l < hp_.n_layers; ++l) {
+        const bool is_sc = (kv_arr && l < kv_arr->size()) ? ((*kv_arr)[l] == 0) : false;
+        hp_.is_recurrent[l] = is_sc ? 1 : 0;
+        hp_.layer_slot[l] = is_sc ? hp_.n_rec_layers++ : hp_.n_attn_layers++;
+    }
+
+    llm_layers_.assign(hp_.n_layers, LLMLayerWeights{});
+    for (uint32_t l = 0; l < hp_.n_layers; ++l) {
+        char pfx[32];
+        std::snprintf(pfx, sizeof(pfx), "blk.%u.", l);
+        const std::string p(pfx);
+        auto& lw = llm_layers_[l];
+        lw.attn_norm = gguf_.find_tensor(p + "attn_norm.weight");
+        lw.ffn_norm  = gguf_.find_tensor(p + "ffn_norm.weight");
+        lw.w_gate    = gguf_.find_tensor(p + "ffn_gate.weight");
+        lw.w_up      = gguf_.find_tensor(p + "ffn_up.weight");
+        lw.w_down    = gguf_.find_tensor(p + "ffn_down.weight");
+        if (!lw.attn_norm || !lw.ffn_norm || !lw.w_gate || !lw.w_up || !lw.w_down) return PRT_ERR_CORRUPT_GGUF;
+        if (hp_.is_recurrent[l]) {
+            lw.sc_conv     = gguf_.find_tensor(p + "shortconv.conv.weight");
+            lw.sc_in_proj  = gguf_.find_tensor(p + "shortconv.in_proj.weight");
+            lw.sc_out_proj = gguf_.find_tensor(p + "shortconv.out_proj.weight");
+            if (!lw.sc_conv || !lw.sc_in_proj || !lw.sc_out_proj || lw.sc_conv->type != TensorType::F32) {
+                return PRT_ERR_CORRUPT_GGUF;
+            }
+        } else {
+            lw.wq     = gguf_.find_tensor(p + "attn_q.weight");
+            lw.wk     = gguf_.find_tensor(p + "attn_k.weight");
+            lw.wv     = gguf_.find_tensor(p + "attn_v.weight");
+            lw.wo     = gguf_.find_tensor(p + "attn_output.weight");
+            lw.q_norm = gguf_.find_tensor(p + "attn_q_norm.weight");
+            lw.k_norm = gguf_.find_tensor(p + "attn_k_norm.weight");
+            if (!lw.wq || !lw.wk || !lw.wv || !lw.wo || !lw.q_norm || !lw.k_norm) {
+                return PRT_ERR_CORRUPT_GGUF;
+            }
+        }
+    }
+    return PRT_OK;
+}
+
+prt_status_t EngineImpl::bind_external_mmproj() {
+    const std::string proj_type = mmproj_gguf_.get_string("clip.projector_type", "");
+    if (proj_type == "minicpmv4_7" || proj_type == "minicpmv4_6" || proj_type == "minicpm_ocr_1_0") {
+        hp_.vis_projector = VisionProjectorType::MiniCPMV47;
+        hp_.family = PRT_FAMILY_MINICPM_V;
+    } else if (proj_type == "idefics3") {
+        hp_.vis_projector = VisionProjectorType::Idefics3;
+        hp_.family = PRT_FAMILY_SMOLVLM2;
+    } else if (proj_type == "lfm2") {
+        hp_.vis_projector = VisionProjectorType::LFM2;
+        hp_.family = PRT_FAMILY_LFM2_VL;
+    } else if (proj_type == "qwen3vl_merger") {
+        hp_.vis_projector = VisionProjectorType::Qwen3VL;
+        hp_.family = PRT_FAMILY_QWEN3_VL;
+    } else {
+        return PRT_ERR_UNSUPPORTED_ARCH;
+    }
+
+    hp_.has_vision        = true;
+    hp_.vis_minicpmv47    = (hp_.vis_projector == VisionProjectorType::MiniCPMV47);
+    hp_.vis_image_size    = static_cast<uint32_t>(mmproj_gguf_.get_u64("clip.vision.image_size", 448));
+    hp_.vis_patch_size    = static_cast<uint32_t>(mmproj_gguf_.get_u64("clip.vision.patch_size", 14));
+    hp_.vis_hidden_dim    = static_cast<uint32_t>(mmproj_gguf_.get_u64("clip.vision.embedding_length", 1152));
+    hp_.vis_ffn_dim       = static_cast<uint32_t>(mmproj_gguf_.get_u64("clip.vision.feed_forward_length", 4304));
+    hp_.vis_n_layers      = static_cast<uint32_t>(mmproj_gguf_.get_u64("clip.vision.block_count", 27));
+    hp_.vis_n_heads       = static_cast<uint32_t>(mmproj_gguf_.get_u64("clip.vision.attention.head_count", 16));
+    const uint64_t def_merge = (hp_.vis_projector == VisionProjectorType::Qwen3VL || hp_.vis_projector == VisionProjectorType::LFM2) ? 2 : 4;
+    hp_.vis_spatial_merge = static_cast<uint32_t>(mmproj_gguf_.get_u64("clip.vision.projector.scale_factor",
+        mmproj_gguf_.get_u64("clip.vision.spatial_merge_size", def_merge)));
+    hp_.vis_max_slice_nums= static_cast<uint32_t>(mmproj_gguf_.get_u64("clip.vision.max_slice_nums", 9));
+    hp_.vis_ln_eps        = mmproj_gguf_.get_f32("clip.vision.attention.layer_norm_epsilon", 1e-6f);
+
+    if (const auto* wa = mmproj_gguf_.get_int_array("clip.vision.wa_layer_indexes"); wa && !wa->empty()) {
+        hp_.vis_insert_layer_id = static_cast<uint32_t>((*wa)[0]);
+    } else {
+        hp_.vis_insert_layer_id = 6;
+    }
+    if (const auto* m = mmproj_gguf_.get_float_array("clip.vision.image_mean"); m && m->size() >= 3) {
+        for (int c = 0; c < 3; ++c) hp_.image_mean[c] = (*m)[c];
+    }
+    if (const auto* s = mmproj_gguf_.get_float_array("clip.vision.image_std"); s && s->size() >= 3) {
+        for (int c = 0; c < 3; ++c) hp_.image_inv_std[c] = (*s)[c] > 0.0f ? (1.0f / (*s)[c]) : 1.0f;
+    }
+
+    const uint32_t proj_dim = static_cast<uint32_t>(mmproj_gguf_.get_u64("clip.vision.projection_dim", hp_.hidden_dim));
+    if (proj_dim != hp_.hidden_dim || hp_.vis_n_layers == 0 || hp_.vis_hidden_dim == 0) {
+        return PRT_ERR_CORRUPT_GGUF;
+    }
+
+    vis_patch_w_   = mmproj_gguf_.find_tensor("v.patch_embd.weight");
+    vis_patch_w1_  = mmproj_gguf_.find_tensor("v.patch_embd.weight.1");
+    vis_patch_b_   = mmproj_gguf_.find_tensor("v.patch_embd.bias");
+    vis_pos_embd_  = mmproj_gguf_.find_tensor("v.position_embd.weight");
+    vis_post_ln_w_ = mmproj_gguf_.find_tensor("v.post_ln.weight");
+    vis_post_ln_b_ = mmproj_gguf_.find_tensor("v.post_ln.bias");
+    if (!vis_patch_w_ || !vis_pos_embd_) return PRT_ERR_CORRUPT_GGUF;
+
+    // Bind per-layer vision transformer blocks (handles separate Q/K/V, fused QKV, and legacy swapped ffn_up/down)
+    vis_layers_.assign(hp_.vis_n_layers, VisionLayerWeights{});
+    uint32_t ds_found = 0;
+    for (uint32_t l = 0; l < hp_.vis_n_layers; ++l) {
+        char pfx[32];
+        std::snprintf(pfx, sizeof(pfx), "v.blk.%u.", l);
+        const std::string p(pfx);
+        auto& vw = vis_layers_[l];
+        vw.ln1_w = mmproj_gguf_.find_tensor(p + "ln1.weight");
+        vw.ln1_b = mmproj_gguf_.find_tensor(p + "ln1.bias");
+        vw.wq    = mmproj_gguf_.find_tensor(p + "attn_q.weight");
+        vw.qb    = mmproj_gguf_.find_tensor(p + "attn_q.bias");
+        vw.wk    = mmproj_gguf_.find_tensor(p + "attn_k.weight");
+        vw.kb    = mmproj_gguf_.find_tensor(p + "attn_k.bias");
+        vw.wv    = mmproj_gguf_.find_tensor(p + "attn_v.weight");
+        vw.vb    = mmproj_gguf_.find_tensor(p + "attn_v.bias");
+        vw.wqkv  = mmproj_gguf_.find_tensor(p + "attn_qkv.weight");
+        vw.qkvb  = mmproj_gguf_.find_tensor(p + "attn_qkv.bias");
+        vw.wo    = mmproj_gguf_.find_tensor(p + "attn_out.weight");
+        vw.ob    = mmproj_gguf_.find_tensor(p + "attn_out.bias");
+        vw.ln2_w = mmproj_gguf_.find_tensor(p + "ln2.weight");
+        vw.ln2_b = mmproj_gguf_.find_tensor(p + "ln2.bias");
+        const TensorView* f_up_w = mmproj_gguf_.find_tensor(p + "ffn_up.weight");
+        const TensorView* f_up_b = mmproj_gguf_.find_tensor(p + "ffn_up.bias");
+        const TensorView* f_dn_w = mmproj_gguf_.find_tensor(p + "ffn_down.weight");
+        const TensorView* f_dn_b = mmproj_gguf_.find_tensor(p + "ffn_down.bias");
+        // Auto-detect swapped legacy clip-converter naming (e.g. SmolVLM2 idefics3): fc1 must map vh -> vff!
+        if (f_up_w && f_dn_w && f_up_w->dims[0] != hp_.vis_hidden_dim && f_dn_w->dims[0] == hp_.vis_hidden_dim) {
+            vw.fc1_w = f_dn_w; vw.fc1_b = f_dn_b;
+            vw.fc2_w = f_up_w; vw.fc2_b = f_up_b;
+        } else {
+            vw.fc1_w = f_up_w; vw.fc1_b = f_up_b;
+            vw.fc2_w = f_dn_w; vw.fc2_b = f_dn_b;
+        }
+        const bool has_qkv = (vw.wqkv != nullptr) || (vw.wq && vw.wk && vw.wv);
+        if (!vw.ln1_w || !has_qkv || !vw.wo || !vw.ln2_w || !vw.fc1_w || !vw.fc2_w) {
+            return PRT_ERR_CORRUPT_GGUF;
+        }
+        if (hp_.vis_projector == VisionProjectorType::Qwen3VL) {
+            char dsp[32];
+            std::snprintf(dsp, sizeof(dsp), "v.deepstack.%u.", l);
+            const std::string ds(dsp);
+            vw.ds_norm_w = mmproj_gguf_.find_tensor(ds + "norm.weight");
+            vw.ds_norm_b = mmproj_gguf_.find_tensor(ds + "norm.bias");
+            vw.ds_fc1_w  = mmproj_gguf_.find_tensor(ds + "fc1.weight");
+            vw.ds_fc1_b  = mmproj_gguf_.find_tensor(ds + "fc1.bias");
+            vw.ds_fc2_w  = mmproj_gguf_.find_tensor(ds + "fc2.weight");
+            vw.ds_fc2_b  = mmproj_gguf_.find_tensor(ds + "fc2.bias");
+            if (vw.has_deepstack()) ++ds_found;
+        }
+    }
+
+    // Bind projector-specific merger weights
+    if (hp_.vis_projector == VisionProjectorType::MiniCPMV47) {
+        if (hp_.vis_spatial_merge != 2 && hp_.vis_spatial_merge != 4) return PRT_ERR_CORRUPT_GGUF;
+        mm_input_norm_w_ = mmproj_gguf_.find_tensor("mm.input_norm.weight");
+        mm_input_norm_b_ = mmproj_gguf_.find_tensor("mm.input_norm.bias");
+        mm_up_w_         = mmproj_gguf_.find_tensor("mm.up.weight");
+        mm_up_b_         = mmproj_gguf_.find_tensor("mm.up.bias");
+        mm_down_w_       = mmproj_gguf_.find_tensor("mm.down.weight");
+        mm_down_b_       = mmproj_gguf_.find_tensor("mm.down.bias");
+        vis_tok_embd_sep_= mmproj_gguf_.find_tensor("v.tok_embd_sep");
+        if (!mm_input_norm_w_ || !mm_up_w_ || !mm_down_w_) return PRT_ERR_CORRUPT_GGUF;
+
+        if (hp_.vis_spatial_merge == 4) {
+            auto& vm = vit_merger_;
+            vm.ln1_w     = mmproj_gguf_.find_tensor("v.vit_merger.ln1.weight");
+            vm.ln1_b     = mmproj_gguf_.find_tensor("v.vit_merger.ln1.bias");
+            vm.wq        = mmproj_gguf_.find_tensor("v.vit_merger.attn_q.weight");
+            vm.qb        = mmproj_gguf_.find_tensor("v.vit_merger.attn_q.bias");
+            vm.wk        = mmproj_gguf_.find_tensor("v.vit_merger.attn_k.weight");
+            vm.kb        = mmproj_gguf_.find_tensor("v.vit_merger.attn_k.bias");
+            vm.wv        = mmproj_gguf_.find_tensor("v.vit_merger.attn_v.weight");
+            vm.vb        = mmproj_gguf_.find_tensor("v.vit_merger.attn_v.bias");
+            vm.wo        = mmproj_gguf_.find_tensor("v.vit_merger.attn_out.weight");
+            vm.ob        = mmproj_gguf_.find_tensor("v.vit_merger.attn_out.bias");
+            vm.ds_ln_w   = mmproj_gguf_.find_tensor("v.vit_merger.ds_ln.weight");
+            vm.ds_ln_b   = mmproj_gguf_.find_tensor("v.vit_merger.ds_ln.bias");
+            vm.ds_up_w   = mmproj_gguf_.find_tensor("v.vit_merger.ds_ffn_up.weight");
+            vm.ds_up_b   = mmproj_gguf_.find_tensor("v.vit_merger.ds_ffn_up.bias");
+            vm.ds_down_w = mmproj_gguf_.find_tensor("v.vit_merger.ds_ffn_down.weight");
+            vm.ds_down_b = mmproj_gguf_.find_tensor("v.vit_merger.ds_ffn_down.bias");
+            if (!vm.ln1_w || !vm.wq || !vm.wk || !vm.wv || !vm.wo || !vm.ds_ln_w || !vm.ds_up_w || !vm.ds_down_w) {
+                return PRT_ERR_CORRUPT_GGUF;
+            }
+        }
+    } else if (hp_.vis_projector == VisionProjectorType::Idefics3) {
+        mm_proj_w_ = mmproj_gguf_.find_tensor("mm.model.fc.weight");
+        if (!mm_proj_w_) return PRT_ERR_CORRUPT_GGUF;
+    } else if (hp_.vis_projector == VisionProjectorType::LFM2) {
+        mm_input_norm_w_ = mmproj_gguf_.find_tensor("mm.input_norm.weight");
+        mm_input_norm_b_ = mmproj_gguf_.find_tensor("mm.input_norm.bias");
+        mm_up_w_         = mmproj_gguf_.find_tensor("mm.1.weight");
+        mm_up_b_         = mmproj_gguf_.find_tensor("mm.1.bias");
+        mm_down_w_       = mmproj_gguf_.find_tensor("mm.2.weight");
+        mm_down_b_       = mmproj_gguf_.find_tensor("mm.2.bias");
+        if (!mm_up_w_ || !mm_down_w_) return PRT_ERR_CORRUPT_GGUF;
+    } else if (hp_.vis_projector == VisionProjectorType::Qwen3VL) {
+        mm_up_w_   = mmproj_gguf_.find_tensor("mm.0.weight");
+        mm_up_b_   = mmproj_gguf_.find_tensor("mm.0.bias");
+        mm_down_w_ = mmproj_gguf_.find_tensor("mm.2.weight");
+        mm_down_b_ = mmproj_gguf_.find_tensor("mm.2.bias");
+        if (!mm_up_w_ || !mm_down_w_) return PRT_ERR_CORRUPT_GGUF;
+        if (hp_.n_deepstack_layers == 0) hp_.n_deepstack_layers = ds_found;
+    }
+
+    return PRT_OK;
+}
+
+
+} // namespace pocketrt
