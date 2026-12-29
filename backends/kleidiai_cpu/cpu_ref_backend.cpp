@@ -56,6 +56,16 @@ float dot_row_ref(TensorType w_type, const uint8_t* row_ptr, const float* x, uin
             }
             break;
         }
+        case TensorType::Q6_K: {
+            const auto* blks = reinterpret_cast<const BlockQ6_K*>(row_ptr);
+            const uint32_t nb = in_dim / QK_K;
+            float tmp[QK_K];
+            for (uint32_t b = 0; b < nb; ++b) {
+                dequantize_row_q6_K(blks + b, tmp, QK_K);
+                for (uint32_t j = 0; j < QK_K; ++j) acc += static_cast<double>(tmp[j]) * x[b * QK_K + j];
+            }
+            break;
+        }
         case TensorType::Q4_K: {
             const auto* blks = reinterpret_cast<const BlockQ4_K*>(row_ptr);
             const uint32_t nb = in_dim / QK_K;

@@ -458,6 +458,7 @@ static void bench_printf(BenchAppDelegate* app, NSMutableString* fullLog, const 
             {"qwen2.5-0.5b-instruct-q4_0.gguf", "Qwen2.5-0.5B-Instruct Q4_0 (Alibaba Qwen)", "",    false},
             {"Qwen3-0.6B-Q8_0.gguf",            "Qwen3-0.6B Q8_0 (Alibaba Qwen)",            "",    true},
             {"MiniCPM5-1B-Q8_0.gguf",           "MiniCPM5-1B Q8_0 (OpenBMB MiniCPM)",        "<s>", true},
+            {"MiniCPM-V-4_7-1B-Q4_0.gguf",      "MiniCPM-V-4.7-1B Q4_0 LLM (Qwen3.5 hybrid Gated DeltaNet)", "", true},
         };
         auto chatml = [](const RealModelSpec& m, const char* sys, const char* user) {
             std::string s = m.bos;

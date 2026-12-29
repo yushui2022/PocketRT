@@ -96,7 +96,22 @@ public:
     );
 
     void clear(bool keep_pinned_prefix = true) noexcept;
-    void pin_current_as_prefix() noexcept { pinned_len_ = cur_len_; }
+    void pin_current_as_prefix() noexcept {
+        pinned_len_ = cur_len_;
+        if (!rec_state_.empty()) rec_snapshot_ = rec_state_; // snapshot outside decode (allocation allowed)
+    }
+
+    // Hybrid linear-attention (Gated DeltaNet) recurrent state: per recurrent layer
+    // [conv_len x conv_channels] conv history followed by [ssm_elems] delta-rule state.
+    bool init_recurrent(uint32_t num_rec_layers, uint32_t conv_len, uint32_t conv_channels, size_t ssm_elems);
+    uint32_t num_recurrent_layers() const noexcept { return num_rec_layers_; }
+    float* conv_state(uint32_t rec_idx) noexcept {
+        return rec_state_.data() + static_cast<size_t>(rec_idx) * rec_stride_;
+    }
+    float* ssm_state(uint32_t rec_idx) noexcept {
+        return rec_state_.data() + static_cast<size_t>(rec_idx) * rec_stride_ + conv_elems_;
+    }
+    size_t recurrent_bytes() const noexcept { return rec_state_.size() * sizeof(float); }
 
     uint32_t current_len() const noexcept { return cur_len_; }
     uint32_t pinned_len() const noexcept { return pinned_len_; }
@@ -104,7 +119,7 @@ public:
     uint32_t num_kv_heads() const noexcept { return num_kv_heads_; }
     uint32_t head_dim() const noexcept { return head_dim_; }
     uint32_t blocks_per_head() const noexcept { return blocks_per_head_; }
-    size_t allocated_bytes() const noexcept { return total_bytes_; }
+    size_t allocated_bytes() const noexcept { return total_bytes_ + recurrent_bytes(); }
 
     // Write K & V vectors for positions [start_pos .. start_pos + batch_m - 1]
     // Input layout: [batch_m, num_kv_heads, head_dim]
@@ -142,6 +157,12 @@ private:
 
     std::vector<BlockQ8_0> k_storage_;
     std::vector<BlockQ8_0> v_storage_;
+
+    uint32_t num_rec_layers_ = 0;
+    size_t conv_elems_ = 0;
+    size_t rec_stride_ = 0;
+    std::vector<float> rec_state_;
+    std::vector<float> rec_snapshot_;
 };
 
 } // namespace pocketrt

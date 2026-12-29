@@ -15,6 +15,7 @@ enum class TensorType : uint32_t {
     Q4_0  = 2,
     Q8_0  = 8,
     Q4_K  = 12,
+    Q6_K  = 14,
     BF16  = 30,
 };
 
@@ -43,6 +44,14 @@ struct BlockQ4_K {
     uint8_t  qs[QK_K / 2];         // 256 x 4-bit unsigned quants
 };
 static_assert(sizeof(BlockQ4_K) == 144, "BlockQ4_K must be 144 bytes");
+
+struct BlockQ6_K {
+    uint8_t  ql[QK_K / 2];      // lower 4 bits of 256 x 6-bit quants
+    uint8_t  qh[QK_K / 4];      // upper 2 bits
+    int8_t   scales[QK_K / 16]; // 16 x int8 sub-block scales (one per 16 values)
+    uint16_t d;                 // FP16 super-block scale
+};
+static_assert(sizeof(BlockQ6_K) == 210, "BlockQ6_K must be 210 bytes");
 #pragma pack(pop)
 
 // Portable bit-exact IEEE-754 FP16 <-> FP32 conversion (uses hardware F16C/Arm64 when available)
@@ -111,6 +120,7 @@ inline size_t tensor_type_block_elements(TensorType t) noexcept {
         case TensorType::Q4_0: return QK4_0;
         case TensorType::Q8_0: return QK8_0;
         case TensorType::Q4_K: return QK_K;
+        case TensorType::Q6_K: return QK_K;
     }
     return 1;
 }
@@ -123,6 +133,7 @@ inline size_t tensor_type_block_bytes(TensorType t) noexcept {
         case TensorType::Q4_0: return sizeof(BlockQ4_0);
         case TensorType::Q8_0: return sizeof(BlockQ8_0);
         case TensorType::Q4_K: return sizeof(BlockQ4_K);
+        case TensorType::Q6_K: return sizeof(BlockQ6_K);
     }
     return 4;
 }
@@ -286,6 +297,32 @@ inline void dequantize_row_q4_K(const BlockQ4_K* src, float* dst, size_t n) noex
             for (int l = 0; l < 32; ++l) y[j + 32 + l] = d2 * static_cast<float>(q[l] >> 4)   - m2f;
             q += 32;
             is += 2;
+        }
+    }
+}
+
+// Standard ggml Q6_K dequantizer: natural element order, scales[g] covers elements [16g, 16g+16)
+inline void dequantize_row_q6_K(const BlockQ6_K* src, float* dst, size_t n) noexcept {
+    const size_t nb = n / QK_K;
+    for (size_t i = 0; i < nb; ++i) {
+        const float d = fp16_to_fp32(src[i].d);
+        const uint8_t* ql = src[i].ql;
+        const uint8_t* qh = src[i].qh;
+        const int8_t* sc = src[i].scales;
+        float* y = dst + i * QK_K;
+        for (int half = 0; half < 2; ++half) {
+            for (int l = 0; l < 32; ++l) {
+                const int is = l / 16;
+                const int q1 = static_cast<int>((ql[l] & 0x0F) | (((qh[l] >> 0) & 3) << 4)) - 32;
+                const int q2 = static_cast<int>((ql[l + 32] & 0x0F) | (((qh[l] >> 2) & 3) << 4)) - 32;
+                const int q3 = static_cast<int>((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
+                const int q4 = static_cast<int>((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
+                y[l +  0] = d * sc[is + 0] * q1;
+                y[l + 32] = d * sc[is + 2] * q2;
+                y[l + 64] = d * sc[is + 4] * q3;
+                y[l + 96] = d * sc[is + 6] * q4;
+            }
+            y += 128; ql += 64; qh += 32; sc += 8;
         }
     }
 }

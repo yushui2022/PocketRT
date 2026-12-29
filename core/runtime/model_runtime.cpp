@@ -50,6 +50,9 @@ void read_tensor_row_to_f32(const TensorView& tv, uint32_t row_idx, uint32_t row
         case TensorType::Q4_K:
             dequantize_row_q4_K(reinterpret_cast<const BlockQ4_K*>(row_ptr), dst, row_elems);
             break;
+        case TensorType::Q6_K:
+            dequantize_row_q6_K(reinterpret_cast<const BlockQ6_K*>(row_ptr), dst, row_elems);
+            break;
     }
 }
 
@@ -195,6 +198,10 @@ prt_status_t EngineImpl::parse_hyperparams_and_bind_weights() {
         return PRT_ERR_CORRUPT_GGUF;
     }
 
+    if (arch == "qwen35") {
+        prt_status_t hst = bind_qwen35_hybrid_layers();
+        if (hst != PRT_OK) return hst;
+    } else {
     llm_layers_.resize(hp_.n_layers);
     for (uint32_t l = 0; l < hp_.n_layers; ++l) {
         char pfx[32];
@@ -220,6 +227,7 @@ prt_status_t EngineImpl::parse_hyperparams_and_bind_weights() {
             return PRT_ERR_CORRUPT_GGUF;
         }
     }
+    } // non-hybrid
 
     // Bind optional embedded Vision Tower + Spatial Merge Projector
     vis_patch_w_  = gguf_.find_tensor("v.patch_embd.weight");
@@ -268,11 +276,86 @@ prt_status_t EngineImpl::parse_hyperparams_and_bind_weights() {
     return PRT_OK;
 }
 
+prt_status_t EngineImpl::bind_qwen35_hybrid_layers() {
+    const std::string a = "qwen35.";
+    hp_.hybrid_qwen35   = true;
+    hp_.rope_neox       = true;
+    hp_.rope_dims       = static_cast<uint32_t>(gguf_.get_u64(a + "rope.dimension_count", hp_.head_dim));
+    hp_.ssm_conv_kernel = static_cast<uint32_t>(gguf_.get_u64(a + "ssm.conv_kernel", 4));
+    hp_.ssm_head_k_dim  = static_cast<uint32_t>(gguf_.get_u64(a + "ssm.state_size", 128));
+    hp_.ssm_n_k_heads   = static_cast<uint32_t>(gguf_.get_u64(a + "ssm.group_count", 16));
+    hp_.ssm_n_v_heads   = static_cast<uint32_t>(gguf_.get_u64(a + "ssm.time_step_rank", 16));
+    const uint32_t inner = static_cast<uint32_t>(gguf_.get_u64(a + "ssm.inner_size", hp_.ssm_n_v_heads * hp_.ssm_head_k_dim));
+    hp_.ssm_head_v_dim  = inner / std::max(1u, hp_.ssm_n_v_heads);
+    if (hp_.ssm_head_v_dim != hp_.ssm_head_k_dim || (hp_.ssm_n_v_heads % hp_.ssm_n_k_heads) != 0 ||
+        (hp_.rope_dims % 2) != 0 || hp_.rope_dims > hp_.head_dim) {
+        return PRT_ERR_UNSUPPORTED_ARCH;
+    }
+
+    // Recurrent layer map: explicit bool array, else every `full_attention_interval`-th layer is full attention
+    hp_.is_recurrent.assign(hp_.n_layers, 0);
+    const auto* rec = gguf_.get_int_array(a + "attention.recurrent_layers");
+    const uint32_t interval = static_cast<uint32_t>(gguf_.get_u64(a + "full_attention_interval", 4));
+    for (uint32_t l = 0; l < hp_.n_layers; ++l) {
+        hp_.is_recurrent[l] = (rec && l < rec->size()) ? ((*rec)[l] != 0) : (((l + 1) % interval) != 0);
+    }
+    hp_.layer_slot.assign(hp_.n_layers, 0);
+    hp_.n_rec_layers = hp_.n_attn_layers = 0;
+    for (uint32_t l = 0; l < hp_.n_layers; ++l) {
+        hp_.layer_slot[l] = hp_.is_recurrent[l] ? hp_.n_rec_layers++ : hp_.n_attn_layers++;
+    }
+
+    llm_layers_.assign(hp_.n_layers, LLMLayerWeights{});
+    for (uint32_t l = 0; l < hp_.n_layers; ++l) {
+        char pfx[32];
+        std::snprintf(pfx, sizeof(pfx), "blk.%u.", l);
+        const std::string p(pfx);
+        auto& lw = llm_layers_[l];
+        lw.attn_norm      = gguf_.find_tensor(p + "attn_norm.weight");
+        lw.post_attn_norm = gguf_.find_tensor(p + "post_attention_norm.weight");
+        lw.w_gate         = gguf_.find_tensor(p + "ffn_gate.weight");
+        lw.w_up           = gguf_.find_tensor(p + "ffn_up.weight");
+        lw.w_down         = gguf_.find_tensor(p + "ffn_down.weight");
+        if (!lw.attn_norm || !lw.post_attn_norm || !lw.w_gate || !lw.w_up || !lw.w_down) return PRT_ERR_CORRUPT_GGUF;
+        if (hp_.is_recurrent[l]) {
+            lw.ssm_qkv     = gguf_.find_tensor(p + "attn_qkv.weight");
+            lw.ssm_z       = gguf_.find_tensor(p + "attn_gate.weight");
+            lw.ssm_alpha   = gguf_.find_tensor(p + "ssm_alpha.weight");
+            lw.ssm_beta    = gguf_.find_tensor(p + "ssm_beta.weight");
+            lw.ssm_a       = gguf_.find_tensor(p + "ssm_a");
+            lw.ssm_dt_bias = gguf_.find_tensor(p + "ssm_dt.bias");
+            lw.ssm_conv1d  = gguf_.find_tensor(p + "ssm_conv1d.weight");
+            lw.ssm_norm    = gguf_.find_tensor(p + "ssm_norm.weight");
+            lw.ssm_out     = gguf_.find_tensor(p + "ssm_out.weight");
+            if (!lw.ssm_qkv || !lw.ssm_z || !lw.ssm_alpha || !lw.ssm_beta || !lw.ssm_a || !lw.ssm_dt_bias ||
+                !lw.ssm_conv1d || !lw.ssm_norm || !lw.ssm_out ||
+                lw.ssm_a->type != TensorType::F32 || lw.ssm_dt_bias->type != TensorType::F32 ||
+                lw.ssm_conv1d->type != TensorType::F32 || lw.ssm_norm->type != TensorType::F32) {
+                return PRT_ERR_CORRUPT_GGUF;
+            }
+        } else {
+            lw.wq     = gguf_.find_tensor(p + "attn_q.weight");
+            lw.wk     = gguf_.find_tensor(p + "attn_k.weight");
+            lw.wv     = gguf_.find_tensor(p + "attn_v.weight");
+            lw.wo     = gguf_.find_tensor(p + "attn_output.weight");
+            lw.q_norm = gguf_.find_tensor(p + "attn_q_norm.weight");
+            lw.k_norm = gguf_.find_tensor(p + "attn_k_norm.weight");
+            if (!lw.wq || !lw.wk || !lw.wv || !lw.wo || !lw.q_norm || !lw.k_norm) return PRT_ERR_CORRUPT_GGUF;
+        }
+    }
+    return PRT_OK;
+}
+
 size_t EngineImpl::recommended_session_arena_bytes(uint32_t max_batch_tokens) const noexcept {
     const size_t h = hp_.hidden_dim;
     const size_t ffn = hp_.ffn_dim;
     const size_t q_dim = static_cast<size_t>(hp_.n_heads) * hp_.head_dim;
-    const size_t per_tok_floats = h * 4 + q_dim * 3 + ffn * 3 + 256;
+    size_t per_tok_floats = h * 4 + q_dim * 3 + ffn * 3 + 256;
+    if (hp_.hybrid_qwen35) {
+        // q_full (2x q_dim) + gate + qkv/conv (2x conv channels) + z + core out
+        const size_t value_dim = static_cast<size_t>(hp_.ssm_n_v_heads) * hp_.ssm_head_v_dim;
+        per_tok_floats += q_dim * 3 + static_cast<size_t>(hp_.ssm_conv_channels()) * 2 + value_dim * 2 + 64;
+    }
     size_t llm_bytes = static_cast<size_t>(max_batch_tokens) * per_tok_floats * sizeof(float)
                        + static_cast<size_t>(hp_.vocab_size) * sizeof(float) * 2
                        + 4 * 1024 * 1024;
@@ -548,6 +631,9 @@ prt_status_t EngineImpl::forward_llm_embeddings(
     StaticArena& arena,
     float* out_last_logits
 ) {
+    if (hp_.hybrid_qwen35) {
+        return forward_qwen35_hybrid(input_embeds, batch_m, start_pos, kv_cache, arena, out_last_logits);
+    }
     if (batch_m == 0) return PRT_ERR_INVALID_ARGUMENT;
     if (start_pos + batch_m > kv_cache.max_seq_len()) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
 
@@ -652,6 +738,218 @@ prt_status_t EngineImpl::forward_llm_embeddings(
     return PRT_OK;
 }
 
+// ── Qwen3.5 / MiniCPM-V 4.7 hybrid forward ─────────────────────────────────
+// Mirrors llama.cpp src/models/qwen35.cpp + ggml CPU kernels (ssm_conv, gated_delta_net, IMROPE):
+//   linear layers: qkv/z/alpha/beta proj -> causal depthwise conv(K)+SiLU -> L2Norm(q,k)
+//                  -> gated delta rule (decay = exp(softplus(alpha+dt_bias) * -exp(A_log)))
+//                  -> RMSNorm(out) * SiLU(z) -> out proj
+//   attention layers: q|gate per head -> QK-RMSNorm -> partial NEOX RoPE (rope_dims) -> GQA
+//                  -> out * sigmoid(gate) -> out proj
+//   every layer: x += mixer(RMSNorm(x)); x += SwiGLU(RMSNorm_post(x))
+prt_status_t EngineImpl::forward_qwen35_hybrid(
+    const float* input_embeds,
+    uint32_t M,
+    uint32_t start_pos,
+    QuantizedKVCache& kv,
+    StaticArena& arena,
+    float* out_last_logits
+) {
+    if (M == 0) return PRT_ERR_INVALID_ARGUMENT;
+    if (start_pos + M > kv.max_seq_len()) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+    if (kv.num_recurrent_layers() != hp_.n_rec_layers) return PRT_ERR_INVALID_ARGUMENT;
+
+    StaticArena::Scope scope(arena);
+    const uint32_t h = hp_.hidden_dim;
+    const uint32_t ffn = hp_.ffn_dim;
+    const uint32_t hd = hp_.head_dim;
+    const uint32_t nh = hp_.n_heads;
+    const uint32_t nkv = hp_.n_kv_heads;
+    const uint32_t q_dim = nh * hd;
+    const uint32_t kv_dim = nkv * hd;
+    const uint32_t Sk = hp_.ssm_head_k_dim;
+    const uint32_t Hk = hp_.ssm_n_k_heads;
+    const uint32_t Hv = hp_.ssm_n_v_heads;
+    const uint32_t Sv = hp_.ssm_head_v_dim;
+    const uint32_t key_dim = Hk * Sk;
+    const uint32_t value_dim = Hv * Sv;
+    const uint32_t conv_ch = hp_.ssm_conv_channels();
+    const uint32_t Kc = hp_.ssm_conv_kernel;
+    const uint32_t rope_dims = hp_.rope_dims ? hp_.rope_dims : hd;
+    const uint32_t half_rot = rope_dims / 2;
+    const float eps = hp_.rms_eps;
+
+    const size_t big_w = std::max<size_t>(conv_ch, 2ull * q_dim);
+    const size_t mid_w = std::max<size_t>(value_dim, q_dim);
+    float* x        = arena.alloc_array<float>(size_t(M) * h);
+    float* xn       = arena.alloc_array<float>(size_t(M) * h);
+    float* proj     = arena.alloc_array<float>(size_t(M) * h);
+    float* big      = arena.alloc_array<float>(size_t(M) * big_w);
+    float* conv_out = arena.alloc_array<float>(size_t(M) * conv_ch);
+    float* zbuf     = arena.alloc_array<float>(size_t(M) * mid_w);
+    float* core     = arena.alloc_array<float>(size_t(M) * mid_w);
+    float* kbuf     = arena.alloc_array<float>(size_t(M) * kv_dim);
+    float* vbuf     = arena.alloc_array<float>(size_t(M) * kv_dim);
+    float* alpha    = arena.alloc_array<float>(size_t(M) * Hv);
+    float* beta     = arena.alloc_array<float>(size_t(M) * Hv);
+    float* gate_buf = arena.alloc_array<float>(size_t(M) * ffn);
+    float* up_buf   = arena.alloc_array<float>(size_t(M) * ffn);
+    float* act_buf  = arena.alloc_array<float>(size_t(M) * ffn);
+    float* inv_freq = arena.alloc_array<float>(half_rot);
+    if (!x || !xn || !proj || !big || !conv_out || !zbuf || !core || !kbuf || !vbuf ||
+        !alpha || !beta || !gate_buf || !up_buf || !act_buf || !inv_freq) {
+        return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+    }
+    std::memcpy(x, input_embeds, size_t(M) * h * sizeof(float));
+    // IMROPE with identical (t,h,w) positions for text tokens == NEOX RoPE over the first rope_dims dims
+    for (uint32_t i = 0; i < half_rot; ++i) {
+        inv_freq[i] = std::pow(hp_.rope_theta, -2.0f * float(i) / float(rope_dims));
+    }
+
+    auto linear = [&](const TensorView* w, const float* in, float* out, uint32_t out_d, uint32_t in_d) {
+        if (M == 1) backend_->matvec(w->type, w->data, in, out, out_d, in_d, arena);
+        else        backend_->matmul(w->type, w->data, in, out, M, out_d, in_d, arena);
+    };
+    auto rope_rows = [&](float* buf, uint32_t n_heads_r) {
+        for (uint32_t t = 0; t < M; ++t) {
+            const float p = float(start_pos + t);
+            for (uint32_t hh = 0; hh < n_heads_r; ++hh) {
+                float* v = buf + (size_t(t) * n_heads_r + hh) * hd;
+                for (uint32_t i = 0; i < half_rot; ++i) {
+                    const float ang = p * inv_freq[i];
+                    const float c = std::cos(ang), sn = std::sin(ang);
+                    const float x0 = v[i], x1 = v[i + half_rot];
+                    v[i]            = x0 * c - x1 * sn;
+                    v[i + half_rot] = x0 * sn + x1 * c;
+                }
+            }
+        }
+    };
+    const float out_scale = 1.0f / std::sqrt(float(Sv));
+
+    for (uint32_t l = 0; l < hp_.n_layers; ++l) {
+        const auto& lw = llm_layers_[l];
+        const uint32_t slot = hp_.layer_slot[l];
+        backend_->rmsnorm(x, static_cast<const float*>(lw.attn_norm->data), xn, M, h, eps);
+
+        if (hp_.is_recurrent[l]) {
+            linear(lw.ssm_qkv,   xn, big,   conv_ch,   h);
+            linear(lw.ssm_z,     xn, zbuf,  value_dim, h);
+            linear(lw.ssm_beta,  xn, beta,  Hv,        h);
+            linear(lw.ssm_alpha, xn, alpha, Hv,        h);
+            const float* dt_b  = static_cast<const float*>(lw.ssm_dt_bias->data);
+            const float* a_neg = static_cast<const float*>(lw.ssm_a->data);
+            const float* cw    = static_cast<const float*>(lw.ssm_conv1d->data); // [conv_ch][Kc]
+            const float* nw    = static_cast<const float*>(lw.ssm_norm->data);
+            float* cs = kv.conv_state(slot);  // [Kc-1][conv_ch], oldest first
+            float* S  = kv.ssm_state(slot);   // [Hv][Sv(j)][Sk(i)] (transposed state, ggml layout)
+
+            for (uint32_t t = 0; t < M; ++t) {
+                const float* xt = big + size_t(t) * conv_ch;
+                float* co = conv_out + size_t(t) * conv_ch;
+                // 1. causal depthwise conv over [state(Kc-1) | x_t] + SiLU, then roll the conv state
+                for (uint32_t c = 0; c < conv_ch; ++c) {
+                    const float* wc = cw + size_t(c) * Kc;
+                    float sum = xt[c] * wc[Kc - 1];
+                    for (uint32_t i = 0; i + 1 < Kc; ++i) sum += cs[size_t(i) * conv_ch + c] * wc[i];
+                    co[c] = sum / (1.0f + std::exp(-sum));
+                }
+                if (Kc > 2) std::memmove(cs, cs + conv_ch, size_t(Kc - 2) * conv_ch * sizeof(float));
+                if (Kc > 1) std::memcpy(cs + size_t(Kc - 2) * conv_ch, xt, conv_ch * sizeof(float));
+
+                // 2. L2-normalize q and k per head: x / sqrt(sum(x^2) + eps)
+                float* q = co;
+                float* k = co + key_dim;
+                const float* v = co + 2 * key_dim;
+                for (uint32_t hk = 0; hk < Hk; ++hk) {
+                    float* qh = q + size_t(hk) * Sk;
+                    float* kh = k + size_t(hk) * Sk;
+                    float sq = 0.0f, sk = 0.0f;
+                    for (uint32_t i = 0; i < Sk; ++i) { sq += qh[i] * qh[i]; sk += kh[i] * kh[i]; }
+                    const float iq = 1.0f / std::sqrt(sq + eps);
+                    const float ik = 1.0f / std::sqrt(sk + eps);
+                    for (uint32_t i = 0; i < Sk; ++i) { qh[i] *= iq; kh[i] *= ik; }
+                }
+
+                // 3. gated delta rule per value head
+                for (uint32_t hv = 0; hv < Hv; ++hv) {
+                    const float b_raw = beta[size_t(t) * Hv + hv];
+                    const float bta = 1.0f / (1.0f + std::exp(-b_raw));
+                    const float ab = alpha[size_t(t) * Hv + hv] + dt_b[hv];
+                    const float softplus = (ab > 20.0f) ? ab : std::log1p(std::exp(ab));
+                    const float decay = std::exp(softplus * a_neg[hv]);
+                    const float* qd = q + size_t(hv % Hk) * Sk;
+                    const float* kd = k + size_t(hv % Hk) * Sk;
+                    const float* vd = v + size_t(hv) * Sv;
+                    float* Mh = S + size_t(hv) * Sv * Sk;
+                    float* od = core + size_t(t) * value_dim + size_t(hv) * Sv;
+                    for (uint32_t j = 0; j < Sv; ++j) {
+                        float* row = Mh + size_t(j) * Sk;
+                        float dk = 0.0f;
+                        for (uint32_t i = 0; i < Sk; ++i) { row[i] *= decay; dk += row[i] * kd[i]; }
+                        const float delta = (vd[j] - dk) * bta;
+                        float dq = 0.0f;
+                        for (uint32_t i = 0; i < Sk; ++i) { row[i] += delta * kd[i]; dq += row[i] * qd[i]; }
+                        od[j] = dq * out_scale;
+                    }
+                }
+
+                // 4. gated RMSNorm per head: RMSNorm(o) * w * SiLU(z)
+                for (uint32_t hv = 0; hv < Hv; ++hv) {
+                    float* od = core + size_t(t) * value_dim + size_t(hv) * Sv;
+                    const float* zd = zbuf + size_t(t) * value_dim + size_t(hv) * Sv;
+                    float ss = 0.0f;
+                    for (uint32_t j = 0; j < Sv; ++j) ss += od[j] * od[j];
+                    const float inv = 1.0f / std::sqrt(ss / float(Sv) + eps);
+                    for (uint32_t j = 0; j < Sv; ++j) {
+                        const float zv = zd[j];
+                        od[j] = od[j] * inv * nw[j] * (zv / (1.0f + std::exp(-zv)));
+                    }
+                }
+            }
+            linear(lw.ssm_out, core, proj, h, value_dim);
+        } else {
+            linear(lw.wq, xn, big,  2 * q_dim, h);
+            linear(lw.wk, xn, kbuf, kv_dim,    h);
+            linear(lw.wv, xn, vbuf, kv_dim,    h);
+            // split interleaved [q | gate] per head
+            for (uint32_t t = 0; t < M; ++t) {
+                for (uint32_t hh = 0; hh < nh; ++hh) {
+                    const float* src = big + size_t(t) * 2 * q_dim + size_t(hh) * 2 * hd;
+                    std::memcpy(core + size_t(t) * q_dim + size_t(hh) * hd, src,      hd * sizeof(float));
+                    std::memcpy(zbuf + size_t(t) * q_dim + size_t(hh) * hd, src + hd, hd * sizeof(float));
+                }
+            }
+            backend_->rmsnorm(core, static_cast<const float*>(lw.q_norm->data), core, M * nh,  hd, eps);
+            backend_->rmsnorm(kbuf, static_cast<const float*>(lw.k_norm->data), kbuf, M * nkv, hd, eps);
+            rope_rows(core, nh);
+            rope_rows(kbuf, nkv);
+            float* attn_out = big; // q_full is consumed
+            backend_->gqa_attention_q8kv(slot, core, kbuf, vbuf, attn_out, M, start_pos, nh, nkv, hd,
+                                         1.0f / std::sqrt(float(hd)), kv, arena);
+            const size_t n_att = size_t(M) * q_dim;
+            for (size_t i = 0; i < n_att; ++i) attn_out[i] *= 1.0f / (1.0f + std::exp(-zbuf[i]));
+            linear(lw.wo, attn_out, proj, h, q_dim);
+        }
+        vec_add_scaled_inplace(x, proj, 1.0f, size_t(M) * h);
+
+        backend_->rmsnorm(x, static_cast<const float*>(lw.post_attn_norm->data), xn, M, h, eps);
+        linear(lw.w_gate, xn, gate_buf, ffn, h);
+        linear(lw.w_up,   xn, up_buf,   ffn, h);
+        backend_->swiglu(gate_buf, up_buf, act_buf, M * ffn);
+        linear(lw.w_down, act_buf, proj, h, ffn);
+        vec_add_scaled_inplace(x, proj, 1.0f, size_t(M) * h);
+    }
+
+    kv.advance_seq_len(start_pos + M);
+
+    if (out_last_logits) {
+        const float* last_hidden = x + size_t(M - 1) * h;
+        backend_->rmsnorm(last_hidden, static_cast<const float*>(output_norm_->data), xn, 1, h, eps);
+        backend_->matvec(output_weight_->type, output_weight_->data, xn, out_last_logits, hp_.vocab_size, h, arena);
+    }
+    return PRT_OK;
+}
+
 // ── SessionImpl ─────────────────────────────────────────────────────────────
 
 SessionImpl::SessionImpl(EngineImpl& engine) : engine_(engine) {}
@@ -660,8 +958,15 @@ prt_status_t SessionImpl::init() {
     const auto& hp = engine_.hparams();
     const auto& pol = engine_.memory_policy();
 
-    if (!kv_cache_.init(hp.n_layers, pol.default_context_tokens, hp.n_kv_heads, hp.head_dim)) {
+    const uint32_t kv_layers = hp.hybrid_qwen35 ? std::max(1u, hp.n_attn_layers) : hp.n_layers;
+    if (!kv_cache_.init(kv_layers, pol.default_context_tokens, hp.n_kv_heads, hp.head_dim)) {
         return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+    }
+    if (hp.hybrid_qwen35) {
+        const size_t ssm_elems = static_cast<size_t>(hp.ssm_n_v_heads) * hp.ssm_head_v_dim * hp.ssm_head_k_dim;
+        if (!kv_cache_.init_recurrent(hp.n_rec_layers, hp.ssm_conv_kernel - 1, hp.ssm_conv_channels(), ssm_elems)) {
+            return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+        }
     }
 
     const uint32_t max_chunk = (pol.tier == PRT_MEM_TIER_4GB_STRICT) ? 128u : 256u;

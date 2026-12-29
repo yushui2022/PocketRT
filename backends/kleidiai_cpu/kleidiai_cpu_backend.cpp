@@ -187,6 +187,54 @@ inline float dot_f32_f32_neon(const float* __restrict w, const float* __restrict
     return sum;
 }
 
+// Q6_K weights x Q8_0-quantized activations: NEON 6-bit unpack + vdotq_s32 per 16-value sub-block.
+// nb256 = number of 256-element super-blocks; x holds nb256 * 8 Q8_0 blocks.
+inline float dot_q6_k_q8_0_neon(const BlockQ6_K* __restrict w, const BlockQ8_0* __restrict x, uint32_t nb256) noexcept {
+    float total = 0.0f;
+    const uint8x16_t m4 = vdupq_n_u8(0x0F);
+    const uint8x16_t m3 = vdupq_n_u8(0x03);
+    const int8x16_t  k32 = vdupq_n_s8(32);
+    for (uint32_t b = 0; b < nb256; ++b) {
+        const BlockQ6_K& blk = w[b];
+        const BlockQ8_0* xb = x + static_cast<size_t>(b) * 8;
+        float xd[8];
+        for (int j = 0; j < 8; ++j) xd[j] = fp16_to_fp32(xb[j].d);
+        float acc = 0.0f;
+        for (int half = 0; half < 2; ++half) {
+            const uint8_t* ql = blk.ql + half * 64;
+            const uint8_t* qh = blk.qh + half * 32;
+            const int8_t*  sc = blk.scales + half * 8;
+            const int base = half * 128;
+            for (int l = 0; l < 32; l += 16) {
+                const uint8x16_t ql0 = vld1q_u8(ql + l);
+                const uint8x16_t ql1 = vld1q_u8(ql + l + 32);
+                const uint8x16_t qh0 = vld1q_u8(qh + l);
+                const int8x16_t q1 = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vandq_u8(ql0, m4), vshlq_n_u8(vandq_u8(qh0, m3), 4))), k32);
+                const int8x16_t q2 = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vandq_u8(ql1, m4), vshlq_n_u8(vandq_u8(vshrq_n_u8(qh0, 2), m3), 4))), k32);
+                const int8x16_t q3 = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(ql0, 4), vshlq_n_u8(vandq_u8(vshrq_n_u8(qh0, 4), m3), 4))), k32);
+                const int8x16_t q4 = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(ql1, 4), vshlq_n_u8(vshrq_n_u8(qh0, 6), 4))), k32);
+                const int8x16_t qs[4] = {q1, q2, q3, q4};
+                for (int k = 0; k < 4; ++k) {
+                    const int e = base + l + 32 * k;           // first element of this 16-value group
+                    const int g = e / 16;                      // scale index within the super-block
+                    const BlockQ8_0& xq = xb[e / 32];
+                    const int8x16_t xv = vld1q_s8(xq.qs + (e % 32));
+#if defined(__ARM_FEATURE_DOTPROD)
+                    const int32_t isum = vaddvq_s32(vdotq_s32(vdupq_n_s32(0), qs[k], xv));
+#else
+                    const int16x8_t p0 = vmull_s8(vget_low_s8(qs[k]), vget_low_s8(xv));
+                    const int16x8_t p1 = vmull_s8(vget_high_s8(qs[k]), vget_high_s8(xv));
+                    const int32_t isum = vaddvq_s32(vaddq_s32(vpaddlq_s16(p0), vpaddlq_s16(p1)));
+#endif
+                    acc += static_cast<float>(sc[g - half * 8] * isum) * xd[e / 32];
+                }
+            }
+        }
+        total += fp16_to_fp32(blk.d) * acc;
+    }
+    return total;
+}
+
 #endif // __aarch64__
 
 static uint32_t query_performance_cpu_cores() noexcept {
@@ -352,7 +400,8 @@ public:
         StaticArena& scratch
     ) override {
 #if defined(__aarch64__) || defined(_M_ARM64)
-        if ((w_type == TensorType::Q4_0 || w_type == TensorType::Q8_0) && (in_dim % QK8_0) == 0) {
+        if (((w_type == TensorType::Q4_0 || w_type == TensorType::Q8_0) && (in_dim % QK8_0) == 0) ||
+            (w_type == TensorType::Q6_K && (in_dim % QK_K) == 0)) {
             StaticArena::Scope scope(scratch);
             const uint32_t nb = in_dim / QK8_0;
             BlockQ8_0* x_q8 = scratch.alloc_array<BlockQ8_0>(nb);
@@ -376,6 +425,11 @@ public:
                         for (uint32_t r = r0; r < r1; ++r) {
                             const auto* row = reinterpret_cast<const BlockQ4_0*>(c.base + static_cast<size_t>(r) * c.row_bytes);
                             c.y[r] = dot_q4_0_q8_0_neon(row, c.x_q8, c.nb);
+                        }
+                    } else if (c.w_type == TensorType::Q6_K) {
+                        for (uint32_t r = r0; r < r1; ++r) {
+                            const auto* row = reinterpret_cast<const BlockQ6_K*>(c.base + static_cast<size_t>(r) * c.row_bytes);
+                            c.y[r] = dot_q6_k_q8_0_neon(row, c.x_q8, c.nb / 8);
                         }
                     } else {
                         for (uint32_t r = r0; r < r1; ++r) {
@@ -442,7 +496,8 @@ public:
 #endif
 #if defined(__aarch64__) || defined(_M_ARM64)
         // Quantize all M activation rows once into Q8_0, then reuse across output columns!
-        if ((w_type == TensorType::Q4_0 || w_type == TensorType::Q8_0) && (in_dim % QK8_0) == 0) {
+        if (((w_type == TensorType::Q4_0 || w_type == TensorType::Q8_0) && (in_dim % QK8_0) == 0) ||
+            (w_type == TensorType::Q6_K && (in_dim % QK_K) == 0)) {
             StaticArena::Scope scope(scratch);
             const uint32_t nb = in_dim / QK8_0;
             BlockQ8_0* x_q8_all = scratch.alloc_array<BlockQ8_0>(static_cast<size_t>(batch_m) * nb);
@@ -468,6 +523,13 @@ public:
                     const auto& c = *static_cast<const MatmulCtx*>(raw);
                     for (uint32_t r = r0; r < r1; ++r) {
                         const uint8_t* w_row = c.base + static_cast<size_t>(r) * c.row_bytes;
+                        if (c.w_type == TensorType::Q6_K) {
+                            const auto* w6 = reinterpret_cast<const BlockQ6_K*>(w_row);
+                            for (uint32_t m = 0; m < c.batch_m; ++m) {
+                                c.y[static_cast<size_t>(m) * c.out_dim + r] = dot_q6_k_q8_0_neon(w6, c.x_q8_all + static_cast<size_t>(m) * c.nb, c.nb / 8);
+                            }
+                            continue;
+                        }
                         if (c.w_type == TensorType::Q4_0) {
                             const auto* w4 = reinterpret_cast<const BlockQ4_0*>(w_row);
                             for (uint32_t m = 0; m < c.batch_m; ++m) {
