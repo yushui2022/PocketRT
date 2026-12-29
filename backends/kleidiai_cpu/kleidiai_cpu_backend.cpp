@@ -249,13 +249,13 @@ public:
         total_rows_ = total_rows;
         tile_rows_ = tile_rows;
         next_row_.store(0, std::memory_order_relaxed);
-        pending_workers_.store(num_threads_ - 1, std::memory_order_relaxed);
+        pending_workers_.store(num_threads_ - 1, std::memory_order_release);
 
-        {
+        gen_.fetch_add(1, std::memory_order_acq_rel);
+        if (sleeping_workers_.load(std::memory_order_acquire) > 0) {
             std::lock_guard<std::mutex> lk(mu_);
-            gen_.fetch_add(1, std::memory_order_acq_rel);
+            cv_.notify_all();
         }
-        cv_.notify_all();
 
         drain_tiles();
 
@@ -281,15 +281,31 @@ private:
     void worker_loop() noexcept {
         uint64_t seen_gen = 0;
         while (true) {
-            {
+            // Brief zero-syscall spin (~150us) covers RMSNorm/SwiGLU gaps between layers inside a forward pass,
+            // eliminating 160+ pthread_cond_broadcast kernel wakeups per token while still parking cleanly when idle!
+            uint64_t cur_gen = gen_.load(std::memory_order_acquire);
+            if (cur_gen == seen_gen && !stop_.load(std::memory_order_acquire)) {
+                for (int spin = 0; spin < 16000; ++spin) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+                    asm volatile("yield" ::: "memory");
+#else
+                    std::this_thread::yield();
+#endif
+                    cur_gen = gen_.load(std::memory_order_acquire);
+                    if (cur_gen != seen_gen || stop_.load(std::memory_order_acquire)) break;
+                }
+            }
+            if (cur_gen == seen_gen && !stop_.load(std::memory_order_acquire)) {
                 std::unique_lock<std::mutex> lk(mu_);
+                sleeping_workers_.fetch_add(1, std::memory_order_acq_rel);
                 cv_.wait(lk, [&]() {
                     return gen_.load(std::memory_order_acquire) != seen_gen ||
                            stop_.load(std::memory_order_acquire);
                 });
-                if (stop_.load(std::memory_order_acquire)) return;
-                seen_gen = gen_.load(std::memory_order_relaxed);
+                sleeping_workers_.fetch_sub(1, std::memory_order_acq_rel);
             }
+            if (stop_.load(std::memory_order_acquire)) return;
+            seen_gen = gen_.load(std::memory_order_acquire);
             drain_tiles();
             pending_workers_.fetch_sub(1, std::memory_order_release);
         }
@@ -302,6 +318,7 @@ private:
     std::condition_variable cv_;
     std::atomic<uint64_t> gen_{0};
     std::atomic<bool> stop_{false};
+    std::atomic<uint32_t> sleeping_workers_{0};
 
     TaskFn task_fn_ = nullptr;
     void* task_ctx_ = nullptr;
@@ -370,7 +387,8 @@ public:
                 if (num_threads_ <= 1 || out_dim < 256) {
                     task_fn(&ctx, 0, out_dim);
                 } else {
-                    pool_.parallel_for(out_dim, 64, task_fn, &ctx);
+                    const uint32_t tile = std::max(64u, out_dim / (num_threads_ * 16u));
+                    pool_.parallel_for(out_dim, tile, task_fn, &ctx);
                 }
                 return;
             }

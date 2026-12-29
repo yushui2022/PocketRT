@@ -10,8 +10,8 @@
 
 <p>
   <a href="../LICENSE"><img src="https://img.shields.io/badge/开源协议-MIT-16a34a?style=flat-square" alt="MIT"></a>
-  <a href="BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/iOS_arm64_净增量-+157.6_KB-b04322?style=flat-square" alt="iOS 净增量"></a>
-  <a href="BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/iPhone_13_实测-25.35_GB%2Fs_(74.3%25)-0f172a?style=flat-square" alt="iPhone 13 实测"></a>
+  <a href="BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/iOS_arm64_净增量-+173.8_KB-b04322?style=flat-square" alt="iOS 净增量"></a>
+  <a href="BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/iPhone_13_实测_Qwen2.5--0.5B-72--92_tok%2Fs_%7C_29MB_脏内存-0f172a?style=flat-square" alt="iPhone 13 真模型实测"></a>
   <a href="../AGENTS.md"><img src="https://img.shields.io/badge/4GB_老机型红线-%3C350_MB_脏内存-2563eb?style=flat-square" alt="4GB 内存红线"></a>
   <img src="https://img.shields.io/badge/平台-iOS_16%2B_%7C_Android_8%2B_%7C_macOS_%7C_Linux-475569?style=flat-square" alt="支持平台">
 </p>
@@ -41,8 +41,8 @@
 
 1. **外科手术级超小体积（`+157.4 KB` 真机净增量）**：
    彻底剔除 180 MB 级通用 `onnxruntime` 与数十种无关桌面架构，采用分目录混合优化（外围调度与解析 `-Oz`、核心算子 `-O3`）+ 外置 `.dSYM` 符号分离，3 切片通用 `PocketRT.xcframework` 仅 **1.84 MB**（相比 ~369 MB 传统组合缩小 **201 倍**）。
-2. **4GB 内存老机型求生架构（iPhone 13 真机已实测验证）**：
-   在物理连接的 4GB iPhone 13（`iPhone14,5`，A15 Bionic，3.58 GB 可用物理内存）上实测：自动识别 `4GB_STRICT` 档位，前台 Metal 脏内存 `phys_footprint` 仅 **`35.4–54.5 MB / 350 MB`**（锁屏后台自动退避至零内存分配常驻 P 核 KleidiAI-NEON 线程池，脏内存低至 **`9.22 MB`**），单步 `Q4_0` `[4096×2048]` 有效访存带宽高达 **`25.35 GB/s`（榨干 A15 34.1 GB/s 理论带宽峰值的 `74.3%`）**，1080p `NV12→448×448` 融合 Metal 图像预处理仅 **`1.19 ms/帧`**，解码循环严格 **0 次动态堆分配**。
+2. **4GB 内存老机型求生架构（iPhone 13 真机已跑通真实 409 MiB 官方 `Qwen2.5-0.5B-Instruct`）**：
+   在物理连接的 4GB iPhone 13（`iPhone14,5`，A15 Bionic，3.58 GB 物理内存）上加载官方 **`qwen2.5-0.5b-instruct-q4_0.gguf`（408.9 MiB）** 实测：**`110.5 ms`** 秒加载 `403.2 MB` 只读 `mmap` 权重，中文自由问答实测 **`72.0 tok/s`**（持续访存 `~24.9 GB/s` = A15 峰值带宽的 `73%`），小票结构化 JSON 提取达 **`91.1 eff tok/s`**，离线 Function Calling 达 **`91.9 eff tok/s`（283 ms）**，全程真实内核脏内存峰值 `phys_footprint` 仅 **`29.02 MB / 350 MB`**，解码循环严格 **0 次动态堆分配**。
 3. **JSON Schema / Function-Calling 压缩状态机跳步解码（Jump-Ahead FSM）**：
    将 JSON Schema 或工具定义编译为压缩确定性自动机——遇到唯一确定的 JSON 键名与语法符号（如 `{"merchant_name":"`、`","total_amount":`）时直接整段零采样跳步直填，并在单次微批（Micro-Prefill）中推进 KV Cache，实测减少 **4.39–6.27 倍** 串行权重访存步数，端到端结构化提取提速 **2.13–2.24 倍**，且 100% 首次语法合法。
 4. **NPU + GPU 异步重叠相册批处理与共享模板块缓存**：

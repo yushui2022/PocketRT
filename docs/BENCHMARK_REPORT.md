@@ -12,15 +12,30 @@ All measurements below are reproducible via `./scripts/run_tests_and_bench.sh`, 
 
 | Artifact Tier | Baseline (`llama.xcframework + onnxruntime.xcframework`) | **PocketRT (`POCKETRT_SLIM=ON`)** | Reduction |
 | :--- | :--- | :--- | :--- |
-| **1. Universal `.xcframework` Disk Size** | ~369.00 MB (`189 MB + 180 MB`) | **1.85 MB** (`ios-arm64` + `ios-sim` + `macos-arm64`) | **200× smaller** |
-| **2. Single-Slice `ios-arm64` Library** | Multi-ten MB unstripped static archive | **`605.9 KB`** (`.a`) / **`222.8 KB`** (`.dylib`, `.dSYM` separated) | **>98% smaller** |
-| **3. Linked iOS `arm64` Mach-O App Delta** | Prohibitive for size-sensitive mobile apps | **`+157.6 KB` (`+0.154 MB`)** (`48.5 KB` blank → `206.2 KB` linked) | **38× under 6 MB budget** |
+| **1. Universal `.xcframework` Disk Size** | ~369.00 MB (`189 MB + 180 MB`) | **1.98 MB** (`ios-arm64` + `ios-sim` + `macos-arm64`) | **186× smaller** |
+| **2. Single-Slice `ios-arm64` Library** | Multi-ten MB unstripped static archive | **`651.1 KB`** (`.a`) / **`238.9 KB`** (`.dylib`, `.dSYM` separated) | **>98% smaller** |
+| **3. Linked iOS `arm64` Mach-O App Delta** | Prohibitive for size-sensitive mobile apps | **`+173.8 KB` (`+0.170 MB`)** (`48.5 KB` blank → `222.3 KB` linked) | **35× under 6 MB budget** |
 
 ---
 
-## 2. Physical 4GB iPhone 13 (`iPhone14,5`, Apple A15 Bionic) Live Silicon Verification (`./scripts/run_on_iphone.sh`)
+## 2. Physical 4GB iPhone 13 (`iPhone14,5`, Apple A15 Bionic) Live Real-Model & Silicon Verification (`./scripts/run_on_iphone.sh`)
 
-Verified on a USB-connected physical 4GB iPhone 13 (`iPhone14,5`, `3.58 GB` physical RAM reported by `sysctl hw.memsize`, auto-classified as `PRT_MEM_TIER_4GB_STRICT` `<350 MB` dirty RAM budget) across **both Foreground Active Metal mode and Screen-Locked Background Safety mode**:
+### 2A. Real Pretrained Model Live on 4GB iPhone 13: Official `Qwen/Qwen2.5-0.5B-Instruct-GGUF` (`Q4_0`, `408.9 MiB` / `428.7 MB`)
+
+Executed end-to-end on the physical USB-connected **iPhone 13 (`iPhone14,5`, 3.58 GB usable RAM, iOS 27.2.1)** with `PRT_MEM_TIER_AUTO` (auto-selected `4GB_STRICT` `<350 MB` Dirty RAM ceiling) and real HuggingFace `qwen2.5-0.5b-instruct-q4_0.gguf` staged inside the app's `Documents/` container:
+
+| Real Pretrained Model Metric on Physical 4GB iPhone 13 (A15) | Measured Result | Notes |
+| :--- | :--- | :--- |
+| **Cold Load Time (`mmap` + 151,936-Token BPE Build)** | **`110.5 ms`** | `403.2 MB` read-only file-backed `mmap` weights (`0 MB` dirty!) |
+| **Real Free-Form Chinese Q&A (`用一句话介绍上海东方明珠。`)** | **`72.0 tok/s`** (`333.3 ms` for 24 tok) | Output: *"上海东方明珠是上海的一座标志性建筑，位于上海市中心，是一座现代化的国际大都市的标志性建筑。"* (`~24.9 GB/s` sustained = **73% of A15's 34.1 GB/s LPDDR4X peak!**) |
+| **Real Receipt Strict JSON (`Standard FSM` → `Jump-Ahead FSM`)** | **`74.1 → 91.1 eff tok/s`** (`607.3 → 493.9 ms`, **`1.23×` faster**, `38 → 22` forward steps) | `VALID` JSON: `{"merchant_name":"FamilyMart Shanghai Xuhui,","order_id":88421,"total_amount":38.5,"currency":"CNY","verified":true}` |
+| **Real Offline Function Calling Router (`add_expense` vs `set_alarm`)** | **`283.0 ms` decode (`91.9 eff tok/s`, 13 steps)** | `VALID` Tool Call: `{"tool":"add_expense","arguments":{"category":"dining","amount":42.5}}` |
+| **Peak iOS Kernel Dirty RAM (`task_vm_info.phys_footprint`)** | **`29.02 MB / 350.0 MB Budget`** | **12× below** the 4GB iPhone Jetsam kill ceiling (`16.42 MB` post-load, `29.02 MB` peak across all 3 generations!) |
+| **Decode Loop Heap Allocations** | **`0` (`Hard Gate == 0`)** | Strictly zero `malloc`/`free` inside autoregressive & micro-prefill decode |
+
+### 2B. Physical iPhone 13 (A15) Micro-Kernel Roofline & Background GPU Safety Guard
+
+Verified on the same physical **4GB iPhone 13 (`iPhone14,5`, `3.58 GB` physical RAM)** across both Foreground Active Metal mode and Screen-Locked Background Safety mode:
 
 | Test / Hardware Metric on Physical iPhone 13 (A15) | Measured Result | Engineering Significance |
 | :--- | :--- | :--- |

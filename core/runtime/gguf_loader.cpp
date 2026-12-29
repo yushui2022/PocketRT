@@ -378,6 +378,13 @@ const TensorView* GGUFModelFile::find_tensor(const std::string& name) const {
     return it != tensors_.end() ? &it->second : nullptr;
 }
 
+void GGUFModelFile::release_tokenizer_metadata() noexcept {
+    metadata_.erase("tokenizer.ggml.tokens");
+    metadata_.erase("tokenizer.ggml.merges");
+    metadata_.erase("tokenizer.ggml.scores");
+    metadata_.erase("tokenizer.ggml.token_type");
+}
+
 // ── GGUFBuilder ─────────────────────────────────────────────────────────────
 
 void GGUFBuilder::add_string(const std::string& key, const std::string& val) {

@@ -451,15 +451,147 @@ static void bench_printf(BenchAppDelegate* app, NSMutableString* fullLog, const 
         prt_engine_destroy(eng);
         ::unlink(tmp_gguf.c_str());
 
+        // 5. Real Pretrained HuggingFace GGUF Checkpoint Verification (if staged in Documents/)
+        NSString* docsDir = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
+        NSString* realModelPath = [docsDir stringByAppendingPathComponent:@"qwen2.5-0.5b-instruct-q4_0.gguf"];
+        if ([[NSFileManager defaultManager] fileExistsAtPath:realModelPath]) {
+            bench_printf(self, report, "");
+            bench_printf(self, report, "[5/5] REAL PRETRAINED MODEL LIVE ON 4GB IPHONE 13 (Qwen2.5-0.5B-Instruct Q4_0, 409 MiB):");
+            DecodeAllocationTracker::reset_violations();
+
+            prt_engine_config_t rcfg = prt_default_engine_config();
+            rcfg.backend = PRT_BACKEND_KLEIDIAI_CPU;
+            rcfg.memory_tier = PRT_MEM_TIER_AUTO; // Auto-selects 4GB_STRICT on iPhone 13
+            rcfg.max_context_tokens = 512;
+
+            auto tl0 = Clock::now();
+            prt_engine_t* reng = nullptr;
+            prt_status_t rst = prt_engine_create([realModelPath UTF8String], &rcfg, &reng);
+            double load_ms = ms_between(tl0, Clock::now());
+
+            if (rst != PRT_OK || !reng) {
+                bench_printf(self, report, "  FAIL: prt_engine_create returned status %d", int(rst));
+                all_pass = false;
+            } else {
+                prt_session_t* rsess = nullptr;
+                rst = prt_session_create(reng, &rsess);
+                if (rst != PRT_OK || !rsess) {
+                    bench_printf(self, report, "  FAIL: prt_session_create returned status %d", int(rst));
+                    all_pass = false;
+                } else {
+                    prt_memory_stats_t rms0 {};
+                    prt_engine_get_memory_stats(reng, &rms0);
+                    bench_printf(self, report, "  Loaded in %.1f ms | Clean mmap Weights: %.1f MB | Dirty RAM: %.2f MB / %.1f MB",
+                         load_ms,
+                         rms0.mmap_clean_weight_bytes / (1024.0 * 1024.0),
+                         rms0.os_phys_footprint_bytes / (1024.0 * 1024.0),
+                         rms0.budget_limit_bytes / (1024.0 * 1024.0));
+
+                    char rbuf[4096] = {0};
+                    prt_perf_metrics_t rpm {};
+
+                    // Real Test A: Chinese Q&A
+                    {
+                        const char* p_qa =
+                            "<|im_start|>system\nYou are a concise, accurate assistant.<|im_end|>\n"
+                            "<|im_start|>user\n用一句话介绍上海东方明珠。<|im_end|>\n"
+                            "<|im_start|>assistant\n";
+                        prt_generation_options_t ro = prt_default_generation_options();
+                        ro.max_new_tokens = 40;
+                        ro.temperature = 0.0f;
+                        prt_session_reset(rsess, false);
+                        prt_session_generate(rsess, p_qa, nullptr, &ro, nullptr, nullptr, rbuf, sizeof(rbuf), nullptr, &rpm);
+                        bench_printf(self, report, "  [Real Q&A] %s", rbuf);
+                        bench_printf(self, report, "    Prefill: %.1f ms (%u tok) | Decode: %.1f ms (%u tok = %.1f tok/s)",
+                             rpm.prefill_ms, rpm.prompt_tokens, rpm.decode_ms, rpm.generated_tokens_total, rpm.effective_tokens_per_sec);
+                    }
+
+                    // Real Test B: Real Receipt -> Strict JSON Schema (Standard vs Jump-Ahead)
+                    {
+                        const char* p_rcpt =
+                            "<|im_start|>system\nExtract receipt fields into strict JSON only.<|im_end|>\n"
+                            "<|im_start|>user\nReceipt: FamilyMart Shanghai Xuhui, Order #88421, Iced Coffee + Onigiri, Total 38.5 CNY, Paid & Verified.<|im_end|>\n"
+                            "<|im_start|>assistant\n";
+                        const char* rschema = R"({
+                            "type": "object",
+                            "properties": {
+                                "merchant_name": {"type": "string", "maxLength": 32},
+                                "order_id": {"type": "integer"},
+                                "total_amount": {"type": "number"},
+                                "currency": {"enum": ["CNY", "USD"]},
+                                "verified": {"type": "boolean"}
+                            }
+                        })";
+                        prt_generation_options_t ro_std = prt_default_generation_options();
+                        ro_std.json_schema = rschema; ro_std.enable_jump_ahead_fsm = false; ro_std.max_new_tokens = 128;
+                        prt_generation_options_t ro_jmp = prt_default_generation_options();
+                        ro_jmp.json_schema = rschema; ro_jmp.enable_jump_ahead_fsm = true; ro_jmp.max_new_tokens = 128;
+
+                        char rj_std[2048] = {0}, rj_jmp[2048] = {0};
+                        prt_perf_metrics_t rm_std{}, rm_jmp{};
+
+                        prt_session_reset(rsess, false);
+                        prt_session_generate(rsess, p_rcpt, nullptr, &ro_std, nullptr, nullptr, rj_std, sizeof(rj_std), nullptr, &rm_std);
+
+                        prt_session_reset(rsess, false);
+                        prt_session_generate(rsess, p_rcpt, nullptr, &ro_jmp, nullptr, nullptr, rj_jmp, sizeof(rj_jmp), nullptr, &rm_jmp);
+
+                        JsonNode rn;
+                        bool rj_ok = parse_json_strict(rj_jmp, rn);
+                        if (!rj_ok) all_pass = false;
+                        bench_printf(self, report, "  [Real JSON] %s (%s)", rj_jmp, rj_ok ? "VALID" : "INVALID");
+                        bench_printf(self, report, "    Standard FSM   : decode %6.1f ms | %2u steps | %5.1f eff tok/s",
+                             rm_std.decode_ms, rm_std.model_forward_steps, rm_std.effective_tokens_per_sec);
+                        bench_printf(self, report, "    Jump-Ahead FSM : decode %6.1f ms | %2u steps | %5.1f eff tok/s (%.2fx faster, %u fast tokens)",
+                             rm_jmp.decode_ms, rm_jmp.model_forward_steps, rm_jmp.effective_tokens_per_sec,
+                             rm_std.decode_ms / std::max(0.01, rm_jmp.decode_ms), rm_jmp.jump_ahead_tokens_fast);
+                    }
+
+                    // Real Test C: Real Offline Function Calling
+                    {
+                        const char* p_tool =
+                            "<|im_start|>system\nAvailable tools:\n- add_expense(category: dining|transit|shopping, amount: number)\n- set_alarm(hour: integer, minute: integer)\nSelect the best tool and extract JSON arguments.<|im_end|>\n"
+                            "<|im_start|>user\nLog a dining expense of 42.5 for lunch at Starbucks.<|im_end|>\n"
+                            "<|im_start|>assistant\n";
+                        const char* rtools = R"([
+                            {"name":"add_expense","parameters":{"type":"object","properties":{"category":{"enum":["dining","transit","shopping"]},"amount":{"type":"number"}}}},
+                            {"name":"set_alarm","parameters":{"type":"object","properties":{"hour":{"type":"integer"},"minute":{"type":"integer"}}}}
+                        ])";
+                        char rtool_out[2048] = {0};
+                        prt_perf_metrics_t rmt {};
+                        prt_session_reset(rsess, false);
+                        prt_route_tool_call(rsess, p_tool, nullptr, rtools, rtool_out, sizeof(rtool_out), nullptr, &rmt);
+                        JsonNode rtn;
+                        bool rt_ok = parse_json_strict(rtool_out, rtn);
+                        if (!rt_ok) all_pass = false;
+                        bench_printf(self, report, "  [Real Tool] %s (%s)", rtool_out, rt_ok ? "VALID" : "INVALID");
+                        bench_printf(self, report, "    Prefill: %.1f ms + Decode: %.1f ms (%u steps, %.1f eff tok/s)",
+                             rmt.prefill_ms, rmt.decode_ms, rmt.model_forward_steps, rmt.effective_tokens_per_sec);
+                    }
+
+                    prt_memory_stats_t rms1 {};
+                    prt_engine_get_memory_stats(reng, &rms1);
+                    bench_printf(self, report, "  [Real 4GB Gate] Peak iOS Dirty RAM: %.2f MB / %.1f MB | Decode Heap Allocs: %llu",
+                         rms1.os_phys_footprint_bytes / (1024.0 * 1024.0),
+                         rms1.budget_limit_bytes / (1024.0 * 1024.0),
+                         (unsigned long long)rms1.decode_heap_alloc_count);
+                    if (rms1.decode_heap_alloc_count != 0 || rms1.os_phys_footprint_bytes >= rms1.budget_limit_bytes) {
+                        all_pass = false;
+                    }
+                    prt_session_destroy(rsess);
+                }
+                prt_engine_destroy(reng);
+            }
+        }
+
         bench_printf(self, report, "");
         bench_printf(self, report, "RESULT: %s", all_pass ? "ALL POCKETRT IPHONE 13 HARDWARE GATES PASSED!" : "SOME CHECKS FAILED");
 
-        NSString* docsDir = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
         NSString* outPath = [docsDir stringByAppendingPathComponent:@"iphone13_benchmark_report.txt"];
         [report writeToFile:outPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
 
         // Allow UI HUD & console stream to stay visible briefly, then exit cleanly for CLI runner
-        [NSThread sleepForTimeInterval:0.5];
+        [NSThread sleepForTimeInterval:1.0];
         std::exit(all_pass ? 0 : 1);
     });
 }

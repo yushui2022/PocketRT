@@ -63,6 +63,11 @@ struct LLMLayerWeights {
     const TensorView* wq = nullptr;
     const TensorView* wk = nullptr;
     const TensorView* wv = nullptr;
+    const TensorView* bq = nullptr;      // Optional Qwen2/Qwen2.5 Q bias
+    const TensorView* bk = nullptr;      // Optional Qwen2/Qwen2.5 K bias
+    const TensorView* bv = nullptr;      // Optional Qwen2/Qwen2.5 V bias
+    const TensorView* q_norm = nullptr;  // Optional Qwen3 per-head Q RMSNorm
+    const TensorView* k_norm = nullptr;  // Optional Qwen3 per-head K RMSNorm
     const TensorView* wo = nullptr;
     const TensorView* ffn_norm = nullptr;
     const TensorView* w_gate = nullptr;

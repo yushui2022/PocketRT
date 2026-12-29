@@ -83,6 +83,9 @@ public:
     const TensorView* find_tensor(const std::string& name) const;
     const std::unordered_map<std::string, TensorView>& tensors() const noexcept { return tensors_; }
 
+    // Free large duplicate tokenizer string arrays after Tokenizer has ingested them (~30-40 MB saved on 4GB devices)
+    void release_tokenizer_metadata() noexcept;
+
 private:
     void* mmap_base_ = nullptr;
     size_t mmap_size_ = 0;
