@@ -40,7 +40,7 @@ void main() {
 
     uint nb = pc.in_dim >> 5;
     uint row_stride = nb * 18u;
-    uint m_blk_base = m * nb;
+    uint m_blk_base = (pc.x_elem_off >> 5) + m * nb;
 
     // Never early-return before subgroupShuffleXor when wave128 spans both row-groups!
     bool has0 = row_base < pc.out_dim;

@@ -34,10 +34,13 @@ SHADERS=(
   f32_matmul:vulkan1.0
   rmsnorm:vulkan1.0
   rmsnorm_sg:vulkan1.1
+  rmsnorm_q8_sg:vulkan1.1
   add_rmsnorm_sg:vulkan1.1
+  add_rmsnorm_q8_sg:vulkan1.1
   layernorm:vulkan1.0
   rope:vulkan1.0
   elementwise:vulkan1.0
+  swiglu_q8:vulkan1.1
   gqa_attention_q8kv:vulkan1.0
   gqa_attention_q8kv_sg:vulkan1.1
   vec_add_bias:vulkan1.0

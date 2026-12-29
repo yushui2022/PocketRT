@@ -146,11 +146,11 @@ Cross-compiled and ELF-audited using **Android NDK `28.2.13676358`** (`CMAKE_BUI
 
 | Android `arm64-v8a` Artifact & Audit Gate | Verified Result | Details |
 | :--- | :--- | :--- |
-| **Stripped JNI Library (`libpocketrt_jni.so`, `-O3` CMake Release)** | **`991.15 KB` (`1,014,936 bytes`)** | `c++_static`, `--gc-sections`, hidden visibility, 26 embedded SPIR-V shaders (`218.70 KB`) |
+| **Stripped JNI Library (`libpocketrt_jni.so`, `-O3` CMake Release)** | **`1,018.65 KB` (`1,043,096 bytes`)** | `c++_static`, `--gc-sections`, hidden visibility, 29 embedded SPIR-V shaders (`231.85 KB`) |
 | **Android 15/16+ 16 KB ELF Page Alignment (`llvm-readelf -l`)** | **PASS (`3/3` `PT_LOAD` segments `Align = 0x4000`)** | Linked with `-Wl,-z,max-page-size=16384` |
 | **Dynamic Link Dependencies (`llvm-readelf -d`)** | **Zero external/3rd-party `.so` dependencies** | Links ONLY `liblog.so`, `libandroid.so`, `libjnigraphics.so`, `libdl.so`, `libm.so`, `libc.so`; `libvulkan.so` loaded via `dlopen` (`VK_NO_PROTOTYPES`) |
 | **JNI Symbol Exports (`llvm-readelf --dyn-syms`, PR #17 baseline)** | **16/16 `Java_org_pocketrt_PocketNative_*` exported** | Full Session reuse (`pinSystemPrefix`, `resetSession`, `cancel`, `clearCancel`), zero-copy CameraX `extractNv12`, `generate`, `extract`, `routeToolCall`, `notifyForeground`, `onTrimMemory` |
-| **Embedded Vulkan 1.0/1.1+ SPIR-V Shaders (`spirv-val` PASS)** | **26 GLSL 4.50 shaders (`218.70 KB`)** | Baseline v1.0 + wave-agnostic v1.1 `subgroupAdd` (`Q4_0`, `Q8_0`, `Q4_K`, `RMSNorm`, `GQA-Q8KV`), wide-wave `TILE_M=4` GEMM (`Q4_0`, `Q8_0`, `Q4_K`), fused `add_rmsnorm_sg` & `rope_k_kv_write_q8` (12 → 8 barriers/layer), `SPV_KHR_integer_dot_product` (`dp4a` `OpSDot` for `Q4_0`/`Q8_0`, wave64/wave128-safe dual-64-lane `subgroupShuffleXor`) |
+| **Embedded Vulkan 1.0/1.1+ SPIR-V Shaders (`spirv-val` PASS)** | **29 GLSL 4.50 shaders (`231.85 KB`)** | Baseline v1.0 + wave-agnostic v1.1 `subgroupAdd` (`Q4_0`, `Q8_0`, `Q4_K`, `RMSNorm`, `GQA-Q8KV`), wide-wave `TILE_M=4` GEMM (`Q4_0`, `Q8_0`, `Q4_K`), fused `add_rmsnorm_sg` & `rope_k_kv_write_q8` (12 → 8 barriers/layer), `SPV_KHR_integer_dot_product` (`dp4a` `OpSDot` for `Q4_0`/`Q8_0`, wave64/wave128-safe dual-64-lane `subgroupShuffleXor`) + fused graph quantizers (`rmsnorm_q8_sg`, `add_rmsnorm_q8_sg`, `swiglu_q8`) |
 | **Startup Self-Tests & Runtime Fallback** | **PASS on both Adreno 740 & Mali-G52** | Validates each optional `*_sg`/`*_gemm_sg`/`*_dp4a`/`add_rmsnorm_sg`/`rope_k_kv_write_q8` pipeline independently with NaN sentinel & strict `max_err` check; runtime `getauxval(AT_HWCAP)` `dotprod` TU keeps baseline `arm64-v8a` SIGILL-safe |
 
 *(Prior PR #17 baseline by `@xwhder`: `14` shaders / `93.40 KB`, `685.5 KB` `.so` / `295.5 KB` AAR / `888.0 KB` `pocketrt_android_bench`, `SM8550` `0.331 ms` `13.27 GB/s`, `Bench 3` Vulkan `356.92 ms`, `RK3568` `NV12` `8.314 ms/frame`, `Bench 3` Vulkan `2,886.51 ms`.)*
@@ -176,10 +176,10 @@ Cross-compiled and ELF-audited using **Android NDK `28.2.13676358`** (`CMAKE_BUI
 | **`RMSNorm [64×2048]` (wall)** | `1.143 ms` | **`0.867–1.026 ms`** | — | **`1.11×–1.32×`** |
 | **`GQA-Q8KV [M=1, ctx=256, 16h/4kv, d=128]`** | `3.839 ms` | **`2.378–2.514 ms`** | — | **`1.53×–1.61×`** (`vec4` aligned Q8 load + `exp2`) |
 | **`1080p NV12 → 448×448` + 1024 Hashes** | `1.514 ms/frame` | **`1.028–1.370 ms/frame`** | — | Single-pass Vulkan compute |
-| **`Bench 3` Vulkan-LayerFused Std FSM (`129` steps)** | `924.15 ms` (`148.2 tok/s`) | **`480.61 ms` (`285.1 tok/s`)** | `529–887 ms`\* | **`1.92×`** (12→8 barriers/layer + `TILE_M=4` prefill) |
-| **`Bench 3` Vulkan-LayerFused Jump-Ahead (`35` steps)** | `379.27 ms` (`361.2 tok/s`) | **`173.48 ms` (`789.7 tok/s`)** | `193–296 ms`\* | **`2.19×`** (`2.77×` Jump-Ahead speedup!) |
+| **`Bench 3` Vulkan-LayerFused Std FSM (`129` steps)** | `924.15 ms` (`148.2 tok/s`) | `1083.14 ms` (`126.5 tok/s`)\* / `480.61 ms` (`285.1 tok/s`) | **`808.12 ms` (`169.5 tok/s`)**\* | **`1.34×` (`-25.4%`)** back-to-back vs `dp4a=OFF` (fused `rmsnorm_q8`/`add_rmsnorm_q8`/`swiglu_q8`, 0 extra barriers) |
+| **`Bench 3` Vulkan-LayerFused Jump-Ahead (`35` steps)** | `379.27 ms` (`361.2 tok/s`) | `362.21 ms` (`378.2 tok/s`)\* / `173.48 ms` (`789.7 tok/s`) | **`277.14 ms` (`494.3 tok/s`)**\* | **`1.31×` (`-23.5%`)** back-to-back vs `dp4a=OFF` (`2.92×` Jump-Ahead speedup!) |
 
-\* `Bench 3` uses `forward_llm_graph` (FP32 SG + `TILE_M=4` prefill + 12→8 merged barriers) without `dp4a` inside the graph yet; cross-run variation reflects Android DVFS/thermal scheduling on Redmi K70 (cool-clock `Arm64-NEON` `Bench 3`: `117.7–133.1 ms` Std / `89.2–91.9 ms` Jump-Ahead).
+\* Back-to-back same-session comparison at matched GPU clock (`NV12 = 2.39–2.67 ms`, `NEON = 124.6–128.1 ms` Std / `90.3–93.6 ms` Jump-Ahead); `480.61 / 173.48 ms` recorded at higher GPU boost clock in an earlier `dp4a=OFF` run. In `Bench 3`, fused `dp4a` runs `6/7` matmuls/layer (`q/k/v/gate/up/down`; `wo` and the `F32` `output.weight` stay FP32 SG) with `0` extra barriers.
 
 ### 5C. Physical `RK3568` / Mali-G52 Roofline & Ablation (`bench_roofline`, `0593e92411bc38e3`)
 

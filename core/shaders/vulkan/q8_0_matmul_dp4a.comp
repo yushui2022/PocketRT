@@ -39,7 +39,7 @@ void main() {
 
     uint nb = pc.in_dim >> 5;
     uint row_stride = nb * 34u;
-    uint m_blk_base = m * nb;
+    uint m_blk_base = (pc.x_elem_off >> 5) + m * nb;
 
     bool has0 = row_base < pc.out_dim;
     bool has1 = (row_base + 1u) < pc.out_dim;
