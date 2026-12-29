@@ -50,7 +50,9 @@ prt_backend_type_t preferred_gpu_backend_type() {
 #if defined(__APPLE__)
     return PRT_BACKEND_METAL;
 #else
-    return PRT_BACKEND_VULKAN;
+    prt_capabilities_t caps {};
+    prt_probe_capabilities(&caps);
+    return caps.has_vulkan_compute ? PRT_BACKEND_VULKAN : PRT_BACKEND_AUTO;
 #endif
 }
 

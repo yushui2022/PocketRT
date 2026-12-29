@@ -226,7 +226,9 @@ int main() {
     run_fsm_bench(PRT_BACKEND_METAL, "Metal");
 #else
     run_fsm_bench(PRT_BACKEND_KLEIDIAI_CPU, "Arm64-DotProd-NEON");
-    run_fsm_bench(PRT_BACKEND_VULKAN, "Vulkan-LayerFused-1CmdBuf");
+    if (caps.has_vulkan_compute) {
+        run_fsm_bench(PRT_BACKEND_VULKAN, "Vulkan-LayerFused-1CmdBuf");
+    }
 #endif
     ::unlink(bench_gguf.c_str());
     return 0;
