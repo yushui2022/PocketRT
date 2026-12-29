@@ -1,0 +1,97 @@
+#version 450
+
+// PocketRT Vulkan 1.1+ Q4_K Super-Block MatMul / GEMV (144B / 256-elem block)
+// Subgroup-agnostic 128-thread workgroup: 4 rows/WG, 32 threads per row.
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer WeightsBuf { uint w_words[]; };
+layout(std430, binding = 1) readonly buffer InputBuf   { float x_data[]; };
+layout(std430, binding = 2) writeonly buffer OutputBuf { float y_data[]; };
+
+layout(push_constant) uniform MatmulPush {
+    uint w_byte_off;
+    uint batch_m;
+    uint out_dim;
+    uint in_dim;
+    uint x_elem_off;
+    uint y_elem_off;
+} pc;
+
+shared float s_sum[128];
+
+uint read_u8(uint byte_off) {
+    uint w = w_words[byte_off >> 2];
+    return (w >> ((byte_off & 3u) * 8u)) & 0xFFu;
+}
+
+uint read_u16(uint byte_off) {
+    uint sh = (byte_off & 3u) * 8u;
+    uint w0 = w_words[byte_off >> 2];
+    if (sh == 0u) return w0 & 0xFFFFu;
+    if (sh == 16u) return w0 >> 16;
+    uint w1 = w_words[(byte_off >> 2) + 1u];
+    return ((w0 >> sh) | (w1 << (32u - sh))) & 0xFFFFu;
+}
+
+float read_f16(uint byte_off) {
+    return unpackHalf2x16(read_u16(byte_off)).x;
+}
+
+void unpack_q4_k_scale_min(int j, uint sc_base, out uint sc, out uint m) {
+    if (j < 4) {
+        sc = read_u8(sc_base + uint(j)) & 63u;
+        m  = read_u8(sc_base + uint(j + 4)) & 63u;
+    } else {
+        sc = (read_u8(sc_base + uint(j + 4)) & 0x0Fu) | ((read_u8(sc_base + uint(j - 4)) >> 6) << 4);
+        m  = (read_u8(sc_base + uint(j + 4)) >> 4)    | ((read_u8(sc_base + uint(j))     >> 6) << 4);
+    }
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint grp = tid >> 5;
+    uint l = tid & 31u;
+    uint row = gl_WorkGroupID.x * 4u + grp;
+    uint m = gl_WorkGroupID.y;
+    bool is_active = (row < pc.out_dim) && (m < pc.batch_m);
+
+    float sum = 0.0;
+    if (is_active) {
+        uint nb = pc.in_dim / 256u;
+        uint row_base = pc.w_byte_off + row * nb * 144u;
+        uint x_base = pc.x_elem_off + m * pc.in_dim;
+
+        for (uint b = 0u; b < nb; ++b) {
+            uint boff = row_base + b * 144u;
+            float d = read_f16(boff);
+            float dmin = read_f16(boff + 2u);
+            uint sc_base = boff + 4u;
+            uint qs_base = boff + 16u;
+            uint xb = x_base + b * 256u;
+
+            for (int g = 0; g < 4; ++g) {
+                uint sc0, m0, sc1, m1;
+                unpack_q4_k_scale_min(g * 2 + 0, sc_base, sc0, m0);
+                unpack_q4_k_scale_min(g * 2 + 1, sc_base, sc1, m1);
+                uint qb = read_u8(qs_base + uint(g * 32) + l);
+                float w0 = fma(d * float(sc0), float(qb & 0x0Fu), -dmin * float(m0));
+                float w1 = fma(d * float(sc1), float(qb >> 4),    -dmin * float(m1));
+                sum = fma(w0, x_data[xb + uint(g * 64) + l], sum);
+                sum = fma(w1, x_data[xb + uint(g * 64 + 32) + l], sum);
+            }
+        }
+    }
+
+    s_sum[tid] = sum;
+    barrier();
+
+    for (uint s = 16u; s > 0u; s >>= 1) {
+        if (l < s) s_sum[tid] += s_sum[tid + s];
+        barrier();
+    }
+
+    if (l == 0u && is_active) {
+        y_data[pc.y_elem_off + m * pc.out_dim + row] = s_sum[tid];
+    }
+}

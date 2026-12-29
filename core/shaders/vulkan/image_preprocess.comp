@@ -1,9 +1,8 @@
 #version 450
-#extension GL_KHR_shader_subgroup_arithmetic : enable
 
 // PocketRT Android / Linux Vulkan 1.1+ Compute Shader:
-// Fused Zero-Copy Image Resize + NV12/RGBA/BGRA Color Conversion + Normalization.
-// Subgroup-size agnostic across Qualcomm Adreno (wave=64) and MediaTek ARM Mali (wave=16).
+// Fused Zero-Copy Image Resize + NV12/RGBA/BGRA/RGB Color Conversion + Normalization.
+// Pure Vulkan 1.0/1.1 core (no subgroup extension requirement -> works on Mali-G52 & Adreno).
 
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
@@ -42,10 +41,11 @@ vec3 fetch_rgb01(uint sx, uint sy) {
     sy = min(sy, pc.src_h - 1u);
     if (pc.format == 3u) {
         float y = float(read_u8_p0(sy * pc.src_stride + sx));
-        uint uv_x = sx & ~1u;
-        uint uv_y = sy >> 1;
-        float u = float(read_u8_p1(uv_y * pc.uv_stride + uv_x)) - 128.0;
-        float v = float(read_u8_p1(uv_y * pc.uv_stride + uv_x + 1u)) - 128.0;
+        uint uv_byte = (sy >> 1) * pc.uv_stride + (sx & ~1u);
+        uint uv_word = plane1_words[uv_byte >> 2];
+        uint uv_shift = (uv_byte & 2u) * 8u;
+        float u = float((uv_word >> uv_shift) & 0xFFu) - 128.0;
+        float v = float((uv_word >> (uv_shift + 8u)) & 0xFFu) - 128.0;
         return clamp(vec3(
             (y + 1.402 * v) / 255.0,
             (y - 0.344136 * u - 0.714136 * v) / 255.0,

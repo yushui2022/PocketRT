@@ -1,0 +1,70 @@
+#version 450
+
+// Computes exact 64-bit FNV-1a template patch hashes over normalized CHW RGB tensor.
+// Uses emulated 32-bit uvec2(lo, hi) arithmetic -> zero shaderInt64 requirement on Mali/Adreno!
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer ChwBuf { float chw[]; };
+layout(std430, binding = 1) writeonly buffer HashBuf { uvec2 out_hashes[]; };
+
+layout(push_constant) uniform HashPush {
+    uint target_w;
+    uint target_h;
+    uint patch_size;
+    uint grid_x;
+    uint grid_y;
+} pc;
+
+// Exact 64-bit multiply of h = (hi:lo) by FNV-1a 64-bit prime 0x00000100000001B3
+uvec2 fnv1a_mul_prime(uvec2 h) {
+    const uint p_lo = 0x000001B3u;
+    const uint p_hi = 0x00000100u;
+    uint res_hi, res_lo;
+    umulExtended(h.x, p_lo, res_hi, res_lo);
+    res_hi += h.x * p_hi + h.y * p_lo;
+    return uvec2(res_lo, res_hi);
+}
+
+uvec2 fnv1a_step(uvec2 h, uint byte_val) {
+    h.x ^= byte_val;
+    return fnv1a_mul_prime(h);
+}
+
+int round_half_away(float v) {
+    return (v >= 0.0) ? int(floor(v + 0.5)) : -int(floor(-v + 0.5));
+}
+
+void main() {
+    uint pid = gl_GlobalInvocationID.x;
+    uint total = pc.grid_x * pc.grid_y;
+    if (pid >= total) return;
+
+    uint py = pid / pc.grid_x;
+    uint px = pid % pc.grid_x;
+    uint plane = pc.target_w * pc.target_h;
+
+    // 14695981039346656037ULL = 0xCBF29CE484222325
+    uvec2 h = uvec2(0x84222325u, 0xCBF29CE4u);
+
+    for (uint dy = 0u; dy < pc.patch_size; dy += 7u) {
+        for (uint dx = 0u; dx < pc.patch_size; dx += 7u) {
+            float mr = 0.0, mg = 0.0, mb = 0.0;
+            for (uint sy = 0u; sy < 4u && (dy + sy) < pc.patch_size; ++sy) {
+                for (uint sx = 0u; sx < 4u && (dx + sx) < pc.patch_size; ++sx) {
+                    uint idx = (py * pc.patch_size + dy + sy) * pc.target_w + (px * pc.patch_size + dx + sx);
+                    mr += chw[idx];
+                    mg += chw[plane + idx];
+                    mb += chw[2u * plane + idx];
+                }
+            }
+            uint qr = uint(clamp(round_half_away((mr * 0.0625 + 2.0) * 8.0), 0, 31));
+            uint qg = uint(clamp(round_half_away((mg * 0.0625 + 2.0) * 8.0), 0, 31));
+            uint qb = uint(clamp(round_half_away((mb * 0.0625 + 2.0) * 8.0), 0, 31));
+            h = fnv1a_step(h, qr);
+            h = fnv1a_step(h, qg);
+            h = fnv1a_step(h, qb);
+        }
+    }
+    out_hashes[pid] = h;
+}

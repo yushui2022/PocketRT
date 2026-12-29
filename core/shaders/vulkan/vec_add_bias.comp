@@ -1,0 +1,21 @@
+#version 450
+
+// Fused residual add & optional broadcast bias add for layer-fused Vulkan forward pass:
+//   dst[i] += pc.scale * src[i % pc.src_mod]
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer SrcBuf { float src_data[]; };
+layout(std430, binding = 3) buffer DstBuf          { float dst_data[]; };
+
+layout(push_constant) uniform AddPush {
+    uint total_elems;
+    uint src_mod;
+    float scale;
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.total_elems) return;
+    dst_data[i] = fma(pc.scale, src_data[i % pc.src_mod], dst_data[i]);
+}

@@ -1,0 +1,41 @@
+#version 450
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer InputBuf  { float x_data[]; };
+layout(std430, binding = 1) readonly buffer WeightBuf { float w_data[]; };
+layout(std430, binding = 3) writeonly buffer OutputBuf { float y_data[]; };
+
+layout(push_constant) uniform NormPush {
+    uint batch_m;
+    uint dim;
+    float eps;
+    uint pad0;
+} pc;
+
+shared float s_sum[128];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint m = gl_WorkGroupID.x;
+    if (m >= pc.batch_m) return;
+
+    uint base = m * pc.dim;
+    float ss = 0.0;
+    for (uint i = tid; i < pc.dim; i += 128u) {
+        float v = x_data[base + i];
+        ss = fma(v, v, ss);
+    }
+    s_sum[tid] = ss;
+    barrier();
+
+    for (uint s = 64u; s > 0u; s >>= 1) {
+        if (tid < s) s_sum[tid] += s_sum[tid + s];
+        barrier();
+    }
+
+    float inv_rms = inversesqrt(s_sum[0] / float(pc.dim) + pc.eps);
+    for (uint i = tid; i < pc.dim; i += 128u) {
+        y_data[base + i] = x_data[base + i] * inv_rms * w_data[i];
+    }
+}

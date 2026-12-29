@@ -1,0 +1,41 @@
+#version 450
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 2) readonly buffer PosBuf { uint pos_ids[]; };
+layout(std430, binding = 3) buffer QkBuf           { float qk_data[]; };
+
+layout(push_constant) uniform RopePush {
+    uint batch_m;
+    uint num_heads;
+    uint head_dim;
+    float rope_theta;
+    uint neox_style;
+} pc;
+
+void main() {
+    uint half_dim = pc.head_dim >> 1;
+    uint total = pc.batch_m * pc.num_heads * half_dim;
+    uint gid = gl_GlobalInvocationID.x;
+    if (gid >= total) return;
+
+    uint i = gid % half_dim;
+    uint tmp = gid / half_dim;
+    uint h = tmp % pc.num_heads;
+    uint m = tmp / pc.num_heads;
+
+    float pos = float(pos_ids[m]);
+    float freq = 1.0 / pow(pc.rope_theta, float(2u * i) / float(pc.head_dim));
+    float angle = pos * freq;
+    float c = cos(angle);
+    float s = sin(angle);
+
+    uint base = (m * pc.num_heads + h) * pc.head_dim;
+    uint idx0 = (pc.neox_style != 0u) ? i : (2u * i);
+    uint idx1 = (pc.neox_style != 0u) ? (i + half_dim) : (2u * i + 1u);
+
+    float v0 = qk_data[base + idx0];
+    float v1 = qk_data[base + idx1];
+    qk_data[base + idx0] = v0 * c - v1 * s;
+    qk_data[base + idx1] = v0 * s + v1 * c;
+}

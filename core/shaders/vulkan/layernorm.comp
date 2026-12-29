@@ -1,0 +1,55 @@
+#version 450
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer InputBuf  { float x_data[]; };
+layout(std430, binding = 1) readonly buffer WeightBuf { float w_data[]; };
+layout(std430, binding = 2) readonly buffer BiasBuf   { float b_data[]; };
+layout(std430, binding = 3) writeonly buffer OutputBuf { float y_data[]; };
+
+layout(push_constant) uniform NormPush {
+    uint batch_m;
+    uint dim;
+    float eps;
+    uint has_bias;
+} pc;
+
+shared float s_sum[128];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint m = gl_WorkGroupID.x;
+    if (m >= pc.batch_m) return;
+
+    uint base = m * pc.dim;
+    float local_sum = 0.0;
+    for (uint i = tid; i < pc.dim; i += 128u) {
+        local_sum += x_data[base + i];
+    }
+    s_sum[tid] = local_sum;
+    barrier();
+    for (uint s = 64u; s > 0u; s >>= 1) {
+        if (tid < s) s_sum[tid] += s_sum[tid + s];
+        barrier();
+    }
+    float mean = s_sum[0] / float(pc.dim);
+    barrier();
+
+    float local_var = 0.0;
+    for (uint i = tid; i < pc.dim; i += 128u) {
+        float d = x_data[base + i] - mean;
+        local_var = fma(d, d, local_var);
+    }
+    s_sum[tid] = local_var;
+    barrier();
+    for (uint s = 64u; s > 0u; s >>= 1) {
+        if (tid < s) s_sum[tid] += s_sum[tid + s];
+        barrier();
+    }
+    float inv_std = inversesqrt(s_sum[0] / float(pc.dim) + pc.eps);
+
+    for (uint i = tid; i < pc.dim; i += 128u) {
+        float b = (pc.has_bias != 0u) ? b_data[i] : 0.0;
+        y_data[base + i] = (x_data[base + i] - mean) * inv_std * w_data[i] + b;
+    }
+}

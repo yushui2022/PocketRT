@@ -1,0 +1,141 @@
+#version 450
+
+// Causal Grouped-Query Attention reading Q8_0 KV Cache directly with online softmax.
+// Supports arbitrary context lengths and head_dim <= 512 with zero dynamic memory allocation.
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer KCacheBuf { uint k_words[]; };
+layout(std430, binding = 1) readonly buffer VCacheBuf { uint v_words[]; };
+layout(std430, binding = 2) readonly buffer QBuf      { float q_data[]; };
+layout(std430, binding = 3) writeonly buffer OutBuf   { float out_data[]; };
+
+layout(push_constant) uniform AttnPush {
+    uint batch_m;
+    uint start_pos;
+    uint n_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    uint blocks_per_head;
+    float scale;
+} pc;
+
+shared float s_red[128];
+shared float s_score;
+
+uint read_u16_k(uint byte_off) {
+    uint sh = (byte_off & 3u) * 8u;
+    uint w0 = k_words[byte_off >> 2];
+    if (sh == 0u) return w0 & 0xFFFFu;
+    if (sh == 16u) return w0 >> 16;
+    uint w1 = k_words[(byte_off >> 2) + 1u];
+    return ((w0 >> sh) | (w1 << (32u - sh))) & 0xFFFFu;
+}
+
+int read_i8_k(uint byte_off) {
+    uint w = k_words[byte_off >> 2];
+    int v = int((w >> ((byte_off & 3u) * 8u)) & 0xFFu);
+    return (v >= 128) ? (v - 256) : v;
+}
+
+uint read_u16_v(uint byte_off) {
+    uint sh = (byte_off & 3u) * 8u;
+    uint w0 = v_words[byte_off >> 2];
+    if (sh == 0u) return w0 & 0xFFFFu;
+    if (sh == 16u) return w0 >> 16;
+    uint w1 = v_words[(byte_off >> 2) + 1u];
+    return ((w0 >> sh) | (w1 << (32u - sh))) & 0xFFFFu;
+}
+
+int read_i8_v(uint byte_off) {
+    uint w = v_words[byte_off >> 2];
+    int v = int((w >> ((byte_off & 3u) * 8u)) & 0xFFu);
+    return (v >= 128) ? (v - 256) : v;
+}
+
+float dequant_k(uint row_byte, uint d) {
+    uint boff = row_byte + (d >> 5) * 34u;
+    float sc = unpackHalf2x16(read_u16_k(boff)).x;
+    return float(read_i8_k(boff + 2u + (d & 31u))) * sc;
+}
+
+float dequant_v(uint row_byte, uint d) {
+    uint boff = row_byte + (d >> 5) * 34u;
+    float sc = unpackHalf2x16(read_u16_v(boff)).x;
+    return float(read_i8_v(boff + 2u + (d & 31u))) * sc;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint h = gl_WorkGroupID.x;
+    uint m = gl_WorkGroupID.y;
+    if (h >= pc.n_heads || m >= pc.batch_m) return;
+
+    uint group_ratio = pc.n_heads / pc.n_kv_heads;
+    uint kvh = h / group_ratio;
+    uint causal_len = pc.start_pos + m + 1u;
+    uint q_base = (m * pc.n_heads + h) * pc.head_dim;
+    uint kv_head_bytes = pc.blocks_per_head * 34u;
+    uint kv_pos_stride = pc.n_kv_heads * kv_head_bytes;
+
+    // Cache up to 4 elements per thread in registers (covers head_dim <= 512)
+    float q_reg[4];
+    float o_reg[4];
+    for (int k = 0; k < 4; ++k) {
+        uint d = tid + uint(k) * 128u;
+        q_reg[k] = (d < pc.head_dim) ? q_data[q_base + d] : 0.0;
+        o_reg[k] = 0.0;
+    }
+
+    float m_prev = 0.0;
+    float l_acc = 0.0;
+
+    for (uint t = 0u; t < causal_len; ++t) {
+        uint row_byte = t * kv_pos_stride + kvh * kv_head_bytes;
+        float dot_p = 0.0;
+        for (int k = 0; k < 4; ++k) {
+            uint d = tid + uint(k) * 128u;
+            if (d < pc.head_dim) {
+                dot_p = fma(q_reg[k], dequant_k(row_byte, d), dot_p);
+            }
+        }
+        s_red[tid] = dot_p;
+        barrier();
+
+        for (uint s = 64u; s > 0u; s >>= 1) {
+            if (tid < s) s_red[tid] += s_red[tid + s];
+            barrier();
+        }
+        if (tid == 0u) s_score = s_red[0] * pc.scale;
+        barrier();
+
+        float score = s_score;
+        float corr = 0.0;
+        float p = 1.0;
+        if (t == 0u) {
+            m_prev = score;
+            l_acc = 1.0;
+        } else {
+            float m_new = max(m_prev, score);
+            corr = exp(m_prev - m_new);
+            p = exp(score - m_new);
+            l_acc = l_acc * corr + p;
+            m_prev = m_new;
+        }
+
+        for (int k = 0; k < 4; ++k) {
+            uint d = tid + uint(k) * 128u;
+            if (d < pc.head_dim) {
+                o_reg[k] = o_reg[k] * corr + p * dequant_v(row_byte, d);
+            }
+        }
+    }
+
+    float inv_l = (l_acc > 0.0) ? (1.0 / l_acc) : 0.0;
+    for (int k = 0; k < 4; ++k) {
+        uint d = tid + uint(k) * 128u;
+        if (d < pc.head_dim) {
+            out_data[q_base + d] = o_reg[k] * inv_l;
+        }
+    }
+}
