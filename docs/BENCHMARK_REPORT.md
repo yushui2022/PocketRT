@@ -12,21 +12,30 @@ All measurements below are reproducible via `./scripts/run_tests_and_bench.sh`, 
 
 | Artifact Tier | Baseline (`llama.xcframework + onnxruntime.xcframework`) | **PocketRT (`POCKETRT_SLIM=ON`)** | Reduction |
 | :--- | :--- | :--- | :--- |
-| **1. Universal Apple `.xcframework` Disk Size** | ~369.00 MB (`189 MB + 180 MB`) | **2.48 MB** (`ios-arm64` + `ios-sim` + `macos-arm64`) | **149× smaller** |
-| **2. Single-Slice `ios-arm64` Library** | Multi-ten MB unstripped static archive | **`819.2 KB`** (`.a`) / **`336.1 KB`** (`.dylib`, `.dSYM` separated) | **>98% smaller** |
-| **3. Linked iOS `arm64` Mach-O App Binary Delta** | Prohibitive for size-sensitive mobile apps | **`+271.0 KB` (`+0.265 MB`)** (`48.5 KB` blank → `319.5 KB` linked) | **22.6× under 6 MB budget** |
-| **4. Android `arm64-v8a` Stripped JNI `.so` (`c++_static`)** | Tens of MBs (`libllama.so + libonnxruntime.so`) | **`522.9 KB` (`0.511 MB`)** (16KB page aligned `0x4000`, embedded Vulkan 1.1 SPIR-V) | **>98% smaller** |
-| **5. Android Packaged `PocketRT-arm64-v8a.aar`** | Tens of MBs | **`220.3 KB` (`0.215 MB`)** compressed APK delta | **Android 15/16+ 16KB ready** |
+| **1. Universal Apple `.xcframework` Disk Size** | ~369.00 MB (`189 MB + 180 MB`) | **2.58 MB** (`ios-arm64` + `ios-sim` + `macos-arm64`) | **143× smaller** |
+| **2. Single-Slice `ios-arm64` Library** | Multi-ten MB unstripped static archive | **`854.2 KB`** (`.a`) / **`352.2 KB`** (`.dylib`, `.dSYM` separated) | **>98% smaller** |
+| **3. Linked iOS `arm64` Mach-O App Binary Delta** | Prohibitive for size-sensitive mobile apps | **`+287.0 KB` (`+0.280 MB`)** (`48.5 KB` blank → `335.6 KB` linked) | **21.4× under 6 MB budget** |
+| **4. Android `arm64-v8a` Stripped JNI `.so` (`c++_static`)** | Tens of MBs (`libllama.so + libonnxruntime.so`) | **`546.8 KB` (`0.534 MB`)** (16KB page aligned `0x4000`, embedded Vulkan 1.1 SPIR-V) | **>98% smaller** |
+| **5. Android Packaged `PocketRT-arm64-v8a.aar`** | Tens of MBs | **`234.4 KB` (`0.229 MB`)** compressed APK delta | **Android 15/16+ 16KB ready** |
 
 ---
 
 ## 2. Physical 4GB iPhone 13 (`iPhone14,5`, Apple A15 Bionic) Live Real-Model & Multimodal VLM Verification (`./scripts/run_on_iphone.sh`)
 
-### 2A. Real End-to-End Multimodal VLM Live on 4GB iPhone 13: `openbmb/MiniCPM-V-4.7-1B` (`Q4_0` LLM + 27-Layer SigLIP `mmproj`)
+### 2A. Four-Family Multi-Model Neutral VLM Matrix Live on Physical 4GB iPhone 13 (Apple A15 Bionic + CoreML 16-Core ANE)
 
-Executed end-to-end on the physical USB-connected **iPhone 13 (`iPhone14,5`, 3.58 GB usable RAM, iOS 27.2.1)** with `PRT_MEM_TIER_AUTO` (auto-selected `4GB_STRICT` `<350 MB` Dirty RAM ceiling), supporting BOTH **Apple CoreML 16-Core ANE Offload** (`MiniCPMV47_ViT_448_ANE.mlmodelc`, 4D `NCHW` `Conv2d(1×1)` layout + split `2×8,608` merger MLP + iOS 16+ `lut8` palettization via `tools/export_minicpmv47_coreml_ane.py`, `520 MB`, `cos = 0.998060`) and **CPU AMX + Head-Parallel GCD Fallback** (`mmproj-model-f16.gguf`, `1.66 GB` clean `mmap`):
+Executed back-to-back inside a single process on the physical USB-connected **4GB iPhone 13 (`iPhone14,5`, 3.58 GB usable RAM, iOS 27.2.1)** with `PRT_MEM_TIER_AUTO` (`4GB_STRICT` `<350 MB` Dirty RAM gate), reading the real Starbucks receipt image (`test_receipt.png`) across **4 completely different VLM families & labs** — all exported via unified [`tools/export_coreml_ane.py`](../tools/export_coreml_ane.py) (`lut8` 4D `NCHW` ANE bundles) with `0` decode heap allocations and `100% VALID` JSON:
 
-#### 2A-1. Apple CoreML 16-Core ANE Vision Offload Live on Physical 4GB iPhone 13 (A15 Bionic)
+| Official VLM Family (Lab · LLM Arch + Vision Projector) | Clean `mmap` | CPU AMX+GCD Vision | **16-Core ANE Vision** | **ANE Speedup** | Receipt Q&A Decode | **Jump-Ahead JSON Decode** | **Peak iOS Dirty RAM** |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`openbmb/MiniCPM-V-4.7-1B`** (`qwen35` DeltaNet + 27L SigLIP `vit_merger`) | `1,662.5 MB` | `779.1 ms` | **`149.1–151.0 ms`** | **`5.2×`** | `40.7 tok/s` | **`50.7 eff tok/s`** | **`104.39 MB`** |
+| **`HuggingFaceTB/SmolVLM2-500M`** (`llama` + 12L `idefics3` 4×4 PixelShuffle) | `605.1 MB` | `387.9 ms` | **`88.9 ms`** *(warm `96.1`)* | **`4.36×`** | **`68.1 tok/s`** | **`79.2–82.0 eff tok/s`** | **`61.69 MB`** |
+| **`LiquidAI/LFM2.5-VL-450M`** (`lfm2` ShortConv + 12L `lfm2` SigLIP2) | `387.2 MB` | `397.5 ms` | **`86.4 ms`** *(warm `90.2`)* | **`4.60×`** | **`92.3 tok/s`** | **`117.0 eff tok/s`** | **`70.02 MB`** |
+| **`Qwen/Qwen3-VL-2B-Instruct`** (`qwen3vl` `Q4_K_M` + 24L 2D-RoPE ViT + 3 DeepStack) | **`1,831.8 MB`** | `2,444.0 ms` | **`146.6 ms`** *(warm `192.1`)* | **`16.7×`** | `12.6 tok/s` | **`16.3 eff tok/s`** | **`115.44 MB`** |
+
+> **Milestone**: A full **2-billion-parameter multimodal model (`Qwen3-VL-2B-Instruct-Q4_K_M` + `mmproj` = `1.83 GB` weights + 3 DeepStack visual layers)** runs end-to-end on a **5-year-old 4GB iPhone 13** at **`146.6 ms` ANE Vision** and only **`115.44 MB / 350.0 MB` Peak Dirty RAM** (33% of iOS Jetsam ceiling) with **`0` decode heap allocations**!
+
+#### 2A-1. Apple CoreML 16-Core ANE Vision Offload Details on Physical 4GB iPhone 13 (`MiniCPM-V-4.7-1B`)
 
 | Real Multimodal VLM + CoreML 16-Core ANE Metric on 4GB iPhone 13 | Measured Result | Speedup vs CPU AMX+GCD / Notes |
 | :--- | :--- | :--- |
@@ -105,9 +114,12 @@ Validated against unoptimized FP32 scalar reference (`CPU-FP32-Reference-Oracle`
 1. **1B-Scale FFN `Q4_0` Matrix-Vector Multiply (`[4096 × 2048]`, 4.50 MB weights)**:
    - `CPU-FP32-Reference-Oracle`: `1.874 ms/op` (`2.34 GB/s`)
    - `Arm64-KleidiAI-NEON-SIMD` (4-row `vpaddq_s32` NEON `vdotq_s32` + precomputed scales + persistent P-core pool): **`0.029 ms/op` (`150.34 GB/s`, `64.6×` speedup)**
-2. **Real Models + Full VLM on Apple M5 Max (`4GB_STRICT` tier, `0` decode allocs)**:
-   - **`MiniCPM-V-4.7-1B` + CoreML 16-Core ANE (`MiniCPMV47_ViT_448_ANE.mlmodelc`, 448×448 Receipt)**: **ANE Vision Encode `97.3 ms` warm** (`107.2 ms` cold — **`3.25×` faster** than CPU AMX+GCD `316.3 ms`, **`9.4×` faster** than PR #14 `915.9 ms`!) · Prefill **`175.2 ms`** · Q&A Decode **`184.9 tok/s`** · Jump-Ahead + Sparse-Head JSON Decode **`259.6 eff tok/s`** · Exact `VALID` Receipt JSON · Dirty RAM **`130.95 MB`**
-   - **`MiniCPM-V-4.7-1B` + CPU `mmproj-model-f16.gguf` (448×448 Receipt)**: Vision Encode **`316.3 ms`** warm · Prefill **`168.6–181.0 ms`** · Q&A Decode **`167.6–181.2 tok/s`** · Jump-Ahead + Sparse-Head JSON Decode **`235.6 eff tok/s`** · Dirty RAM **`124.58 MB`**
+2. **Real Multi-Family VLMs + CoreML 16-Core ANE on Apple M5 Max (`4GB_STRICT` tier, `0` decode allocs)**:
+   - **`MiniCPM-V-4.7-1B` + ANE (`520 MB` `lut8`, `cos=0.9981`)**: **ANE Vision `97.3 ms`** (`3.25×` vs CPU `316.3 ms`) · Q&A **`184.9 tok/s`** · JSON **`259.6 eff tok/s`** · Dirty RAM **`130.95 MB`**
+   - **`SmolVLM2-500M-Video-Instruct` + ANE (`94 MB` `lut8`, `cos=0.9995`)**: **ANE Vision `45.3 ms`** (`3.45×` vs CPU `156.2 ms`) · Q&A **`257.8 tok/s`** · JSON **`337.5 eff tok/s`** · Dirty RAM **`95.86 MB`**
+   - **`LiquidAI/LFM2.5-VL-450M` + ANE (`91 MB` `lut8`, `cos=0.9973`)**: **ANE Vision `45.6 ms`** (`3.45×` vs CPU `157.3 ms`) · Q&A **`400.6 tok/s`** · JSON **`566.0 eff tok/s`** · Dirty RAM **`130.61 MB`**
+   - **`Qwen/Qwen3-VL-2B-Instruct Q4_K_M` + ANE (`387 MB` `lut8`, `cos=0.9966`)**: **ANE Vision `85.8 ms`** (`4.28×` vs CPU `367.3 ms`) · Q&A **`76.2 tok/s`** · JSON **`98.3 eff tok/s`** · Dirty RAM **`169.38 MB`**
+   - **`MiniCPM-V-4.7-1B` + CPU `mmproj-model-f16.gguf` (448×448 Receipt / 3-Tile Photo)**: Vision **`316.3 ms`** (1 tile) / **`913.8 ms`** (3 tiles, `103×` faster than scalar `llama-mtmd-cli`) · Decode **`160.0–235.6 tok/s`** · Dirty RAM **`124.58 MB`**
    - **`MiniCPM-V-4.7-1B` + `mmproj-model-f16.gguf` (640×488 3-Tile Photo)**: Vision Encode **`913.8 ms`** warm (**`103×` faster** than scalar CPU `llama-mtmd-cli` `94.71 s`) · Decode **`160.0 tok/s`**
    - **`Qwen2.5-0.5B-Instruct Q4_0`**: Prefill **`57.2 ms` (`490 tok/s`)** · Q&A **`238.2 tok/s`** · Jump-Ahead + Sparse-Head JSON **`443.7 eff tok/s`** (`94.7 ms`, `1.50×`) · Tool Call **`79.4 ms`**
    - **`Qwen3-0.6B Q8_0`**: Q&A **`161.5 tok/s`** · Jump-Ahead + Sparse-Head JSON **`249.5 eff tok/s`** (`188.4 ms`)
@@ -126,9 +138,9 @@ Cross-compiled and ELF-audited on macOS using **Android NDK `28.2.13676358`** (`
 
 | Android `arm64-v8a` Artifact & Audit Gate | Verified Result | Details |
 | :--- | :--- | :--- |
-| **Stripped JNI Library (`libpocketrt_jni.so`)** | **`522.9 KB` (`0.511 MB`)** | `c++_static`, `-Oz` slim glue + `-O3` KleidiAI-NEON/Vulkan compute, hidden visibility, `--gc-sections` |
-| **Packaged AAR (`PocketRT-arm64-v8a.aar`)** | **`220.3 KB` (`0.215 MB`)** | Ready-to-drop Android AAR with `jni/arm64-v8a/libpocketrt_jni.so`, `AndroidManifest.xml`, `proguard.txt`, `classes.jar` |
-| **Standalone ADB Device Benchmark (`pocketrt_android_bench`)** | **`729.0 KB` (`0.712 MB`)** | Runs differential oracle (FP32 Ref vs KleidiAI-NEON vs Vulkan 1.1), Roofline GEMV, Jump-Ahead FSM, and real GGUF/VLM benchmarks over ADB |
+| **Stripped JNI Library (`libpocketrt_jni.so`)** | **`546.8 KB` (`0.534 MB`)** | `c++_static`, `-Oz` slim glue + `-O3` KleidiAI-NEON/Vulkan compute, hidden visibility, `--gc-sections` |
+| **Packaged AAR (`PocketRT-arm64-v8a.aar`)** | **`234.4 KB` (`0.229 MB`)** | Ready-to-drop Android AAR with `jni/arm64-v8a/libpocketrt_jni.so`, `AndroidManifest.xml`, `proguard.txt`, `classes.jar` |
+| **Standalone ADB Device Benchmark (`pocketrt_android_bench`)** | **`752.9 KB` (`0.735 MB`)** | Runs differential oracle (FP32 Ref vs KleidiAI-NEON vs Vulkan 1.1), Roofline GEMV, Jump-Ahead FSM, and real GGUF/VLM benchmarks over ADB |
 | **Android 15/16+ 16 KB ELF Page Alignment (`llvm-readelf -l`)** | **PASS (`4/4` `PT_LOAD` segments `Align = 0x4000`)** | Linked with `-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384` |
 | **Dynamic Link Dependencies (`llvm-readelf -d`)** | **Zero external/3rd-party `.so` dependencies** | Links ONLY Android NDK system libs (`libdl`, `liblog`, `libandroid`, `libjnigraphics`, `libm`, `libc`); `libvulkan.so` loaded dynamically at runtime via `dlopen` (`VK_NO_PROTOTYPES`) |
 | **JNI Symbol Exports (`llvm-nm -D`)** | **8/8 `Java_org_pocketrt_PocketNative_*` exported** | Full iOS Kotlin/JNI parity (`nativeCreate` with `mmprojPath`, `nativeGenerate`, `nativeExtractJson`, `nativeRouteToolCall`, `nativeMemoryStats`, `nativeProbeCapabilitiesJson`, `nativeVersion`, `nativeDestroy`) |
