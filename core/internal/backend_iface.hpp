@@ -2,6 +2,7 @@
 
 #include "../include/pocket_rt.h"
 #include "quant_types.hpp"
+#include <cmath>
 #include <cstdint>
 #include <cstddef>
 #include <memory>
@@ -96,6 +97,75 @@ public:
         float* x,
         uint32_t n
     ) = 0;
+
+    // Exact erf-based GELU: 0.5 * x * (1 + erf(x / sqrt(2))) (used by MiniCPM-V 4.7 final projector)
+    virtual void gelu_erf_inplace(
+        float* x,
+        uint32_t n
+    ) {
+        constexpr float kInvSqrt2 = 0.7071067811865475244f;
+        for (uint32_t i = 0; i < n; ++i) {
+            const float v = x[i];
+            x[i] = 0.5f * v * (1.0f + std::erff(v * kInvSqrt2));
+        }
+    }
+
+    // Gated DeltaNet recurrent step across Hv value heads (parallelizable & SIMD-friendly, 0 heap allocs).
+    // S layout: [Hv][Sv][Sk] (ggml transposed state). Updates S in-place and writes out [Hv * Sv].
+    virtual void gated_delta_net_step(
+        const float* q,
+        const float* k,
+        const float* v,
+        const float* alpha,
+        const float* beta,
+        const float* dt_bias,
+        const float* a_neg,
+        float* S,
+        float* out,
+        uint32_t Hk,
+        uint32_t Hv,
+        uint32_t Sk,
+        uint32_t Sv,
+        float out_scale
+    ) {
+        for (uint32_t hv = 0; hv < Hv; ++hv) {
+            const float bta = 1.0f / (1.0f + std::exp(-beta[hv]));
+            const float ab = alpha[hv] + dt_bias[hv];
+            const float softplus = (ab > 20.0f) ? ab : std::log1p(std::exp(ab));
+            const float decay = std::exp(softplus * a_neg[hv]);
+            const float* qd = q + static_cast<size_t>(hv % Hk) * Sk;
+            const float* kd = k + static_cast<size_t>(hv % Hk) * Sk;
+            const float* vd = v + static_cast<size_t>(hv) * Sv;
+            float* Mh = S + static_cast<size_t>(hv) * Sv * Sk;
+            float* od = out + static_cast<size_t>(hv) * Sv;
+            for (uint32_t j = 0; j < Sv; ++j) {
+                float* row = Mh + static_cast<size_t>(j) * Sk;
+                float raw_dk = 0.0f;
+                for (uint32_t i = 0; i < Sk; ++i) raw_dk += row[i] * kd[i];
+                const float delta = (vd[j] - raw_dk * decay) * bta;
+                float dq = 0.0f;
+                for (uint32_t i = 0; i < Sk; ++i) {
+                    const float nv = row[i] * decay + delta * kd[i];
+                    row[i] = nv;
+                    dq += nv * qd[i];
+                }
+                od[j] = dq * out_scale;
+            }
+        }
+    }
+
+    // Bidirectional multi-head self-attention for ViT layers: Q,K,V,Out [n_tok, n_heads * head_dim].
+    virtual void vit_bidirectional_attn(
+        const float* q,
+        const float* k,
+        const float* v,
+        float* out,
+        uint32_t n_tok,
+        uint32_t n_heads,
+        uint32_t head_dim,
+        float scale,
+        StaticArena& scratch
+    );
 
     // Causal Grouped-Query Attention reading directly from Q8_0 QuantizedKVCache.
     // Appends the new [batch_m, n_kv_heads, head_dim] K/V slices at start_pos..start_pos+batch_m-1.

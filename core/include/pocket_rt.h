@@ -140,6 +140,7 @@ typedef struct prt_engine_config_s {
     const char* qnn_plugin_lib_path;    /* Optional libpocketrt_qnn.so path       */
     bool enable_template_patch_cache;   /* Reuse shared screenshot header patches */
     bool enable_prefix_kv_pinning;      /* Lock system/schema KV prefix across runs*/
+    const char* mmproj_gguf_path;       /* Optional external vision mmproj .gguf  */
 } prt_engine_config_t;
 
 typedef struct prt_image_view_s {

@@ -371,12 +371,17 @@ public:
         // Micro-Prefill matrices to Metal GPU. When `hybrid_dispatch_ == false` (standalone GPU Oracle/Bench),
         // always execute directly on the Metal GPU shader.
         const size_t work_elements = static_cast<size_t>(batch_m) * out_dim * in_dim;
-#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
-        constexpr size_t kHybridGpuMinWorkElements = 134217728ULL; // ~1.5 ms iOS single-cmdbuf fence vs 25.4 GB/s P-core NEON crossover
-#else
-        constexpr size_t kHybridGpuMinWorkElements = 262144ULL;    // ~60 us macOS single-cmdbuf wakeup crossover
-#endif
+        // Single-command-buffer synchronous GPU dispatch (~16 GB/s) has ~60-1500us wakeup overhead vs
+        // zero-fence P-core KleidiAI-NEON (25.4 GB/s on A15, 64.8 GB/s on M5 Max) + AMX cblas_sgemm.
+        constexpr size_t kHybridGpuMinWorkElements = 134217728ULL;
         if (hybrid_dispatch_ && work_elements < kHybridGpuMinWorkElements) {
+            fallback_->matmul(w_type, w_data, x, y, batch_m, out_dim, in_dim, scratch);
+            return;
+        }
+        // For batched Prefill / ViT GEMM (batch_m >= 4, outside decode no-malloc guard),
+        // Apple Accelerate AMX strip-dequant cblas_sgemm in KleidiAICpuBackend outperforms
+        // the un-tiled per-row Metal GEMV shader across Q4_0/Q8_0/Q6_K/BF16/F16/F32.
+        if (hybrid_dispatch_ && batch_m >= 4 && !DecodeAllocationTracker::is_in_decode_scope()) {
             fallback_->matmul(w_type, w_data, x, y, batch_m, out_dim, in_dim, scratch);
             return;
         }
@@ -396,7 +401,8 @@ public:
         const bool in_zero_copy_region = (weight_buf_ != nil &&
                                           w_u8 >= mmap_aligned_base_ &&
                                           w_u8 + w_total_bytes <= mmap_aligned_end_);
-        if (!in_zero_copy_region && DecodeAllocationTracker::is_in_decode_scope()) {
+        // Never duplicate unmapped weight tensors into IOAccelerator dirty RAM in hybrid mode!
+        if (!in_zero_copy_region && (hybrid_dispatch_ || DecodeAllocationTracker::is_in_decode_scope())) {
             fallback_->matmul(w_type, w_data, x, y, batch_m, out_dim, in_dim, scratch);
             return;
         }
@@ -541,6 +547,26 @@ public:
 
     void gelu_inplace(float* x, uint32_t n) override {
         fallback_->gelu_inplace(x, n);
+    }
+
+    void gelu_erf_inplace(float* x, uint32_t n) override {
+        fallback_->gelu_erf_inplace(x, n);
+    }
+
+    void gated_delta_net_step(
+        const float* q, const float* k, const float* v,
+        const float* alpha, const float* beta, const float* dt_bias, const float* a_neg,
+        float* S, float* out,
+        uint32_t Hk, uint32_t Hv, uint32_t Sk, uint32_t Sv, float out_scale
+    ) override {
+        fallback_->gated_delta_net_step(q, k, v, alpha, beta, dt_bias, a_neg, S, out, Hk, Hv, Sk, Sv, out_scale);
+    }
+
+    void vit_bidirectional_attn(
+        const float* q, const float* k, const float* v, float* out,
+        uint32_t n_tok, uint32_t n_heads, uint32_t head_dim, float scale, StaticArena& scratch
+    ) override {
+        fallback_->vit_bidirectional_attn(q, k, v, out, n_tok, n_heads, head_dim, scale, scratch);
     }
 
     void gqa_attention_q8kv(

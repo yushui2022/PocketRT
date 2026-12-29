@@ -405,4 +405,48 @@ std::unique_ptr<ComputeBackend> create_cpu_ref_backend() {
     return std::make_unique<CpuRefBackend>();
 }
 
+void ComputeBackend::vit_bidirectional_attn(
+    const float* q,
+    const float* k,
+    const float* v,
+    float* out,
+    uint32_t n_tok,
+    uint32_t n_heads,
+    uint32_t head_dim,
+    float scale,
+    StaticArena& scratch
+) {
+    StaticArena::Scope scope(scratch);
+    const uint32_t hidden = n_heads * head_dim;
+    float* scores = scratch.alloc_array<float>(n_tok);
+    if (!scores) return;
+    for (uint32_t h = 0; h < n_heads; ++h) {
+        const uint32_t h_off = h * head_dim;
+        for (uint32_t i = 0; i < n_tok; ++i) {
+            const float* qi = q + static_cast<size_t>(i) * hidden + h_off;
+            float max_s = -1e30f;
+            for (uint32_t j = 0; j < n_tok; ++j) {
+                const float* kj = k + static_cast<size_t>(j) * hidden + h_off;
+                float dot = 0.0f;
+                for (uint32_t d = 0; d < head_dim; ++d) dot += qi[d] * kj[d];
+                scores[j] = dot * scale;
+                if (scores[j] > max_s) max_s = scores[j];
+            }
+            float sum = 0.0f;
+            for (uint32_t j = 0; j < n_tok; ++j) {
+                scores[j] = std::exp(scores[j] - max_s);
+                sum += scores[j];
+            }
+            const float inv_sum = 1.0f / sum;
+            float* oi = out + static_cast<size_t>(i) * hidden + h_off;
+            std::memset(oi, 0, head_dim * sizeof(float));
+            for (uint32_t j = 0; j < n_tok; ++j) {
+                const float w = scores[j] * inv_sum;
+                const float* vj = v + static_cast<size_t>(j) * hidden + h_off;
+                for (uint32_t d = 0; d < head_dim; ++d) oi[d] += w * vj[d];
+            }
+        }
+    }
+}
+
 } // namespace pocketrt

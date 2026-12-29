@@ -10,8 +10,8 @@
 
 <p>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-16a34a?style=flat-square" alt="MIT License"></a>
-  <a href="docs/BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/iOS_arm64_Delta-+173.8_KB-b04322?style=flat-square" alt="iOS Binary Delta"></a>
-  <a href="docs/BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/iPhone_13_Qwen2.5--0.5B-72--92_tok%2Fs_%7C_29MB_RAM-0f172a?style=flat-square" alt="iPhone 13 Real Model Verified"></a>
+  <a href="docs/BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/iOS_arm64_Delta-+238.7_KB-b04322?style=flat-square" alt="iOS Binary Delta"></a>
+  <a href="docs/BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/iPhone_13_MiniCPM--V--4.7-0.93s_ViT_%7C_42--58_tok%2Fs_%7C_121MB_RAM-0f172a?style=flat-square" alt="iPhone 13 Real VLM Verified"></a>
   <a href="AGENTS.md"><img src="https://img.shields.io/badge/4GB_Dirty_RAM-%3C350_MB_Gate-2563eb?style=flat-square" alt="4GB Strict Budget"></a>
   <img src="https://img.shields.io/badge/Platforms-iOS_16%2B_%7C_Android_8%2B_%7C_macOS_%7C_Linux-475569?style=flat-square" alt="Platforms">
 </p>
@@ -35,7 +35,7 @@
 
 **PocketRT** is a neutral, MIT-licensed, zero-bloat C++20 heterogeneous runtime and 3-line native SDK (`Swift Package` + `Android AAR`) built to embed **0.5B–2B Vision-Language & Function-Calling models** (`Qwen3-VL`, `MiniCPM-V 4.7 / MiniCPM-OCR`, `LiquidAI LFM2.5-VL`, `SmolVLM2`) directly inside production mobile apps — even on **4GB RAM legacy devices like iPhone 13** and mid-range Android phones.
 
-Instead of bundling 350+ MB of monolithic C++ subtrees and generic ONNX runtimes, PocketRT unifies vendor-native silicon primitives (**Apple Metal & CoreML ANE**, **Arm KleidiAI / NEON `dotprod`**, **Khronos Vulkan 1.1+**, and an optional **Qualcomm QNN Hexagon HTP** vision offload plugin) behind a single stable C ABI ([`core/include/pocket_rt.h`](core/include/pocket_rt.h)) adding only **`+157.4 KB`** to a linked iOS `arm64` app binary.
+Instead of bundling 350+ MB of monolithic C++ subtrees and generic ONNX runtimes, PocketRT unifies vendor-native silicon primitives (**Apple Metal, Accelerate AMX & CoreML ANE**, **Arm KleidiAI / NEON `dotprod`**, **Khronos Vulkan 1.1+**, and an optional **Qualcomm QNN Hexagon HTP** vision offload plugin) behind a single stable C ABI ([`core/include/pocket_rt.h`](core/include/pocket_rt.h)) adding only **`+238.7 KB`** to a linked iOS `arm64` app binary.
 
 ---
 
@@ -44,11 +44,11 @@ Instead of bundling 350+ MB of monolithic C++ subtrees and generic ONNX runtimes
 | Metric / Capability | Typical Lab Mobile Demos (`llama + ORT`) | **PocketRT (`v0.1.0`)** |
 | :--- | :--- | :--- |
 | **License & Commercial Rights** | Often restricted or model-locked | **100% MIT · Multi-Model Neutral** |
-| **SDK Distribution Size** | ~369 MB (`189 MB llama + 180 MB ORT`) | **1.98 MB** universal 3-slice `.xcframework` (**186× smaller**) |
-| **Linked iOS `arm64` App Delta** | Tens of MBs | **`+173.8 KB` (`+0.170 MB`)** with separated `.dSYM` |
-| **4GB iPhone 13 Real-Model Verified** | Unbounded KV/activations risk Jetsam kill | **Official `Qwen2.5-0.5B` (66–72 tok/s), `Qwen3-0.6B` (43 tok/s) and `MiniCPM5-1B` (29.5 tok/s) all run live on a 4GB iPhone 13 with 43–75 MB peak Dirty RAM and `0` decode `malloc`s** |
-| **Structured JSON & Tool Calls** | Token-by-token logit masking | **Jump-Ahead Compressed FSM (`1.23×–3.42×` faster wall-clock, up to `6.27×` fewer weight reads)** |
-| **Heterogeneous Vision Split** | Monolithic GPU or CPU execution | **Fixed-shape ViT on ANE / Qualcomm QNN + Dynamic LLM on Metal / Vulkan / KleidiAI** |
+| **SDK Distribution Size** | ~369 MB (`189 MB llama + 180 MB ORT`) | **2.33 MB** universal 3-slice `.xcframework` (**158× smaller**) |
+| **Linked iOS `arm64` App Delta** | Tens of MBs | **`+238.7 KB` (`+0.233 MB`)** with separated `.dSYM` |
+| **4GB iPhone 13 Real-VLM Verified** | Unbounded KV/activations risk Jetsam kill | **Full `MiniCPM-V-4.7-1B` + 27-layer `mmproj` (`1.66 GB` mmap, `0.93 s` ViT, `37–58 tok/s`, `121 MB` Dirty RAM), plus `Qwen2.5-0.5B` (`80–117 tok/s`), `Qwen3-0.6B` (`44–61 tok/s`), and `MiniCPM5-1B` (`32–47 tok/s`) live on 4GB iPhone 13 with `0` decode `malloc`s** |
+| **Structured JSON & Tool Calls** | Token-by-token logit masking | **Jump-Ahead Compressed FSM (`1.22×–2.15×` faster wall-clock, up to `4.87×` fewer weight reads)** |
+| **Heterogeneous Vision Split** | Monolithic GPU or CPU execution | **Fixed-shape ViT on AMX / ANE / Qualcomm QNN + Dynamic LLM on Metal / Vulkan / KleidiAI** |
 
 ---
 
@@ -74,7 +74,7 @@ import PocketRT
 
 struct Receipt: Codable { let merchant: String; let total: Double; let currency: String }
 
-let engine = try PocketEngine(modelURL: ggufURL, backend: .metal, memoryTier: .strict4GB)
+let engine = try PocketEngine(modelURL: ggufURL, mmprojURL: mmprojURL, backend: .auto, memoryTier: .strict4GB)
 let (receipt, _, metrics) = try await engine.extract(cgImage, as: Receipt.self, jsonSchema: schemaJSON)
 let (toolCallJSON, _) = try await engine.routeToolCall(query: "Lunch 38.5 CNY", toolsJSON: toolsCatalogJSON)
 ```
