@@ -65,6 +65,7 @@ struct ModelHyperparams {
     uint32_t n_heads = 0;
     uint32_t n_kv_heads = 0;
     uint32_t head_dim = 0;
+    uint32_t n_ctx_train = 0;        // GGUF `<arch>.context_length` (0 if synthetic fixture)
     float rms_eps = 1e-5f;
     float rope_theta = 10000.0f;
     bool rope_neox = true;
@@ -216,6 +217,7 @@ public:
     const Tokenizer& tokenizer() const noexcept { return tokenizer_; }
     const ResolvedMemoryPolicy& memory_policy() const noexcept { return mem_policy_; }
     prt_kv_quant_t resolved_kv_quant() const noexcept { return resolved_kv_quant_; }
+    uint32_t resolved_max_context_tokens() const noexcept { return resolved_max_context_tokens_; }
     ComputeBackend& backend() noexcept { return *backend_; }
     const ComputeBackend& backend() const noexcept { return *backend_; }
     VisionAccelerator* vision_accel() noexcept { return vision_accel_.get(); }
@@ -345,6 +347,7 @@ private:
     prt_engine_config_t config_{};
     ResolvedMemoryPolicy mem_policy_{};
     prt_kv_quant_t resolved_kv_quant_ = PRT_KV_QUANT_Q8_0;
+    uint32_t resolved_max_context_tokens_ = 2048;
     GGUFModelFile gguf_;
     GGUFModelFile mmproj_gguf_;
     Tokenizer tokenizer_;
@@ -389,6 +392,7 @@ public:
 
     prt_status_t init();
     void reset(bool keep_pinned_prefix) noexcept;
+    void trim_unused_kv() noexcept { kv_cache_.trim_unused_pages(); }
     void cancel() noexcept { cancel_requested_.store(true, std::memory_order_release); }
     void clear_cancel() noexcept { cancel_requested_.store(false, std::memory_order_release); }
     bool is_cancelled() const noexcept { return cancel_requested_.load(std::memory_order_acquire); }
@@ -423,6 +427,8 @@ public:
     );
 
 private:
+    bool maybe_evict_sliding_window(uint32_t needed_slots) noexcept;
+
     EngineImpl& engine_;
     QuantizedKVCache kv_cache_;
     StaticArena arena_;

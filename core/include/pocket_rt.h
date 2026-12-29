@@ -148,6 +148,7 @@ typedef struct prt_engine_config_s {
     bool enable_prefix_kv_pinning;      /* Lock system/schema KV prefix across runs*/
     const char* mmproj_gguf_path;       /* Optional external vision mmproj .gguf  */
     prt_kv_quant_t kv_quant;            /* KV cache quantization (AUTO/Q8_0/Q4_0) */
+    uint32_t sliding_window_sink_tokens;/* 0 = strict cap; >0 = Attention Sink + sliding eviction */
 } prt_engine_config_t;
 
 typedef struct prt_image_view_s {
@@ -225,6 +226,12 @@ PRT_API void prt_session_destroy(prt_session_t* session);
  */
 PRT_API void prt_session_cancel(prt_session_t* session);
 PRT_API void prt_session_clear_cancel(prt_session_t* session);
+
+/* Query resolved context capacity / active KV length / KV quantization, and release unused KV RAM pages. */
+PRT_API uint32_t prt_session_max_context_tokens(const prt_session_t* session);
+PRT_API uint32_t prt_session_current_context_tokens(const prt_session_t* session);
+PRT_API prt_kv_quant_t prt_session_kv_quant(const prt_session_t* session);
+PRT_API void prt_session_trim_unused_kv(prt_session_t* session);
 
 /* Pin a system prompt / schema prefix into the quantized KV cache for 0-cost reuse. */
 PRT_API prt_status_t prt_session_pin_system_prefix(

@@ -264,30 +264,72 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
 
     backend_->register_mmap_weights(gguf_.mmap_base(), gguf_.mmap_size());
 
-    // Resolve KV cache quantization policy (Q4_0 auto-enabled on 4GB Strict when Q8_0 KV > 64 MB,
-    // e.g. 28-layer Qwen3-VL-2B, cutting KV RAM by 47% to unlock 2K-4K contexts under 350 MB Jetsam!)
+    // Resolve KV cache quantization + model-aware adaptive context window.
+    // Because QuantizedKVCache uses demand-paged anonymous mmap with 16KB per-layer alignment,
+    // hybrid models with few attention layers (MiniCPM-V-4.7 / LFM2.5-VL: 6 Attn layers = 3.38-6.38 MB/1K)
+    // safely unlock 16K-32K context even on 4GB iPhone 13 while faulting only ~1 MB on short prompts!
     {
         const uint32_t kv_layers = (hp_.hybrid_qwen35 || hp_.hybrid_lfm2)
             ? std::max(1u, hp_.n_attn_layers) : hp_.n_layers;
         const size_t q8_bytes_per_tok = static_cast<size_t>(kv_layers) * hp_.n_kv_heads *
-            (hp_.head_dim / QK8_0) * sizeof(BlockQ8_0) * 2;
+            (hp_.head_dim / QK8_0) * sizeof(BlockQ8_0) * 2ULL;
+        const size_t q4_bytes_per_tok = static_cast<size_t>(kv_layers) * hp_.n_kv_heads *
+            (hp_.head_dim / QK8_0) * sizeof(BlockQ4_0) * 2ULL;
+
+        size_t kv_budget = 136ULL * 1024ULL * 1024ULL;
+        if (mem_policy_.tier == PRT_MEM_TIER_6GB_BALANCED) kv_budget = 256ULL * 1024ULL * 1024ULL;
+        else if (mem_policy_.tier == PRT_MEM_TIER_8GB_PRO) kv_budget = 512ULL * 1024ULL * 1024ULL;
+        if (mem_policy_.max_dirty_ram_bytes > 0) {
+            kv_budget = std::min<size_t>(kv_budget, static_cast<size_t>(mem_policy_.max_dirty_ram_bytes / 2ULL));
+        }
+
         if (cfg.kv_quant == PRT_KV_QUANT_Q4_0) {
             resolved_kv_quant_ = PRT_KV_QUANT_Q4_0;
         } else if (cfg.kv_quant == PRT_KV_QUANT_Q8_0) {
             resolved_kv_quant_ = PRT_KV_QUANT_Q8_0;
         } else if (mem_policy_.tier == PRT_MEM_TIER_4GB_STRICT &&
-                   q8_bytes_per_tok * mem_policy_.default_context_tokens > 64ULL * 1024ULL * 1024ULL) {
+                   q8_bytes_per_tok * 4096ULL > kv_budget) {
             resolved_kv_quant_ = PRT_KV_QUANT_Q4_0;
         } else {
             resolved_kv_quant_ = PRT_KV_QUANT_Q8_0;
+        }
+
+        const size_t bytes_per_tok = std::max<size_t>(1ULL,
+            (resolved_kv_quant_ == PRT_KV_QUANT_Q4_0) ? q4_bytes_per_tok : q8_bytes_per_tok);
+
+        if (cfg.max_context_tokens > 0) {
+            resolved_max_context_tokens_ = cfg.max_context_tokens;
+        } else if (hp_.n_ctx_train == 0) {
+            // Synthetic test fixture without GGUF context_length: keep compact tier default.
+            uint32_t ctx = mem_policy_.default_context_tokens;
+            if (bytes_per_tok * ctx > kv_budget && ctx > 1024u) {
+                ctx = std::max<uint32_t>(1024u, static_cast<uint32_t>(kv_budget / bytes_per_tok));
+            }
+            resolved_max_context_tokens_ = ctx;
+        } else {
+            uint32_t tier_cap = 16384u;
+            if (mem_policy_.tier == PRT_MEM_TIER_4GB_STRICT) {
+                tier_cap = (resolved_kv_quant_ == PRT_KV_QUANT_Q4_0) ? 32768u : 16384u;
+            } else if (mem_policy_.tier == PRT_MEM_TIER_6GB_BALANCED) {
+                tier_cap = 32768u;
+            } else {
+                tier_cap = 65536u;
+            }
+            const uint32_t hard_cap = std::min<uint32_t>(tier_cap, hp_.n_ctx_train);
+            const uint32_t max_fit = static_cast<uint32_t>(std::min<size_t>(hard_cap, kv_budget / bytes_per_tok));
+            // Round down to clean power-of-two (1K, 2K, 4K, 8K, 16K, 32K, 64K) for predictable paging.
+            uint32_t pow2 = 1024u;
+            while (pow2 * 2u <= max_fit) pow2 *= 2u;
+            resolved_max_context_tokens_ = (hard_cap < 1024u) ? hard_cap : std::min(pow2, hard_cap);
         }
     }
 
     // Optional whole-model resident single-command-buffer graph (e.g. Vulkan layer fusion).
     // Restricted to standard dense causal Transformer backbones with Q8_0 KV cache (excludes Qwen3.5 DeltaNet,
-    // LFM2 ShortConv, Qwen3-VL 3D IMRoPE + DeepStack visual injection, and Q4_0 KV sessions).
+    // LFM2 ShortConv, Qwen3-VL 3D IMRoPE + DeepStack visual injection, Q4_0 KV, and sliding-window eviction).
     if (!hp_.hybrid_qwen35 && !hp_.hybrid_lfm2 && !hp_.use_imrope && hp_.n_deepstack_layers == 0 &&
         resolved_kv_quant_ == PRT_KV_QUANT_Q8_0 &&
+        cfg.sliding_window_sink_tokens == 0 &&
         backend_->type() == PRT_BACKEND_VULKAN &&
         output_norm_ && output_weight_ && !llm_layers_.empty()) {
         std::vector<LlmLayerGraphDesc> gl(hp_.n_layers);
@@ -331,7 +373,7 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
         const uint64_t gpu_budget = (mem_policy_.tier == PRT_MEM_TIER_4GB_STRICT)
             ? (175ULL * 1024ULL * 1024ULL)
             : (mem_policy_.max_dirty_ram_bytes / 2ULL);
-        backend_->prepare_llm_graph(gd, mem_policy_.default_context_tokens, 64u, gpu_budget);
+        backend_->prepare_llm_graph(gd, resolved_max_context_tokens_, 64u, gpu_budget);
     }
 
     // Optional NPU Vision Offload (CoreML ANE on iOS/macOS, Qualcomm QNN HTP plugin on Snapdragon)
@@ -979,16 +1021,7 @@ prt_status_t SessionImpl::init() {
 
     const uint32_t kv_layers = (hp.hybrid_qwen35 || hp.hybrid_lfm2) ? std::max(1u, hp.n_attn_layers) : hp.n_layers;
     const prt_kv_quant_t kv_quant = engine_.resolved_kv_quant();
-    uint32_t ctx_tokens = pol.default_context_tokens;
-    // On 4GB strict devices with caller-auto context, cap KV allocation at <= 96 MB so peak Dirty RAM
-    // stays safely under the 350 MB iOS Jetsam ceiling (with Q4_0 KV, 28-layer Qwen3-VL-2B fits full 2048 ctx in 63 MB!).
-    if (engine_.config().max_context_tokens == 0 && pol.tier == PRT_MEM_TIER_4GB_STRICT && ctx_tokens > 1024u) {
-        const size_t blk_bytes = (kv_quant == PRT_KV_QUANT_Q4_0) ? sizeof(BlockQ4_0) : sizeof(BlockQ8_0);
-        const size_t bytes_per_tok = static_cast<size_t>(kv_layers) * hp.n_kv_heads * (hp.head_dim / QK8_0) * blk_bytes * 2;
-        if (bytes_per_tok * ctx_tokens > 96ULL * 1024ULL * 1024ULL) {
-            ctx_tokens = 1024u;
-        }
-    }
+    const uint32_t ctx_tokens = engine_.resolved_max_context_tokens();
     if (!kv_cache_.init(kv_layers, ctx_tokens, hp.n_kv_heads, hp.head_dim, kv_quant)) {
         return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
     }
@@ -1004,15 +1037,32 @@ prt_status_t SessionImpl::init() {
     }
 
     const uint32_t max_chunk = (pol.tier == PRT_MEM_TIER_4GB_STRICT) ? 128u : 256u;
-    prefill_chunk_limit_ = std::min<uint32_t>(pol.default_context_tokens, max_chunk);
+    prefill_chunk_limit_ = std::min<uint32_t>(ctx_tokens, max_chunk);
     const size_t arena_cap = engine_.recommended_session_arena_bytes(prefill_chunk_limit_);
-    if (kv_cache_.allocated_bytes() + arena_cap > pol.max_dirty_ram_bytes) {
+    // Worst-case full-context reservation + arena must fit inside the configured Dirty RAM ceiling.
+    if (kv_cache_.reserved_bytes() + arena_cap > pol.max_dirty_ram_bytes) {
         return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
     }
     if (!arena_.init(arena_cap)) {
         return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
     }
     return PRT_OK;
+}
+
+bool SessionImpl::maybe_evict_sliding_window(uint32_t needed_slots) noexcept {
+    const uint32_t sink = engine_.config().sliding_window_sink_tokens;
+    if (sink == 0 || needed_slots == 0) return false;
+    if (kv_cache_.current_len() + needed_slots <= kv_cache_.max_seq_len()) return true;
+    const uint32_t keep_prefix = std::max(kv_cache_.pinned_len(), sink);
+    if (keep_prefix + needed_slots > kv_cache_.max_seq_len()) return false;
+    const uint32_t window = kv_cache_.max_seq_len() - keep_prefix;
+    const uint32_t min_drop = (kv_cache_.current_len() + needed_slots) - kv_cache_.max_seq_len();
+    const uint32_t batch_drop = std::max<uint32_t>(min_drop, std::max<uint32_t>(1u, window / 4u));
+    const uint32_t max_droppable = (kv_cache_.current_len() > keep_prefix)
+        ? (kv_cache_.current_len() - keep_prefix) : 0u;
+    if (max_droppable < min_drop) return false;
+    const uint32_t drop = std::min(batch_drop, max_droppable);
+    return kv_cache_.evict_middle(keep_prefix, drop);
 }
 
 void SessionImpl::reset(bool keep_pinned_prefix) noexcept {
@@ -1176,7 +1226,8 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
     metrics.prompt_tokens = total_prompt_toks;
     metrics.visual_tokens = num_visual_tokens;
 
-    if (kv_cache_.current_len() + total_prefill >= kv_cache_.max_seq_len()) {
+    if (kv_cache_.current_len() + total_prefill >= kv_cache_.max_seq_len() &&
+        engine_.config().sliding_window_sink_tokens == 0) {
         return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
     }
 
@@ -1302,13 +1353,22 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
         const uint32_t* pre_sparse_ids = nullptr;
         uint32_t pre_sparse_cnt = 0;
         if (constrained) json_fsm_.sparse_candidate_tokens(pre_sparse_ids, pre_sparse_cnt);
-        const uint32_t chunk_lim = std::max(1u, prefill_chunk_limit_);
+        uint32_t chunk_lim = std::max(1u, prefill_chunk_limit_);
+        if (engine_.config().sliding_window_sink_tokens > 0) {
+            const uint32_t keep_pfx = std::max(kv_cache_.pinned_len(), engine_.config().sliding_window_sink_tokens);
+            if (kv_cache_.max_seq_len() <= keep_pfx + 1u) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+            chunk_lim = std::min<uint32_t>(chunk_lim, kv_cache_.max_seq_len() - keep_pfx);
+        }
         for (uint32_t off = 0; off < full_len; off += chunk_lim) {
             if (is_cancelled()) {
                 reset(true);
                 return PRT_ERR_CANCELLED;
             }
             const uint32_t cnt = std::min(chunk_lim, full_len - off);
+            if (kv_cache_.current_len() + cnt > kv_cache_.max_seq_len() &&
+                !maybe_evict_sliding_window(cnt)) {
+                return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+            }
             const bool is_last = (off + cnt == full_len);
             const int32_t* pos_ptr = full_pos_4d.empty() ? nullptr : (full_pos_4d.data() + static_cast<size_t>(off) * 4);
             DeepStackBatchView ds_view {};
@@ -1357,7 +1417,10 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
     const uint32_t max_new = opts.max_new_tokens > 0 ? opts.max_new_tokens : 256u;
     auto t_dec0 = Clock::now();
 
-    while (metrics.generated_tokens_total < max_new && kv_cache_.current_len() < kv_cache_.max_seq_len()) {
+    while (metrics.generated_tokens_total < max_new) {
+        if (kv_cache_.current_len() >= kv_cache_.max_seq_len() && !maybe_evict_sliding_window(1u)) {
+            break;
+        }
         if (is_cancelled()) {
             reset(true);
             return PRT_ERR_CANCELLED;
@@ -1369,8 +1432,12 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
             // First drain any pending deterministic jump-ahead tokens
             auto fast_toks = json_fsm_.pop_jump_ahead_tokens(opts.enable_jump_ahead_fsm);
             if (!fast_toks.empty()) {
+                const uint32_t want_k = static_cast<uint32_t>(fast_toks.size());
+                if (kv_cache_.current_len() + want_k > kv_cache_.max_seq_len()) {
+                    maybe_evict_sliding_window(want_k);
+                }
                 const uint32_t k = std::min<uint32_t>(
-                    static_cast<uint32_t>(fast_toks.size()),
+                    want_k,
                     kv_cache_.max_seq_len() - kv_cache_.current_len()
                 );
                 StaticArena::Scope step_scope(arena_);
@@ -1464,7 +1531,11 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
         }
 
         if (constrained && json_fsm_.is_finished()) break;
-        if (kv_cache_.current_len() + step_batch.size() > kv_cache_.max_seq_len()) break;
+        const uint32_t bm_need = static_cast<uint32_t>(step_batch.size());
+        if (kv_cache_.current_len() + bm_need > kv_cache_.max_seq_len() &&
+            !maybe_evict_sliding_window(bm_need)) {
+            break;
+        }
 
         {
             StaticArena::Scope step_scope(arena_);
@@ -1647,6 +1718,7 @@ prt_engine_config_t prt_default_engine_config(void) {
     cfg.enable_prefix_kv_pinning = true;
     cfg.mmproj_gguf_path = nullptr;
     cfg.kv_quant = PRT_KV_QUANT_AUTO;
+    cfg.sliding_window_sink_tokens = 0;
     return cfg;
 }
 
@@ -1737,6 +1809,22 @@ void prt_session_cancel(prt_session_t* session) {
 
 void prt_session_clear_cancel(prt_session_t* session) {
     if (session && session->impl) session->impl->clear_cancel();
+}
+
+uint32_t prt_session_max_context_tokens(const prt_session_t* session) {
+    return (session && session->impl) ? session->impl->kv_cache().max_seq_len() : 0u;
+}
+
+uint32_t prt_session_current_context_tokens(const prt_session_t* session) {
+    return (session && session->impl) ? session->impl->kv_cache().current_len() : 0u;
+}
+
+prt_kv_quant_t prt_session_kv_quant(const prt_session_t* session) {
+    return (session && session->impl) ? session->impl->kv_cache().kv_quant() : PRT_KV_QUANT_Q8_0;
+}
+
+void prt_session_trim_unused_kv(prt_session_t* session) {
+    if (session && session->impl) session->impl->trim_unused_kv();
 }
 
 prt_status_t prt_session_pin_system_prefix(

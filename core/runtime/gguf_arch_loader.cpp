@@ -50,6 +50,7 @@ prt_status_t EngineImpl::parse_hyperparams_and_bind_weights() {
         if (max_kv > 0) hp_.n_kv_heads = max_kv;
     }
     hp_.head_dim   = static_cast<uint32_t>(gguf_.get_u64(key("attention.key_length"), hp_.hidden_dim / std::max(1u, hp_.n_heads)));
+    hp_.n_ctx_train = static_cast<uint32_t>(gguf_.get_u64(key("context_length"), 0));
     hp_.rms_eps    = gguf_.get_f32(key("attention.layer_norm_rms_epsilon"), 1e-5f);
     hp_.rope_theta = gguf_.get_f32(key("rope.freq_base"), 10000.0f);
     hp_.scale_emb  = gguf_.get_f32(key("embedding_scale"), 1.0f);

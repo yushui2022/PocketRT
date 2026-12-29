@@ -675,13 +675,13 @@ void test_production_hardening_q4kv_cancel_oversized_isolation() {
         StaticArena arena;
         CHECK(arena.init(8 * 1024 * 1024), "Arena init failed");
 
-        const uint32_t layers = 4, seq = 64, n_heads = 4, n_kv = 2, hd = 64, m_op = 4;
+        const uint32_t layers = 4, seq = 2048, n_heads = 4, n_kv = 2, hd = 64, m_op = 4;
         QuantizedKVCache kv_q8_ref, kv_q4_ref, kv_q4_neon;
         CHECK(kv_q8_ref.init(layers, seq, n_kv, hd, PRT_KV_QUANT_Q8_0), "Q8 KV init failed");
         CHECK(kv_q4_ref.init(layers, seq, n_kv, hd, PRT_KV_QUANT_Q4_0), "Q4 ref KV init failed");
         CHECK(kv_q4_neon.init(layers, seq, n_kv, hd, PRT_KV_QUANT_Q4_0), "Q4 neon KV init failed");
 
-        const double kv_ratio = static_cast<double>(kv_q4_ref.allocated_bytes()) / static_cast<double>(kv_q8_ref.allocated_bytes());
+        const double kv_ratio = static_cast<double>(kv_q4_ref.reserved_bytes()) / static_cast<double>(kv_q8_ref.reserved_bytes());
         CHECK(kv_ratio < 0.55, "Expected Q4_0 KV to cut RAM by ~47%%, got ratio=%.3f", kv_ratio);
 
         auto k_pre = make_det_floats(24 * n_kv * hd, 0.5f, 71);
@@ -803,6 +803,96 @@ void test_production_hardening_q4kv_cancel_oversized_isolation() {
     ::unlink(gguf_path.c_str());
 }
 
+void test_long_context_demand_paged_kv_and_sliding_sink() {
+    std::printf("\n[7/7] Long-Context Demand-Paged KV, Adaptive Sizing & Sliding-Window Sink Test\n");
+
+    // 7A. Demand-paged anonymous mmap KV: reserve 32,768 tokens (6 Attn layers, Q4_0 = ~108 MB virtual)
+    //     Touch only 64 tokens -> committed_bytes() stays tiny (<1 MB), then trim_unused_pages() drops tail cleanly.
+    {
+        QuantizedKVCache kv;
+        CHECK(kv.init(6, 32768, 2, 256, PRT_KV_QUANT_Q4_0), "32K Q4_0 KV init failed");
+        const size_t res_mb = kv.reserved_bytes() / (1024 * 1024);
+        CHECK(kv.reserved_bytes() > 100ULL * 1024ULL * 1024ULL, "Expected >100 MB virtual reservation for 32K");
+        CHECK(kv.committed_bytes() == 0, "Expected 0 committed bytes before touching any tokens");
+
+        std::vector<float> kf(64 * 2 * 256, 0.25f), vf(64 * 2 * 256, -0.15f);
+        for (uint32_t l = 0; l < 6; ++l) {
+            CHECK(kv.write_kv_batch(l, 0, 64, kf.data(), vf.data()), "Write 64 tokens failed");
+        }
+        kv.advance_seq_len(64);
+        const size_t comm_64 = kv.committed_bytes();
+        CHECK(comm_64 > 0 && comm_64 < 4ULL * 1024ULL * 1024ULL,
+              "Expected <4 MB committed for 64/32768 tokens, got %zu", comm_64);
+
+        // Simulate high-water spike to 2048 tokens then clear & trim -> committed drops back to 0!
+        for (uint32_t l = 0; l < 6; ++l) {
+            CHECK(kv.write_kv_batch(l, 1984, 64, kf.data(), vf.data()), "Write at 1984 failed");
+        }
+        kv.advance_seq_len(2048);
+        const size_t comm_2k = kv.committed_bytes();
+        CHECK(comm_2k > comm_64 * 4, "Expected committed bytes to grow with high-water length");
+        kv.clear(false);
+        CHECK(kv.committed_bytes() == 0, "Expected trim_unused_pages() to drop committed bytes to 0");
+        std::printf("  PASS Demand-Paged KV | 32K reserved=%zu MB | 64-tok committed=%.2f MB | post-trim=0 MB\n",
+                    res_mb, static_cast<double>(comm_64) / 1048576.0);
+    }
+
+    // 7B. Controlled Attention Sink + Sliding-Window KV Eviction:
+    //     Configure tight 48-token KV cap with sink=8, generate 40 tokens past cap (0 decode allocs, deterministic!).
+    {
+        const std::string gguf_path = get_tmp_path("pocketrt_sink_test.gguf");
+        CHECK(build_test_multimodal_gguf(gguf_path, "minicpmv"), "Failed to write sink test GGUF");
+
+        // Strict mode (sink = 0): must reject overlong prompt with PRT_ERR_MEMORY_BUDGET_EXCEEDED
+        prt_engine_config_t strict_cfg = prt_default_engine_config();
+        strict_cfg.backend = PRT_BACKEND_KLEIDIAI_CPU;
+        strict_cfg.memory_tier = PRT_MEM_TIER_4GB_STRICT;
+        strict_cfg.max_context_tokens = 48;
+        strict_cfg.sliding_window_sink_tokens = 0;
+
+        prt_engine_t* strict_eng = nullptr;
+        prt_session_t* strict_sess = nullptr;
+        CHECK(prt_engine_create(gguf_path.c_str(), &strict_cfg, &strict_eng) == PRT_OK, "Strict engine failed");
+        CHECK(prt_session_create(strict_eng, &strict_sess) == PRT_OK, "Strict session failed");
+        CHECK(prt_session_max_context_tokens(strict_sess) == 48, "Expected max_context=48");
+
+        std::string long_prompt;
+        for (int i = 0; i < 60; ++i) long_prompt += "A ";
+        prt_generation_options_t opts = prt_default_generation_options();
+        opts.max_new_tokens = 12;
+        char buf[1024] = {0};
+        size_t len = 0;
+        prt_perf_metrics_t pm {};
+        CHECK(prt_session_generate(strict_sess, long_prompt.c_str(), nullptr, &opts, nullptr, nullptr, buf, sizeof(buf), &len, &pm)
+              == PRT_ERR_MEMORY_BUDGET_EXCEEDED, "Expected strict cap to reject overlong prompt");
+        prt_session_destroy(strict_sess);
+        prt_engine_destroy(strict_eng);
+
+        // Sliding-window sink mode (sink = 8): ingests >48-token prompt + generates 36 tokens cleanly with 0 decode allocs!
+        prt_engine_config_t sink_cfg = strict_cfg;
+        sink_cfg.sliding_window_sink_tokens = 8;
+        prt_engine_t* sink_eng = nullptr;
+        prt_session_t* sink_sess = nullptr;
+        CHECK(prt_engine_create(gguf_path.c_str(), &sink_cfg, &sink_eng) == PRT_OK, "Sink engine failed");
+        CHECK(prt_session_create(sink_eng, &sink_sess) == PRT_OK, "Sink session failed");
+
+        DecodeAllocationTracker::reset_violations();
+        opts.max_new_tokens = 36;
+        prt_status_t st = prt_session_generate(sink_sess, long_prompt.c_str(), nullptr, &opts, nullptr, nullptr, buf, sizeof(buf), &len, &pm);
+        CHECK(st == PRT_OK && pm.generated_tokens_total == 36,
+              "Sliding-window sink generation failed (st=%d, gen=%u)", static_cast<int>(st), pm.generated_tokens_total);
+        CHECK(prt_session_current_context_tokens(sink_sess) <= 48, "Active KV exceeded max_seq_len");
+        CHECK(DecodeAllocationTracker::violation_count() == 0, "Decode alloc violation during sliding-window eviction!");
+        prt_session_trim_unused_kv(sink_sess);
+        std::printf("  PASS Sliding Sink    | Prompt=%u tok + Gen=%u tok inside 48-tok window (sink=8) | Active=%u | Decode Allocs=0\n",
+                    pm.prompt_tokens, pm.generated_tokens_total, prt_session_current_context_tokens(sink_sess));
+
+        prt_session_destroy(sink_sess);
+        prt_engine_destroy(sink_eng);
+        ::unlink(gguf_path.c_str());
+    }
+}
+
 } // namespace
 
 int main() {
@@ -813,9 +903,10 @@ int main() {
     test_jump_ahead_json_and_tool_calling();
     test_pipelined_album_batch_and_patch_cache();
     test_production_hardening_q4kv_cancel_oversized_isolation();
+    test_long_context_demand_paged_kv_and_sliding_sink();
 
     if (g_failures == 0) {
-        std::printf("\nALL 6 POCKETRT ORACLE & RUNTIME SUITES PASSED (0 failures).\n");
+        std::printf("\nALL 7 POCKETRT ORACLE & RUNTIME SUITES PASSED (0 failures).\n");
         return 0;
     }
     std::fprintf(stderr, "\nFAILED with %d error(s).\n", g_failures);

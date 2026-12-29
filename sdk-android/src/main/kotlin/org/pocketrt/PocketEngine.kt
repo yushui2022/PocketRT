@@ -76,6 +76,9 @@ internal object PocketNative {
     @JvmStatic external fun nativeDestroySession(sessionHandle: Long)
     @JvmStatic external fun nativeCancelSession(sessionHandle: Long)
     @JvmStatic external fun nativeClearCancelSession(sessionHandle: Long)
+    @JvmStatic external fun nativeMaxContextTokens(sessionHandle: Long): Int
+    @JvmStatic external fun nativeCurrentContextTokens(sessionHandle: Long): Int
+    @JvmStatic external fun nativeTrimUnusedKv(sessionHandle: Long)
     @JvmStatic external fun nativePinSystemPrefix(sessionHandle: Long, systemPrompt: String): Boolean
     @JvmStatic external fun nativeGetMemoryStats(engineHandle: Long): LongArray
     @JvmStatic external fun nativeGenerateBitmap(
@@ -173,17 +176,31 @@ class PocketEngine(
         }
     }
 
+    /** Query the resolved maximum context length (tokens) and active KV cache length. */
+    fun maxContextTokens(): Int {
+        val s = sessionHandle
+        return if (!closed.get() && s != 0L) PocketNative.nativeMaxContextTokens(s) else 0
+    }
+
+    fun currentContextTokens(): Int {
+        val s = sessionHandle
+        return if (!closed.get() && s != 0L) PocketNative.nativeCurrentContextTokens(s) else 0
+    }
+
     /** Bridge from Android ComponentCallbacks2.onTrimMemory(level). */
     fun onTrimMemory(level: Int) {
         if (closed.get() || handle == 0L) return
         if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
             PocketNative.nativeSetForeground(handle, false)
         }
-        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW && callMutex.tryLock()) {
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE && callMutex.tryLock()) {
             try {
                 if (!closed.get() && sessionHandle != 0L) {
-                    val dropPrefix = level >= ComponentCallbacks2.TRIM_MEMORY_COMPLETE
-                    PocketNative.nativeResetSession(sessionHandle, !dropPrefix)
+                    if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+                        val dropPrefix = level >= ComponentCallbacks2.TRIM_MEMORY_COMPLETE
+                        PocketNative.nativeResetSession(sessionHandle, !dropPrefix)
+                    }
+                    PocketNative.nativeTrimUnusedKv(sessionHandle)
                 }
             } finally {
                 callMutex.unlock()

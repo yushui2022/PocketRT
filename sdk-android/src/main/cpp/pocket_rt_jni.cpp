@@ -148,6 +148,24 @@ Java_org_pocketrt_PocketNative_nativeClearCancelSession(JNIEnv*, jclass, jlong s
     if (session) prt_session_clear_cancel(session);
 }
 
+JNIEXPORT jint JNICALL
+Java_org_pocketrt_PocketNative_nativeMaxContextTokens(JNIEnv*, jclass, jlong sessionHandle) {
+    auto* session = reinterpret_cast<const prt_session_t*>(sessionHandle);
+    return session ? static_cast<jint>(prt_session_max_context_tokens(session)) : 0;
+}
+
+JNIEXPORT jint JNICALL
+Java_org_pocketrt_PocketNative_nativeCurrentContextTokens(JNIEnv*, jclass, jlong sessionHandle) {
+    auto* session = reinterpret_cast<const prt_session_t*>(sessionHandle);
+    return session ? static_cast<jint>(prt_session_current_context_tokens(session)) : 0;
+}
+
+JNIEXPORT void JNICALL
+Java_org_pocketrt_PocketNative_nativeTrimUnusedKv(JNIEnv*, jclass, jlong sessionHandle) {
+    auto* session = reinterpret_cast<prt_session_t*>(sessionHandle);
+    if (session) prt_session_trim_unused_kv(session);
+}
+
 JNIEXPORT jboolean JNICALL
 Java_org_pocketrt_PocketNative_nativePinSystemPrefix(JNIEnv* env, jclass, jlong sessionHandle, jstring jSystemPrompt) {
     auto* session = reinterpret_cast<prt_session_t*>(sessionHandle);
