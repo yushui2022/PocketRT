@@ -1,21 +1,33 @@
 <div align="center">
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/pocketrt-logo-dark.svg" />
-  <source media="(prefers-color-scheme: light)" srcset="docs/assets/pocketrt-logo-light.svg" />
-  <img alt="PocketRT — Heterogeneous Edge Runtime" src="docs/assets/pocketrt-logo-light.svg" width="348" />
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/pocketrt-logo-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/pocketrt-logo-light.svg">
+  <img src="docs/assets/pocketrt-logo-light.svg" width="290" alt="PocketRT">
 </picture>
 
-<br />
+### Ultra-Lightweight Heterogeneous Multimodal & Structured Inference Runtime for iOS & Android
 
-**Ultra-Lightweight Heterogeneous Multimodal & Structured Inference Runtime for iOS & Android**
+<p>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-16a34a?style=flat-square" alt="MIT License"></a>
+  <a href="docs/BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/iOS_arm64_Delta-+157.6_KB-b04322?style=flat-square" alt="iOS Binary Delta"></a>
+  <a href="docs/BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/iPhone_13_4GB-25.35_GB%2Fs_(74.3%25)-0f172a?style=flat-square" alt="iPhone 13 Verified"></a>
+  <a href="AGENTS.md"><img src="https://img.shields.io/badge/4GB_Dirty_RAM-%3C350_MB_Gate-2563eb?style=flat-square" alt="4GB Strict Budget"></a>
+  <img src="https://img.shields.io/badge/Platforms-iOS_16%2B_%7C_Android_8%2B_%7C_macOS_%7C_Linux-475569?style=flat-square" alt="Platforms">
+</p>
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-16a34a?style=flat-square)](LICENSE)
-[![iOS Binary Delta](https://img.shields.io/badge/iOS_arm64_Delta-+157_KB-2563eb?style=flat-square)](docs/BENCHMARK_REPORT.md)
-[![4GB Device Safe](https://img.shields.io/badge/4GB_Strict_Budget-%3C350_MB_Dirty_RAM-0f172a?style=flat-square)](AGENTS.md)
-[![Platforms](https://img.shields.io/badge/Platforms-iOS_16%2B_%7C_Android_8%2B_%7C_macOS_%7C_Linux-475569?style=flat-square)](Package.swift)
+<p>
+  <strong>English</strong> · <a href="docs/README.zh-CN.md">简体中文</a>
+</p>
 
-**English** · [简体中文](docs/README.zh-CN.md) · [Architecture Plan](plan.md) · [Benchmark & Binary Audit](docs/BENCHMARK_REPORT.md)
+<p>
+  <a href="#why-pocketrt">Why PocketRT</a> ·
+  <a href="#three-real-world-mobile-workloads-zero-gimmicks">Workloads</a> ·
+  <a href="#3-line-quickstart">3-Line SDK</a> ·
+  <a href="#build-verify--audit-locally">Build &amp; Device Test</a> ·
+  <a href="docs/BENCHMARK_REPORT.md">Benchmarks</a> ·
+  <a href="plan.md">Architecture Plan</a>
+</p>
 
 </div>
 

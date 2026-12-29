@@ -1,20 +1,31 @@
 <div align="center">
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/pocketrt-logo-dark.svg" />
-  <source media="(prefers-color-scheme: light)" srcset="assets/pocketrt-logo-light.svg" />
-  <img alt="PocketRT — 跨平台超轻量异构端侧推理运行时" src="assets/pocketrt-logo-light.svg" width="348" />
+  <source media="(prefers-color-scheme: dark)" srcset="assets/pocketrt-logo-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="assets/pocketrt-logo-light.svg">
+  <img src="assets/pocketrt-logo-light.svg" width="290" alt="PocketRT">
 </picture>
 
-<br />
+### 面向 iOS 与 Android 的跨平台超轻量异构多模态与结构化推理运行时
 
-**面向 iOS 与 Android 的跨平台超轻量异构多模态与结构化推理运行时**
+<p>
+  <a href="../LICENSE"><img src="https://img.shields.io/badge/开源协议-MIT-16a34a?style=flat-square" alt="MIT"></a>
+  <a href="BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/iOS_arm64_净增量-+157.6_KB-b04322?style=flat-square" alt="iOS 净增量"></a>
+  <a href="BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/iPhone_13_实测-25.35_GB%2Fs_(74.3%25)-0f172a?style=flat-square" alt="iPhone 13 实测"></a>
+  <a href="../AGENTS.md"><img src="https://img.shields.io/badge/4GB_老机型红线-%3C350_MB_脏内存-2563eb?style=flat-square" alt="4GB 内存红线"></a>
+  <img src="https://img.shields.io/badge/平台-iOS_16%2B_%7C_Android_8%2B_%7C_macOS_%7C_Linux-475569?style=flat-square" alt="支持平台">
+</p>
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-16a34a?style=flat-square)](../LICENSE)
-[![iOS Binary Delta](https://img.shields.io/badge/iOS_arm64_安装包净增量-+157_KB-2563eb?style=flat-square)](BENCHMARK_REPORT.md)
-[![4GB Device Safe](https://img.shields.io/badge/4GB_老机型内存红线-%3C350_MB_脏内存-0f172a?style=flat-square)](../AGENTS.md)
+<p>
+  <a href="../README.md">English</a> · <strong>简体中文</strong>
+</p>
 
-[English](../README.md) · **简体中文** · [研发总纲](../plan.md) · [实测体积与性能报告](BENCHMARK_REPORT.md)
+<p>
+  <a href="#核心技术特性">核心特性</a> ·
+  <a href="#本地一键验证与体积审计">构建与真机实测</a> ·
+  <a href="BENCHMARK_REPORT.md">性能与体积报告</a> ·
+  <a href="../plan.md">研发总纲</a>
+</p>
 
 </div>
 
