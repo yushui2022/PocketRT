@@ -90,6 +90,30 @@ public:
         fallback_->matvec(w_type, w_data, x, y, out_dim, in_dim, scratch);
     }
 
+    void matvec_pair(TensorType w_type, const void* w_a, const void* w_b, const float* x, float* y_a, float* y_b, uint32_t out_a, uint32_t out_b, uint32_t in_dim, StaticArena& scratch) override {
+        fallback_->matvec_pair(w_type, w_a, w_b, x, y_a, y_b, out_a, out_b, in_dim, scratch);
+    }
+
+    void matvec_rows(TensorType w_type, const void* w_data, const float* x, float* y_sparse_by_id, const uint32_t* row_ids, uint32_t num_rows, uint32_t in_dim, StaticArena& scratch) override {
+        fallback_->matvec_rows(w_type, w_data, x, y_sparse_by_id, row_ids, num_rows, in_dim, scratch);
+    }
+
+    void ssm_conv1d_silu_step(const float* xt, const float* cw, float* conv_state, float* out, uint32_t conv_ch, uint32_t Kc) override {
+        fallback_->ssm_conv1d_silu_step(xt, cw, conv_state, out, conv_ch, Kc);
+    }
+
+    void gated_rmsnorm_silu(float* inout, const float* z, const float* weight, uint32_t n_heads, uint32_t head_dim, float eps) override {
+        fallback_->gated_rmsnorm_silu(inout, z, weight, n_heads, head_dim, eps);
+    }
+
+    void mul_sigmoid_inplace(float* y, const float* gate, uint32_t n) override {
+        fallback_->mul_sigmoid_inplace(y, gate, n);
+    }
+
+    void vit_window_attn_4x4(const float* q, const float* k, const float* v, float* out, uint32_t n_win, uint32_t n_heads, uint32_t head_dim, float scale) override {
+        fallback_->vit_window_attn_4x4(q, k, v, out, n_win, n_heads, head_dim, scale);
+    }
+
     void matmul(TensorType w_type, const void* w_data, const float* x, float* y, uint32_t batch_m, uint32_t out_dim, uint32_t in_dim, StaticArena& scratch) override {
         fallback_->matmul(w_type, w_data, x, y, batch_m, out_dim, in_dim, scratch);
     }

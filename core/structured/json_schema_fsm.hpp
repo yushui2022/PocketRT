@@ -31,7 +31,12 @@ struct SchemaValueSpec {
     Kind kind = Kind::STRING;
     uint32_t max_length = 64;
     uint32_t max_items = 8;
+    bool has_min = false;
+    bool has_max = false;
+    double min_val = 0.0;
+    double max_val = 0.0;
     std::vector<std::string> enum_values;
+    std::vector<uint32_t> allowed_token_ids; // precomputed vocab subset for ENUM_STRING sparse LM head
     std::vector<std::pair<std::string, std::shared_ptr<SchemaValueSpec>>> fields;
     std::shared_ptr<SchemaValueSpec> array_item;
 };
@@ -54,6 +59,12 @@ public:
     // returns all tokens for that span at once and advances FSM state immediately!
     // When `enable_jump_ahead == false`, emits only 1 token at a time (for ablation benchmarks).
     std::vector<uint32_t> pop_jump_ahead_tokens(bool enable_jump_ahead = true);
+
+    // When the current FSM state restricts legal next tokens to a small precomputed vocab subset
+    // (enum, boolean, integer, number, tool selector, array delimiter), returns that exact superset
+    // so the runtime can run Sparse LM Head (`matvec_rows`) instead of evaluating all 152k-248k rows!
+    // Guaranteed 0 heap allocations and 100% bit-exact logits for every legal token.
+    bool sparse_candidate_tokens(const uint32_t*& out_ids, uint32_t& out_count) const noexcept;
 
     // Select the highest-scoring (or temperature-sampled) vocabulary token whose UTF-8 piece
     // legally advances the current dynamic value state.
@@ -109,7 +120,15 @@ private:
     std::string emitted_json_;
     bool finished_ = false;
 
+    // Precomputed zero-malloc vocab buckets built once at schema compile time for Sparse LM Head
+    std::vector<uint32_t> numeric_token_ids_;
+    std::vector<uint32_t> bool_token_ids_;
+    std::vector<uint32_t> arr_delim_token_ids_;
+    std::vector<uint32_t> tool_name_token_ids_;
+
     static std::shared_ptr<SchemaValueSpec> build_spec_from_node(const JsonNode& node);
+    void build_sparse_token_subsets();
+    void collect_enum_subsets(SchemaValueSpec& spec);
     void advance_deterministic_transitions();
     void enqueue_literal(const std::string& lit);
 

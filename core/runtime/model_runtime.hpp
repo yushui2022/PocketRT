@@ -215,7 +215,9 @@ public:
         QuantizedKVCache& kv_cache,
         StaticArena& arena,
         float* out_last_logits,
-        const int32_t* pos_4d = nullptr
+        const int32_t* pos_4d = nullptr,
+        const uint32_t* active_logit_rows = nullptr,
+        uint32_t num_active_logit_rows = 0
     );
 
 private:
@@ -226,7 +228,9 @@ private:
         QuantizedKVCache& kv_cache,
         StaticArena& arena,
         float* out_last_logits,
-        const int32_t* pos_4d = nullptr
+        const int32_t* pos_4d = nullptr,
+        const uint32_t* active_logit_rows = nullptr,
+        uint32_t num_active_logit_rows = 0
     );
     prt_status_t bind_qwen35_hybrid_layers();
     prt_status_t bind_external_mmproj();
