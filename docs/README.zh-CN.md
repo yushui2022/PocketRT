@@ -23,6 +23,7 @@
 
 <p>
   <a href="#核心技术特性">核心特性</a> ·
+  <a href="MODELS.md">官方模型清单</a> ·
   <a href="#本地一键验证与体积审计">构建与真机实测</a> ·
   <a href="BENCHMARK_REPORT.md">性能与体积报告</a> ·
   <a href="../plan.md">研发总纲</a>
@@ -55,15 +56,15 @@
 4. **安卓真机双 GPU 架构实测（高通 Adreno 740 + ARM Mali-G52，不锁旗舰 NPU！）**：
    - **小米红米 K70（骁龙 8 Gen 2 / `SM8550` / Adreno 740 / Android 16）**：14 枚 Vulkan SPIR-V 算子全过 Oracle（`cos=1.000000`），`Q4_0` 16-op Vulkan 硬件带宽翻倍（`2.10×`），Vulkan 单 `VkCommandBuffer` 层融合 Jump-Ahead 提速 **`3.24×`**，运行时 `AT_HWCAP` `DotProd` + 大小核绑核达 **`1,433.8 tok/s`**（`1.41×`），Dirty RAM **`17.2 MB`**；
    - **RK3568（4×A55 / Mali-G52 / 3.4GB / Android 11）**：Vulkan `1080p NV12 → 448×448` + 1024 块 FNV-1a 哈希提速至 **`8.31 ms/frame`（`8.63×`）**，Dirty RAM **`17.1 MB`**。
-5. **生产级稳定性防护 & `745 KB` iOS SwiftUI Showcase App（[`apps/ios-showcase/`](../apps/ios-showcase/)）**：
-   可控 **Attention-Sink 滑动窗口** + **`Q4_0` KV** + **`prt_session_cancel()` 原子中断** + **超大图片（`4096×3072+`）安全降采样** + **Android `onTrimMemory` 触发 `MADV_DONTNEED` 主动还页** + **20 轮零污染会话隔离**；内置完整可运行的飞行模式实时相机 HUD、离线票据 JSON OCR 与 30 秒 Roofline 跑分海报 App。
+5. **生产级稳定性防护、真增量多轮对话 & `745 KB` iOS SwiftUI Showcase App（[`apps/ios-showcase/`](../apps/ios-showcase/)）**：
+   **100% 零网络纯净运行时**（官方验证模型直链与国内镜像统一收录在 [`docs/MODELS.md`](MODELS.md)）+ **真增量多轮对话（`continue_conversation`，零重算历史 KV）** + 可控 **Attention-Sink 滑动窗口** + **`Q4_0` KV** + **`prt_session_cancel()` 原子中断** + **超大图片（`4096×3072+`）安全降采样** + **Android `onTrimMemory` 触发 `MADV_DONTNEED` 主动还页** + **20 轮零污染会话隔离**；内置完整可运行的飞行模式实时相机 HUD、离线票据 JSON OCR 与 30 秒 Roofline 跑分海报 App。
 
 ---
 
 ## 本地一键验证与体积审计
 
 ```bash
-# 1. 运行八项数值对拍、长上下文按需分页与无损投机解码测试 + 硬件带宽跑分 + Swift XCTest：
+# 1. 运行九项数值对拍、长上下文按需分页、无损投机解码与增量多轮对话测试 + 硬件带宽跑分 + Swift XCTest：
 ./scripts/run_tests_and_bench.sh
 
 # 2. 交叉编译三端通用 PocketRT.xcframework 并执行 iOS arm64 真机净增量审计：

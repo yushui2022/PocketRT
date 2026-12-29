@@ -206,6 +206,7 @@ Java_org_pocketrt_PocketNative_nativeGenerateBitmap(
     jstring jPrompt,
     jint maxNewTokens,
     jfloat temperature,
+    jboolean continueConversation,
     jdoubleArray outMetricsArray
 ) {
     auto* engine = reinterpret_cast<prt_engine_t*>(engineHandle);
@@ -244,6 +245,7 @@ Java_org_pocketrt_PocketNative_nativeGenerateBitmap(
     prt_generation_options_t opts = prt_default_generation_options();
     opts.max_new_tokens = static_cast<uint32_t>(maxNewTokens > 0 ? maxNewTokens : 128);
     opts.temperature = temperature;
+    opts.continue_conversation = (continueConversation == JNI_TRUE);
 
     std::vector<char> out_buf(65536, '\0');
     size_t out_len = 0;

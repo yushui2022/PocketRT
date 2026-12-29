@@ -90,6 +90,7 @@ internal object PocketNative {
         prompt: String,
         maxNewTokens: Int,
         temperature: Float,
+        continueConversation: Boolean,
         outMetrics: DoubleArray
     ): String?
     @JvmStatic external fun nativeExtractJsonBitmap(
@@ -231,19 +232,20 @@ class PocketEngine(
         return PocketMemoryStats(raw[0], raw[1], raw[2], raw[3])
     }
 
-    /** Multimodal or text-only Q&A generation. */
+    /** Multimodal or text-only Q&A generation (set `continueConversation = true` for incremental multi-turn KV reuse). */
     suspend fun generate(
         prompt: String,
         bitmap: Bitmap? = null,
         maxNewTokens: Int = 128,
-        temperature: Float = 0.0f
+        temperature: Float = 0.0f,
+        continueConversation: Boolean = false
     ): Pair<String, PocketPerfMetrics> = withContext(Dispatchers.Default) {
         callMutex.withLock {
             check(!closed.get() && handle != 0L && sessionHandle != 0L) { "PocketEngine is closed" }
             PocketNative.nativeClearCancelSession(sessionHandle)
             val rawMetrics = DoubleArray(13)
             val text = PocketNative.nativeGenerateBitmap(
-                handle, sessionHandle, bitmap, prompt, maxNewTokens, temperature, rawMetrics
+                handle, sessionHandle, bitmap, prompt, maxNewTokens, temperature, continueConversation, rawMetrics
             ) ?: error("PocketRT nativeGenerateBitmap failed")
             text to parseMetrics(rawMetrics)
         }

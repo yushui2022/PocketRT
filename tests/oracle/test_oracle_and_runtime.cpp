@@ -968,6 +968,71 @@ void test_lossless_speculative_decoding() {
     ::unlink(gguf_path.c_str());
 }
 
+void test_incremental_multiturn_conversation() {
+    std::printf("\n[9/9] Incremental Multi-Turn Conversation (KV Continuity & Bit-Exact Parity)...\n");
+
+    const std::string gguf_path = get_tmp_path("pocketrt_multiturn_test.gguf");
+    CHECK(build_test_multimodal_gguf(gguf_path, "minicpmv"), "Failed to write multiturn test GGUF");
+
+    prt_engine_config_t cfg = prt_default_engine_config();
+    cfg.backend = PRT_BACKEND_KLEIDIAI_CPU;
+    cfg.memory_tier = PRT_MEM_TIER_4GB_STRICT;
+    cfg.max_context_tokens = 256;
+
+    prt_engine_t* eng = nullptr;
+    prt_session_t* s_inc = nullptr;
+    prt_session_t* s_ref = nullptr;
+    CHECK(prt_engine_create(gguf_path.c_str(), &cfg, &eng) == PRT_OK, "Multiturn engine create failed");
+    CHECK(prt_session_create(eng, &s_inc) == PRT_OK && prt_session_create(eng, &s_ref) == PRT_OK,
+          "Multiturn session create failed");
+
+    // Turn 1 (fresh) + Turn 2 (incremental continue_conversation = true)
+    const char* p1 = "User: Receipt FamilyMart 38.5 CNY\nAssistant: ";
+    const char* p2 = "\nUser: Currency?\nAssistant: ";
+    char t1_out[1024] = {0}, t2_inc[1024] = {0}, t2_ref[1024] = {0};
+    prt_perf_metrics_t m1 {}, m2_inc {}, m2_ref {};
+
+    prt_generation_options_t o1 = prt_default_generation_options();
+    o1.max_new_tokens = 12;
+    o1.temperature = 0.0f;
+    o1.enable_speculative_decode = true;
+    o1.continue_conversation = false;
+    CHECK(prt_session_generate(s_inc, p1, nullptr, &o1, nullptr, nullptr, t1_out, sizeof(t1_out), nullptr, &m1) == PRT_OK,
+          "Turn 1 failed");
+    const uint32_t kv_after_t1 = prt_session_current_context_tokens(s_inc);
+
+    DecodeAllocationTracker::reset_violations();
+    prt_generation_options_t o2 = o1;
+    o2.max_new_tokens = 12;
+    o2.continue_conversation = true;
+    CHECK(prt_session_generate(s_inc, p2, nullptr, &o2, nullptr, nullptr, t2_inc, sizeof(t2_inc), nullptr, &m2_inc) == PRT_OK,
+          "Turn 2 incremental failed");
+    const uint32_t kv_after_t2 = prt_session_current_context_tokens(s_inc);
+
+    // Reference: single fresh prefill of `p1 + t1_out + p2` must produce the EXACT same Turn 2 tokens!
+    std::string combined = std::string(p1) + std::string(t1_out) + std::string(p2);
+    prt_generation_options_t o_ref = o1;
+    o_ref.max_new_tokens = 12;
+    o_ref.continue_conversation = false;
+    CHECK(prt_session_generate(s_ref, combined.c_str(), nullptr, &o_ref, nullptr, nullptr, t2_ref, sizeof(t2_ref), nullptr, &m2_ref) == PRT_OK,
+          "Reference combined turn failed");
+
+    CHECK(kv_after_t2 > kv_after_t1, "Expected incremental KV length to grow (%u -> %u)", kv_after_t1, kv_after_t2);
+    CHECK(m2_inc.prompt_tokens < m2_ref.prompt_tokens,
+          "Expected incremental prefill (%u tok) < full re-prefill (%u tok)", m2_inc.prompt_tokens, m2_ref.prompt_tokens);
+    CHECK(std::string(t2_inc) == std::string(t2_ref),
+          "Incremental Turn 2 diverged from full re-prefill!\n  Inc: [%s]\n  Ref: [%s]", t2_inc, t2_ref);
+    CHECK(DecodeAllocationTracker::violation_count() == 0, "Decode alloc violation during incremental Turn 2!");
+
+    std::printf("  PASS Multi-Turn KV   | Turn 2 Bit-Exact vs Full Re-Prefill | Prefill: %u vs %u tok | KV: %u -> %u | Allocs=0\n",
+                m2_inc.prompt_tokens, m2_ref.prompt_tokens, kv_after_t1, kv_after_t2);
+
+    prt_session_destroy(s_inc);
+    prt_session_destroy(s_ref);
+    prt_engine_destroy(eng);
+    ::unlink(gguf_path.c_str());
+}
+
 } // namespace
 
 int main() {
@@ -980,9 +1045,10 @@ int main() {
     test_production_hardening_q4kv_cancel_oversized_isolation();
     test_long_context_demand_paged_kv_and_sliding_sink();
     test_lossless_speculative_decoding();
+    test_incremental_multiturn_conversation();
 
     if (g_failures == 0) {
-        std::printf("\nALL 8 POCKETRT ORACLE & RUNTIME SUITES PASSED (0 failures).\n");
+        std::printf("\nALL 9 POCKETRT ORACLE & RUNTIME SUITES PASSED (0 failures).\n");
         return 0;
     }
     std::fprintf(stderr, "\nFAILED with %d error(s).\n", g_failures);

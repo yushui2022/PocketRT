@@ -25,6 +25,7 @@
   <a href="#why-pocketrt">Why PocketRT</a> ·
   <a href="#three-real-world-mobile-workloads-zero-gimmicks">Workloads</a> ·
   <a href="#3-line-quickstart">3-Line SDK</a> ·
+  <a href="docs/MODELS.md">Model Catalog</a> ·
   <a href="#build-verify--audit-locally">Build &amp; Device Test</a> ·
   <a href="docs/BENCHMARK_REPORT.md">Benchmarks</a> ·
   <a href="plan.md">Architecture Plan</a>
@@ -49,7 +50,7 @@ Instead of bundling 350+ MB of monolithic C++ subtrees and generic ONNX runtimes
 | **Linked iOS `arm64` App Delta** | Tens of MBs | **`+319.2 KB` (`+0.312 MB`)** with separated `.dSYM` & vectorized `FEAT_DotProd` `4-M` `SDOT` |
 | **4GB iPhone 13 Multi-VLM + 16-Core ANE + 32K Demand-Paged KV** | Single-model demos or Jetsam crash on 2B VLMs / >2K ctx | **All 4 distinct VLM families verified live on 4GB iPhone 13 with `0` decode `malloc`s: `LiquidAI/LFM2.5-VL-450M` (`16K` ctx, `84–88 ms` ANE, `107.5 / 141.6 tok/s`, `47.6 MB` RAM), `SmolVLM2-500M` (`4K` ctx, `83.6 ms` ANE, `73.1 / 100.8 tok/s`, `33.4 MB` RAM), `MiniCPM-V-4.7-1B` (`32K` ctx needle hit @ `3,577` tok, `37.8–42.0 tok/s`, `89.6 -> 77.6 MB` post-trim), and `Qwen3-VL-2B-Instruct` (`1.83 GB` mmap, `4K` auto `Q4_0` KV, `144 ms` ANE, only `74.2 MB` RAM!)** |
 | **Physical Android Verified (Adreno 740 + Mali-G52)** | Locked to latest flagship Snapdragon NPU only | **Verified on Xiaomi Redmi K70 (`SM8550` / Adreno 740, `3.24×` layer-fused Vulkan Jump-Ahead, `2.10×` Q4_0 HW BW, `1,433.8 tok/s` DotProd CPU) & low-end RK3568 (`Mali-G52`, 3.4GB, `8.63×` NV12 Vulkan preprocess = `8.31 ms/frame`), `17.2 MB` Dirty RAM, `0` decode allocs** |
-| **Lossless Speculative Decode & Long-Context Hardening** | Crashes on large photos/long ctx, no cancel or spec decode | **Zero-weight `M=4` Lossless Speculative Decoding (`1.19×–1.30×` exact bit-match on 2-core A15 up to `118.4 tok/s`, `1.40×–1.71×` on M5 Max up to `623.5 tok/s`, extensible `DraftProvider` for DSpark/EAGLE), demand-paged `mmap` KV + `MADV_FREE_REUSABLE`/`MADV_DONTNEED`, Attention-Sink sliding window, `Q4_0` KV, atomic `cancel()`, & `4096×3072+` image clamp** |
+| **Lossless Speculative Decode & Long-Context Hardening** | Crashes on large photos/long ctx, no cancel or spec decode | **Zero-weight `M=4` Lossless Speculative Decoding (`1.19×–1.30×` exact bit-match on 2-core A15 up to `118.4 tok/s`, `1.40×–1.71×` on M5 Max up to `623.5 tok/s`, extensible `DraftProvider` for DSpark/EAGLE), incremental multi-turn KV (`continue_conversation`), demand-paged `mmap` KV + `MADV_FREE_REUSABLE`/`MADV_DONTNEED`, Attention-Sink sliding window, `Q4_0` KV, atomic `cancel()`, & `4096×3072+` image clamp** |
 | **Structured JSON & Tool Calls** | Token-by-token full-vocab logit masking | **Jump-Ahead Compressed FSM + Sparse FSM-Masked LM Head (`matvec_rows`) (`1.26×–3.24×` faster, up to `6.09×` fewer weight reads, bit-exact logits)** |
 
 ---
@@ -102,7 +103,7 @@ PocketEngine(
 ## Build, Verify & Audit Locally
 
 ```bash
-# 1. Run 8-part Differential Numerical Oracle (FP32 Ref vs KleidiAI-NEON vs Metal/Vulkan + Q4_0 KV + Cancel + Oversized Clamp + Demand-Paged 32K KV/Sink + Lossless M=4 Speculative Decode),
+# 1. Run 9-part Differential Numerical Oracle (FP32 Ref vs KleidiAI-NEON vs Metal/Vulkan + Q4_0 KV + Cancel + Oversized Clamp + Demand-Paged 32K KV/Sink + Lossless M=4 Speculative Decode + Incremental Multi-Turn),
 #    Hardware Roofline Benchmark, and Swift Package XCTests:
 ./scripts/run_tests_and_bench.sh
 
