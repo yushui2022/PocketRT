@@ -1,0 +1,122 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Subgroup-accelerated Causal GQA over Q8_0 KV Cache (head_dim <= 256, local_size_x = 64):
+//   - 1 lane = 1 aligned uint32 word (4 contiguous int8 quants = vec4!) inside a BlockQ8_0.
+//   - 8x fewer FP16 scale unpacks, 4x fewer SSBO word loads, zero byte-load branching, native exp2().
+//   - On Adreno 740 (wave=64): gl_NumSubgroups == 1 -> ZERO shared memory & ZERO barriers per token.
+//   - On Mali-G52 (wave=8): 2 barriers across 8 subgroup partials (vs 9/token in baseline).
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer KCacheBuf { uint k_words[]; };
+layout(std430, binding = 1) readonly buffer VCacheBuf { uint v_words[]; };
+layout(std430, binding = 2) readonly buffer QBuf      { vec4 q_vec4[]; };
+layout(std430, binding = 3) writeonly buffer OutBuf   { vec4 out_vec4[]; };
+
+layout(push_constant) uniform AttnPush {
+    uint batch_m;
+    uint start_pos;
+    uint n_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    uint blocks_per_head;
+    float scale;
+} pc;
+
+shared float s_sg[8];
+
+const float kLog2e = 1.4426950408889634;
+
+vec4 unpack_s8x4(uint qw) {
+    return vec4(
+        float(bitfieldExtract(int(qw), 0, 8)),
+        float(bitfieldExtract(int(qw), 8, 8)),
+        float(bitfieldExtract(int(qw), 16, 8)),
+        float(bitfieldExtract(int(qw), 24, 8))
+    );
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint h = gl_WorkGroupID.x;
+    uint m = gl_WorkGroupID.y;
+    if (h >= pc.n_heads || m >= pc.batch_m) return;
+
+    uint hd_v4 = pc.head_dim >> 2;
+    bool active_lane = (tid < hd_v4);
+    uint group_ratio = pc.n_heads / pc.n_kv_heads;
+    uint kvh = h / group_ratio;
+    uint causal_len = pc.start_pos + m + 1u;
+    uint q_v4_base = (m * pc.n_heads + h) * hd_v4;
+    uint kv_head_bytes = pc.blocks_per_head * 34u;
+    uint kv_pos_stride = pc.n_kv_heads * kv_head_bytes;
+
+    // 1 lane = 1 uint32 (4 elements) of qs inside BlockQ8_0 (8 lanes = 1 block of 32 elems)
+    uint blk = tid >> 3;
+    uint w_in = tid & 7u;
+    uint lane_blk_off = kvh * kv_head_bytes + blk * 34u;
+
+    vec4 q_reg = active_lane ? q_vec4[q_v4_base + tid] : vec4(0.0);
+    vec4 o_reg = vec4(0.0);
+
+    float m_prev = 0.0;
+    float l_acc = 0.0;
+    bool single_sg = (gl_NumSubgroups == 1u);
+
+    for (uint t = 0u; t < causal_len; ++t) {
+        uint boff = t * kv_pos_stride + lane_blk_off;
+        uint bw = boff >> 2;
+        uint is_odd = boff & 2u;
+
+        float dot_p = 0.0;
+        if (active_lane) {
+            uint hdr_k = k_words[bw];
+            float sc_k = unpackHalf2x16((is_odd == 0u) ? (hdr_k & 0xFFFFu) : (hdr_k >> 16)).x;
+            uint qw_k = (is_odd == 0u)
+                ? ((k_words[bw + w_in] >> 16) | (k_words[bw + w_in + 1u] << 16))
+                : k_words[bw + w_in + 1u];
+            dot_p = dot(q_reg, unpack_s8x4(qw_k)) * sc_k;
+        }
+
+        float dot_sum = subgroupAdd(dot_p);
+        if (!single_sg) {
+            if (subgroupElect()) s_sg[gl_SubgroupID] = dot_sum;
+            memoryBarrierShared();
+            barrier();
+            float total = 0.0;
+            for (uint s = 0u; s < gl_NumSubgroups; ++s) total += s_sg[s];
+            dot_sum = total;
+            barrier();
+        }
+        float score = dot_sum * pc.scale;
+
+        float corr = 0.0;
+        float p = 1.0;
+        if (t == 0u) {
+            m_prev = score;
+            l_acc = 1.0;
+        } else {
+            float m_new = max(m_prev, score);
+            corr = exp2((m_prev - m_new) * kLog2e);
+            p = exp2((score - m_new) * kLog2e);
+            l_acc = l_acc * corr + p;
+            m_prev = m_new;
+        }
+
+        if (active_lane) {
+            uint hdr_v = v_words[bw];
+            float sc_v = unpackHalf2x16((is_odd == 0u) ? (hdr_v & 0xFFFFu) : (hdr_v >> 16)).x;
+            uint qw_v = (is_odd == 0u)
+                ? ((v_words[bw + w_in] >> 16) | (v_words[bw + w_in + 1u] << 16))
+                : v_words[bw + w_in + 1u];
+            o_reg = o_reg * corr + (p * sc_v) * unpack_s8x4(qw_v);
+        }
+    }
+
+    if (active_lane) {
+        float inv_l = (l_acc > 0.0) ? (1.0 / l_acc) : 0.0;
+        out_vec4[q_v4_base + tid] = o_reg * inv_l;
+    }
+}

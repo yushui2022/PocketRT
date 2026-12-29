@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <vector>
@@ -387,6 +388,34 @@ public:
         matmul(w_type, w_data, x, y, 1, out_dim, in_dim, scratch);
     }
 
+    void matvec_pair(
+        TensorType w_type,
+        const void* w_a,
+        const void* w_b,
+        const float* x,
+        float* y_a,
+        float* y_b,
+        uint32_t out_a,
+        uint32_t out_b,
+        uint32_t in_dim,
+        StaticArena& scratch
+    ) override {
+        fallback_->matvec_pair(w_type, w_a, w_b, x, y_a, y_b, out_a, out_b, in_dim, scratch);
+    }
+
+    void matvec_rows(
+        TensorType w_type,
+        const void* w_data,
+        const float* x,
+        float* y_sparse_by_id,
+        const uint32_t* row_ids,
+        uint32_t num_rows,
+        uint32_t in_dim,
+        StaticArena& scratch
+    ) override {
+        fallback_->matvec_rows(w_type, w_data, x, y_sparse_by_id, row_ids, num_rows, in_dim, scratch);
+    }
+
     void matmul(
         TensorType w_type,
         const void* w_data,
@@ -436,14 +465,22 @@ public:
             return;
         }
 
-        const bool use_sg_q4 = (w_type == TensorType::Q4_0 && pipe_q4_0_sg_ != VK_NULL_HANDLE &&
-                                (in_dim & 63u) == 0 && (w_byte_off & 3u) == 0);
-        if (use_sg_q4) pipe = pipe_q4_0_sg_;
-        const uint32_t rows_per_wg = use_sg_q4
-            ? ((64u / subgroup_size_) * 4u)
-            : ((w_type == TensorType::Q4_0) ? 8u : 4u);
+        uint32_t rows_per_wg = 4u;
+        uint32_t gy = batch_m;
+        if (batch_m >= 3u && subgroup_size_ >= 32u && w_type == TensorType::Q4_0 &&
+            pipe_q4_0_gemm_sg_ != VK_NULL_HANDLE &&
+            (in_dim & 63u) == 0u && (w_byte_off & 3u) == 0u) {
+            pipe = pipe_q4_0_gemm_sg_;
+            rows_per_wg = 8u;
+            gy = (batch_m + 3u) / 4u;
+        } else {
+            pipe = select_matmul_dispatch(w_type, in_dim, w_byte_off, rows_per_wg);
+        }
+        if (pipe == VK_NULL_HANDLE) {
+            fallback_->matmul(w_type, w_data, x, y, batch_m, out_dim, in_dim, scratch);
+            return;
+        }
         const uint32_t gx = (out_dim + rows_per_wg - 1u) / rows_per_wg;
-        const uint32_t gy = batch_m;
         if (gx > max_wg_count_[0] || gy > max_wg_count_[1]) {
             fallback_->matmul(w_type, w_data, x, y, batch_m, out_dim, in_dim, scratch);
             return;
@@ -512,9 +549,8 @@ public:
             out_buf_.buf, 0, align4_up(y_bytes),
             dummy_buf_.buf, 0, dummy_buf_.size);
 
-        const bool use_sg_q4 = (pipe_q4_0_sg_ != VK_NULL_HANDLE && (in_dim & 63u) == 0 && (w_byte_off & 3u) == 0);
-        VkPipeline q4_pipe = use_sg_q4 ? pipe_q4_0_sg_ : pipe_q4_0_;
-        const uint32_t rows_per_wg = use_sg_q4 ? ((64u / subgroup_size_) * 4u) : 8u;
+        uint32_t rows_per_wg = 8u;
+        VkPipeline q4_pipe = select_matmul_dispatch(TensorType::Q4_0, in_dim, w_byte_off, rows_per_wg);
         const uint32_t gx = (out_dim + rows_per_wg - 1u) / rows_per_wg;
         MatmulPushHost pc {w_byte_off, 1u, out_dim, in_dim, 0u, 0u};
 
@@ -603,7 +639,8 @@ public:
             dummy_buf_.buf, 0, dummy_buf_.size,
             out_buf_.buf, 0, align4_up(xy_bytes));
         NormPushHost pc {batch_m, dim, eps, 0u};
-        if (!submit_single(pipe_rmsnorm_, 0, &pc, sizeof(pc), batch_m, 1, 1)) {
+        VkPipeline rms_pipe = (pipe_rmsnorm_sg_ != VK_NULL_HANDLE) ? pipe_rmsnorm_sg_ : pipe_rmsnorm_;
+        if (!submit_single(rms_pipe, 0, &pc, sizeof(pc), batch_m, 1, 1)) {
             fallback_->rmsnorm(x, weight, y, batch_m, dim, eps);
             return;
         }
@@ -703,6 +740,31 @@ public:
         fallback_->gated_delta_net_step(q, k, v, alpha, beta, dt_bias, a_neg, S, out, Hk, Hv, Sk, Sv, out_scale);
     }
 
+    void ssm_conv1d_silu_step(
+        const float* xt, const float* cw, float* conv_state, float* out,
+        uint32_t conv_ch, uint32_t Kc
+    ) override {
+        fallback_->ssm_conv1d_silu_step(xt, cw, conv_state, out, conv_ch, Kc);
+    }
+
+    void gated_rmsnorm_silu(
+        float* inout, const float* z, const float* weight,
+        uint32_t n_heads, uint32_t head_dim, float eps
+    ) override {
+        fallback_->gated_rmsnorm_silu(inout, z, weight, n_heads, head_dim, eps);
+    }
+
+    void mul_sigmoid_inplace(float* y, const float* gate, uint32_t n) override {
+        fallback_->mul_sigmoid_inplace(y, gate, n);
+    }
+
+    void vit_window_attn_4x4(
+        const float* q, const float* k, const float* v, float* out,
+        uint32_t n_win, uint32_t n_heads, uint32_t head_dim, float scale
+    ) override {
+        fallback_->vit_window_attn_4x4(q, k, v, out, n_win, n_heads, head_dim, scale);
+    }
+
     void vit_bidirectional_attn(
         const float* q, const float* k, const float* v, float* out,
         uint32_t n_tok, uint32_t n_heads, uint32_t head_dim, float scale, StaticArena& scratch
@@ -766,7 +828,8 @@ public:
             out_buf_.buf, 0, align4_up(q_bytes));
 
         AttnPushHost pc {batch_m, start_pos, n_heads, n_kv_heads, head_dim, kv_cache.blocks_per_head(), scale};
-        if (!submit_single(pipe_gqa_, 0, &pc, sizeof(pc), n_heads, batch_m, 1)) {
+        VkPipeline gqa_pipe = (pipe_gqa_sg_ != VK_NULL_HANDLE && head_dim <= 256u) ? pipe_gqa_sg_ : pipe_gqa_;
+        if (!submit_single(gqa_pipe, 0, &pc, sizeof(pc), n_heads, batch_m, 1)) {
             run_gqa_cpu_without_write(layer_idx, q, attn_out, batch_m, start_pos,
                                       n_heads, n_kv_heads, head_dim, scale, kv_cache, scratch);
             return;
@@ -1283,18 +1346,27 @@ public:
         };
         auto emit_lin = [&](VkDescriptorSet ds, TensorType t, uint32_t eff_m,
                             uint32_t out_d, uint32_t in_d, uint32_t x_off_e) {
-            const bool use_sg = (t == TensorType::Q4_0 && pipe_q4_0_sg_ != VK_NULL_HANDLE && (in_d & 63u) == 0);
-            VkPipeline p = use_sg ? pipe_q4_0_sg_ : select_matmul_pipeline(t, in_d, 0);
-            const uint32_t rows_wg = use_sg ? ((64u / subgroup_size_) * 4u) : ((t == TensorType::Q4_0) ? 8u : 4u);
+            uint32_t rows_wg = 4u;
+            uint32_t gy = eff_m;
+            VkPipeline p = VK_NULL_HANDLE;
+            if (eff_m >= 3u && subgroup_size_ >= 32u && t == TensorType::Q4_0 &&
+                pipe_q4_0_gemm_sg_ != VK_NULL_HANDLE && (in_d & 63u) == 0u) {
+                p = pipe_q4_0_gemm_sg_;
+                rows_wg = 8u;
+                gy = (eff_m + 3u) / 4u;
+            } else {
+                p = select_matmul_dispatch(t, in_d, 0u, rows_wg);
+            }
             MatmulPushHost pc {0u, eff_m, out_d, in_d, x_off_e, 0u};
             fn_.cmd_bind_pipe(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, p);
             fn_.cmd_bind_ds(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 1, &ds, 0, nullptr);
             fn_.cmd_push_consts(cmd_buf_, pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-            fn_.cmd_dispatch(cmd_buf_, (out_d + rows_wg - 1u) / rows_wg, eff_m, 1);
+            fn_.cmd_dispatch(cmd_buf_, (out_d + rows_wg - 1u) / rows_wg, gy, 1);
         };
         auto emit_rms = [&](VkDescriptorSet ds, uint32_t rows, uint32_t dim) {
             NormPushHost pc {rows, dim, gd_.rms_eps, 0u};
-            fn_.cmd_bind_pipe(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_rmsnorm_);
+            VkPipeline p = (pipe_rmsnorm_sg_ != VK_NULL_HANDLE) ? pipe_rmsnorm_sg_ : pipe_rmsnorm_;
+            fn_.cmd_bind_pipe(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, p);
             fn_.cmd_bind_ds(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 1, &ds, 0, nullptr);
             fn_.cmd_push_consts(cmd_buf_, pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
             fn_.cmd_dispatch(cmd_buf_, rows, 1, 1);
@@ -1353,7 +1425,8 @@ public:
 
             {
                 AttnPushHost ap {batch_m, start_pos, gd_.n_heads, gd_.n_kv_heads, gd_.head_dim, bph, attn_scale};
-                fn_.cmd_bind_pipe(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_gqa_);
+                VkPipeline gqa_p = (pipe_gqa_sg_ != VK_NULL_HANDLE && gd_.head_dim <= 256u) ? pipe_gqa_sg_ : pipe_gqa_;
+                fn_.cmd_bind_pipe(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, gqa_p);
                 fn_.cmd_bind_ds(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 1, &gl.ds_gqa, 0, nullptr);
                 fn_.cmd_push_consts(cmd_buf_, pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ap), &ap);
                 fn_.cmd_dispatch(cmd_buf_, gd_.n_heads, batch_m, 1);
@@ -1544,6 +1617,40 @@ private:
             case TensorType::Q4_K: return (in_dim % 256u == 0u) ? pipe_q4_k_ : VK_NULL_HANDLE;
             case TensorType::F32:  return pipe_f32_;
             default: return VK_NULL_HANDLE;
+        }
+    }
+
+    VkPipeline select_matmul_dispatch(TensorType t, uint32_t in_dim, uint32_t w_byte_off, uint32_t& out_rows_per_wg) const noexcept {
+        const bool aligned_w = (w_byte_off & 3u) == 0u;
+        const uint32_t sg_per_wg = (subgroup_size_ > 0u) ? (64u / subgroup_size_) : 1u;
+        switch (t) {
+            case TensorType::Q4_0:
+                if (pipe_q4_0_sg_ != VK_NULL_HANDLE && aligned_w && (in_dim & 63u) == 0u) {
+                    out_rows_per_wg = sg_per_wg * 4u;
+                    return pipe_q4_0_sg_;
+                }
+                out_rows_per_wg = 8u;
+                return (in_dim % 32u == 0u) ? pipe_q4_0_ : VK_NULL_HANDLE;
+            case TensorType::Q8_0:
+                if (pipe_q8_0_sg_ != VK_NULL_HANDLE && aligned_w && (in_dim & 63u) == 0u) {
+                    out_rows_per_wg = sg_per_wg * 4u;
+                    return pipe_q8_0_sg_;
+                }
+                out_rows_per_wg = 4u;
+                return (in_dim % 32u == 0u) ? pipe_q8_0_ : VK_NULL_HANDLE;
+            case TensorType::Q4_K:
+                if (pipe_q4_k_sg_ != VK_NULL_HANDLE && aligned_w && (in_dim % 256u) == 0u) {
+                    out_rows_per_wg = sg_per_wg * 2u;
+                    return pipe_q4_k_sg_;
+                }
+                out_rows_per_wg = 4u;
+                return (in_dim % 256u == 0u) ? pipe_q4_k_ : VK_NULL_HANDLE;
+            case TensorType::F32:
+                out_rows_per_wg = 4u;
+                return pipe_f32_;
+            default:
+                out_rows_per_wg = 4u;
+                return VK_NULL_HANDLE;
         }
     }
 
@@ -1802,12 +1909,16 @@ private:
             fn_.get_phys_props2(phys_dev_, &p2);
             const VkSubgroupFeatureFlags req_ops =
                 VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
-            if ((sg.supportedOperations & req_ops) == req_ops &&
+            const char* disable_sg = std::getenv("POCKETRT_DISABLE_VK_SG");
+            const bool sg_disabled = (disable_sg && disable_sg[0] == '1');
+            if (!sg_disabled &&
+                (sg.supportedOperations & req_ops) == req_ops &&
                 (sg.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0 &&
                 sg.subgroupSize >= 8u && sg.subgroupSize <= 64u &&
                 (64u % sg.subgroupSize) == 0u) {
                 has_subgroup_arith_ = true;
                 subgroup_size_ = sg.subgroupSize;
+                has_subgroup_shuffle_ = (sg.supportedOperations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0;
             }
         }
         return true;
@@ -2011,10 +2122,6 @@ private:
             if ((dst) == VK_NULL_HANDLE) return false;
 
         BUILD_PIPE(pipe_q4_0_,      k_q4_0_matmul)
-        if (has_subgroup_arith_) {
-            pipe_q4_0_sg_ = make_pipeline(vk_spv::k_q4_0_matmul_sg,
-                                          sizeof(vk_spv::k_q4_0_matmul_sg) / sizeof(uint32_t));
-        }
         BUILD_PIPE(pipe_q8_0_,      k_q8_0_matmul)
         BUILD_PIPE(pipe_q4_k_,      k_q4_k_matmul)
         BUILD_PIPE(pipe_f32_,       k_f32_matmul)
@@ -2027,6 +2134,22 @@ private:
         BUILD_PIPE(pipe_gqa_,       k_gqa_attention_q8kv)
         BUILD_PIPE(pipe_add_,       k_vec_add_bias)
         BUILD_PIPE(pipe_kv_write_,  k_kv_write_q8)
+        if (has_subgroup_arith_) {
+            pipe_q4_0_sg_    = make_pipeline(vk_spv::k_q4_0_matmul_sg,
+                                             sizeof(vk_spv::k_q4_0_matmul_sg) / sizeof(uint32_t));
+            if (has_subgroup_shuffle_ && subgroup_size_ >= 32u) {
+                pipe_q4_0_gemm_sg_ = make_pipeline(vk_spv::k_q4_0_gemm_sg,
+                                                   sizeof(vk_spv::k_q4_0_gemm_sg) / sizeof(uint32_t));
+            }
+            pipe_q8_0_sg_    = make_pipeline(vk_spv::k_q8_0_matmul_sg,
+                                             sizeof(vk_spv::k_q8_0_matmul_sg) / sizeof(uint32_t));
+            pipe_q4_k_sg_    = make_pipeline(vk_spv::k_q4_k_matmul_sg,
+                                             sizeof(vk_spv::k_q4_k_matmul_sg) / sizeof(uint32_t));
+            pipe_rmsnorm_sg_ = make_pipeline(vk_spv::k_rmsnorm_sg,
+                                             sizeof(vk_spv::k_rmsnorm_sg) / sizeof(uint32_t));
+            pipe_gqa_sg_     = make_pipeline(vk_spv::k_gqa_attention_q8kv_sg,
+                                             sizeof(vk_spv::k_gqa_attention_q8kv_sg) / sizeof(uint32_t));
+        }
         #undef BUILD_PIPE
 
         // Optional GPU timestamp query pool for pure HW kernel profiling
@@ -2044,7 +2167,7 @@ private:
         const VkDeviceSize io_sz = (ram <= (5ULL * 1024ULL * 1024ULL * 1024ULL))
             ? (4ULL * 1024ULL * 1024ULL)
             : (8ULL * 1024ULL * 1024ULL);
-        const VkDeviceSize stage_sz = hybrid_dispatch_ ? 256u : (8ULL * 1024ULL * 1024ULL);
+        const VkDeviceSize stage_sz = hybrid_dispatch_ ? 4096u : (8ULL * 1024ULL * 1024ULL);
 
         if (!create_host_buffer(in_buf_, io_sz) ||
             !create_host_buffer(in2_buf_, io_sz) ||
@@ -2093,40 +2216,236 @@ private:
             }
         }
 
-        // Also validate subgroup-accelerated Q4_0 pipeline (if enabled) with in_dim = 64.
+        auto drop_pipe = [&](VkPipeline& p) {
+            if (p != VK_NULL_HANDLE) {
+                fn_.destroy_pipeline(device_, p, nullptr);
+                p = VK_NULL_HANDLE;
+            }
+        };
+        const uint32_t sg_per_wg = (subgroup_size_ > 0u) ? (64u / subgroup_size_) : 1u;
+
+        // Validate all subgroup-accelerated pipelines across every subgroup in a 64-thread workgroup;
+        // if any quirky mobile driver misbehaves, disable only that optional *_sg pipeline cleanly.
         if (pipe_q4_0_sg_ != VK_NULL_HANDLE) {
-            alignas(4) float w64[256];
-            alignas(4) float x64[64];
-            for (int i = 0; i < 256; ++i) w64[i] = static_cast<float>((i % 17) - 8) * 0.1f;
-            for (int i = 0; i < 64; ++i) x64[i] = static_cast<float>((i % 9) - 4) * 0.2f;
-            BlockQ4_0 q64[8];
-            for (int r = 0; r < 4; ++r) quantize_row_q4_0(w64 + r * 64, q64 + r * 2, 64);
-            float ry[4] = {0}, gy[4] = {0};
-            fallback_->matvec(TensorType::Q4_0, q64, x64, ry, 4, 64, dummy_arena);
-            std::memcpy(weight_stage_buf_.mapped, q64, sizeof(q64));
-            std::memcpy(in_buf_.mapped, x64, sizeof(x64));
-            flush_buffer(weight_stage_buf_, 0, sizeof(q64));
-            flush_buffer(in_buf_, 0, sizeof(x64));
+            const uint32_t rows = sg_per_wg * 4u;
+            const uint32_t dim = 64u;
+            std::vector<float> wf(rows * dim), xf(dim), ry(rows), gy(rows);
+            for (uint32_t i = 0; i < rows * dim; ++i) wf[i] = static_cast<float>((static_cast<int>(i) % 17) - 8) * 0.1f;
+            for (uint32_t i = 0; i < dim; ++i) xf[i] = static_cast<float>((static_cast<int>(i) % 9) - 4) * 0.2f;
+            std::vector<BlockQ4_0> wq(rows * (dim / 32u));
+            for (uint32_t r = 0; r < rows; ++r) quantize_row_q4_0(wf.data() + r * dim, wq.data() + r * 2u, dim);
+            fallback_->matvec(TensorType::Q4_0, wq.data(), xf.data(), ry.data(), rows, dim, dummy_arena);
+            const VkDeviceSize wb = wq.size() * sizeof(BlockQ4_0);
+            const VkDeviceSize xb = dim * sizeof(float);
+            const VkDeviceSize yb = rows * sizeof(float);
+            std::memcpy(weight_stage_buf_.mapped, wq.data(), static_cast<size_t>(wb));
+            std::memcpy(in_buf_.mapped, xf.data(), static_cast<size_t>(xb));
+            flush_buffer(weight_stage_buf_, 0, wb);
+            flush_buffer(in_buf_, 0, xb);
             update_desc_set(0,
-                weight_stage_buf_.buf, 0, align4_up(sizeof(q64)),
-                in_buf_.buf, 0, sizeof(x64),
-                out_buf_.buf, 0, sizeof(ry),
+                weight_stage_buf_.buf, 0, align4_up(wb),
+                in_buf_.buf, 0, align4_up(xb),
+                out_buf_.buf, 0, align4_up(yb),
                 dummy_buf_.buf, 0, dummy_buf_.size);
-            MatmulPushHost pc64 {0u, 1u, 4u, 64u, 0u, 0u};
-            if (submit_single(pipe_q4_0_sg_, 0, &pc64, sizeof(pc64), 1, 1, 1)) {
-                invalidate_buffer(out_buf_, 0, sizeof(ry));
-                std::memcpy(gy, out_buf_.mapped, sizeof(ry));
-                for (int i = 0; i < 4; ++i) {
-                    if (!std::isfinite(gy[i]) || std::fabs(gy[i] - ry[i]) > 1e-2f) {
-                        fn_.destroy_pipeline(device_, pipe_q4_0_sg_, nullptr);
-                        pipe_q4_0_sg_ = VK_NULL_HANDLE;
-                        break;
+            MatmulPushHost pc_sg {0u, 1u, rows, dim, 0u, 0u};
+            bool ok = submit_single(pipe_q4_0_sg_, 0, &pc_sg, sizeof(pc_sg), 1, 1, 1);
+            if (ok) {
+                invalidate_buffer(out_buf_, 0, yb);
+                std::memcpy(gy.data(), out_buf_.mapped, static_cast<size_t>(yb));
+                for (uint32_t i = 0; i < rows; ++i) {
+                    if (!std::isfinite(gy[i]) || std::fabs(gy[i] - ry[i]) > 1e-2f) { ok = false; break; }
+                }
+            }
+            if (!ok) drop_pipe(pipe_q4_0_sg_);
+        }
+
+        if (pipe_q4_0_gemm_sg_ != VK_NULL_HANDLE) {
+            // Test partial row-group (out_dim=10, not mult of 8) AND partial M-tile (batch_m=10, not mult of 8).
+            const uint32_t rows = 10u, bm = 10u, dim = 64u;
+            std::vector<float> wf(rows * dim), xf(bm * dim), ry(bm * rows), gy(bm * rows);
+            for (uint32_t i = 0; i < rows * dim; ++i) wf[i] = static_cast<float>((static_cast<int>(i) % 17) - 8) * 0.1f;
+            for (uint32_t i = 0; i < bm * dim; ++i) xf[i] = static_cast<float>((static_cast<int>(i) % 11) - 5) * 0.15f;
+            std::vector<BlockQ4_0> wq(rows * (dim / 32u));
+            for (uint32_t r = 0; r < rows; ++r) quantize_row_q4_0(wf.data() + r * dim, wq.data() + r * 2u, dim);
+            fallback_->matmul(TensorType::Q4_0, wq.data(), xf.data(), ry.data(), bm, rows, dim, dummy_arena);
+            const VkDeviceSize wb = wq.size() * sizeof(BlockQ4_0);
+            const VkDeviceSize xb = xf.size() * sizeof(float);
+            const VkDeviceSize yb = ry.size() * sizeof(float);
+            std::memcpy(weight_stage_buf_.mapped, wq.data(), static_cast<size_t>(wb));
+            std::memcpy(in_buf_.mapped, xf.data(), static_cast<size_t>(xb));
+            flush_buffer(weight_stage_buf_, 0, wb);
+            flush_buffer(in_buf_, 0, xb);
+            update_desc_set(0,
+                weight_stage_buf_.buf, 0, align4_up(wb),
+                in_buf_.buf, 0, align4_up(xb),
+                out_buf_.buf, 0, align4_up(yb),
+                dummy_buf_.buf, 0, dummy_buf_.size);
+            MatmulPushHost pc_g {0u, bm, rows, dim, 0u, 0u};
+            bool ok = submit_single(pipe_q4_0_gemm_sg_, 0, &pc_g, sizeof(pc_g), (rows + 7u) / 8u, (bm + 3u) / 4u, 1);
+            if (ok) {
+                invalidate_buffer(out_buf_, 0, yb);
+                std::memcpy(gy.data(), out_buf_.mapped, static_cast<size_t>(yb));
+                for (size_t i = 0; i < gy.size(); ++i) {
+                    if (!std::isfinite(gy[i]) || std::fabs(gy[i] - ry[i]) > 1e-2f) { ok = false; break; }
+                }
+            }
+            if (!ok) drop_pipe(pipe_q4_0_gemm_sg_);
+        }
+
+        if (pipe_q8_0_sg_ != VK_NULL_HANDLE) {
+            const uint32_t rows = sg_per_wg * 4u;
+            const uint32_t dim = 64u;
+            std::vector<float> wf(rows * dim), xf(dim), ry(rows), gy(rows);
+            for (uint32_t i = 0; i < rows * dim; ++i) wf[i] = static_cast<float>((static_cast<int>(i) % 19) - 9) * 0.08f;
+            for (uint32_t i = 0; i < dim; ++i) xf[i] = static_cast<float>((static_cast<int>(i) % 11) - 5) * 0.15f;
+            std::vector<BlockQ8_0> wq(rows * (dim / 32u));
+            for (uint32_t r = 0; r < rows; ++r) quantize_row_q8_0(wf.data() + r * dim, wq.data() + r * 2u, dim);
+            fallback_->matvec(TensorType::Q8_0, wq.data(), xf.data(), ry.data(), rows, dim, dummy_arena);
+            const VkDeviceSize wb = wq.size() * sizeof(BlockQ8_0);
+            const VkDeviceSize xb = dim * sizeof(float);
+            const VkDeviceSize yb = rows * sizeof(float);
+            std::memcpy(weight_stage_buf_.mapped, wq.data(), static_cast<size_t>(wb));
+            std::memcpy(in_buf_.mapped, xf.data(), static_cast<size_t>(xb));
+            flush_buffer(weight_stage_buf_, 0, wb);
+            flush_buffer(in_buf_, 0, xb);
+            update_desc_set(0,
+                weight_stage_buf_.buf, 0, align4_up(wb),
+                in_buf_.buf, 0, align4_up(xb),
+                out_buf_.buf, 0, align4_up(yb),
+                dummy_buf_.buf, 0, dummy_buf_.size);
+            MatmulPushHost pc_sg {0u, 1u, rows, dim, 0u, 0u};
+            bool ok = submit_single(pipe_q8_0_sg_, 0, &pc_sg, sizeof(pc_sg), 1, 1, 1);
+            if (ok) {
+                invalidate_buffer(out_buf_, 0, yb);
+                std::memcpy(gy.data(), out_buf_.mapped, static_cast<size_t>(yb));
+                for (uint32_t i = 0; i < rows; ++i) {
+                    if (!std::isfinite(gy[i]) || std::fabs(gy[i] - ry[i]) > 1e-2f) { ok = false; break; }
+                }
+            }
+            if (!ok) drop_pipe(pipe_q8_0_sg_);
+        }
+
+        if (pipe_q4_k_sg_ != VK_NULL_HANDLE) {
+            const uint32_t rows = sg_per_wg * 2u;
+            const uint32_t dim = 256u;
+            std::vector<float> wf(rows * dim), xf(dim), ry(rows), gy(rows);
+            for (uint32_t i = 0; i < rows * dim; ++i) wf[i] = static_cast<float>((static_cast<int>(i) % 23) - 11) * 0.05f;
+            for (uint32_t i = 0; i < dim; ++i) xf[i] = static_cast<float>((static_cast<int>(i) % 13) - 6) * 0.12f;
+            std::vector<BlockQ4_K> wq(rows);
+            for (uint32_t r = 0; r < rows; ++r) quantize_row_q4_K(wf.data() + r * dim, wq.data() + r, dim);
+            fallback_->matvec(TensorType::Q4_K, wq.data(), xf.data(), ry.data(), rows, dim, dummy_arena);
+            const VkDeviceSize wb = wq.size() * sizeof(BlockQ4_K);
+            const VkDeviceSize xb = dim * sizeof(float);
+            const VkDeviceSize yb = rows * sizeof(float);
+            std::memcpy(weight_stage_buf_.mapped, wq.data(), static_cast<size_t>(wb));
+            std::memcpy(in_buf_.mapped, xf.data(), static_cast<size_t>(xb));
+            flush_buffer(weight_stage_buf_, 0, wb);
+            flush_buffer(in_buf_, 0, xb);
+            update_desc_set(0,
+                weight_stage_buf_.buf, 0, align4_up(wb),
+                in_buf_.buf, 0, align4_up(xb),
+                out_buf_.buf, 0, align4_up(yb),
+                dummy_buf_.buf, 0, dummy_buf_.size);
+            MatmulPushHost pc_sg {0u, 1u, rows, dim, 0u, 0u};
+            bool ok = submit_single(pipe_q4_k_sg_, 0, &pc_sg, sizeof(pc_sg), 1, 1, 1);
+            if (ok) {
+                invalidate_buffer(out_buf_, 0, yb);
+                std::memcpy(gy.data(), out_buf_.mapped, static_cast<size_t>(yb));
+                for (uint32_t i = 0; i < rows; ++i) {
+                    if (!std::isfinite(gy[i]) || std::fabs(gy[i] - ry[i]) > 1e-2f) { ok = false; break; }
+                }
+            }
+            if (!ok) drop_pipe(pipe_q4_k_sg_);
+        }
+
+        if (pipe_rmsnorm_sg_ != VK_NULL_HANDLE) {
+            const uint32_t bm = 2u, dim = 128u;
+            std::vector<float> xf(bm * dim), wf(dim), ry(bm * dim), gy(bm * dim);
+            for (uint32_t i = 0; i < bm * dim; ++i) xf[i] = std::sin(static_cast<float>(i) * 0.13f);
+            for (uint32_t i = 0; i < dim; ++i) wf[i] = 0.5f + std::cos(static_cast<float>(i) * 0.07f) * 0.3f;
+            fallback_->rmsnorm(xf.data(), wf.data(), ry.data(), bm, dim, 1e-5f);
+            const VkDeviceSize xb = xf.size() * sizeof(float);
+            const VkDeviceSize wb = wf.size() * sizeof(float);
+            std::memcpy(in_buf_.mapped, xf.data(), static_cast<size_t>(xb));
+            std::memcpy(in2_buf_.mapped, wf.data(), static_cast<size_t>(wb));
+            flush_buffer(in_buf_, 0, xb);
+            flush_buffer(in2_buf_, 0, wb);
+            update_desc_set(0,
+                in_buf_.buf, 0, align4_up(xb),
+                in2_buf_.buf, 0, align4_up(wb),
+                dummy_buf_.buf, 0, dummy_buf_.size,
+                out_buf_.buf, 0, align4_up(xb));
+            NormPushHost pc_rms {bm, dim, 1e-5f, 0u};
+            bool ok = submit_single(pipe_rmsnorm_sg_, 0, &pc_rms, sizeof(pc_rms), bm, 1, 1);
+            if (ok) {
+                invalidate_buffer(out_buf_, 0, xb);
+                std::memcpy(gy.data(), out_buf_.mapped, static_cast<size_t>(xb));
+                for (uint32_t i = 0; i < bm * dim; ++i) {
+                    if (!std::isfinite(gy[i]) || std::fabs(gy[i] - ry[i]) > 1e-3f) { ok = false; break; }
+                }
+            }
+            if (!ok) drop_pipe(pipe_rmsnorm_sg_);
+        }
+
+        if (pipe_gqa_sg_ != VK_NULL_HANDLE) {
+            const uint32_t bm = 2u, sp = 4u, nh = 2u, nkvh = 1u, hd = 64u, bph = hd / 32u;
+            const uint32_t total_t = sp + bm;
+            std::vector<float> kf(total_t * nkvh * hd), vf(total_t * nkvh * hd), qf(bm * nh * hd);
+            for (size_t i = 0; i < kf.size(); ++i) kf[i] = std::sin(static_cast<float>(i) * 0.17f) * 0.5f;
+            for (size_t i = 0; i < vf.size(); ++i) vf[i] = std::cos(static_cast<float>(i) * 0.19f) * 0.5f;
+            for (size_t i = 0; i < qf.size(); ++i) qf[i] = std::sin(static_cast<float>(i) * 0.23f) * 0.6f;
+            std::vector<BlockQ8_0> kq(total_t * nkvh * bph), vq(total_t * nkvh * bph);
+            for (uint32_t r = 0; r < total_t * nkvh; ++r) {
+                quantize_row_q8_0(kf.data() + r * hd, kq.data() + r * bph, hd);
+                quantize_row_q8_0(vf.data() + r * hd, vq.data() + r * bph, hd);
+            }
+            std::vector<float> ry(bm * nh * hd, 0.0f), gy(bm * nh * hd, 0.0f);
+            const float ascale = 1.0f / std::sqrt(static_cast<float>(hd));
+            // Reference attention directly over the same Q8_0 blocks
+            std::vector<float> tmp(hd), sc(total_t);
+            for (uint32_t m = 0; m < bm; ++m) {
+                const uint32_t cl = sp + m + 1u;
+                for (uint32_t h = 0; h < nh; ++h) {
+                    const float* qh = qf.data() + (m * nh + h) * hd;
+                    float ms = -1e30f;
+                    for (uint32_t t = 0; t < cl; ++t) {
+                        dequantize_row_q8_0(kq.data() + t * bph, tmp.data(), hd);
+                        float d = 0.0f; for (uint32_t k = 0; k < hd; ++k) d += qh[k] * tmp[k];
+                        sc[t] = d * ascale; ms = std::max(ms, sc[t]);
+                    }
+                    float sm = 0.0f;
+                    for (uint32_t t = 0; t < cl; ++t) { sc[t] = std::exp(sc[t] - ms); sm += sc[t]; }
+                    float* oh = ry.data() + (m * nh + h) * hd;
+                    for (uint32_t t = 0; t < cl; ++t) {
+                        const float wt = sc[t] / sm;
+                        dequantize_row_q8_0(vq.data() + t * bph, tmp.data(), hd);
+                        for (uint32_t k = 0; k < hd; ++k) oh[k] += wt * tmp[k];
                     }
                 }
-            } else {
-                fn_.destroy_pipeline(device_, pipe_q4_0_sg_, nullptr);
-                pipe_q4_0_sg_ = VK_NULL_HANDLE;
             }
+            const VkDeviceSize kvb = kq.size() * sizeof(BlockQ8_0);
+            const VkDeviceSize qb = qf.size() * sizeof(float);
+            std::memcpy(in_buf_.mapped, kq.data(), static_cast<size_t>(kvb));
+            std::memcpy(in2_buf_.mapped, vq.data(), static_cast<size_t>(kvb));
+            std::memcpy(aux_buf_.mapped, qf.data(), static_cast<size_t>(qb));
+            flush_buffer(in_buf_, 0, kvb);
+            flush_buffer(in2_buf_, 0, kvb);
+            flush_buffer(aux_buf_, 0, qb);
+            update_desc_set(0,
+                in_buf_.buf, 0, align4_up(kvb),
+                in2_buf_.buf, 0, align4_up(kvb),
+                aux_buf_.buf, 0, align4_up(qb),
+                out_buf_.buf, 0, align4_up(qb));
+            AttnPushHost pc_a {bm, sp, nh, nkvh, hd, bph, ascale};
+            bool ok = submit_single(pipe_gqa_sg_, 0, &pc_a, sizeof(pc_a), nh, bm, 1);
+            if (ok) {
+                invalidate_buffer(out_buf_, 0, qb);
+                std::memcpy(gy.data(), out_buf_.mapped, static_cast<size_t>(qb));
+                for (size_t i = 0; i < gy.size(); ++i) {
+                    if (!std::isfinite(gy[i]) || std::fabs(gy[i] - ry[i]) > 1e-3f) { ok = false; break; }
+                }
+            }
+            if (!ok) drop_pipe(pipe_gqa_sg_);
         }
 
         cached_w_ptr_ = nullptr;
@@ -2167,16 +2486,21 @@ private:
             };
             kill_pipe(pipe_q4_0_);
             kill_pipe(pipe_q4_0_sg_);
+            kill_pipe(pipe_q4_0_gemm_sg_);
             kill_pipe(pipe_q8_0_);
+            kill_pipe(pipe_q8_0_sg_);
             kill_pipe(pipe_q4_k_);
+            kill_pipe(pipe_q4_k_sg_);
             kill_pipe(pipe_f32_);
             kill_pipe(pipe_img_);
             kill_pipe(pipe_hash_);
             kill_pipe(pipe_rmsnorm_);
+            kill_pipe(pipe_rmsnorm_sg_);
             kill_pipe(pipe_layernorm_);
             kill_pipe(pipe_rope_);
             kill_pipe(pipe_elem_);
             kill_pipe(pipe_gqa_);
+            kill_pipe(pipe_gqa_sg_);
             kill_pipe(pipe_add_);
             kill_pipe(pipe_kv_write_);
             if (pipe_layout_) fn_.destroy_pipe_layout(device_, pipe_layout_, nullptr);
@@ -2219,6 +2543,7 @@ private:
     VkDeviceSize non_coherent_atom_ = 64;
     uint32_t phys_api_version_ = VK_API_VERSION_1_0;
     bool has_subgroup_arith_ = false;
+    bool has_subgroup_shuffle_ = false;
     uint32_t subgroup_size_ = 0;
     VkDeviceSize max_storage_buffer_range_ = 128ULL * 1024ULL * 1024ULL;
     uint32_t max_wg_count_[3] = {65535u, 65535u, 65535u};
@@ -2236,16 +2561,21 @@ private:
 
     VkPipeline pipe_q4_0_ = VK_NULL_HANDLE;
     VkPipeline pipe_q4_0_sg_ = VK_NULL_HANDLE;
+    VkPipeline pipe_q4_0_gemm_sg_ = VK_NULL_HANDLE;
     VkPipeline pipe_q8_0_ = VK_NULL_HANDLE;
+    VkPipeline pipe_q8_0_sg_ = VK_NULL_HANDLE;
     VkPipeline pipe_q4_k_ = VK_NULL_HANDLE;
+    VkPipeline pipe_q4_k_sg_ = VK_NULL_HANDLE;
     VkPipeline pipe_f32_ = VK_NULL_HANDLE;
     VkPipeline pipe_img_ = VK_NULL_HANDLE;
     VkPipeline pipe_hash_ = VK_NULL_HANDLE;
     VkPipeline pipe_rmsnorm_ = VK_NULL_HANDLE;
+    VkPipeline pipe_rmsnorm_sg_ = VK_NULL_HANDLE;
     VkPipeline pipe_layernorm_ = VK_NULL_HANDLE;
     VkPipeline pipe_rope_ = VK_NULL_HANDLE;
     VkPipeline pipe_elem_ = VK_NULL_HANDLE;
     VkPipeline pipe_gqa_ = VK_NULL_HANDLE;
+    VkPipeline pipe_gqa_sg_ = VK_NULL_HANDLE;
     VkPipeline pipe_add_ = VK_NULL_HANDLE;
     VkPipeline pipe_kv_write_ = VK_NULL_HANDLE;
 

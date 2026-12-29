@@ -21,14 +21,19 @@ SHADERS=(
   patch_hash:vulkan1.0
   q4_0_matmul:vulkan1.0
   q4_0_matmul_sg:vulkan1.1
+  q4_0_gemm_sg:vulkan1.1
   q8_0_matmul:vulkan1.0
+  q8_0_matmul_sg:vulkan1.1
   q4_k_matmul:vulkan1.0
+  q4_k_matmul_sg:vulkan1.1
   f32_matmul:vulkan1.0
   rmsnorm:vulkan1.0
+  rmsnorm_sg:vulkan1.1
   layernorm:vulkan1.0
   rope:vulkan1.0
   elementwise:vulkan1.0
   gqa_attention_q8kv:vulkan1.0
+  gqa_attention_q8kv_sg:vulkan1.1
   vec_add_bias:vulkan1.0
   kv_write_q8:vulkan1.0
 )
