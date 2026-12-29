@@ -1,0 +1,37 @@
+name: PocketRT CI & Binary Size Gate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  apple-oracle-swift-and-ios-size-gate:
+    name: Apple Silicon (Oracle + Swift SDK + iOS arm64 <6MB Gate)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run C++20/Metal Numerical Oracle, Roofline Bench & Swift Tests
+        run: ./scripts/run_tests_and_bench.sh
+
+      - name: Build Universal PocketRT.xcframework & Separate .dSYM
+        run: ./scripts/build_xcframework.sh
+
+      - name: Enforce <6.0 MB iOS arm64 App Binary Delta Gate
+        run: ./scripts/audit_binary_size.sh
+
+  linux-cmake-and-oracle:
+    name: Linux C++20 CMake & Oracle Suite
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure & Build via CMake (POCKETRT_SLIM=ON)
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DPOCKETRT_SLIM=ON -DPOCKETRT_BUILD_TESTS=ON
+          cmake --build build -j$(nproc)
+
+      - name: Run CTest Numerical Oracle Suite
+        run: ctest --test-dir build --output-on-failure

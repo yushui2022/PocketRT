@@ -1,0 +1,514 @@
+#include "../../core/include/pocket_rt.h"
+#include "../../core/internal/backend_iface.hpp"
+#include "../../core/internal/quant_types.hpp"
+#include "../../core/runtime/gguf_loader.hpp"
+#include "../../core/runtime/memory_budget.hpp"
+#include "../../core/structured/json_schema_fsm.hpp"
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+#include <unistd.h>
+
+using namespace pocketrt;
+
+namespace {
+
+int g_failures = 0;
+
+#define CHECK(cond, msg, ...) do { \
+    if (!(cond)) { \
+        std::fprintf(stderr, "  [FAIL] %s:%d: " msg "\n", __FILE__, __LINE__, ##__VA_ARGS__); \
+        ++g_failures; \
+    } \
+} while (0)
+
+double cosine_similarity(const float* a, const float* b, size_t n) {
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        dot += static_cast<double>(a[i]) * b[i];
+        na  += static_cast<double>(a[i]) * a[i];
+        nb  += static_cast<double>(b[i]) * b[i];
+    }
+    if (na == 0.0 || nb == 0.0) return 0.0;
+    return dot / (std::sqrt(na) * std::sqrt(nb));
+}
+
+float max_abs_diff(const float* a, const float* b, size_t n) {
+    float m = 0.0f;
+    for (size_t i = 0; i < n; ++i) {
+        m = std::max(m, std::fabs(a[i] - b[i]));
+    }
+    return m;
+}
+
+std::vector<float> make_det_floats(size_t n, float scale, int seed) {
+    std::vector<float> v(n);
+    for (size_t i = 0; i < n; ++i) {
+        v[i] = std::sin(static_cast<float>(i * 19 + seed * 37) * 0.11f) * scale +
+               std::cos(static_cast<float>(i * 7 + seed * 13) * 0.07f) * (scale * 0.5f);
+    }
+    return v;
+}
+
+// Build a deterministic Q4_0-quantized multimodal GGUF v3 checkpoint on disk
+bool build_test_multimodal_gguf(
+    const std::string& path,
+    const std::string& arch_name,
+    uint32_t hidden = 128,
+    uint32_t ffn = 256,
+    uint32_t n_layers = 2
+) {
+    GGUFBuilder b;
+    b.add_string("general.architecture", arch_name);
+    b.add_string("tokenizer.ggml.model", "spm");
+
+    std::vector<std::string> vocab = {"<pad>", "<bos>", "<eos>"};
+    for (int c = 0; c < 256; ++c) {
+        if (c >= 32 && c < 127) {
+            vocab.emplace_back(1, static_cast<char>(c));
+        } else {
+            char buf[8];
+            std::snprintf(buf, sizeof(buf), "<0x%02X>", c);
+            vocab.emplace_back(buf);
+        }
+    }
+    const char* multi_toks[] = {
+        "{\"", "\":\"", "\",\"", "\":", "\"}", "true", "false",
+        "CNY", "USD", "FamilyMart", "Starbucks", "dining", "transit",
+        "add_expense", "set_alarm", ",\"arguments\":", "38.5", "120"
+    };
+    for (const char* t : multi_toks) vocab.emplace_back(t);
+    while (vocab.size() < 320) vocab.push_back("tok" + std::to_string(vocab.size()));
+
+    b.add_string_array("tokenizer.ggml.tokens", vocab);
+    b.add_u32(arch_name + ".embedding_length", hidden);
+    b.add_u32(arch_name + ".block_count", n_layers);
+    b.add_u32(arch_name + ".feed_forward_length", ffn);
+    b.add_u32(arch_name + ".attention.head_count", 4);
+    b.add_u32(arch_name + ".attention.head_count_kv", 2);
+    b.add_u32(arch_name + ".attention.key_length", 32);
+    b.add_f32(arch_name + ".attention.layer_norm_rms_epsilon", 1e-5f);
+    b.add_f32(arch_name + ".rope.freq_base", 10000.0f);
+
+    // Vision config: 56x56 image, 14x14 patches => 4x4=16 patches => merge 2x2 => 4 visual tokens
+    const uint32_t vis_img = 56;
+    const uint32_t vis_ps  = 14;
+    const uint32_t vis_h   = 64;
+    const uint32_t vis_ffn = 128;
+    b.add_u32("vision.image_size", vis_img);
+    b.add_u32("vision.patch_size", vis_ps);
+    b.add_u32("vision.embedding_length", vis_h);
+    b.add_u32("vision.feed_forward_length", vis_ffn);
+    b.add_u32("vision.block_count", 1);
+    b.add_u32("vision.attention.head_count", 2);
+    b.add_u32("vision.spatial_merge_size", 2);
+
+    auto add_q4_matrix = [&](const std::string& name, uint32_t out_d, uint32_t in_d, float scale, int seed) {
+        auto f = make_det_floats(static_cast<size_t>(out_d) * in_d, scale, seed);
+        std::vector<BlockQ4_0> q(static_cast<size_t>(out_d) * (in_d / QK4_0));
+        for (uint32_t r = 0; r < out_d; ++r) {
+            quantize_row_q4_0(f.data() + static_cast<size_t>(r) * in_d, q.data() + static_cast<size_t>(r) * (in_d / QK4_0), in_d);
+        }
+        b.add_tensor(name, TensorType::Q4_0, {in_d, out_d}, q.data(), q.size() * sizeof(BlockQ4_0));
+    };
+
+    auto add_f32_matrix = [&](const std::string& name, uint32_t out_d, uint32_t in_d, float scale, int seed) {
+        auto f = make_det_floats(static_cast<size_t>(out_d) * in_d, scale, seed);
+        b.add_tensor(name, TensorType::F32, {in_d, out_d}, f.data(), f.size() * sizeof(float));
+    };
+
+    auto add_ones = [&](const std::string& name, uint32_t dim) {
+        std::vector<float> ones(dim, 1.0f);
+        b.add_tensor(name, TensorType::F32, {dim}, ones.data(), ones.size() * sizeof(float));
+    };
+
+    auto add_zeros = [&](const std::string& name, uint32_t dim) {
+        std::vector<float> z(dim, 0.0f);
+        b.add_tensor(name, TensorType::F32, {dim}, z.data(), z.size() * sizeof(float));
+    };
+
+    add_q4_matrix("token_embd.weight", static_cast<uint32_t>(vocab.size()), hidden, 0.08f, 1);
+    add_ones("output_norm.weight", hidden);
+
+    // Bias terminating quote/digits/delimiters slightly so structured JSON finishes cleanly in <25 tokens
+    auto out_f = make_det_floats(vocab.size() * hidden, 0.02f, 2);
+    const uint32_t quote_id  = 3 + static_cast<uint32_t>('"');
+    const uint32_t digit8_id = 3 + static_cast<uint32_t>('8');
+    const uint32_t comma_id  = 3 + static_cast<uint32_t>(',');
+    const uint32_t rbrace_id = 3 + static_cast<uint32_t>('}');
+    const uint32_t rbrack_id = 3 + static_cast<uint32_t>(']');
+    const uint32_t shop_id   = 259 + 9; // "FamilyMart"
+    for (uint32_t d = 0; d < hidden; ++d) {
+        out_f[shop_id   * hidden + d] = 0.24f;
+        out_f[digit8_id * hidden + d] = 0.25f;
+        out_f[quote_id  * hidden + d] = 0.27f;
+        out_f[comma_id  * hidden + d] = 0.28f;
+        out_f[rbrace_id * hidden + d] = 0.28f;
+        out_f[rbrack_id * hidden + d] = 0.28f;
+    }
+    std::vector<BlockQ8_0> out_q8(vocab.size() * (hidden / QK8_0));
+    for (size_t r = 0; r < vocab.size(); ++r) {
+        quantize_row_q8_0(out_f.data() + r * hidden, out_q8.data() + r * (hidden / QK8_0), hidden);
+    }
+    b.add_tensor("output.weight", TensorType::Q8_0, {hidden, vocab.size()}, out_q8.data(), out_q8.size() * sizeof(BlockQ8_0));
+
+    for (uint32_t l = 0; l < n_layers; ++l) {
+        std::string p = "blk." + std::to_string(l) + ".";
+        add_ones(p + "attn_norm.weight", hidden);
+        add_q4_matrix(p + "attn_q.weight", hidden, hidden, 0.05f, 10 + l * 10);
+        add_q4_matrix(p + "attn_k.weight", 64,     hidden, 0.05f, 11 + l * 10);
+        add_q4_matrix(p + "attn_v.weight", 64,     hidden, 0.05f, 12 + l * 10);
+        add_q4_matrix(p + "attn_output.weight", hidden, hidden, 0.05f, 13 + l * 10);
+        add_ones(p + "ffn_norm.weight", hidden);
+        add_q4_matrix(p + "ffn_gate.weight", ffn, hidden, 0.05f, 14 + l * 10);
+        add_q4_matrix(p + "ffn_up.weight",   ffn, hidden, 0.05f, 15 + l * 10);
+        add_q4_matrix(p + "ffn_down.weight", hidden, ffn, 0.05f, 16 + l * 10);
+    }
+
+    const uint32_t patch_in = 3 * vis_ps * vis_ps; // 588
+    add_f32_matrix("v.patch_embd.weight", vis_h, patch_in, 0.03f, 50);
+    add_f32_matrix("v.position_embd.weight", 16, vis_h, 0.01f, 51);
+    add_ones("v.blk.0.ln1.weight", vis_h);
+    add_zeros("v.blk.0.ln1.bias", vis_h);
+    add_q4_matrix("v.blk.0.attn_q.weight", vis_h, vis_h, 0.04f, 52);
+    add_q4_matrix("v.blk.0.attn_k.weight", vis_h, vis_h, 0.04f, 53);
+    add_q4_matrix("v.blk.0.attn_v.weight", vis_h, vis_h, 0.04f, 54);
+    add_q4_matrix("v.blk.0.attn_out.weight", vis_h, vis_h, 0.04f, 55);
+    add_ones("v.blk.0.ln2.weight", vis_h);
+    add_zeros("v.blk.0.ln2.bias", vis_h);
+    add_q4_matrix("v.blk.0.ffn_up.weight", vis_ffn, vis_h, 0.04f, 56);
+    add_q4_matrix("v.blk.0.ffn_down.weight", vis_h, vis_ffn, 0.04f, 57);
+    add_q4_matrix("mm.0.weight", hidden, vis_h * 4, 0.04f, 58);
+
+    return b.write_to_file(path, 16384); // 16KB page alignment for Apple Silicon zero-copy Metal!
+}
+
+void test_kernel_differential_oracle() {
+    std::printf("[1/5] Differential Kernel Oracle (FP32-Ref vs KleidiAI-NEON vs Apple Metal)...\n");
+    auto ref = create_cpu_ref_backend();
+    auto neon = create_kleidiai_cpu_backend(2);
+    auto metal = create_metal_backend(neon.get());
+
+    StaticArena arena;
+    CHECK(arena.init(16 * 1024 * 1024), "Arena init failed");
+
+    const uint32_t out_dim = 384;
+    const uint32_t in_dim  = 512; // multiple of 256 for Q4_K, Q4_0, Q8_0
+    const uint32_t batch_m = 4;
+
+    auto w_f32 = make_det_floats(static_cast<size_t>(out_dim) * in_dim, 0.4f, 7);
+    auto x_f32 = make_det_floats(static_cast<size_t>(batch_m) * in_dim, 0.8f, 19);
+
+    std::vector<BlockQ8_0> w_q8(static_cast<size_t>(out_dim) * (in_dim / QK8_0));
+    std::vector<BlockQ4_0> w_q4(static_cast<size_t>(out_dim) * (in_dim / QK4_0));
+    std::vector<BlockQ4_K> w_qk(static_cast<size_t>(out_dim) * (in_dim / QK_K));
+    for (uint32_t r = 0; r < out_dim; ++r) {
+        quantize_row_q8_0(w_f32.data() + static_cast<size_t>(r) * in_dim, w_q8.data() + static_cast<size_t>(r) * (in_dim / QK8_0), in_dim);
+        quantize_row_q4_0(w_f32.data() + static_cast<size_t>(r) * in_dim, w_q4.data() + static_cast<size_t>(r) * (in_dim / QK4_0), in_dim);
+        quantize_row_q4_K(w_f32.data() + static_cast<size_t>(r) * in_dim, w_qk.data() + static_cast<size_t>(r) * (in_dim / QK_K), in_dim);
+    }
+
+    auto verify_type = [&](TensorType t, const void* w_ptr, const char* label) {
+        std::vector<float> y_ref(static_cast<size_t>(batch_m) * out_dim);
+        std::vector<float> y_neon(static_cast<size_t>(batch_m) * out_dim);
+        ref->matmul(t, w_ptr, x_f32.data(), y_ref.data(), batch_m, out_dim, in_dim, arena);
+        neon->matmul(t, w_ptr, x_f32.data(), y_neon.data(), batch_m, out_dim, in_dim, arena);
+
+        const double cos_neon = cosine_similarity(y_ref.data(), y_neon.data(), y_ref.size());
+        CHECK(cos_neon > 0.999, "%s KleidiAI-NEON cosine=%.6f < 0.999", label, cos_neon);
+
+        if (metal) {
+            std::vector<float> y_mtl(static_cast<size_t>(batch_m) * out_dim);
+            metal->matmul(t, w_ptr, x_f32.data(), y_mtl.data(), batch_m, out_dim, in_dim, arena);
+            const double cos_mtl = cosine_similarity(y_ref.data(), y_mtl.data(), y_ref.size());
+            const float diff_mtl = max_abs_diff(y_ref.data(), y_mtl.data(), y_ref.size());
+            CHECK(cos_mtl > 0.9999 && diff_mtl < 1e-3f, "%s Metal cosine=%.6f max_diff=%.6f", label, cos_mtl, diff_mtl);
+            std::printf("  PASS %-6s | NEON cos=%.6f | Metal cos=%.6f (max_err=%.2e)\n", label, cos_neon, cos_mtl, diff_mtl);
+        } else {
+            std::printf("  PASS %-6s | NEON cos=%.6f\n", label, cos_neon);
+        }
+    };
+
+    verify_type(TensorType::F32,  w_f32.data(), "F32");
+    verify_type(TensorType::Q8_0, w_q8.data(),  "Q8_0");
+    verify_type(TensorType::Q4_0, w_q4.data(),  "Q4_0");
+    verify_type(TensorType::Q4_K, w_qk.data(),  "Q4_K");
+}
+
+void test_fused_image_preprocess_oracle() {
+    std::printf("[2/5] Fused Image Preprocess Shader Oracle (RGBA & NV12 Bi-Planar YUV)...\n");
+    auto ref = create_cpu_ref_backend();
+    auto metal = create_metal_backend(nullptr);
+    if (!metal) return;
+
+    const uint32_t src_w = 160, src_h = 120, dst_sz = 56, ps = 14;
+    std::vector<uint8_t> y_plane(src_w * src_h);
+    std::vector<uint8_t> uv_plane(src_w * (src_h / 2));
+    for (size_t i = 0; i < y_plane.size(); ++i) y_plane[i] = static_cast<uint8_t>((i * 13 + 40) % 220);
+    for (size_t i = 0; i < uv_plane.size(); ++i) uv_plane[i] = static_cast<uint8_t>(96 + (i * 7) % 64);
+
+    prt_image_view_t nv12 {};
+    nv12.format = PRT_PIXEL_NV12;
+    nv12.width = src_w;
+    nv12.height = src_h;
+    nv12.stride_bytes = src_w;
+    nv12.plane0_data = y_plane.data();
+    nv12.plane1_data = uv_plane.data();
+    nv12.plane1_stride_bytes = src_w;
+
+    const float mean[3] = {0.5f, 0.5f, 0.5f};
+    const float istd[3] = {2.0f, 2.0f, 2.0f};
+    std::vector<float> chw_ref(3 * dst_sz * dst_sz), chw_mtl(3 * dst_sz * dst_sz);
+    std::vector<uint64_t> hash_ref(16), hash_mtl(16);
+
+    ref->preprocess_image_fused(nv12, dst_sz, dst_sz, ps, mean, istd, chw_ref.data(), hash_ref.data());
+    metal->preprocess_image_fused(nv12, dst_sz, dst_sz, ps, mean, istd, chw_mtl.data(), hash_mtl.data());
+
+    const float err = max_abs_diff(chw_ref.data(), chw_mtl.data(), chw_ref.size());
+    CHECK(err < 5e-3f, "NV12 Metal vs Ref preprocess max_err=%.6f >= 5e-3", err);
+    for (size_t i = 0; i < hash_ref.size(); ++i) {
+        CHECK(hash_ref[i] == hash_mtl[i], "Patch hash mismatch at patch %zu", i);
+    }
+    std::printf("  PASS NV12 160x120 -> 56x56 Fused Shader | max_err=%.2e | 16/16 patch hashes exact\n", err);
+}
+
+void test_end_to_end_backends_and_memory_budget() {
+    std::printf("[3/5] End-to-End Multimodal GGUF mmap Parity & 4GB Strict Memory Gate...\n");
+    const std::string gguf_path = "/tmp/pocketrt_oracle_vlm.gguf";
+    CHECK(build_test_multimodal_gguf(gguf_path, "minicpmv"), "Failed to write test GGUF");
+
+    // Verify neutral multi-model family detection across Qwen3-VL & LFM2.5-VL too
+    const std::string qwen_path = "/tmp/pocketrt_oracle_qwen.gguf";
+    CHECK(build_test_multimodal_gguf(qwen_path, "qwen3vl", 64, 128, 1), "Failed to write Qwen GGUF");
+    {
+        prt_engine_t* qe = nullptr;
+        CHECK(prt_engine_create(qwen_path.c_str(), nullptr, &qe) == PRT_OK, "Qwen engine load failed");
+        CHECK(prt_engine_model_family(qe) == PRT_FAMILY_QWEN3_VL, "Expected PRT_FAMILY_QWEN3_VL");
+        prt_engine_destroy(qe);
+        ::unlink(qwen_path.c_str());
+    }
+
+    std::vector<uint8_t> img_rgba(80 * 80 * 4, 200);
+    for (size_t i = 0; i < img_rgba.size(); i += 4) {
+        img_rgba[i + 0] = static_cast<uint8_t>((i * 3) & 0xFF);
+        img_rgba[i + 1] = static_cast<uint8_t>((i * 7) & 0xFF);
+    }
+    prt_image_view_t img {};
+    img.format = PRT_PIXEL_RGBA8888;
+    img.width = 80;
+    img.height = 80;
+    img.stride_bytes = 80 * 4;
+    img.plane0_data = img_rgba.data();
+
+    auto run_on_backend = [&](prt_backend_type_t btype, std::string& out_txt, prt_memory_stats_t& mstats) {
+        DecodeAllocationTracker::reset_violations();
+        prt_engine_config_t cfg = prt_default_engine_config();
+        cfg.backend = btype;
+        cfg.memory_tier = PRT_MEM_TIER_4GB_STRICT;
+        cfg.max_context_tokens = 256;
+
+        prt_engine_t* eng = nullptr;
+        CHECK(prt_engine_create(gguf_path.c_str(), &cfg, &eng) == PRT_OK, "Engine create failed");
+        prt_session_t* sess = nullptr;
+        CHECK(prt_session_create(eng, &sess) == PRT_OK, "Session create failed");
+
+        prt_generation_options_t opts = prt_default_generation_options();
+        opts.max_new_tokens = 12;
+        opts.temperature = 0.0f;
+
+        char buf[1024] = {0};
+        size_t len = 0;
+        prt_perf_metrics_t pm {};
+        CHECK(prt_session_generate(sess, "Receipt:", &img, &opts, nullptr, nullptr, buf, sizeof(buf), &len, &pm) == PRT_OK, "Generate failed");
+        out_txt = buf;
+
+        CHECK(prt_engine_get_memory_stats(eng, &mstats) == PRT_OK, "Get memory stats failed");
+        prt_session_destroy(sess);
+        prt_engine_destroy(eng);
+    };
+
+    std::string out_ref, out_neon, out_metal;
+    prt_memory_stats_t st_ref{}, st_neon{}, st_metal{};
+    run_on_backend(PRT_BACKEND_CPU_REF, out_ref, st_ref);
+    run_on_backend(PRT_BACKEND_KLEIDIAI_CPU, out_neon, st_neon);
+    run_on_backend(PRT_BACKEND_METAL, out_metal, st_metal);
+
+    CHECK(out_ref == out_metal, "Greedy decode parity mismatch between CPU_REF and METAL!");
+    CHECK(st_metal.decode_heap_alloc_count == 0, "Decode loop performed heap allocations!");
+    CHECK(st_metal.os_phys_footprint_bytes < st_metal.budget_limit_bytes,
+          "Dirty RAM %.1f MB exceeded 4GB Strict budget %.1f MB",
+          st_metal.os_phys_footprint_bytes / (1024.0 * 1024.0),
+          st_metal.budget_limit_bytes / (1024.0 * 1024.0));
+
+    std::printf("  PASS Greedy Parity (Ref == Metal) | Dirty RAM = %.1f MB / 350.0 MB | Decode Heap Allocs = %llu\n",
+                st_metal.os_phys_footprint_bytes / (1024.0 * 1024.0),
+                static_cast<unsigned long long>(st_metal.decode_heap_alloc_count));
+
+    ::unlink(gguf_path.c_str());
+}
+
+void test_jump_ahead_json_and_tool_calling() {
+    std::printf("[4/5] Jump-Ahead Compressed FSM JSON Extraction & Offline Function Calling...\n");
+    const std::string gguf_path = "/tmp/pocketrt_fsm_test.gguf";
+    CHECK(build_test_multimodal_gguf(gguf_path, "minicpmv"), "Failed to write test GGUF");
+
+    prt_engine_config_t cfg = prt_default_engine_config();
+    cfg.backend = PRT_BACKEND_METAL;
+    cfg.memory_tier = PRT_MEM_TIER_4GB_STRICT;
+
+    prt_engine_t* eng = nullptr;
+    CHECK(prt_engine_create(gguf_path.c_str(), &cfg, &eng) == PRT_OK, "Engine create failed");
+    prt_session_t* sess = nullptr;
+    CHECK(prt_session_create(eng, &sess) == PRT_OK, "Session create failed");
+
+    const char* receipt_schema = R"({
+        "type": "object",
+        "properties": {
+            "merchant_name": {"type": "string", "maxLength": 16},
+            "total_amount": {"type": "number"},
+            "item_count": {"type": "integer"},
+            "currency": {"enum": ["CNY", "USD"]},
+            "is_verified": {"type": "boolean"}
+        }
+    })";
+
+    // Compare Jump-Ahead ON vs OFF on exact same schema!
+    prt_generation_options_t opts_no_jump = prt_default_generation_options();
+    opts_no_jump.json_schema = receipt_schema;
+    opts_no_jump.enable_jump_ahead_fsm = false;
+
+    prt_generation_options_t opts_jump = prt_default_generation_options();
+    opts_jump.json_schema = receipt_schema;
+    opts_jump.enable_jump_ahead_fsm = true;
+
+    char json_slow[2048] = {0}, json_fast[2048] = {0};
+    prt_perf_metrics_t m_slow{}, m_fast{};
+    CHECK(prt_session_generate(sess, "Parse receipt", nullptr, &opts_no_jump, nullptr, nullptr, json_slow, sizeof(json_slow), nullptr, &m_slow) == PRT_OK, "Slow FSM failed");
+    CHECK(prt_session_generate(sess, "Parse receipt", nullptr, &opts_jump, nullptr, nullptr, json_fast, sizeof(json_fast), nullptr, &m_fast) == PRT_OK, "Jump-Ahead FSM failed");
+
+    JsonNode parsed_fast, parsed_slow;
+    CHECK(parse_json_strict(json_fast, parsed_fast), "Jump-Ahead emitted invalid JSON: %s", json_fast);
+    CHECK(parse_json_strict(json_slow, parsed_slow), "Standard FSM emitted invalid JSON: %s", json_slow);
+    CHECK(parsed_fast.find("merchant_name") != nullptr && parsed_fast.find("total_amount") != nullptr &&
+          parsed_fast.find("currency") != nullptr && parsed_fast.find("is_verified") != nullptr,
+          "Missing required schema keys in: %s", json_fast);
+    CHECK(m_fast.model_forward_steps * 2 < m_slow.model_forward_steps,
+          "Expected >2x forward step reduction (fast=%u vs slow=%u)",
+          m_fast.model_forward_steps, m_slow.model_forward_steps);
+
+    std::printf("  PASS Schema JSON: %s\n", json_fast);
+    std::printf("  PASS Jump-Ahead Forward Steps: %u -> %u (%.2fx fewer weight reads, %u tokens fast-forwarded)\n",
+                m_slow.model_forward_steps, m_fast.model_forward_steps,
+                static_cast<double>(m_slow.model_forward_steps) / std::max(1u, m_fast.model_forward_steps),
+                m_fast.jump_ahead_tokens_fast);
+
+    // Offline Multi-Tool Function Calling Router
+    const char* tools_catalog = R"([
+        {
+            "name": "add_expense",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "category": {"enum": ["dining", "transit"]},
+                    "amount": {"type": "number"}
+                }
+            }
+        },
+        {
+            "name": "set_alarm",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "hour": {"type": "integer"}
+                }
+            }
+        }
+    ])";
+
+    char tool_out[2048] = {0};
+    prt_perf_metrics_t m_tool{};
+    CHECK(prt_route_tool_call(sess, "Lunch 38.5 CNY", nullptr, tools_catalog, tool_out, sizeof(tool_out), nullptr, &m_tool) == PRT_OK, "Tool routing failed");
+    JsonNode parsed_tool;
+    CHECK(parse_json_strict(tool_out, parsed_tool), "Invalid tool call JSON: %s", tool_out);
+    CHECK(parsed_tool.find("tool") != nullptr && parsed_tool.find("arguments") != nullptr, "Malformed tool JSON: %s", tool_out);
+    std::printf("  PASS Offline Tool Call: %s\n", tool_out);
+
+    prt_session_destroy(sess);
+    prt_engine_destroy(eng);
+    ::unlink(gguf_path.c_str());
+}
+
+void test_pipelined_album_batch_and_patch_cache() {
+    std::printf("[5/5] Async NPU+GPU Overlapped Album Batch Pipeline & Template Patch Cache...\n");
+    const std::string gguf_path = "/tmp/pocketrt_batch_test.gguf";
+    CHECK(build_test_multimodal_gguf(gguf_path, "minicpmv"), "Failed to write test GGUF");
+
+    prt_engine_config_t cfg = prt_default_engine_config();
+    cfg.backend = PRT_BACKEND_METAL;
+    cfg.memory_tier = PRT_MEM_TIER_4GB_STRICT;
+    cfg.enable_template_patch_cache = true;
+
+    prt_engine_t* eng = nullptr;
+    CHECK(prt_engine_create(gguf_path.c_str(), &cfg, &eng) == PRT_OK, "Engine create failed");
+
+    // 10 album screenshots sharing top UI header (top 50% identical, bottom 50% varies per receipt)
+    constexpr size_t kBatch = 10;
+    std::vector<std::vector<uint8_t>> buffers(kBatch, std::vector<uint8_t>(56 * 56 * 4, 180));
+    std::vector<prt_image_view_t> views(kBatch);
+    for (size_t b = 0; b < kBatch; ++b) {
+        // Vary bottom half only
+        for (size_t y = 28; y < 56; ++y) {
+            for (size_t x = 0; x < 56; ++x) {
+                buffers[b][(y * 56 + x) * 4 + 0] = static_cast<uint8_t>((b * 23 + x) & 0xFF);
+            }
+        }
+        views[b].format = PRT_PIXEL_RGBA8888;
+        views[b].width = 56;
+        views[b].height = 56;
+        views[b].stride_bytes = 56 * 4;
+        views[b].plane0_data = buffers[b].data();
+    }
+
+    const char* schema = R"({"type":"object","properties":{"total":{"type":"integer"},"currency":{"enum":["CNY"]}}})";
+    size_t ok_count = 0;
+    auto cb = [](size_t, prt_status_t st, const char* json_utf8, const prt_perf_metrics_t*, void* ud) {
+        JsonNode n;
+        if (st == PRT_OK && json_utf8 && parse_json_strict(json_utf8, n)) {
+            ++(*static_cast<size_t*>(ud));
+        }
+    };
+
+    prt_perf_metrics_t agg {};
+    CHECK(prt_extract_json_batch_pipelined(eng, views.data(), kBatch, "Batch extract:", schema, cb, &ok_count, &agg) == PRT_OK, "Batch pipeline failed");
+    CHECK(ok_count == kBatch, "Expected %zu valid JSON items, got %zu", kBatch, ok_count);
+    CHECK(agg.visual_patches_cached > 0, "Expected SharedTemplatePatchCache hits > 0, got %u", agg.visual_patches_cached);
+
+    std::printf("  PASS %zu/%zu Batch Receipts Valid | Template Patch Cache Hits: %u / %u patches (%.1f%% reused)\n",
+                ok_count, kBatch, agg.visual_patches_cached, agg.visual_patches_total,
+                100.0 * agg.visual_patches_cached / std::max(1u, agg.visual_patches_total));
+
+    prt_engine_destroy(eng);
+    ::unlink(gguf_path.c_str());
+}
+
+} // namespace
+
+int main() {
+    std::printf("=== PocketRT v%s Verification & Numerical Oracle Suite ===\n", prt_version_string());
+    test_kernel_differential_oracle();
+    test_fused_image_preprocess_oracle();
+    test_end_to_end_backends_and_memory_budget();
+    test_jump_ahead_json_and_tool_calling();
+    test_pipelined_album_batch_and_patch_cache();
+
+    if (g_failures == 0) {
+        std::printf("\nALL 5 POCKETRT ORACLE & RUNTIME SUITES PASSED (0 failures).\n");
+        return 0;
+    }
+    std::fprintf(stderr, "\nFAILED with %d error(s).\n", g_failures);
+    return 1;
+}

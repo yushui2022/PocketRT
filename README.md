@@ -1,0 +1,94 @@
+<div align="center">
+
+# PocketRT
+
+**Ultra-Lightweight Heterogeneous Multimodal & Structured Inference Runtime for iOS & Android**
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-16a34a?style=flat-square)](LICENSE)
+[![iOS Binary Delta](https://img.shields.io/badge/iOS_arm64_Delta-+157_KB-2563eb?style=flat-square)](docs/BENCHMARK_REPORT.md)
+[![4GB Device Safe](https://img.shields.io/badge/4GB_Strict_Budget-%3C350_MB_Dirty_RAM-0f172a?style=flat-square)](AGENTS.md)
+[![Platforms](https://img.shields.io/badge/Platforms-iOS_16%2B_%7C_Android_8%2B_%7C_macOS_%7C_Linux-475569?style=flat-square)](Package.swift)
+
+**English** · [简体中文](docs/README.zh-CN.md) · [Architecture Plan](plan.md) · [Benchmark & Binary Audit](docs/BENCHMARK_REPORT.md)
+
+</div>
+
+---
+
+**PocketRT** is a neutral, MIT-licensed, zero-bloat C++20 heterogeneous runtime and 3-line native SDK (`Swift Package` + `Android AAR`) built to embed **0.5B–2B Vision-Language & Function-Calling models** (`Qwen3-VL`, `MiniCPM-V 4.7 / MiniCPM-OCR`, `LiquidAI LFM2.5-VL`, `SmolVLM2`) directly inside production mobile apps — even on **4GB RAM legacy devices like iPhone 13** and mid-range Android phones.
+
+Instead of bundling 350+ MB of monolithic C++ subtrees and generic ONNX runtimes, PocketRT unifies vendor-native silicon primitives (**Apple Metal & CoreML ANE**, **Arm KleidiAI / NEON `dotprod`**, **Khronos Vulkan 1.1+**, and an optional **Qualcomm QNN Hexagon HTP** vision offload plugin) behind a single stable C ABI ([`core/include/pocket_rt.h`](core/include/pocket_rt.h)) adding only **`+157.4 KB`** to a linked iOS `arm64` app binary.
+
+---
+
+## Why PocketRT?
+
+| Metric / Capability | Typical Lab Mobile Demos (`llama + ORT`) | **PocketRT (`v0.1.0`)** |
+| :--- | :--- | :--- |
+| **License & Commercial Rights** | Often restricted or model-locked | **100% MIT · Multi-Model Neutral** |
+| **SDK Distribution Size** | ~369 MB (`189 MB llama + 180 MB ORT`) | **1.84 MB** universal 3-slice `.xcframework` (**201× smaller**) |
+| **Linked iOS `arm64` App Delta** | Tens of MBs | **`+157.4 KB` (`+0.154 MB`)** with separated `.dSYM` |
+| **4GB RAM Survival (iPhone 13)** | Unbounded KV/activations risk Jetsam kill | **Explicit `4GB Strict` Arena (`<350 MB` `phys_footprint`, 0 decode `malloc`s)** |
+| **Structured JSON & Tool Calls** | Token-by-token logit masking | **Jump-Ahead Compressed FSM (`2.24×` faster, `4.39×` fewer weight reads)** |
+| **Heterogeneous Vision Split** | Monolithic GPU or CPU execution | **Fixed-shape ViT on ANE / Qualcomm QNN + Dynamic LLM on Metal / Vulkan / KleidiAI** |
+
+---
+
+## Three Real-World Mobile Workloads (Zero Gimmicks)
+
+1. **Offline Album, Receipt & PDF Privacy Batch Extraction**:
+   Batch-convert receipts, medical lab reports, IDs, and chat screenshots stored in the user's local photo library into **100% schema-valid typed JSON (`Swift Codable` / `Kotlin Serializable`)** in airplane mode — overlapping Image `N+1` Vision encoding with Image `N` LLM Jump-Ahead decoding while reusing repeated UI chrome via `SharedTemplatePatchCache`.
+2. **In-App Offline Function Calling (`<300 ms` Tool Router)**:
+   Route natural-language or multimodal user intents directly to typed in-app APIs (`{"tool":"add_expense","arguments":{...}}`), cutting cloud LLM API bills by 80%+.
+3. **Heterogeneous Silicon Roofline Benchmark**:
+   Compare CPU (`Arm KleidiAI-NEON`), GPU (`Metal` / `Vulkan`), and Jump-Ahead FSM throughput, effective DRAM bandwidth (`GB/s`), and real kernel dirty memory (`phys_footprint`).
+
+---
+
+## 3-Line Quickstart
+
+### iOS / macOS (Zero-CMake Swift Package Manager)
+
+Add `https://github.com/yushui2022/PocketRT.git` in Xcode or `Package.swift`:
+
+```swift
+import PocketRT
+
+struct Receipt: Codable { let merchant: String; let total: Double; let currency: String }
+
+let engine = try PocketEngine(modelURL: ggufURL, backend: .metal, memoryTier: .strict4GB)
+let (receipt, _, metrics) = try await engine.extract(cgImage, as: Receipt.self, jsonSchema: schemaJSON)
+let (toolCallJSON, _) = try await engine.routeToolCall(query: "Lunch 38.5 CNY", toolsJSON: toolsCatalogJSON)
+```
+
+### Android (Kotlin Coroutines + `kotlinx.serialization`)
+
+```kotlin
+import org.pocketrt.*
+
+PocketEngine(modelPath, backend = PocketBackend.AUTO, memoryTier = PocketMemoryTier.STRICT_4GB).use { engine ->
+    val res = engine.extract<Receipt>(bitmap, jsonSchema = schemaJson)
+    val (toolCallJson, metrics) = engine.routeToolCall("Lunch 38.5 CNY", toolsCatalogJson)
+}
+```
+
+---
+
+## Build, Verify & Audit Locally
+
+```bash
+# 1. Run 5-part Differential Numerical Oracle (FP32 Ref vs KleidiAI-NEON vs Metal),
+#    Hardware Roofline Benchmark, and Swift Package XCTests:
+./scripts/run_tests_and_bench.sh
+
+# 2. Cross-compile universal PocketRT.xcframework (ios-arm64 + ios-sim + macos-arm64)
+#    with external .dSYM separation and audit exact linked iOS arm64 binary delta:
+./scripts/build_xcframework.sh
+./scripts/audit_binary_size.sh
+```
+
+See [docs/BENCHMARK_REPORT.md](docs/BENCHMARK_REPORT.md) for full verified measurements and [CONTRIBUTING.md](CONTRIBUTING.md) for parallel track conventions.
+
+## License
+
+Released under the [MIT License](LICENSE). See [NOTICE](NOTICE) for open-source specification and pattern attributions.
