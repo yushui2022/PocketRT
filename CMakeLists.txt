@@ -20,8 +20,10 @@ endif()
 # ── Per-Directory Mixed Optimization (-Oz on glue/runtime, -O3 on compute kernels) ──
 set(POCKETRT_CORE_SOURCES
     core/runtime/gguf_loader.cpp
+    core/runtime/gguf_arch_loader.cpp
     core/runtime/memory_budget.cpp
     core/runtime/tokenizer.cpp
+    core/runtime/vision_encoders.cpp
     core/runtime/model_runtime.cpp
     core/structured/json_schema_fsm.cpp
     core/vision/image_pipeline.cpp

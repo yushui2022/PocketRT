@@ -215,6 +215,7 @@ public:
     const prt_engine_config_t& config() const noexcept { return config_; }
     const Tokenizer& tokenizer() const noexcept { return tokenizer_; }
     const ResolvedMemoryPolicy& memory_policy() const noexcept { return mem_policy_; }
+    prt_kv_quant_t resolved_kv_quant() const noexcept { return resolved_kv_quant_; }
     ComputeBackend& backend() noexcept { return *backend_; }
     const ComputeBackend& backend() const noexcept { return *backend_; }
     VisionAccelerator* vision_accel() noexcept { return vision_accel_.get(); }
@@ -343,6 +344,7 @@ private:
 
     prt_engine_config_t config_{};
     ResolvedMemoryPolicy mem_policy_{};
+    prt_kv_quant_t resolved_kv_quant_ = PRT_KV_QUANT_Q8_0;
     GGUFModelFile gguf_;
     GGUFModelFile mmproj_gguf_;
     Tokenizer tokenizer_;
@@ -387,6 +389,9 @@ public:
 
     prt_status_t init();
     void reset(bool keep_pinned_prefix) noexcept;
+    void cancel() noexcept { cancel_requested_.store(true, std::memory_order_release); }
+    void clear_cancel() noexcept { cancel_requested_.store(false, std::memory_order_release); }
+    bool is_cancelled() const noexcept { return cancel_requested_.load(std::memory_order_acquire); }
     EngineImpl& engine() noexcept { return engine_; }
     const QuantizedKVCache& kv_cache() const noexcept { return kv_cache_; }
     const StaticArena& arena() const noexcept { return arena_; }
@@ -423,6 +428,7 @@ private:
     StaticArena arena_;
     JumpAheadJsonDecoder json_fsm_;
     uint32_t prefill_chunk_limit_ = 128;
+    std::atomic<bool> cancel_requested_{false};
 };
 
 } // namespace pocketrt

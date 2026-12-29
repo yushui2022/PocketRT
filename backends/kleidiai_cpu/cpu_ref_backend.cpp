@@ -295,8 +295,10 @@ public:
                 const float* qh = q + (static_cast<size_t>(m) * n_heads + h) * head_dim;
                 float max_s = -1e30f;
 
+                const bool is_q4 = kv_cache.is_q4_kv();
                 for (uint32_t t = 0; t < causal_len; ++t) {
-                    dequantize_row_q8_0(kv_cache.k_blocks(layer_idx, t, kvh), kv_tmp, head_dim);
+                    if (is_q4) dequantize_row_q4_0(kv_cache.k_blocks_q4(layer_idx, t, kvh), kv_tmp, head_dim);
+                    else       dequantize_row_q8_0(kv_cache.k_blocks(layer_idx, t, kvh), kv_tmp, head_dim);
                     float dot = 0.0f;
                     for (uint32_t d = 0; d < head_dim; ++d) dot += qh[d] * kv_tmp[d];
                     scores[t] = dot * scale;
@@ -314,7 +316,8 @@ public:
                 std::memset(out_h, 0, head_dim * sizeof(float));
                 for (uint32_t t = 0; t < causal_len; ++t) {
                     const float w = scores[t] * inv_sum;
-                    dequantize_row_q8_0(kv_cache.v_blocks(layer_idx, t, kvh), kv_tmp, head_dim);
+                    if (is_q4) dequantize_row_q4_0(kv_cache.v_blocks_q4(layer_idx, t, kvh), kv_tmp, head_dim);
+                    else       dequantize_row_q8_0(kv_cache.v_blocks(layer_idx, t, kvh), kv_tmp, head_dim);
                     for (uint32_t d = 0; d < head_dim; ++d) out_h[d] += w * kv_tmp[d];
                 }
             }

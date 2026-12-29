@@ -84,15 +84,17 @@ private:
     size_t peak_offset_ = 0;
 };
 
-// Q8_0 Quantized KV Cache with O(1) System/Schema Prefix Pinning
-// Cuts KV RAM by 50% vs FP16 and 75% vs FP32 while holding cosine drift < 0.1%.
+// Quantized KV Cache (Q8_0 or Q4_0) with O(1) System/Schema Prefix Pinning.
+// Q8_0 cuts KV RAM by 50% vs FP16; Q4_0 cuts KV RAM by 72% vs FP16 (-47% vs Q8_0),
+// enabling 2K-4K contexts on 2B models inside 4GB iPhone 13 Jetsam budgets!
 class QuantizedKVCache {
 public:
     bool init(
         uint32_t num_layers,
         uint32_t max_seq_len,
         uint32_t num_kv_heads,
-        uint32_t head_dim
+        uint32_t head_dim,
+        prt_kv_quant_t kv_quant = PRT_KV_QUANT_Q8_0
     );
 
     void clear(bool keep_pinned_prefix = true) noexcept;
@@ -124,6 +126,8 @@ public:
     uint32_t num_kv_heads() const noexcept { return num_kv_heads_; }
     uint32_t head_dim() const noexcept { return head_dim_; }
     uint32_t blocks_per_head() const noexcept { return blocks_per_head_; }
+    prt_kv_quant_t kv_quant() const noexcept { return kv_quant_; }
+    bool is_q4_kv() const noexcept { return kv_quant_ == PRT_KV_QUANT_Q4_0; }
     size_t allocated_bytes() const noexcept { return total_bytes_ + recurrent_bytes(); }
 
     // Write K & V vectors for positions [start_pos .. start_pos + batch_m - 1]
@@ -150,6 +154,16 @@ public:
         return v_storage_.data() + idx;
     }
 
+    const BlockQ4_0* k_blocks_q4(uint32_t layer_idx, uint32_t pos, uint32_t kv_head) const noexcept {
+        const size_t idx = ((static_cast<size_t>(layer_idx) * max_seq_len_ + pos) * num_kv_heads_ + kv_head) * blocks_per_head_;
+        return k_storage_q4_.data() + idx;
+    }
+
+    const BlockQ4_0* v_blocks_q4(uint32_t layer_idx, uint32_t pos, uint32_t kv_head) const noexcept {
+        const size_t idx = ((static_cast<size_t>(layer_idx) * max_seq_len_ + pos) * num_kv_heads_ + kv_head) * blocks_per_head_;
+        return v_storage_q4_.data() + idx;
+    }
+
 private:
     uint32_t num_layers_ = 0;
     uint32_t max_seq_len_ = 0;
@@ -160,10 +174,13 @@ private:
     uint32_t pinned_len_ = 0;
     uint32_t rope_pos_ = 0;
     uint32_t pinned_rope_pos_ = 0;
+    prt_kv_quant_t kv_quant_ = PRT_KV_QUANT_Q8_0;
     size_t total_bytes_ = 0;
 
     std::vector<BlockQ8_0> k_storage_;
     std::vector<BlockQ8_0> v_storage_;
+    std::vector<BlockQ4_0> k_storage_q4_;
+    std::vector<BlockQ4_0> v_storage_q4_;
 
     uint32_t num_rec_layers_ = 0;
     size_t conv_elems_ = 0;

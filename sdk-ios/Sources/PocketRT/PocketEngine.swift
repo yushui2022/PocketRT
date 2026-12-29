@@ -38,6 +38,12 @@ public enum PocketMemoryTier: UInt32, Sendable {
     case pro8GB      = 3
 }
 
+public enum PocketKVQuant: UInt32, Sendable {
+    case auto = 0 // Auto: Q4_0 on 4GB Strict for >=2B models, Q8_0 otherwise
+    case q8_0 = 1
+    case q4_0 = 2
+}
+
 public struct PocketMemoryStats: Sendable {
     public let mmapCleanWeightBytes: UInt64
     public let osPhysFootprintBytes: UInt64
@@ -99,12 +105,14 @@ public final class PocketEngine: @unchecked Sendable {
         backend: PocketBackend = .auto,
         memoryTier: PocketMemoryTier = .auto,
         maxContextTokens: UInt32 = 0,
-        coreMLViTBundleURL: URL? = nil
+        coreMLViTBundleURL: URL? = nil,
+        kvQuant: PocketKVQuant = .auto
     ) throws {
         var cfg = prt_default_engine_config()
         cfg.backend = prt_backend_type_t(rawValue: backend.rawValue)
         cfg.memory_tier = prt_memory_tier_t(rawValue: memoryTier.rawValue)
         cfg.max_context_tokens = maxContextTokens
+        cfg.kv_quant = prt_kv_quant_t(rawValue: kvQuant.rawValue)
 
         var rawEngine: OpaquePointer?
         let status: prt_status_t = modelURL.path.withCString { modelCStr in

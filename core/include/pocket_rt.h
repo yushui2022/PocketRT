@@ -63,10 +63,16 @@ typedef enum prt_vision_accel_e {
 
 typedef enum prt_memory_tier_e {
     PRT_MEM_TIER_AUTO          = 0, /* Auto-detect device physical RAM            */
-    PRT_MEM_TIER_4GB_STRICT    = 1, /* <350MB dirty RAM, Q8_0 KV, <=4 HD slices   */
+    PRT_MEM_TIER_4GB_STRICT    = 1, /* <350MB dirty RAM, Q8_0/Q4_0 KV, <=4 slices */
     PRT_MEM_TIER_6GB_BALANCED  = 2, /* <600MB dirty RAM, Q8_0 KV, <=6 HD slices   */
     PRT_MEM_TIER_8GB_PRO       = 3  /* <1200MB dirty RAM, Q8_0/FP16 KV, <=9 slices*/
 } prt_memory_tier_t;
+
+typedef enum prt_kv_quant_e {
+    PRT_KV_QUANT_AUTO          = 0, /* Auto: Q4_0 on 4GB strict for >=2B models, else Q8_0 */
+    PRT_KV_QUANT_Q8_0          = 1, /* 8-bit symmetric KV cache (34B / 32 elems)  */
+    PRT_KV_QUANT_Q4_0          = 2  /* 4-bit KV cache (18B / 32 elems, -47% RAM)  */
+} prt_kv_quant_t;
 
 typedef enum prt_pixel_format_e {
     PRT_PIXEL_RGBA8888 = 0, /* 4 bytes/px interleaved R,G,B,A                */
@@ -141,6 +147,7 @@ typedef struct prt_engine_config_s {
     bool enable_template_patch_cache;   /* Reuse shared screenshot header patches */
     bool enable_prefix_kv_pinning;      /* Lock system/schema KV prefix across runs*/
     const char* mmproj_gguf_path;       /* Optional external vision mmproj .gguf  */
+    prt_kv_quant_t kv_quant;            /* KV cache quantization (AUTO/Q8_0/Q4_0) */
 } prt_engine_config_t;
 
 typedef struct prt_image_view_s {
@@ -211,6 +218,13 @@ PRT_API prt_status_t prt_session_create(
 
 PRT_API void prt_session_reset(prt_session_t* session, bool keep_pinned_prefix);
 PRT_API void prt_session_destroy(prt_session_t* session);
+
+/*
+ * Thread-safe atomic cancellation for an active generation / vision encode call.
+ * Safe to invoke from UI/main thread while another thread is inside prt_session_generate().
+ */
+PRT_API void prt_session_cancel(prt_session_t* session);
+PRT_API void prt_session_clear_cancel(prt_session_t* session);
 
 /* Pin a system prompt / schema prefix into the quantized KV cache for 0-cost reuse. */
 PRT_API prt_status_t prt_session_pin_system_prefix(

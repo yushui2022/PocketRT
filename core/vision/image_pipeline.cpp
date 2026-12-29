@@ -86,6 +86,81 @@ prt_image_view_t make_subcrop_view(const prt_image_view_t& src, const ImageSlice
     return sub;
 }
 
+bool sanitize_and_clamp_image(
+    const prt_image_view_t& src,
+    uint32_t max_side,
+    std::vector<uint8_t>& owned_rgba_buf,
+    prt_image_view_t& out_view
+) {
+    constexpr uint32_t kAbsoluteMaxDim = 16384u;
+    if (src.width == 0 || src.height == 0 || src.width > kAbsoluteMaxDim || src.height > kAbsoluteMaxDim) {
+        return false;
+    }
+    if (!src.plane0_data && !src.platform_native_handle) {
+        return false;
+    }
+    if (src.format == PRT_PIXEL_NV12 && src.plane0_data && !src.plane1_data) {
+        return false;
+    }
+    // Zero-copy native handle (e.g. CVPixelBufferRef) or already within safe dimensions: pass through untouched!
+    if (!src.plane0_data || max_side == 0 || (src.width <= max_side && src.height <= max_side)) {
+        out_view = src;
+        return true;
+    }
+
+    const double scale = std::min(
+        static_cast<double>(max_side) / static_cast<double>(src.width),
+        static_cast<double>(max_side) / static_cast<double>(src.height)
+    );
+    const uint32_t dst_w = std::max(1u, static_cast<uint32_t>(std::lround(src.width * scale)));
+    const uint32_t dst_h = std::max(1u, static_cast<uint32_t>(std::lround(src.height * scale)));
+
+    owned_rgba_buf.resize(static_cast<size_t>(dst_w) * dst_h * 4u);
+    const uint32_t y_stride = src.stride_bytes > 0
+        ? src.stride_bytes
+        : (src.format == PRT_PIXEL_NV12 ? src.width : src.width * (src.format == PRT_PIXEL_RGB888 ? 3u : 4u));
+    const uint32_t uv_stride = src.plane1_stride_bytes > 0 ? src.plane1_stride_bytes : src.width;
+
+    for (uint32_t dy = 0; dy < dst_h; ++dy) {
+        const uint32_t sy = std::min(src.height - 1u, static_cast<uint32_t>((static_cast<uint64_t>(dy) * src.height) / dst_h));
+        uint8_t* dst_row = owned_rgba_buf.data() + static_cast<size_t>(dy) * dst_w * 4u;
+        for (uint32_t dx = 0; dx < dst_w; ++dx) {
+            const uint32_t sx = std::min(src.width - 1u, static_cast<uint32_t>((static_cast<uint64_t>(dx) * src.width) / dst_w));
+            uint8_t r = 0, g = 0, b = 0;
+            if (src.format == PRT_PIXEL_NV12) {
+                const float yv = static_cast<float>(src.plane0_data[static_cast<size_t>(sy) * y_stride + sx]);
+                const size_t uv_off = static_cast<size_t>(sy >> 1) * uv_stride + (sx & ~1u);
+                const float uv = static_cast<float>(src.plane1_data[uv_off]) - 128.0f;
+                const float vv = static_cast<float>(src.plane1_data[uv_off + 1u]) - 128.0f;
+                r = static_cast<uint8_t>(std::clamp(static_cast<int>(yv + 1.402f * vv), 0, 255));
+                g = static_cast<uint8_t>(std::clamp(static_cast<int>(yv - 0.344136f * uv - 0.714136f * vv), 0, 255));
+                b = static_cast<uint8_t>(std::clamp(static_cast<int>(yv + 1.772f * uv), 0, 255));
+            } else if (src.format == PRT_PIXEL_BGRA8888) {
+                const uint8_t* p = src.plane0_data + static_cast<size_t>(sy) * y_stride + static_cast<size_t>(sx) * 4u;
+                b = p[0]; g = p[1]; r = p[2];
+            } else if (src.format == PRT_PIXEL_RGB888) {
+                const uint8_t* p = src.plane0_data + static_cast<size_t>(sy) * y_stride + static_cast<size_t>(sx) * 3u;
+                r = p[0]; g = p[1]; b = p[2];
+            } else {
+                const uint8_t* p = src.plane0_data + static_cast<size_t>(sy) * y_stride + static_cast<size_t>(sx) * 4u;
+                r = p[0]; g = p[1]; b = p[2];
+            }
+            dst_row[dx * 4u + 0u] = r;
+            dst_row[dx * 4u + 1u] = g;
+            dst_row[dx * 4u + 2u] = b;
+            dst_row[dx * 4u + 3u] = 255u;
+        }
+    }
+
+    out_view = prt_image_view_t{};
+    out_view.format = PRT_PIXEL_RGBA8888;
+    out_view.width = dst_w;
+    out_view.height = dst_h;
+    out_view.stride_bytes = dst_w * 4u;
+    out_view.plane0_data = owned_rgba_buf.data();
+    return true;
+}
+
 bool SharedTemplatePatchCache::lookup(uint32_t patch_slot, uint64_t patch_hash, uint32_t dim, float* out_embed) const {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = table_.find(make_key(patch_slot, patch_hash));

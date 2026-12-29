@@ -74,6 +74,8 @@ internal object PocketNative {
     @JvmStatic external fun nativeCreateSession(engineHandle: Long): Long
     @JvmStatic external fun nativeResetSession(sessionHandle: Long, keepPinnedPrefix: Boolean)
     @JvmStatic external fun nativeDestroySession(sessionHandle: Long)
+    @JvmStatic external fun nativeCancelSession(sessionHandle: Long)
+    @JvmStatic external fun nativeClearCancelSession(sessionHandle: Long)
     @JvmStatic external fun nativePinSystemPrefix(sessionHandle: Long, systemPrompt: String): Boolean
     @JvmStatic external fun nativeGetMemoryStats(engineHandle: Long): LongArray
     @JvmStatic external fun nativeGenerateBitmap(
@@ -163,6 +165,14 @@ class PocketEngine(
         }
     }
 
+    /** Thread-safe atomic cancellation for an in-flight generate/extract/route call. */
+    fun cancel() {
+        val s = sessionHandle
+        if (!closed.get() && s != 0L) {
+            PocketNative.nativeCancelSession(s)
+        }
+    }
+
     /** Bridge from Android ComponentCallbacks2.onTrimMemory(level). */
     fun onTrimMemory(level: Int) {
         if (closed.get() || handle == 0L) return
@@ -211,6 +221,7 @@ class PocketEngine(
     ): Pair<String, PocketPerfMetrics> = withContext(Dispatchers.Default) {
         callMutex.withLock {
             check(!closed.get() && handle != 0L && sessionHandle != 0L) { "PocketEngine is closed" }
+            PocketNative.nativeClearCancelSession(sessionHandle)
             val rawMetrics = DoubleArray(11)
             val text = PocketNative.nativeGenerateBitmap(
                 handle, sessionHandle, bitmap, prompt, maxNewTokens, temperature, rawMetrics
@@ -227,6 +238,7 @@ class PocketEngine(
     ): ExtractionResult<T> = withContext(Dispatchers.Default) {
         callMutex.withLock {
             check(!closed.get() && handle != 0L && sessionHandle != 0L) { "PocketEngine is closed" }
+            PocketNative.nativeClearCancelSession(sessionHandle)
             val rawMetrics = DoubleArray(11)
             val rawJson = PocketNative.nativeExtractJsonBitmap(
                 handle, sessionHandle, bitmap, instruction, jsonSchema, rawMetrics
@@ -250,6 +262,7 @@ class PocketEngine(
         require(yPlane.isDirect && uvPlane.isDirect) { "NV12 ByteBuffers must be direct" }
         callMutex.withLock {
             check(!closed.get() && handle != 0L && sessionHandle != 0L) { "PocketEngine is closed" }
+            PocketNative.nativeClearCancelSession(sessionHandle)
             val rawMetrics = DoubleArray(11)
             val rawJson = PocketNative.nativeExtractJsonNv12(
                 handle, sessionHandle, yPlane, yStride, uvPlane, uvStride, width, height,
@@ -267,6 +280,7 @@ class PocketEngine(
     ): Pair<String, PocketPerfMetrics> = withContext(Dispatchers.Default) {
         callMutex.withLock {
             check(!closed.get() && handle != 0L && sessionHandle != 0L) { "PocketEngine is closed" }
+            PocketNative.nativeClearCancelSession(sessionHandle)
             val rawMetrics = DoubleArray(11)
             val callJson = PocketNative.nativeRouteToolCall(
                 handle, sessionHandle, query, toolsJson, rawMetrics
@@ -292,6 +306,9 @@ class PocketEngine(
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
+        // Signal immediate atomic cancellation first so any in-flight native decode exits in milliseconds.
+        val sActive = sessionHandle
+        if (sActive != 0L) PocketNative.nativeCancelSession(sActive)
         // Drain any in-flight native inference call under callMutex before freeing C++ handles (zero UAF).
         runBlocking {
             callMutex.withLock {

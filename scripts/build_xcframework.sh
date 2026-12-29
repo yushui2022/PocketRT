@@ -17,8 +17,10 @@ MAC_SDK="$(xcrun --sdk macosx --show-sdk-path)"
 
 CORE_SRCS=(
     "${ROOT_DIR}/core/runtime/gguf_loader.cpp"
+    "${ROOT_DIR}/core/runtime/gguf_arch_loader.cpp"
     "${ROOT_DIR}/core/runtime/memory_budget.cpp"
     "${ROOT_DIR}/core/runtime/tokenizer.cpp"
+    "${ROOT_DIR}/core/runtime/vision_encoders.cpp"
     "${ROOT_DIR}/core/runtime/model_runtime.cpp"
     "${ROOT_DIR}/core/structured/json_schema_fsm.cpp"
     "${ROOT_DIR}/core/vision/image_pipeline.cpp"
