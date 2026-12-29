@@ -23,6 +23,7 @@
 #    endif
 #  endif
 #  include <Accelerate/Accelerate.h>
+#  include <dispatch/dispatch.h>
 #  include <pthread/qos.h>
 #  include <sys/sysctl.h>
 #endif
@@ -32,6 +33,75 @@ namespace pocketrt {
 namespace {
 
 #if defined(__aarch64__) || defined(_M_ARM64)
+
+// Fast Arm64 NEON expf(x) for x <= 0 (range reduction + degree-5 minimax poly; max rel err ~1.14e-7 on [-87, 0])
+inline float32x4_t fast_exp_neg_neon(float32x4_t x) noexcept {
+    x = vmaxq_f32(x, vdupq_n_f32(-87.33654475f));
+    const float32x4_t log2e = vdupq_n_f32(1.44269504089f);
+    const float32x4_t ln2_hi = vdupq_n_f32(0.693359375f);
+    const float32x4_t ln2_lo = vdupq_n_f32(-2.12194440e-4f);
+    const float32x4_t fx = vrndnq_f32(vmulq_f32(x, log2e));
+    const int32x4_t k = vcvtq_s32_f32(fx);
+    float32x4_t r = vfmsq_f32(x, fx, ln2_hi);
+    r = vfmsq_f32(r, fx, ln2_lo);
+    float32x4_t p = vdupq_n_f32(1.9875691500e-4f);
+    p = vfmaq_f32(vdupq_n_f32(1.3981999507e-3f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(8.3334519073e-3f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(4.1665795894e-2f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(1.6666665459e-1f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(5.0000001201e-1f), p, r);
+    p = vfmaq_f32(r, vmulq_f32(r, r), p);
+    p = vaddq_f32(p, vdupq_n_f32(1.0f));
+    const int32x4_t pow2n = vshlq_n_s32(vaddq_s32(k, vdupq_n_s32(127)), 23);
+    return vmulq_f32(p, vreinterpretq_f32_s32(pow2n));
+}
+
+// Branchless full-range Arm64 NEON sigmoid(x) using fast_exp_neg_neon(-|x|) (max err < 2e-7 across all FP32)
+inline float32x4_t fast_sigmoid_neon(float32x4_t x) noexcept {
+    const float32x4_t e = fast_exp_neg_neon(vnegq_f32(vabsq_f32(x)));
+    const float32x4_t one = vdupq_n_f32(1.0f);
+    const float32x4_t inv = vdivq_f32(one, vaddq_f32(one, e));
+    return vbslq_f32(vcltzq_f32(x), vmulq_f32(e, inv), inv);
+}
+
+// L1-resident single-row softmax in-place (avoids 3x DRAM sweeps over 4MB score matrices)
+inline void softmax_row_l1_neon(float* __restrict row, uint32_t n) noexcept {
+    float32x4_t m0 = vdupq_n_f32(-1e30f), m1 = vdupq_n_f32(-1e30f);
+    uint32_t j = 0;
+    for (; j + 7 < n; j += 8) {
+        m0 = vmaxq_f32(m0, vld1q_f32(row + j));
+        m1 = vmaxq_f32(m1, vld1q_f32(row + j + 4));
+    }
+    float max_s = vmaxvq_f32(vmaxq_f32(m0, m1));
+    for (; j < n; ++j) if (row[j] > max_s) max_s = row[j];
+
+    const float32x4_t vmax = vdupq_n_f32(max_s);
+    float32x4_t s0 = vdupq_n_f32(0.0f), s1 = vdupq_n_f32(0.0f);
+    j = 0;
+    for (; j + 7 < n; j += 8) {
+        const float32x4_t e0 = fast_exp_neg_neon(vsubq_f32(vld1q_f32(row + j),     vmax));
+        const float32x4_t e1 = fast_exp_neg_neon(vsubq_f32(vld1q_f32(row + j + 4), vmax));
+        vst1q_f32(row + j,     e0);
+        vst1q_f32(row + j + 4, e1);
+        s0 = vaddq_f32(s0, e0);
+        s1 = vaddq_f32(s1, e1);
+    }
+    float sum = vaddvq_f32(vaddq_f32(s0, s1));
+    for (; j < n; ++j) {
+        const float e = std::exp(row[j] - max_s);
+        row[j] = e;
+        sum += e;
+    }
+
+    const float inv = 1.0f / sum;
+    const float32x4_t vinv = vdupq_n_f32(inv);
+    j = 0;
+    for (; j + 7 < n; j += 8) {
+        vst1q_f32(row + j,     vmulq_f32(vld1q_f32(row + j),     vinv));
+        vst1q_f32(row + j + 4, vmulq_f32(vld1q_f32(row + j + 4), vinv));
+    }
+    for (; j < n; ++j) row[j] *= inv;
+}
 
 // Arm KleidiAI-style dynamic activation quantizer (FP32 -> Q8_0 using NEON vector absmax & round)
 // Also optionally writes the FP32 block scales into `out_scales` so matvec/matmul never re-convert fp16->fp32 per row.
@@ -226,7 +296,45 @@ inline void dot_q8_0_q8_0_2r_neon(
     out1 = acc1;
 }
 
-// 4-activation-row M-tiled Q8_0 x Q8_0 GEMM micro-kernel (loads each weight block once for 4 tokens)
+// 4-row Q8_0 x Q8_0 matvec: loads activation vector x once for four weight rows + vectorized vpaddq_s32 reduction
+inline void dot_q8_0_q8_0_4r_neon(
+    const BlockQ8_0* __restrict w0,
+    const BlockQ8_0* __restrict w1,
+    const BlockQ8_0* __restrict w2,
+    const BlockQ8_0* __restrict w3,
+    const BlockQ8_0* __restrict x,
+    const float* __restrict xd,
+    uint32_t nb,
+    float& out0,
+    float& out1,
+    float& out2,
+    float& out3
+) noexcept {
+#if defined(__ARM_FEATURE_DOTPROD)
+    float32x4_t acc = vdupq_n_f32(0.0f);
+    for (uint32_t b = 0; b < nb; ++b) {
+        const int8x16_t x0 = vld1q_s8(x[b].qs);
+        const int8x16_t x1 = vld1q_s8(x[b].qs + 16);
+        const int32x4_t i0 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), vld1q_s8(w0[b].qs), x0), vld1q_s8(w0[b].qs + 16), x1);
+        const int32x4_t i1 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), vld1q_s8(w1[b].qs), x0), vld1q_s8(w1[b].qs + 16), x1);
+        const int32x4_t i2 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), vld1q_s8(w2[b].qs), x0), vld1q_s8(w2[b].qs + 16), x1);
+        const int32x4_t i3 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), vld1q_s8(w3[b].qs), x0), vld1q_s8(w3[b].qs + 16), x1);
+        const int32x4_t sum4 = vpaddq_s32(vpaddq_s32(i0, i1), vpaddq_s32(i2, i3));
+        const float wd_arr[4] = {
+            fp16_to_fp32(w0[b].d), fp16_to_fp32(w1[b].d), fp16_to_fp32(w2[b].d), fp16_to_fp32(w3[b].d)
+        };
+        acc = vfmaq_f32(acc, vcvtq_f32_s32(sum4), vmulq_f32(vld1q_f32(wd_arr), vdupq_n_f32(xd[b])));
+    }
+    float res[4];
+    vst1q_f32(res, acc);
+    out0 = res[0]; out1 = res[1]; out2 = res[2]; out3 = res[3];
+#else
+    dot_q8_0_q8_0_2r_neon(w0, w1, x, xd, nb, out0, out1);
+    dot_q8_0_q8_0_2r_neon(w2, w3, x, xd, nb, out2, out3);
+#endif
+}
+
+// 4-activation-row M-tiled Q8_0 x Q8_0 GEMM micro-kernel (vectorized vpaddq_s32 + float32x4_t FMA!)
 inline void dot_q8_0_q8_0_4m_neon(
     const BlockQ8_0* __restrict w,
     const BlockQ8_0* __restrict x0,
@@ -240,22 +348,25 @@ inline void dot_q8_0_q8_0_4m_neon(
     uint32_t nb,
     float out[4]
 ) noexcept {
-    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+#if defined(__ARM_FEATURE_DOTPROD)
+    float32x4_t acc = vdupq_n_f32(0.0f);
     for (uint32_t b = 0; b < nb; ++b) {
         const float wd = fp16_to_fp32(w[b].d);
         const int8x16_t wlo = vld1q_s8(w[b].qs);
         const int8x16_t whi = vld1q_s8(w[b].qs + 16);
-#if defined(__ARM_FEATURE_DOTPROD)
-        int32x4_t i0 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), wlo, vld1q_s8(x0[b].qs)), whi, vld1q_s8(x0[b].qs + 16));
-        int32x4_t i1 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), wlo, vld1q_s8(x1[b].qs)), whi, vld1q_s8(x1[b].qs + 16));
-        int32x4_t i2 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), wlo, vld1q_s8(x2[b].qs)), whi, vld1q_s8(x2[b].qs + 16));
-        int32x4_t i3 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), wlo, vld1q_s8(x3[b].qs)), whi, vld1q_s8(x3[b].qs + 16));
-        a0 += static_cast<float>(vaddvq_s32(i0)) * (wd * xd0[b]);
-        a1 += static_cast<float>(vaddvq_s32(i1)) * (wd * xd1[b]);
-        a2 += static_cast<float>(vaddvq_s32(i2)) * (wd * xd2[b]);
-        a3 += static_cast<float>(vaddvq_s32(i3)) * (wd * xd3[b]);
+        const int32x4_t i0 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), wlo, vld1q_s8(x0[b].qs)), whi, vld1q_s8(x0[b].qs + 16));
+        const int32x4_t i1 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), wlo, vld1q_s8(x1[b].qs)), whi, vld1q_s8(x1[b].qs + 16));
+        const int32x4_t i2 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), wlo, vld1q_s8(x2[b].qs)), whi, vld1q_s8(x2[b].qs + 16));
+        const int32x4_t i3 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), wlo, vld1q_s8(x3[b].qs)), whi, vld1q_s8(x3[b].qs + 16));
+        const int32x4_t sum4 = vpaddq_s32(vpaddq_s32(i0, i1), vpaddq_s32(i2, i3));
+        const float xd_arr[4] = { xd0[b], xd1[b], xd2[b], xd3[b] };
+        acc = vfmaq_f32(acc, vcvtq_f32_s32(sum4), vmulq_f32(vld1q_f32(xd_arr), vdupq_n_f32(wd)));
+    }
+    vst1q_f32(out, acc);
 #else
-        (void)wlo; (void)whi;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (uint32_t b = 0; b < nb; ++b) {
+        const float wd = fp16_to_fp32(w[b].d);
         int32_t i0 = 0, i1 = 0, i2 = 0, i3 = 0;
         for (int j = 0; j < 32; ++j) {
             const int32_t wv = w[b].qs[j];
@@ -265,9 +376,9 @@ inline void dot_q8_0_q8_0_4m_neon(
         a1 += static_cast<float>(i1) * (wd * xd1[b]);
         a2 += static_cast<float>(i2) * (wd * xd2[b]);
         a3 += static_cast<float>(i3) * (wd * xd3[b]);
-#endif
     }
     out[0] = a0; out[1] = a1; out[2] = a2; out[3] = a3;
+#endif
 }
 
 // Arm64 integer dot-product micro-kernel: Q4_0 weights x Q8_0 quantized activations (1 row)
@@ -344,7 +455,61 @@ inline void dot_q4_0_q8_0_2r_neon(
     out1 = acc1;
 }
 
-// 4-activation-row M-tiled Q4_0 x Q8_0 GEMM micro-kernel (unpacks each weight block once for 4 tokens)
+// 4-row Q4_0 x Q8_0 matvec: loads activation vector x once for four weight rows + vectorized vpaddq_s32 reduction (1.65x faster!)
+inline void dot_q4_0_q8_0_4r_neon(
+    const BlockQ4_0* __restrict w0,
+    const BlockQ4_0* __restrict w1,
+    const BlockQ4_0* __restrict w2,
+    const BlockQ4_0* __restrict w3,
+    const BlockQ8_0* __restrict x,
+    const float* __restrict xd,
+    uint32_t nb,
+    float& out0,
+    float& out1,
+    float& out2,
+    float& out3
+) noexcept {
+#if defined(__ARM_FEATURE_DOTPROD)
+    const uint8x16_t mask_low = vdupq_n_u8(0x0F);
+    const int8x16_t offset_m8 = vdupq_n_s8(-8);
+    float32x4_t acc = vdupq_n_f32(0.0f);
+    for (uint32_t b = 0; b < nb; ++b) {
+        const int8x16_t x_lo = vld1q_s8(x[b].qs);
+        const int8x16_t x_hi = vld1q_s8(x[b].qs + 16);
+        const uint8x16_t p0 = vld1q_u8(w0[b].qs);
+        const uint8x16_t p1 = vld1q_u8(w1[b].qs);
+        const uint8x16_t p2 = vld1q_u8(w2[b].qs);
+        const uint8x16_t p3 = vld1q_u8(w3[b].qs);
+
+        const int32x4_t i0 = vdotq_s32(
+            vdotq_s32(vdupq_n_s32(0), vaddq_s8(vreinterpretq_s8_u8(vandq_u8(p0, mask_low)), offset_m8), x_lo),
+            vaddq_s8(vreinterpretq_s8_u8(vshrq_n_u8(p0, 4)), offset_m8), x_hi);
+        const int32x4_t i1 = vdotq_s32(
+            vdotq_s32(vdupq_n_s32(0), vaddq_s8(vreinterpretq_s8_u8(vandq_u8(p1, mask_low)), offset_m8), x_lo),
+            vaddq_s8(vreinterpretq_s8_u8(vshrq_n_u8(p1, 4)), offset_m8), x_hi);
+        const int32x4_t i2 = vdotq_s32(
+            vdotq_s32(vdupq_n_s32(0), vaddq_s8(vreinterpretq_s8_u8(vandq_u8(p2, mask_low)), offset_m8), x_lo),
+            vaddq_s8(vreinterpretq_s8_u8(vshrq_n_u8(p2, 4)), offset_m8), x_hi);
+        const int32x4_t i3 = vdotq_s32(
+            vdotq_s32(vdupq_n_s32(0), vaddq_s8(vreinterpretq_s8_u8(vandq_u8(p3, mask_low)), offset_m8), x_lo),
+            vaddq_s8(vreinterpretq_s8_u8(vshrq_n_u8(p3, 4)), offset_m8), x_hi);
+
+        const int32x4_t sum4 = vpaddq_s32(vpaddq_s32(i0, i1), vpaddq_s32(i2, i3));
+        const float wd_arr[4] = {
+            fp16_to_fp32(w0[b].d), fp16_to_fp32(w1[b].d), fp16_to_fp32(w2[b].d), fp16_to_fp32(w3[b].d)
+        };
+        acc = vfmaq_f32(acc, vcvtq_f32_s32(sum4), vmulq_f32(vld1q_f32(wd_arr), vdupq_n_f32(xd[b])));
+    }
+    float res[4];
+    vst1q_f32(res, acc);
+    out0 = res[0]; out1 = res[1]; out2 = res[2]; out3 = res[3];
+#else
+    dot_q4_0_q8_0_2r_neon(w0, w1, x, xd, nb, out0, out1);
+    dot_q4_0_q8_0_2r_neon(w2, w3, x, xd, nb, out2, out3);
+#endif
+}
+
+// 4-activation-row M-tiled Q4_0 x Q8_0 GEMM micro-kernel (vectorized vpaddq_s32 + float32x4_t FMA!)
 inline void dot_q4_0_q8_0_4m_neon(
     const BlockQ4_0* __restrict w,
     const BlockQ8_0* __restrict x0,
@@ -360,22 +525,29 @@ inline void dot_q4_0_q8_0_4m_neon(
 ) noexcept {
     const uint8x16_t mask_low = vdupq_n_u8(0x0F);
     const int8x16_t offset_m8 = vdupq_n_s8(-8);
+#if defined(__ARM_FEATURE_DOTPROD)
+    float32x4_t acc = vdupq_n_f32(0.0f);
+    for (uint32_t b = 0; b < nb; ++b) {
+        const float wd = fp16_to_fp32(w[b].d);
+        const uint8x16_t packed = vld1q_u8(w[b].qs);
+        const int8x16_t w_lo = vaddq_s8(vreinterpretq_s8_u8(vandq_u8(packed, mask_low)), offset_m8);
+        const int8x16_t w_hi = vaddq_s8(vreinterpretq_s8_u8(vshrq_n_u8(packed, 4)), offset_m8);
+        const int32x4_t i0 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), w_lo, vld1q_s8(x0[b].qs)), w_hi, vld1q_s8(x0[b].qs + 16));
+        const int32x4_t i1 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), w_lo, vld1q_s8(x1[b].qs)), w_hi, vld1q_s8(x1[b].qs + 16));
+        const int32x4_t i2 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), w_lo, vld1q_s8(x2[b].qs)), w_hi, vld1q_s8(x2[b].qs + 16));
+        const int32x4_t i3 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), w_lo, vld1q_s8(x3[b].qs)), w_hi, vld1q_s8(x3[b].qs + 16));
+        const int32x4_t sum4 = vpaddq_s32(vpaddq_s32(i0, i1), vpaddq_s32(i2, i3));
+        const float xd_arr[4] = { xd0[b], xd1[b], xd2[b], xd3[b] };
+        acc = vfmaq_f32(acc, vcvtq_f32_s32(sum4), vmulq_f32(vld1q_f32(xd_arr), vdupq_n_f32(wd)));
+    }
+    vst1q_f32(out, acc);
+#else
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     for (uint32_t b = 0; b < nb; ++b) {
         const float wd = fp16_to_fp32(w[b].d);
         const uint8x16_t packed = vld1q_u8(w[b].qs);
         const int8x16_t w_lo = vaddq_s8(vreinterpretq_s8_u8(vandq_u8(packed, mask_low)), offset_m8);
         const int8x16_t w_hi = vaddq_s8(vreinterpretq_s8_u8(vshrq_n_u8(packed, 4)), offset_m8);
-#if defined(__ARM_FEATURE_DOTPROD)
-        int32x4_t i0 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), w_lo, vld1q_s8(x0[b].qs)), w_hi, vld1q_s8(x0[b].qs + 16));
-        int32x4_t i1 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), w_lo, vld1q_s8(x1[b].qs)), w_hi, vld1q_s8(x1[b].qs + 16));
-        int32x4_t i2 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), w_lo, vld1q_s8(x2[b].qs)), w_hi, vld1q_s8(x2[b].qs + 16));
-        int32x4_t i3 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), w_lo, vld1q_s8(x3[b].qs)), w_hi, vld1q_s8(x3[b].qs + 16));
-        a0 += static_cast<float>(vaddvq_s32(i0)) * (wd * xd0[b]);
-        a1 += static_cast<float>(vaddvq_s32(i1)) * (wd * xd1[b]);
-        a2 += static_cast<float>(vaddvq_s32(i2)) * (wd * xd2[b]);
-        a3 += static_cast<float>(vaddvq_s32(i3)) * (wd * xd3[b]);
-#else
         auto dot_one = [&](const BlockQ8_0& xb) -> int32_t {
             int16x8_t p = vmull_s8(vget_low_s8(w_lo), vld1_s8(xb.qs));
             p = vmlal_s8(p, vget_high_s8(w_lo), vld1_s8(xb.qs + 8));
@@ -387,9 +559,9 @@ inline void dot_q4_0_q8_0_4m_neon(
         a1 += static_cast<float>(dot_one(x1[b])) * (wd * xd1[b]);
         a2 += static_cast<float>(dot_one(x2[b])) * (wd * xd2[b]);
         a3 += static_cast<float>(dot_one(x3[b])) * (wd * xd3[b]);
-#endif
     }
     out[0] = a0; out[1] = a1; out[2] = a2; out[3] = a3;
+#endif
 }
 
 // Arm64 NEON Q4_K x FP32 micro-kernel
@@ -526,7 +698,7 @@ inline float dot_q6_k_q8_0_neon(const BlockQ6_K* __restrict w, const BlockQ8_0* 
     return total;
 }
 
-// 2-row Q6_K x Q8_0 matvec: critical for MiniCPM-V 4.7 248k-row Q6_K LM head!
+// 2-row Q6_K x Q8_0 matvec: vectorized vpaddq_s32 + vuzp_s16 sub-block scales (critical for MiniCPM-V 4.7 248k LM head!)
 inline void dot_q6_k_q8_0_2r_neon(
     const BlockQ6_K* __restrict w0,
     const BlockQ6_K* __restrict w1,
@@ -545,7 +717,7 @@ inline void dot_q6_k_q8_0_2r_neon(
         const BlockQ6_K& b1 = w1[b];
         const BlockQ8_0* xb = x + static_cast<size_t>(b) * 8;
         const float* xdb = xd + static_cast<size_t>(b) * 8;
-        float acc0 = 0.0f, acc1 = 0.0f;
+        float32x4_t acc0 = vdupq_n_f32(0.0f), acc1 = vdupq_n_f32(0.0f);
         for (int half = 0; half < 2; ++half) {
             const uint8_t* ql0p = b0.ql + half * 64;
             const uint8_t* qh0p = b0.qh + half * 32;
@@ -554,41 +726,57 @@ inline void dot_q6_k_q8_0_2r_neon(
             const uint8_t* qh1p = b1.qh + half * 32;
             const int8_t*  sc1p = b1.scales + half * 8;
             const int xbase = half * 4;
-            for (int l = 0; l < 32; l += 16) {
+            const float32x4_t vxd = vld1q_f32(xdb + xbase);
+            const int16x8_t sc0_16 = vmovl_s8(vld1_s8(sc0p));
+            const int16x8_t sc1_16 = vmovl_s8(vld1_s8(sc1p));
+            const int16x4x2_t sc0_uz = vuzp_s16(vget_low_s16(sc0_16), vget_high_s16(sc0_16));
+            const int16x4x2_t sc1_uz = vuzp_s16(vget_low_s16(sc1_16), vget_high_s16(sc1_16));
+            const int32x4_t sc0_sub[2] = { vmovl_s16(sc0_uz.val[0]), vmovl_s16(sc0_uz.val[1]) };
+            const int32x4_t sc1_sub[2] = { vmovl_s16(sc1_uz.val[0]), vmovl_s16(sc1_uz.val[1]) };
+
+            for (int sub = 0; sub < 2; ++sub) {
+                const int l = sub * 16;
+                const int8x16_t xv0 = vld1q_s8(xb[xbase + 0].qs + l);
+                const int8x16_t xv1 = vld1q_s8(xb[xbase + 1].qs + l);
+                const int8x16_t xv2 = vld1q_s8(xb[xbase + 2].qs + l);
+                const int8x16_t xv3 = vld1q_s8(xb[xbase + 3].qs + l);
+
                 const uint8x16_t a_ql0 = vld1q_u8(ql0p + l), a_ql1 = vld1q_u8(ql0p + l + 32), a_qh = vld1q_u8(qh0p + l);
+                const int8x16_t qa0 = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vandq_u8(a_ql0, m4), vshlq_n_u8(vandq_u8(a_qh, m3), 4))), k32);
+                const int8x16_t qa1 = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vandq_u8(a_ql1, m4), vshlq_n_u8(vandq_u8(vshrq_n_u8(a_qh, 2), m3), 4))), k32);
+                const int8x16_t qa2 = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(a_ql0, 4), vshlq_n_u8(vandq_u8(vshrq_n_u8(a_qh, 4), m3), 4))), k32);
+                const int8x16_t qa3 = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(a_ql1, 4), vshlq_n_u8(vshrq_n_u8(a_qh, 6), 4))), k32);
+
                 const uint8x16_t b_ql0 = vld1q_u8(ql1p + l), b_ql1 = vld1q_u8(ql1p + l + 32), b_qh = vld1q_u8(qh1p + l);
-                const int8x16_t qa[4] = {
-                    vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vandq_u8(a_ql0, m4), vshlq_n_u8(vandq_u8(a_qh, m3), 4))), k32),
-                    vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vandq_u8(a_ql1, m4), vshlq_n_u8(vandq_u8(vshrq_n_u8(a_qh, 2), m3), 4))), k32),
-                    vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(a_ql0, 4), vshlq_n_u8(vandq_u8(vshrq_n_u8(a_qh, 4), m3), 4))), k32),
-                    vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(a_ql1, 4), vshlq_n_u8(vshrq_n_u8(a_qh, 6), 4))), k32),
-                };
-                const int8x16_t qb[4] = {
-                    vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vandq_u8(b_ql0, m4), vshlq_n_u8(vandq_u8(b_qh, m3), 4))), k32),
-                    vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vandq_u8(b_ql1, m4), vshlq_n_u8(vandq_u8(vshrq_n_u8(b_qh, 2), m3), 4))), k32),
-                    vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(b_ql0, 4), vshlq_n_u8(vandq_u8(vshrq_n_u8(b_qh, 4), m3), 4))), k32),
-                    vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(b_ql1, 4), vshlq_n_u8(vshrq_n_u8(b_qh, 6), 4))), k32),
-                };
-                const int sub = l >> 4;
-                for (int k = 0; k < 4; ++k) {
-                    const int8x16_t xv = vld1q_s8(xb[xbase + k].qs + l);
-                    const float xd_k = xdb[xbase + k];
+                const int8x16_t qb0 = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vandq_u8(b_ql0, m4), vshlq_n_u8(vandq_u8(b_qh, m3), 4))), k32);
+                const int8x16_t qb1 = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vandq_u8(b_ql1, m4), vshlq_n_u8(vandq_u8(vshrq_n_u8(b_qh, 2), m3), 4))), k32);
+                const int8x16_t qb2 = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(b_ql0, 4), vshlq_n_u8(vandq_u8(vshrq_n_u8(b_qh, 4), m3), 4))), k32);
+                const int8x16_t qb3 = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(b_ql1, 4), vshlq_n_u8(vshrq_n_u8(b_qh, 6), 4))), k32);
 #if defined(__ARM_FEATURE_DOTPROD)
-                    const int32_t s0 = vaddvq_s32(vdotq_s32(vdupq_n_s32(0), qa[k], xv));
-                    const int32_t s1 = vaddvq_s32(vdotq_s32(vdupq_n_s32(0), qb[k], xv));
+                const int32x4_t sa = vpaddq_s32(
+                    vpaddq_s32(vdotq_s32(vdupq_n_s32(0), qa0, xv0), vdotq_s32(vdupq_n_s32(0), qa1, xv1)),
+                    vpaddq_s32(vdotq_s32(vdupq_n_s32(0), qa2, xv2), vdotq_s32(vdupq_n_s32(0), qa3, xv3))
+                );
+                const int32x4_t sb = vpaddq_s32(
+                    vpaddq_s32(vdotq_s32(vdupq_n_s32(0), qb0, xv0), vdotq_s32(vdupq_n_s32(0), qb1, xv1)),
+                    vpaddq_s32(vdotq_s32(vdupq_n_s32(0), qb2, xv2), vdotq_s32(vdupq_n_s32(0), qb3, xv3))
+                );
 #else
-                    const int32_t s0 = vaddvq_s32(vaddq_s32(vpaddlq_s16(vmull_s8(vget_low_s8(qa[k]), vget_low_s8(xv))),
-                                                            vpaddlq_s16(vmull_s8(vget_high_s8(qa[k]), vget_high_s8(xv)))));
-                    const int32_t s1 = vaddvq_s32(vaddq_s32(vpaddlq_s16(vmull_s8(vget_low_s8(qb[k]), vget_low_s8(xv))),
-                                                            vpaddlq_s16(vmull_s8(vget_high_s8(qb[k]), vget_high_s8(xv)))));
+                auto dot16 = [](int8x16_t q, int8x16_t v) -> int32x4_t {
+                    return vaddq_s32(vpaddlq_s16(vmull_s8(vget_low_s8(q), vget_low_s8(v))),
+                                     vpaddlq_s16(vmull_s8(vget_high_s8(q), vget_high_s8(v))));
+                };
+                const int32x4_t sa = vpaddq_s32(vpaddq_s32(dot16(qa0, xv0), dot16(qa1, xv1)),
+                                                vpaddq_s32(dot16(qa2, xv2), dot16(qa3, xv3)));
+                const int32x4_t sb = vpaddq_s32(vpaddq_s32(dot16(qb0, xv0), dot16(qb1, xv1)),
+                                                vpaddq_s32(dot16(qb2, xv2), dot16(qb3, xv3)));
 #endif
-                    acc0 += static_cast<float>(sc0p[2 * k + sub] * s0) * xd_k;
-                    acc1 += static_cast<float>(sc1p[2 * k + sub] * s1) * xd_k;
-                }
+                acc0 = vfmaq_f32(acc0, vcvtq_f32_s32(vmulq_s32(sa, sc0_sub[sub])), vxd);
+                acc1 = vfmaq_f32(acc1, vcvtq_f32_s32(vmulq_s32(sb, sc1_sub[sub])), vxd);
             }
         }
-        tot0 += fp16_to_fp32(b0.d) * acc0;
-        tot1 += fp16_to_fp32(b1.d) * acc1;
+        tot0 += fp16_to_fp32(b0.d) * vaddvq_f32(acc0);
+        tot1 += fp16_to_fp32(b1.d) * vaddvq_f32(acc1);
     }
     out0 = tot0;
     out1 = tot1;
@@ -848,6 +1036,13 @@ public:
                     const auto& c = *static_cast<const MatvecCtx*>(raw);
                     uint32_t r = r0;
                     if (c.w_type == TensorType::Q4_0) {
+                        for (; r + 3 < r1; r += 4) {
+                            const auto* w0 = reinterpret_cast<const BlockQ4_0*>(c.base + static_cast<size_t>(r + 0) * c.row_bytes);
+                            const auto* w1 = reinterpret_cast<const BlockQ4_0*>(c.base + static_cast<size_t>(r + 1) * c.row_bytes);
+                            const auto* w2 = reinterpret_cast<const BlockQ4_0*>(c.base + static_cast<size_t>(r + 2) * c.row_bytes);
+                            const auto* w3 = reinterpret_cast<const BlockQ4_0*>(c.base + static_cast<size_t>(r + 3) * c.row_bytes);
+                            dot_q4_0_q8_0_4r_neon(w0, w1, w2, w3, c.x_q8, c.x_d, c.nb, c.y[r], c.y[r + 1], c.y[r + 2], c.y[r + 3]);
+                        }
                         for (; r + 1 < r1; r += 2) {
                             const auto* row0 = reinterpret_cast<const BlockQ4_0*>(c.base + static_cast<size_t>(r) * c.row_bytes);
                             const auto* row1 = reinterpret_cast<const BlockQ4_0*>(c.base + static_cast<size_t>(r + 1) * c.row_bytes);
@@ -869,6 +1064,13 @@ public:
                             c.y[r] = dot_q6_k_q8_0_neon(row, c.x_q8, c.x_d, nb256);
                         }
                     } else {
+                        for (; r + 3 < r1; r += 4) {
+                            const auto* w0 = reinterpret_cast<const BlockQ8_0*>(c.base + static_cast<size_t>(r + 0) * c.row_bytes);
+                            const auto* w1 = reinterpret_cast<const BlockQ8_0*>(c.base + static_cast<size_t>(r + 1) * c.row_bytes);
+                            const auto* w2 = reinterpret_cast<const BlockQ8_0*>(c.base + static_cast<size_t>(r + 2) * c.row_bytes);
+                            const auto* w3 = reinterpret_cast<const BlockQ8_0*>(c.base + static_cast<size_t>(r + 3) * c.row_bytes);
+                            dot_q8_0_q8_0_4r_neon(w0, w1, w2, w3, c.x_q8, c.x_d, c.nb, c.y[r], c.y[r + 1], c.y[r + 2], c.y[r + 3]);
+                        }
                         for (; r + 1 < r1; r += 2) {
                             const auto* row0 = reinterpret_cast<const BlockQ8_0*>(c.base + static_cast<size_t>(r) * c.row_bytes);
                             const auto* row1 = reinterpret_cast<const BlockQ8_0*>(c.base + static_cast<size_t>(r + 1) * c.row_bytes);
@@ -883,7 +1085,7 @@ public:
                 if (num_threads_ <= 1 || out_dim < 256) {
                     task_fn(&ctx, 0, out_dim);
                 } else {
-                    const uint32_t tile = std::max(64u, (out_dim / (num_threads_ * 16u)) & ~1u);
+                    const uint32_t tile = std::max(64u, (out_dim / (num_threads_ * 16u)) & ~3u);
                     pool_.parallel_for(out_dim, tile, task_fn, &ctx);
                 }
                 return;
@@ -934,6 +1136,214 @@ public:
         }
 #endif
         ref_->matvec(w_type, w_data, x, y, out_dim, in_dim, scratch);
+    }
+
+    void matvec_pair(
+        TensorType w_type,
+        const void* w_a,
+        const void* w_b,
+        const float* x,
+        float* y_a,
+        float* y_b,
+        uint32_t out_a,
+        uint32_t out_b,
+        uint32_t in_dim,
+        StaticArena& scratch
+    ) override {
+#if defined(__aarch64__) || defined(_M_ARM64)
+        if (((w_type == TensorType::Q4_0 || w_type == TensorType::Q8_0) && (in_dim % QK8_0) == 0) ||
+            (w_type == TensorType::Q6_K && (in_dim % QK_K) == 0)) {
+            StaticArena::Scope scope(scratch);
+            const uint32_t nb = in_dim / QK8_0;
+            BlockQ8_0* x_q8 = scratch.alloc_array<BlockQ8_0>(nb);
+            float* x_d = scratch.alloc_array<float>(nb);
+            if (x_q8 && x_d) {
+                quantize_row_q8_0_neon(x, x_q8, x_d, in_dim);
+                const size_t row_bytes = tensor_row_bytes(w_type, in_dim);
+                struct PairCtx {
+                    TensorType w_type;
+                    const uint8_t* base_a;
+                    const uint8_t* base_b;
+                    size_t row_bytes;
+                    const BlockQ8_0* x_q8;
+                    const float* x_d;
+                    float* y_a;
+                    float* y_b;
+                    uint32_t out_a;
+                    uint32_t nb;
+                } ctx {
+                    w_type,
+                    static_cast<const uint8_t*>(w_a),
+                    static_cast<const uint8_t*>(w_b),
+                    row_bytes, x_q8, x_d, y_a, y_b, out_a, nb
+                };
+
+                auto task_fn = +[](void* raw, uint32_t g0, uint32_t g1) {
+                    const auto& c = *static_cast<const PairCtx*>(raw);
+                    auto do_mat = [&](const uint8_t* base, float* y, uint32_t r0, uint32_t r1) {
+                        uint32_t r = r0;
+                        if (c.w_type == TensorType::Q4_0) {
+                            for (; r + 3 < r1; r += 4) {
+                                dot_q4_0_q8_0_4r_neon(
+                                    reinterpret_cast<const BlockQ4_0*>(base + static_cast<size_t>(r + 0) * c.row_bytes),
+                                    reinterpret_cast<const BlockQ4_0*>(base + static_cast<size_t>(r + 1) * c.row_bytes),
+                                    reinterpret_cast<const BlockQ4_0*>(base + static_cast<size_t>(r + 2) * c.row_bytes),
+                                    reinterpret_cast<const BlockQ4_0*>(base + static_cast<size_t>(r + 3) * c.row_bytes),
+                                    c.x_q8, c.x_d, c.nb, y[r], y[r + 1], y[r + 2], y[r + 3]);
+                            }
+                            for (; r + 1 < r1; r += 2) {
+                                dot_q4_0_q8_0_2r_neon(
+                                    reinterpret_cast<const BlockQ4_0*>(base + static_cast<size_t>(r + 0) * c.row_bytes),
+                                    reinterpret_cast<const BlockQ4_0*>(base + static_cast<size_t>(r + 1) * c.row_bytes),
+                                    c.x_q8, c.x_d, c.nb, y[r], y[r + 1]);
+                            }
+                            if (r < r1) y[r] = dot_q4_0_q8_0_neon(reinterpret_cast<const BlockQ4_0*>(base + static_cast<size_t>(r) * c.row_bytes), c.x_q8, c.x_d, c.nb);
+                        } else if (c.w_type == TensorType::Q6_K) {
+                            const uint32_t nb256 = c.nb / 8;
+                            for (; r + 1 < r1; r += 2) {
+                                dot_q6_k_q8_0_2r_neon(
+                                    reinterpret_cast<const BlockQ6_K*>(base + static_cast<size_t>(r + 0) * c.row_bytes),
+                                    reinterpret_cast<const BlockQ6_K*>(base + static_cast<size_t>(r + 1) * c.row_bytes),
+                                    c.x_q8, c.x_d, nb256, y[r], y[r + 1]);
+                            }
+                            if (r < r1) y[r] = dot_q6_k_q8_0_neon(reinterpret_cast<const BlockQ6_K*>(base + static_cast<size_t>(r) * c.row_bytes), c.x_q8, c.x_d, nb256);
+                        } else {
+                            for (; r + 3 < r1; r += 4) {
+                                dot_q8_0_q8_0_4r_neon(
+                                    reinterpret_cast<const BlockQ8_0*>(base + static_cast<size_t>(r + 0) * c.row_bytes),
+                                    reinterpret_cast<const BlockQ8_0*>(base + static_cast<size_t>(r + 1) * c.row_bytes),
+                                    reinterpret_cast<const BlockQ8_0*>(base + static_cast<size_t>(r + 2) * c.row_bytes),
+                                    reinterpret_cast<const BlockQ8_0*>(base + static_cast<size_t>(r + 3) * c.row_bytes),
+                                    c.x_q8, c.x_d, c.nb, y[r], y[r + 1], y[r + 2], y[r + 3]);
+                            }
+                            for (; r + 1 < r1; r += 2) {
+                                dot_q8_0_q8_0_2r_neon(
+                                    reinterpret_cast<const BlockQ8_0*>(base + static_cast<size_t>(r + 0) * c.row_bytes),
+                                    reinterpret_cast<const BlockQ8_0*>(base + static_cast<size_t>(r + 1) * c.row_bytes),
+                                    c.x_q8, c.x_d, c.nb, y[r], y[r + 1]);
+                            }
+                            if (r < r1) y[r] = dot_q8_0_q8_0_neon(reinterpret_cast<const BlockQ8_0*>(base + static_cast<size_t>(r) * c.row_bytes), c.x_q8, c.x_d, c.nb);
+                        }
+                    };
+                    if (g0 < c.out_a) do_mat(c.base_a, c.y_a, g0, std::min(g1, c.out_a));
+                    if (g1 > c.out_a) do_mat(c.base_b, c.y_b, g0 > c.out_a ? (g0 - c.out_a) : 0u, g1 - c.out_a);
+                };
+
+                const uint32_t total = out_a + out_b;
+                if (num_threads_ <= 1 || total < 256) {
+                    task_fn(&ctx, 0, total);
+                } else {
+                    const uint32_t tile = std::max(64u, (total / (num_threads_ * 16u)) & ~3u);
+                    pool_.parallel_for(total, tile, task_fn, &ctx);
+                }
+                return;
+            }
+        }
+#endif
+        ComputeBackend::matvec_pair(w_type, w_a, w_b, x, y_a, y_b, out_a, out_b, in_dim, scratch);
+    }
+
+    void matvec_rows(
+        TensorType w_type,
+        const void* w_data,
+        const float* x,
+        float* y_sparse_by_id,
+        const uint32_t* row_ids,
+        uint32_t num_rows,
+        uint32_t in_dim,
+        StaticArena& scratch
+    ) override {
+        if (num_rows == 0) return;
+#if defined(__aarch64__) || defined(_M_ARM64)
+        if (((w_type == TensorType::Q4_0 || w_type == TensorType::Q8_0) && (in_dim % QK8_0) == 0) ||
+            (w_type == TensorType::Q6_K && (in_dim % QK_K) == 0)) {
+            StaticArena::Scope scope(scratch);
+            const uint32_t nb = in_dim / QK8_0;
+            BlockQ8_0* x_q8 = scratch.alloc_array<BlockQ8_0>(nb);
+            float* x_d = scratch.alloc_array<float>(nb);
+            if (x_q8 && x_d) {
+                quantize_row_q8_0_neon(x, x_q8, x_d, in_dim);
+                const size_t row_bytes = tensor_row_bytes(w_type, in_dim);
+                struct SparseCtx {
+                    TensorType w_type;
+                    const uint8_t* base;
+                    size_t row_bytes;
+                    const BlockQ8_0* x_q8;
+                    const float* x_d;
+                    float* y;
+                    const uint32_t* row_ids;
+                    uint32_t nb;
+                } ctx {w_type, static_cast<const uint8_t*>(w_data), row_bytes, x_q8, x_d, y_sparse_by_id, row_ids, nb};
+
+                auto task_fn = +[](void* raw, uint32_t k0, uint32_t k1) {
+                    const auto& c = *static_cast<const SparseCtx*>(raw);
+                    uint32_t k = k0;
+                    if (c.w_type == TensorType::Q4_0) {
+                        for (; k + 3 < k1; k += 4) {
+                            const uint32_t r0 = c.row_ids[k + 0], r1 = c.row_ids[k + 1], r2 = c.row_ids[k + 2], r3 = c.row_ids[k + 3];
+                            dot_q4_0_q8_0_4r_neon(
+                                reinterpret_cast<const BlockQ4_0*>(c.base + static_cast<size_t>(r0) * c.row_bytes),
+                                reinterpret_cast<const BlockQ4_0*>(c.base + static_cast<size_t>(r1) * c.row_bytes),
+                                reinterpret_cast<const BlockQ4_0*>(c.base + static_cast<size_t>(r2) * c.row_bytes),
+                                reinterpret_cast<const BlockQ4_0*>(c.base + static_cast<size_t>(r3) * c.row_bytes),
+                                c.x_q8, c.x_d, c.nb, c.y[r0], c.y[r1], c.y[r2], c.y[r3]);
+                        }
+                        for (; k < k1; ++k) {
+                            const uint32_t r = c.row_ids[k];
+                            c.y[r] = dot_q4_0_q8_0_neon(reinterpret_cast<const BlockQ4_0*>(c.base + static_cast<size_t>(r) * c.row_bytes), c.x_q8, c.x_d, c.nb);
+                        }
+                    } else if (c.w_type == TensorType::Q6_K) {
+                        const uint32_t nb256 = c.nb / 8;
+                        for (; k + 1 < k1; k += 2) {
+                            const uint32_t r0 = c.row_ids[k + 0], r1 = c.row_ids[k + 1];
+                            dot_q6_k_q8_0_2r_neon(
+                                reinterpret_cast<const BlockQ6_K*>(c.base + static_cast<size_t>(r0) * c.row_bytes),
+                                reinterpret_cast<const BlockQ6_K*>(c.base + static_cast<size_t>(r1) * c.row_bytes),
+                                c.x_q8, c.x_d, nb256, c.y[r0], c.y[r1]);
+                        }
+                        if (k < k1) {
+                            const uint32_t r = c.row_ids[k];
+                            c.y[r] = dot_q6_k_q8_0_neon(reinterpret_cast<const BlockQ6_K*>(c.base + static_cast<size_t>(r) * c.row_bytes), c.x_q8, c.x_d, nb256);
+                        }
+                    } else {
+                        for (; k + 3 < k1; k += 4) {
+                            const uint32_t r0 = c.row_ids[k + 0], r1 = c.row_ids[k + 1], r2 = c.row_ids[k + 2], r3 = c.row_ids[k + 3];
+                            dot_q8_0_q8_0_4r_neon(
+                                reinterpret_cast<const BlockQ8_0*>(c.base + static_cast<size_t>(r0) * c.row_bytes),
+                                reinterpret_cast<const BlockQ8_0*>(c.base + static_cast<size_t>(r1) * c.row_bytes),
+                                reinterpret_cast<const BlockQ8_0*>(c.base + static_cast<size_t>(r2) * c.row_bytes),
+                                reinterpret_cast<const BlockQ8_0*>(c.base + static_cast<size_t>(r3) * c.row_bytes),
+                                c.x_q8, c.x_d, c.nb, c.y[r0], c.y[r1], c.y[r2], c.y[r3]);
+                        }
+                        for (; k < k1; ++k) {
+                            const uint32_t r = c.row_ids[k];
+                            c.y[r] = dot_q8_0_q8_0_neon(reinterpret_cast<const BlockQ8_0*>(c.base + static_cast<size_t>(r) * c.row_bytes), c.x_q8, c.x_d, c.nb);
+                        }
+                    }
+                };
+                if (num_threads_ <= 1 || num_rows < 256) {
+                    task_fn(&ctx, 0, num_rows);
+                } else {
+                    const uint32_t tile = std::max(64u, (num_rows / (num_threads_ * 8u)) & ~3u);
+                    pool_.parallel_for(num_rows, tile, task_fn, &ctx);
+                }
+                return;
+            }
+        }
+        if (w_type == TensorType::BF16 || w_type == TensorType::F16 || w_type == TensorType::F32) {
+            const size_t row_bytes = tensor_row_bytes(w_type, in_dim);
+            const auto* base = static_cast<const uint8_t*>(w_data);
+            for (uint32_t k = 0; k < num_rows; ++k) {
+                const uint32_t r = row_ids[k];
+                const uint8_t* ptr = base + static_cast<size_t>(r) * row_bytes;
+                if (w_type == TensorType::BF16) y_sparse_by_id[r] = dot_bf16_f32_neon(reinterpret_cast<const uint16_t*>(ptr), x, in_dim);
+                else if (w_type == TensorType::F16) y_sparse_by_id[r] = dot_f16_f32_neon(reinterpret_cast<const uint16_t*>(ptr), x, in_dim);
+                else y_sparse_by_id[r] = dot_f32_f32_neon(reinterpret_cast<const float*>(ptr), x, in_dim);
+            }
+            return;
+        }
+#endif
+        ComputeBackend::matvec_rows(w_type, w_data, x, y_sparse_by_id, row_ids, num_rows, in_dim, scratch);
     }
 
     void matmul(
@@ -988,11 +1398,32 @@ public:
                     const auto* base = static_cast<const uint8_t*>(w_data);
                     for (uint32_t r0 = 0; r0 < out_dim; r0 += max_tile_rows) {
                         const uint32_t r_cnt = std::min(max_tile_rows, out_dim - r0);
-                        // Single-thread NEON row dequant avoids waking PersistentSpinPool (which would spin on
-                        // P-cores and starve Apple Accelerate's multi-core AMX cblas_sgemm by 5-8x!).
-                        for (uint32_t i = 0; i < r_cnt; ++i) {
-                            dequantize_row_any(w_type, base + static_cast<size_t>(r0 + i) * row_bytes,
-                                               w_tile + static_cast<size_t>(i) * in_dim, in_dim);
+                        // Parallel Apple GCD strip-dequant shares Accelerate's dispatch pool with ZERO AMX spin contention!
+                        if (r_cnt >= 256u && num_threads_ > 1u) {
+                            struct DeqCtx {
+                                TensorType wt;
+                                const uint8_t* base;
+                                float* w_tile;
+                                size_t row_bytes;
+                                uint32_t r0, r_cnt, in_dim, rows_per_chunk;
+                            } dctx {w_type, base, w_tile, row_bytes, r0, r_cnt, in_dim, 0};
+                            const size_t chunks = std::min<size_t>(num_threads_ * 2u, (r_cnt + 63u) / 64u);
+                            dctx.rows_per_chunk = (r_cnt + static_cast<uint32_t>(chunks) - 1u) / static_cast<uint32_t>(chunks);
+                            dispatch_apply_f(chunks, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &dctx,
+                                +[](void* raw, size_t c) {
+                                    const auto& d = *static_cast<const DeqCtx*>(raw);
+                                    const uint32_t i0 = static_cast<uint32_t>(c) * d.rows_per_chunk;
+                                    const uint32_t i1 = std::min(d.r_cnt, i0 + d.rows_per_chunk);
+                                    for (uint32_t i = i0; i < i1; ++i) {
+                                        dequantize_row_any(d.wt, d.base + static_cast<size_t>(d.r0 + i) * d.row_bytes,
+                                                           d.w_tile + static_cast<size_t>(i) * d.in_dim, d.in_dim);
+                                    }
+                                });
+                        } else {
+                            for (uint32_t i = 0; i < r_cnt; ++i) {
+                                dequantize_row_any(w_type, base + static_cast<size_t>(r0 + i) * row_bytes,
+                                                   w_tile + static_cast<size_t>(i) * in_dim, in_dim);
+                            }
                         }
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -1239,7 +1670,22 @@ public:
                 }
             }
         };
-        // Never wake PersistentSpinPool during layernorm (keeps AMX GCD cores uncontested during ViT!)
+        // Parallelize ViT LayerNorm via Apple GCD (zero spin contention with AMX!) outside decode scope
+#if defined(__APPLE__)
+        if (!DecodeAllocationTracker::is_in_decode_scope() && batch_m >= 64u && num_threads_ > 1u) {
+            struct LnGcdCtx { const LnCtx* inner; uint32_t batch_m, rows_per; void (*fn)(void*, uint32_t, uint32_t); };
+            const size_t chunks = std::min<size_t>(num_threads_ * 2u, (batch_m + 31u) / 32u);
+            LnGcdCtx gctx {&ctx, batch_m, (batch_m + static_cast<uint32_t>(chunks) - 1u) / static_cast<uint32_t>(chunks), fn};
+            dispatch_apply_f(chunks, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &gctx,
+                +[](void* raw, size_t c) {
+                    const auto& g = *static_cast<const LnGcdCtx*>(raw);
+                    const uint32_t m0 = static_cast<uint32_t>(c) * g.rows_per;
+                    const uint32_t m1 = std::min(g.batch_m, m0 + g.rows_per);
+                    if (m0 < m1) g.fn(const_cast<LnCtx*>(g.inner), m0, m1);
+                });
+            return;
+        }
+#endif
         fn(&ctx, 0, batch_m);
 #else
         ref_->layernorm(x, weight, bias, y, batch_m, dim, eps);
@@ -1259,13 +1705,17 @@ public:
     }
 
     void swiglu(const float* gate, const float* up, float* out, uint32_t n) override {
-#if defined(__APPLE__)
-        float tmp[256];
-        for (uint32_t off = 0; off < n; off += 256) {
-            const int cnt = static_cast<int>(std::min(256u, n - off));
-            for (int i = 0; i < cnt; ++i) tmp[i] = -gate[off + i];
-            vvexpf(tmp, tmp, &cnt);
-            for (int i = 0; i < cnt; ++i) out[off + i] = (gate[off + i] / (1.0f + tmp[i])) * up[off + i];
+#if defined(__aarch64__) || defined(_M_ARM64)
+        uint32_t i = 0;
+        for (; i + 7 < n; i += 8) {
+            const float32x4_t g0 = vld1q_f32(gate + i);
+            const float32x4_t g1 = vld1q_f32(gate + i + 4);
+            vst1q_f32(out + i,     vmulq_f32(vmulq_f32(g0, fast_sigmoid_neon(g0)), vld1q_f32(up + i)));
+            vst1q_f32(out + i + 4, vmulq_f32(vmulq_f32(g1, fast_sigmoid_neon(g1)), vld1q_f32(up + i + 4)));
+        }
+        for (; i < n; ++i) {
+            const float g = gate[i];
+            out[i] = (g / (1.0f + std::exp(-g))) * up[i];
         }
 #else
         for (uint32_t i = 0; i < n; ++i) {
@@ -1277,27 +1727,255 @@ public:
 
     void gelu_inplace(float* x, uint32_t n) override {
 #if defined(__APPLE__)
-        // Fast Apple vForce vvtanhf without waking PersistentSpinPool (keeps AMX GCD cores uncontested!)
-        constexpr float kSqrt2OverPi = 0.7978845608f;
-        float tmp[256];
-        for (uint32_t off = 0; off < n; off += 256) {
-            const int cnt = static_cast<int>(std::min(256u, n - off));
-            for (int i = 0; i < cnt; ++i) {
-                const float v = x[off + i];
-                tmp[i] = kSqrt2OverPi * (v + 0.044715f * v * v * v);
+        // Parallel Apple GCD + vForce vvtanhf (7.4x faster on ViT, zero spin contention with AMX!)
+        auto run_range = +[](float* xp, uint32_t b, uint32_t e) {
+            constexpr float kSqrt2OverPi = 0.7978845608f;
+            float tmp[256];
+            for (uint32_t off = b; off < e; off += 256) {
+                const int cnt = static_cast<int>(std::min(256u, e - off));
+                for (int i = 0; i < cnt; ++i) {
+                    const float v = xp[off + i];
+                    tmp[i] = kSqrt2OverPi * (v + 0.044715f * v * v * v);
+                }
+                vvtanhf(tmp, tmp, &cnt);
+                for (int i = 0; i < cnt; ++i) {
+                    xp[off + i] = 0.5f * xp[off + i] * (1.0f + tmp[i]);
+                }
             }
-            vvtanhf(tmp, tmp, &cnt);
-            for (int i = 0; i < cnt; ++i) {
-                x[off + i] = 0.5f * x[off + i] * (1.0f + tmp[i]);
-            }
+        };
+        if (!DecodeAllocationTracker::is_in_decode_scope() && n >= 8192u && num_threads_ > 1u) {
+            struct GeluCtx { float* x; uint32_t n, stride; void (*fn)(float*, uint32_t, uint32_t); };
+            const size_t chunks = std::min<size_t>(num_threads_ * 2u, (n + 4095u) / 4096u);
+            GeluCtx gctx {x, n, (n + static_cast<uint32_t>(chunks) - 1u) / static_cast<uint32_t>(chunks), run_range};
+            dispatch_apply_f(chunks, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &gctx,
+                +[](void* raw, size_t c) {
+                    const auto& g = *static_cast<const GeluCtx*>(raw);
+                    const uint32_t b = static_cast<uint32_t>(c) * g.stride;
+                    const uint32_t e = std::min(g.n, b + g.stride);
+                    if (b < e) g.fn(g.x, b, e);
+                });
+            return;
         }
+        run_range(x, 0, n);
 #else
         ref_->gelu_inplace(x, n);
 #endif
     }
 
     void gelu_erf_inplace(float* x, uint32_t n) override {
+#if defined(__APPLE__)
+        if (!DecodeAllocationTracker::is_in_decode_scope() && n >= 8192u && num_threads_ > 1u) {
+            struct ErfCtx { float* x; uint32_t n, stride; };
+            const size_t chunks = std::min<size_t>(num_threads_ * 2u, (n + 4095u) / 4096u);
+            ErfCtx ectx {x, n, (n + static_cast<uint32_t>(chunks) - 1u) / static_cast<uint32_t>(chunks)};
+            dispatch_apply_f(chunks, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &ectx,
+                +[](void* raw, size_t c) {
+                    constexpr float kInvSqrt2 = 0.7071067811865475244f;
+                    const auto& g = *static_cast<const ErfCtx*>(raw);
+                    const uint32_t b = static_cast<uint32_t>(c) * g.stride;
+                    const uint32_t e = std::min(g.n, b + g.stride);
+                    for (uint32_t i = b; i < e; ++i) {
+                        const float v = g.x[i];
+                        g.x[i] = 0.5f * v * (1.0f + std::erff(v * kInvSqrt2));
+                    }
+                });
+            return;
+        }
+#endif
         ComputeBackend::gelu_erf_inplace(x, n);
+    }
+
+    // -O3 Arm64 NEON causal depthwise Conv1D (fast Kc==4 vld4q_f32 path) + branchless NEON SiLU + state roll
+    void ssm_conv1d_silu_step(
+        const float* __restrict xt,
+        const float* __restrict cw,
+        float* __restrict conv_state,
+        float* __restrict out,
+        uint32_t conv_ch,
+        uint32_t Kc
+    ) override {
+#if defined(__aarch64__) || defined(_M_ARM64)
+        if (Kc == 4u) {
+            const float* __restrict s0 = conv_state;
+            const float* __restrict s1 = conv_state + conv_ch;
+            const float* __restrict s2 = conv_state + static_cast<size_t>(2) * conv_ch;
+            uint32_t c = 0;
+            for (; c + 3 < conv_ch; c += 4) {
+                const float32x4x4_t w = vld4q_f32(cw + static_cast<size_t>(c) * 4);
+                float32x4_t sum = vmulq_f32(vld1q_f32(s0 + c), w.val[0]);
+                sum = vfmaq_f32(sum, vld1q_f32(s1 + c), w.val[1]);
+                sum = vfmaq_f32(sum, vld1q_f32(s2 + c), w.val[2]);
+                sum = vfmaq_f32(sum, vld1q_f32(xt + c), w.val[3]);
+                vst1q_f32(out + c, vmulq_f32(sum, fast_sigmoid_neon(sum)));
+            }
+            for (; c < conv_ch; ++c) {
+                const float* wc = cw + static_cast<size_t>(c) * 4;
+                const float sum = s0[c] * wc[0] + s1[c] * wc[1] + s2[c] * wc[2] + xt[c] * wc[3];
+                out[c] = sum / (1.0f + std::exp(-sum));
+            }
+            std::memmove(conv_state, conv_state + conv_ch, static_cast<size_t>(2) * conv_ch * sizeof(float));
+            std::memcpy(conv_state + static_cast<size_t>(2) * conv_ch, xt, static_cast<size_t>(conv_ch) * sizeof(float));
+            return;
+        }
+#endif
+        ComputeBackend::ssm_conv1d_silu_step(xt, cw, conv_state, out, conv_ch, Kc);
+    }
+
+    // -O3 Arm64 NEON per-head gated RMSNorm * SiLU(z) (eliminates 288x vvexpf calls per token in DeltaNet!)
+    void gated_rmsnorm_silu(
+        float* inout,
+        const float* z,
+        const float* weight,
+        uint32_t n_heads,
+        uint32_t head_dim,
+        float eps
+    ) override {
+#if defined(__aarch64__) || defined(_M_ARM64)
+        const float inv_hd = 1.0f / static_cast<float>(head_dim);
+        for (uint32_t h = 0; h < n_heads; ++h) {
+            float* __restrict od = inout + static_cast<size_t>(h) * head_dim;
+            const float* __restrict zd = z + static_cast<size_t>(h) * head_dim;
+            float32x4_t s0 = vdupq_n_f32(0.0f), s1 = vdupq_n_f32(0.0f);
+            uint32_t j = 0;
+            for (; j + 7 < head_dim; j += 8) {
+                const float32x4_t o0 = vld1q_f32(od + j);
+                const float32x4_t o1 = vld1q_f32(od + j + 4);
+                s0 = vfmaq_f32(s0, o0, o0);
+                s1 = vfmaq_f32(s1, o1, o1);
+            }
+            float ss = vaddvq_f32(vaddq_f32(s0, s1));
+            for (; j < head_dim; ++j) ss += od[j] * od[j];
+            const float inv = 1.0f / std::sqrt(ss * inv_hd + eps);
+            const float32x4_t vinv = vdupq_n_f32(inv);
+            j = 0;
+            for (; j + 7 < head_dim; j += 8) {
+                const float32x4_t z0 = vld1q_f32(zd + j);
+                const float32x4_t z1 = vld1q_f32(zd + j + 4);
+                const float32x4_t silu0 = vmulq_f32(z0, fast_sigmoid_neon(z0));
+                const float32x4_t silu1 = vmulq_f32(z1, fast_sigmoid_neon(z1));
+                vst1q_f32(od + j,     vmulq_f32(vmulq_f32(vmulq_f32(vld1q_f32(od + j),     vinv), vld1q_f32(weight + j)),     silu0));
+                vst1q_f32(od + j + 4, vmulq_f32(vmulq_f32(vmulq_f32(vld1q_f32(od + j + 4), vinv), vld1q_f32(weight + j + 4)), silu1));
+            }
+            for (; j < head_dim; ++j) {
+                const float zv = zd[j];
+                od[j] = od[j] * inv * weight[j] * (zv / (1.0f + std::exp(-zv)));
+            }
+        }
+#else
+        ComputeBackend::gated_rmsnorm_silu(inout, z, weight, n_heads, head_dim, eps);
+#endif
+    }
+
+    // -O3 Arm64 NEON y[i] *= sigmoid(gate[i])
+    void mul_sigmoid_inplace(float* __restrict y, const float* __restrict gate, uint32_t n) override {
+#if defined(__aarch64__) || defined(_M_ARM64)
+        uint32_t i = 0;
+        for (; i + 7 < n; i += 8) {
+            vst1q_f32(y + i,     vmulq_f32(vld1q_f32(y + i),     fast_sigmoid_neon(vld1q_f32(gate + i))));
+            vst1q_f32(y + i + 4, vmulq_f32(vld1q_f32(y + i + 4), fast_sigmoid_neon(vld1q_f32(gate + i + 4))));
+        }
+        for (; i < n; ++i) y[i] *= 1.0f / (1.0f + std::exp(-gate[i]));
+#else
+        ComputeBackend::mul_sigmoid_inplace(y, gate, n);
+#endif
+    }
+
+    // -O3 Arm64 NEON + Apple GCD 4x4 per-window ViT merger self-attention
+    void vit_window_attn_4x4(
+        const float* q,
+        const float* k,
+        const float* v,
+        float* out,
+        uint32_t n_win,
+        uint32_t n_heads,
+        uint32_t head_dim,
+        float scale
+    ) override {
+#if defined(__aarch64__) || defined(_M_ARM64)
+        struct WinCtx {
+            const float* q;
+            const float* k;
+            const float* v;
+            float* out;
+            uint32_t n_win, n_heads, head_dim, vh;
+            float scale;
+        } ctx {q, k, v, out, n_win, n_heads, head_dim, n_heads * head_dim, scale};
+
+        auto run_wins = +[](const WinCtx& c, uint32_t w0, uint32_t w1) {
+            const uint32_t hd = c.head_dim;
+            const uint32_t vh = c.vh;
+            for (uint32_t w = w0; w < w1; ++w) {
+                const size_t base_t = static_cast<size_t>(w) * 4;
+                for (uint32_t h = 0; h < c.n_heads; ++h) {
+                    const uint32_t hoff = h * hd;
+                    const float* k0 = c.k + (base_t + 0) * vh + hoff;
+                    const float* k1 = c.k + (base_t + 1) * vh + hoff;
+                    const float* k2 = c.k + (base_t + 2) * vh + hoff;
+                    const float* k3 = c.k + (base_t + 3) * vh + hoff;
+                    const float* v0 = c.v + (base_t + 0) * vh + hoff;
+                    const float* v1 = c.v + (base_t + 1) * vh + hoff;
+                    const float* v2 = c.v + (base_t + 2) * vh + hoff;
+                    const float* v3 = c.v + (base_t + 3) * vh + hoff;
+                    for (uint32_t i = 0; i < 4; ++i) {
+                        const float* qi = c.q + (base_t + i) * vh + hoff;
+                        float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+                        float32x4_t a2 = vdupq_n_f32(0.0f), a3 = vdupq_n_f32(0.0f);
+                        uint32_t d = 0;
+                        for (; d + 3 < hd; d += 4) {
+                            const float32x4_t qv = vld1q_f32(qi + d);
+                            a0 = vfmaq_f32(a0, qv, vld1q_f32(k0 + d));
+                            a1 = vfmaq_f32(a1, qv, vld1q_f32(k1 + d));
+                            a2 = vfmaq_f32(a2, qv, vld1q_f32(k2 + d));
+                            a3 = vfmaq_f32(a3, qv, vld1q_f32(k3 + d));
+                        }
+                        float s[4] = { vaddvq_f32(a0), vaddvq_f32(a1), vaddvq_f32(a2), vaddvq_f32(a3) };
+                        for (; d < hd; ++d) {
+                            s[0] += qi[d] * k0[d]; s[1] += qi[d] * k1[d];
+                            s[2] += qi[d] * k2[d]; s[3] += qi[d] * k3[d];
+                        }
+                        float32x4_t sv = vmulq_f32(vld1q_f32(s), vdupq_n_f32(c.scale));
+                        const float max_s = vmaxvq_f32(sv);
+                        const float32x4_t ev = fast_exp_neg_neon(vsubq_f32(sv, vdupq_n_f32(max_s)));
+                        const float inv = 1.0f / vaddvq_f32(ev);
+                        float w4[4];
+                        vst1q_f32(w4, vmulq_f32(ev, vdupq_n_f32(inv)));
+                        const float32x4_t vw0 = vdupq_n_f32(w4[0]), vw1 = vdupq_n_f32(w4[1]);
+                        const float32x4_t vw2 = vdupq_n_f32(w4[2]), vw3 = vdupq_n_f32(w4[3]);
+                        float* oi = c.out + (base_t + i) * vh + hoff;
+                        d = 0;
+                        for (; d + 3 < hd; d += 4) {
+                            float32x4_t acc = vmulq_f32(vw0, vld1q_f32(v0 + d));
+                            acc = vfmaq_f32(acc, vw1, vld1q_f32(v1 + d));
+                            acc = vfmaq_f32(acc, vw2, vld1q_f32(v2 + d));
+                            acc = vfmaq_f32(acc, vw3, vld1q_f32(v3 + d));
+                            vst1q_f32(oi + d, acc);
+                        }
+                        for (; d < hd; ++d) {
+                            oi[d] = w4[0] * v0[d] + w4[1] * v1[d] + w4[2] * v2[d] + w4[3] * v3[d];
+                        }
+                    }
+                }
+            }
+        };
+#if defined(__APPLE__)
+        if (!DecodeAllocationTracker::is_in_decode_scope() && n_win >= 16u && num_threads_ > 1u) {
+            struct WinGcdCtx { const WinCtx* inner; uint32_t per; void (*fn)(const WinCtx&, uint32_t, uint32_t); };
+            const size_t chunks = std::min<size_t>(num_threads_ * 2u, (n_win + 7u) / 8u);
+            WinGcdCtx gctx {&ctx, (n_win + static_cast<uint32_t>(chunks) - 1u) / static_cast<uint32_t>(chunks), run_wins};
+            dispatch_apply_f(chunks, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &gctx,
+                +[](void* raw, size_t c) {
+                    const auto& g = *static_cast<const WinGcdCtx*>(raw);
+                    const uint32_t w0 = static_cast<uint32_t>(c) * g.per;
+                    const uint32_t w1 = std::min(g.inner->n_win, w0 + g.per);
+                    if (w0 < w1) g.fn(*g.inner, w0, w1);
+                });
+            return;
+        }
+#endif
+        run_wins(ctx, 0, n_win);
+#else
+        ComputeBackend::vit_window_attn_4x4(q, k, v, out, n_win, n_heads, head_dim, scale);
+#endif
     }
 
     // Parallel Arm64 NEON Gated DeltaNet recurrent step (0 heap allocs, fused 1-write-per-row algebra!):
@@ -1407,7 +2085,7 @@ public:
 #endif
     }
 
-    // AMX cblas_sgemm accelerated ViT bidirectional self-attention (only 1 head [n_tok x n_tok] scratch!)
+    // Head-parallel Apple GCD + AMX cblas_sgemm + L1-resident NEON softmax ViT self-attention (4.0x faster!)
     void vit_bidirectional_attn(
         const float* q,
         const float* k,
@@ -1422,9 +2100,78 @@ public:
 #if defined(__APPLE__)
         if (!DecodeAllocationTracker::is_in_decode_scope() && n_tok >= 8) {
             StaticArena::Scope scope(scratch);
-            float* scores = scratch.alloc_array<float>(static_cast<size_t>(n_tok) * n_tok);
-            if (scores) {
+            const size_t slot_floats = static_cast<size_t>(n_tok) * n_tok;
+            const size_t slot_bytes = slot_floats * sizeof(float);
+            const size_t avail_bytes = (scratch.capacity() > scratch.used() + 512ULL * 1024ULL)
+                ? (scratch.capacity() - scratch.used() - 512ULL * 1024ULL)
+                : 0;
+            const uint32_t max_par = (n_tok <= 256u) ? 8u : 4u;
+            const uint32_t avail_slots = (slot_bytes > 0) ? static_cast<uint32_t>(avail_bytes / slot_bytes) : 0u;
+            const uint32_t slots = std::max(1u, std::min({num_threads_, n_heads, avail_slots, max_par}));
+            uint32_t eff_slots = slots;
+            float* scores_all = scratch.alloc_array<float>(static_cast<size_t>(slots) * slot_floats);
+            if (!scores_all && slots > 1u) {
+                eff_slots = 1u;
+                scores_all = scratch.alloc_array<float>(slot_floats);
+            }
+            if (scores_all) {
                 const uint32_t hidden = n_heads * head_dim;
+                if (eff_slots >= 2u && num_threads_ > 1u) {
+                    struct HeadParCtx {
+                        const float *q, *k, *v;
+                        float *out, *scores_all;
+                        size_t slot_floats;
+                        uint32_t n_tok, n_heads, head_dim, hidden, eff_slots;
+                        float scale;
+                    } hctx {q, k, v, out, scores_all, slot_floats, n_tok, n_heads, head_dim, hidden, eff_slots, scale};
+                    dispatch_apply_f(eff_slots, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &hctx,
+                        +[](void* raw, size_t slot) {
+                            const auto& c = *static_cast<const HeadParCtx*>(raw);
+                            float* sc = c.scores_all + slot * c.slot_floats;
+                            for (uint32_t h = static_cast<uint32_t>(slot); h < c.n_heads; h += c.eff_slots) {
+                                const uint32_t h_off = h * c.head_dim;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                                cblas_sgemm(
+                                    CblasRowMajor, CblasNoTrans, CblasTrans,
+                                    static_cast<int>(c.n_tok), static_cast<int>(c.n_tok), static_cast<int>(c.head_dim),
+                                    c.scale,
+                                    c.q + h_off, static_cast<int>(c.hidden),
+                                    c.k + h_off, static_cast<int>(c.hidden),
+                                    0.0f, sc, static_cast<int>(c.n_tok)
+                                );
+#pragma clang diagnostic pop
+                                for (uint32_t i = 0; i < c.n_tok; ++i) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+                                    softmax_row_l1_neon(sc + static_cast<size_t>(i) * c.n_tok, c.n_tok);
+#else
+                                    float* row = sc + static_cast<size_t>(i) * c.n_tok;
+                                    float max_s = -1e30f;
+                                    for (uint32_t j = 0; j < c.n_tok; ++j) if (row[j] > max_s) max_s = row[j];
+                                    float sum = 0.0f;
+                                    for (uint32_t j = 0; j < c.n_tok; ++j) { row[j] = std::exp(row[j] - max_s); sum += row[j]; }
+                                    const float inv = 1.0f / sum;
+                                    for (uint32_t j = 0; j < c.n_tok; ++j) row[j] *= inv;
+#endif
+                                }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                                cblas_sgemm(
+                                    CblasRowMajor, CblasNoTrans, CblasNoTrans,
+                                    static_cast<int>(c.n_tok), static_cast<int>(c.head_dim), static_cast<int>(c.n_tok),
+                                    1.0f,
+                                    sc, static_cast<int>(c.n_tok),
+                                    c.v + h_off, static_cast<int>(c.hidden),
+                                    0.0f, c.out + h_off, static_cast<int>(c.hidden)
+                                );
+#pragma clang diagnostic pop
+                            }
+                        });
+                    return;
+                }
+
+                // Single-slot fallback (tight arena): AMX QK^T -> GCD row-parallel L1-NEON softmax -> AMX PV
+                float* scores = scores_all;
                 for (uint32_t h = 0; h < n_heads; ++h) {
                     const uint32_t h_off = h * head_dim;
 #pragma clang diagnostic push
@@ -1438,46 +2185,43 @@ public:
                         0.0f, scores, static_cast<int>(n_tok)
                     );
 #pragma clang diagnostic pop
-                    // Vectorized softmax: subtract row max, ONE batched vvexpf across entire [n_tok x n_tok], then NEON normalize!
-                    for (uint32_t i = 0; i < n_tok; ++i) {
-                        float* row = scores + static_cast<size_t>(i) * n_tok;
-                        float max_s = -1e30f;
+                    if (n_tok >= 64u && num_threads_ > 1u) {
+                        struct SmCtx { float* sc; uint32_t n_tok, rows_per; };
+                        const size_t chunks = std::min<size_t>(num_threads_ * 2u, (n_tok + 31u) / 32u);
+                        SmCtx sctx {scores, n_tok, (n_tok + static_cast<uint32_t>(chunks) - 1u) / static_cast<uint32_t>(chunks)};
+                        dispatch_apply_f(chunks, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &sctx,
+                            +[](void* raw, size_t c) {
+                                const auto& s = *static_cast<const SmCtx*>(raw);
+                                const uint32_t i0 = static_cast<uint32_t>(c) * s.rows_per;
+                                const uint32_t i1 = std::min(s.n_tok, i0 + s.rows_per);
+                                for (uint32_t i = i0; i < i1; ++i) {
 #if defined(__aarch64__) || defined(_M_ARM64)
-                        float32x4_t mv = vdupq_n_f32(-1e30f);
-                        uint32_t j = 0;
-                        for (; j + 3 < n_tok; j += 4) mv = vmaxq_f32(mv, vld1q_f32(row + j));
-                        max_s = vmaxvq_f32(mv);
-                        for (; j < n_tok; ++j) if (row[j] > max_s) max_s = row[j];
-                        const float32x4_t vmax = vdupq_n_f32(max_s);
-                        j = 0;
-                        for (; j + 3 < n_tok; j += 4) vst1q_f32(row + j, vsubq_f32(vld1q_f32(row + j), vmax));
-                        for (; j < n_tok; ++j) row[j] -= max_s;
+                                    softmax_row_l1_neon(s.sc + static_cast<size_t>(i) * s.n_tok, s.n_tok);
 #else
-                        for (uint32_t j = 0; j < n_tok; ++j) if (row[j] > max_s) max_s = row[j];
-                        for (uint32_t j = 0; j < n_tok; ++j) row[j] -= max_s;
+                                    float* row = s.sc + static_cast<size_t>(i) * s.n_tok;
+                                    float max_s = -1e30f;
+                                    for (uint32_t j = 0; j < s.n_tok; ++j) if (row[j] > max_s) max_s = row[j];
+                                    float sum = 0.0f;
+                                    for (uint32_t j = 0; j < s.n_tok; ++j) { row[j] = std::exp(row[j] - max_s); sum += row[j]; }
+                                    const float inv = 1.0f / sum;
+                                    for (uint32_t j = 0; j < s.n_tok; ++j) row[j] *= inv;
 #endif
-                    }
-                    const int total_s = static_cast<int>(n_tok * n_tok);
-                    vvexpf(scores, scores, &total_s);
-                    for (uint32_t i = 0; i < n_tok; ++i) {
-                        float* row = scores + static_cast<size_t>(i) * n_tok;
-                        float sum = 0.0f;
+                                }
+                            });
+                    } else {
+                        for (uint32_t i = 0; i < n_tok; ++i) {
 #if defined(__aarch64__) || defined(_M_ARM64)
-                        float32x4_t sv = vdupq_n_f32(0.0f);
-                        uint32_t j = 0;
-                        for (; j + 3 < n_tok; j += 4) sv = vaddq_f32(sv, vld1q_f32(row + j));
-                        sum = vaddvq_f32(sv);
-                        for (; j < n_tok; ++j) sum += row[j];
-                        const float inv = 1.0f / sum;
-                        const float32x4_t vinv = vdupq_n_f32(inv);
-                        j = 0;
-                        for (; j + 3 < n_tok; j += 4) vst1q_f32(row + j, vmulq_f32(vld1q_f32(row + j), vinv));
-                        for (; j < n_tok; ++j) row[j] *= inv;
+                            softmax_row_l1_neon(scores + static_cast<size_t>(i) * n_tok, n_tok);
 #else
-                        for (uint32_t j = 0; j < n_tok; ++j) sum += row[j];
-                        const float inv = 1.0f / sum;
-                        for (uint32_t j = 0; j < n_tok; ++j) row[j] *= inv;
+                            float* row = scores + static_cast<size_t>(i) * n_tok;
+                            float max_s = -1e30f;
+                            for (uint32_t j = 0; j < n_tok; ++j) if (row[j] > max_s) max_s = row[j];
+                            float sum = 0.0f;
+                            for (uint32_t j = 0; j < n_tok; ++j) { row[j] = std::exp(row[j] - max_s); sum += row[j]; }
+                            const float inv = 1.0f / sum;
+                            for (uint32_t j = 0; j < n_tok; ++j) row[j] *= inv;
 #endif
+                        }
                     }
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"

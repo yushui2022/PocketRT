@@ -346,7 +346,43 @@ public:
         uint32_t in_dim,
         StaticArena& scratch
     ) override {
+        if (hybrid_dispatch_ || !is_foreground_.load(std::memory_order_relaxed)) {
+            fallback_->matvec(w_type, w_data, x, y, out_dim, in_dim, scratch);
+            return;
+        }
         matmul(w_type, w_data, x, y, 1, out_dim, in_dim, scratch);
+    }
+
+    void matvec_pair(
+        TensorType w_type,
+        const void* w_a,
+        const void* w_b,
+        const float* x,
+        float* y_a,
+        float* y_b,
+        uint32_t out_a,
+        uint32_t out_b,
+        uint32_t in_dim,
+        StaticArena& scratch
+    ) override {
+        if (hybrid_dispatch_ || !is_foreground_.load(std::memory_order_relaxed)) {
+            fallback_->matvec_pair(w_type, w_a, w_b, x, y_a, y_b, out_a, out_b, in_dim, scratch);
+            return;
+        }
+        ComputeBackend::matvec_pair(w_type, w_a, w_b, x, y_a, y_b, out_a, out_b, in_dim, scratch);
+    }
+
+    void matvec_rows(
+        TensorType w_type,
+        const void* w_data,
+        const float* x,
+        float* y_sparse_by_id,
+        const uint32_t* row_ids,
+        uint32_t num_rows,
+        uint32_t in_dim,
+        StaticArena& scratch
+    ) override {
+        fallback_->matvec_rows(w_type, w_data, x, y_sparse_by_id, row_ids, num_rows, in_dim, scratch);
     }
 
     void matmul(
@@ -374,7 +410,7 @@ public:
         // Single-command-buffer synchronous GPU dispatch (~16 GB/s) has ~60-1500us wakeup overhead vs
         // zero-fence P-core KleidiAI-NEON (25.4 GB/s on A15, 64.8 GB/s on M5 Max) + AMX cblas_sgemm.
         constexpr size_t kHybridGpuMinWorkElements = 134217728ULL;
-        if (hybrid_dispatch_ && work_elements < kHybridGpuMinWorkElements) {
+        if (hybrid_dispatch_ && (batch_m == 1 || work_elements < kHybridGpuMinWorkElements)) {
             fallback_->matmul(w_type, w_data, x, y, batch_m, out_dim, in_dim, scratch);
             return;
         }
@@ -560,6 +596,29 @@ public:
         uint32_t Hk, uint32_t Hv, uint32_t Sk, uint32_t Sv, float out_scale
     ) override {
         fallback_->gated_delta_net_step(q, k, v, alpha, beta, dt_bias, a_neg, S, out, Hk, Hv, Sk, Sv, out_scale);
+    }
+
+    void ssm_conv1d_silu_step(
+        const float* xt, const float* cw, float* conv_state, float* out, uint32_t conv_ch, uint32_t Kc
+    ) override {
+        fallback_->ssm_conv1d_silu_step(xt, cw, conv_state, out, conv_ch, Kc);
+    }
+
+    void gated_rmsnorm_silu(
+        float* inout, const float* z, const float* weight, uint32_t n_heads, uint32_t head_dim, float eps
+    ) override {
+        fallback_->gated_rmsnorm_silu(inout, z, weight, n_heads, head_dim, eps);
+    }
+
+    void mul_sigmoid_inplace(float* y, const float* gate, uint32_t n) override {
+        fallback_->mul_sigmoid_inplace(y, gate, n);
+    }
+
+    void vit_window_attn_4x4(
+        const float* q, const float* k, const float* v, float* out,
+        uint32_t n_win, uint32_t n_heads, uint32_t head_dim, float scale
+    ) override {
+        fallback_->vit_window_attn_4x4(q, k, v, out, n_win, n_heads, head_dim, scale);
     }
 
     void vit_bidirectional_attn(

@@ -1141,35 +1141,8 @@ prt_status_t EngineImpl::encode_minicpmv47_tile(
             backend_->matmul(vit_merger_.wv->type, vit_merger_.wv->data, win_in, v, n_pos, vh, vh, arena);
             add_bias_rows_inplace(v, n_pos, vh, vit_merger_.vb);
 
-            // Exact 4x4 per-window multi-head self-attention -> reuse `win_in` for attn output
-            for (uint32_t w = 0; w < n_ds; ++w) {
-                const size_t base_t = static_cast<size_t>(w) * 4;
-                for (uint32_t h = 0; h < nh; ++h) {
-                    const uint32_t hoff = h * hd;
-                    for (uint32_t i = 0; i < 4; ++i) {
-                        const float* qi = q + (base_t + i) * vh + hoff;
-                        float s[4];
-                        float max_s = -1e30f;
-                        for (uint32_t j = 0; j < 4; ++j) {
-                            const float* kj = k + (base_t + j) * vh + hoff;
-                            float dot = 0.0f;
-                            for (uint32_t d = 0; d < hd; ++d) dot += qi[d] * kj[d];
-                            s[j] = dot * attn_scale;
-                            if (s[j] > max_s) max_s = s[j];
-                        }
-                        float sum = 0.0f;
-                        for (uint32_t j = 0; j < 4; ++j) { s[j] = std::exp(s[j] - max_s); sum += s[j]; }
-                        const float inv = 1.0f / sum;
-                        float* oi = win_in + (base_t + i) * vh + hoff;
-                        for (uint32_t d = 0; d < hd; ++d) oi[d] = 0.0f;
-                        for (uint32_t j = 0; j < 4; ++j) {
-                            const float wj = s[j] * inv;
-                            const float* vj = v + (base_t + j) * vh + hoff;
-                            for (uint32_t d = 0; d < hd; ++d) oi[d] += wj * vj[d];
-                        }
-                    }
-                }
-            }
+            // Exact 4x4 per-window multi-head self-attention -> reuse `win_in` for attn output (-O3 NEON + GCD!)
+            backend_->vit_window_attn_4x4(q, k, v, win_in, n_ds, nh, hd, attn_scale);
 
             backend_->matmul(vit_merger_.wo->type, vit_merger_.wo->data, win_in, norm, n_pos, vh, vh, arena);
             add_bias_rows_inplace(norm, n_pos, vh, vit_merger_.ob);
@@ -1567,10 +1540,15 @@ prt_status_t EngineImpl::forward_llm_embeddings(
     QuantizedKVCache& kv_cache,
     StaticArena& arena,
     float* out_last_logits,
-    const int32_t* pos_4d
+    const int32_t* pos_4d,
+    const uint32_t* active_logit_rows,
+    uint32_t num_active_logit_rows
 ) {
     if (hp_.hybrid_qwen35) {
-        return forward_qwen35_hybrid(input_embeds, batch_m, start_pos, kv_cache, arena, out_last_logits, pos_4d);
+        return forward_qwen35_hybrid(
+            input_embeds, batch_m, start_pos, kv_cache, arena, out_last_logits,
+            pos_4d, active_logit_rows, num_active_logit_rows
+        );
     }
     if (batch_m == 0) return PRT_ERR_INVALID_ARGUMENT;
     if (start_pos + batch_m > kv_cache.max_seq_len()) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
@@ -1613,14 +1591,22 @@ prt_status_t EngineImpl::forward_llm_embeddings(
             backend_->matmul(w->type, w->data, in, out, batch_m, out_d, in_d, arena);
         }
     };
+    auto linear_pair_op = [&](const TensorView* wa, const TensorView* wb, const float* in,
+                              float* oa, float* ob, uint32_t da, uint32_t db, uint32_t in_d) {
+        if (batch_m == 1 && wa->type == wb->type) {
+            backend_->matvec_pair(wa->type, wa->data, wb->data, in, oa, ob, da, db, in_d, arena);
+        } else {
+            linear_op(wa, in, oa, da, in_d);
+            linear_op(wb, in, ob, db, in_d);
+        }
+    };
 
     for (uint32_t l = 0; l < hp_.n_layers; ++l) {
         const auto& lw = llm_layers_[l];
 
         backend_->rmsnorm(x, static_cast<const float*>(lw.attn_norm->data), x_norm, batch_m, h, hp_.rms_eps);
         linear_op(lw.wq, x_norm, q_buf, q_dim, h);
-        linear_op(lw.wk, x_norm, k_buf, kv_dim, h);
-        linear_op(lw.wv, x_norm, v_buf, kv_dim, h);
+        linear_pair_op(lw.wk, lw.wv, x_norm, k_buf, v_buf, kv_dim, kv_dim, h);
 
         // Optional Qwen2/Qwen2.5 QKV biases
         if (lw.bq && lw.bq->type == TensorType::F32) {
@@ -1657,8 +1643,7 @@ prt_status_t EngineImpl::forward_llm_embeddings(
         vec_add_scaled_inplace(x, proj_out, hp_.scale_depth_factor, static_cast<size_t>(batch_m) * h);
 
         backend_->rmsnorm(x, static_cast<const float*>(lw.ffn_norm->data), x_norm, batch_m, h, hp_.rms_eps);
-        linear_op(lw.w_gate, x_norm, gate_buf, ffn, h);
-        linear_op(lw.w_up,   x_norm, up_buf,   ffn, h);
+        linear_pair_op(lw.w_gate, lw.w_up, x_norm, gate_buf, up_buf, ffn, ffn, h);
         backend_->swiglu(gate_buf, up_buf, act_buf, batch_m * ffn);
         linear_op(lw.w_down, act_buf, proj_out, h, ffn);
         vec_add_scaled_inplace(x, proj_out, hp_.scale_depth_factor, static_cast<size_t>(batch_m) * h);
@@ -1671,9 +1656,21 @@ prt_status_t EngineImpl::forward_llm_embeddings(
         const float* last_hidden = x + static_cast<size_t>(batch_m - 1) * h;
         float* last_norm = x_norm;
         backend_->rmsnorm(last_hidden, static_cast<const float*>(output_norm_->data), last_norm, 1, h, hp_.rms_eps);
-        backend_->matvec(output_weight_->type, output_weight_->data, last_norm, out_last_logits, hp_.vocab_size, h, arena);
-        if (hp_.logit_scale != 1.0f) {
-            for (uint32_t v = 0; v < hp_.vocab_size; ++v) out_last_logits[v] *= hp_.logit_scale;
+        if (active_logit_rows && num_active_logit_rows > 0 && num_active_logit_rows * 8u < hp_.vocab_size &&
+            tokenizer_.vocab_size() <= hp_.vocab_size) {
+            backend_->matvec_rows(output_weight_->type, output_weight_->data, last_norm, out_last_logits,
+                                  active_logit_rows, num_active_logit_rows, h, arena);
+            if (hp_.logit_scale != 1.0f) {
+                for (uint32_t k = 0; k < num_active_logit_rows; ++k) {
+                    const uint32_t v = active_logit_rows[k];
+                    if (v < hp_.vocab_size) out_last_logits[v] *= hp_.logit_scale;
+                }
+            }
+        } else {
+            backend_->matvec(output_weight_->type, output_weight_->data, last_norm, out_last_logits, hp_.vocab_size, h, arena);
+            if (hp_.logit_scale != 1.0f) {
+                for (uint32_t v = 0; v < hp_.vocab_size; ++v) out_last_logits[v] *= hp_.logit_scale;
+            }
         }
     }
 
@@ -1695,7 +1692,9 @@ prt_status_t EngineImpl::forward_qwen35_hybrid(
     QuantizedKVCache& kv,
     StaticArena& arena,
     float* out_last_logits,
-    const int32_t* pos_4d
+    const int32_t* pos_4d,
+    const uint32_t* active_logit_rows,
+    uint32_t num_active_logit_rows
 ) {
     if (M == 0) return PRT_ERR_INVALID_ARGUMENT;
     if (start_pos + M > kv.max_seq_len()) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
@@ -1758,6 +1757,15 @@ prt_status_t EngineImpl::forward_qwen35_hybrid(
         if (M == 1) backend_->matvec(w->type, w->data, in, out, out_d, in_d, arena);
         else        backend_->matmul(w->type, w->data, in, out, M, out_d, in_d, arena);
     };
+    auto linear_pair = [&](const TensorView* wa, const TensorView* wb, const float* in,
+                           float* oa, float* ob, uint32_t da, uint32_t db, uint32_t in_d) {
+        if (M == 1 && wa->type == wb->type) {
+            backend_->matvec_pair(wa->type, wa->data, wb->data, in, oa, ob, da, db, in_d, arena);
+        } else {
+            linear(wa, in, oa, da, in_d);
+            linear(wb, in, ob, db, in_d);
+        }
+    };
     auto rope_rows = [&](float* buf, uint32_t n_heads_r) {
         for (uint32_t t = 0; t < M; ++t) {
             const float p0 = pos_4d ? float(pos_4d[size_t(t) * 4 + 0]) : float(rope_base + t);
@@ -1792,10 +1800,8 @@ prt_status_t EngineImpl::forward_qwen35_hybrid(
         backend_->rmsnorm(x, static_cast<const float*>(lw.attn_norm->data), xn, M, h, eps);
 
         if (hp_.is_recurrent[l]) {
-            linear(lw.ssm_qkv,   xn, big,   conv_ch,   h);
-            linear(lw.ssm_z,     xn, zbuf,  value_dim, h);
-            linear(lw.ssm_beta,  xn, beta,  Hv,        h);
-            linear(lw.ssm_alpha, xn, alpha, Hv,        h);
+            linear_pair(lw.ssm_qkv, lw.ssm_z, xn, big, zbuf, conv_ch, value_dim, h);
+            linear_pair(lw.ssm_beta, lw.ssm_alpha, xn, beta, alpha, Hv, Hv, h);
             const float* dt_b  = static_cast<const float*>(lw.ssm_dt_bias->data);
             const float* a_neg = static_cast<const float*>(lw.ssm_a->data);
             const float* cw    = static_cast<const float*>(lw.ssm_conv1d->data); // [conv_ch][Kc]
@@ -1806,28 +1812,8 @@ prt_status_t EngineImpl::forward_qwen35_hybrid(
             for (uint32_t t = 0; t < M; ++t) {
                 const float* xt = big + size_t(t) * conv_ch;
                 float* co = conv_out + size_t(t) * conv_ch;
-                // 1. causal depthwise conv over [state(Kc-1) | x_t] + SiLU, then roll the conv state
-                for (uint32_t c = 0; c < conv_ch; ++c) {
-                    const float* wc = cw + size_t(c) * Kc;
-                    float sum = xt[c] * wc[Kc - 1];
-                    for (uint32_t i = 0; i + 1 < Kc; ++i) sum += cs[size_t(i) * conv_ch + c] * wc[i];
-                    co[c] = sum;
-                }
-#if defined(__APPLE__)
-                {
-                    float neg_e[256];
-                    for (uint32_t off = 0; off < conv_ch; off += 256) {
-                        const int cnt = static_cast<int>(std::min(256u, conv_ch - off));
-                        for (int i = 0; i < cnt; ++i) neg_e[i] = -co[off + i];
-                        vvexpf(neg_e, neg_e, &cnt);
-                        for (int i = 0; i < cnt; ++i) co[off + i] /= (1.0f + neg_e[i]);
-                    }
-                }
-#else
-                for (uint32_t c = 0; c < conv_ch; ++c) co[c] = co[c] / (1.0f + std::exp(-co[c]));
-#endif
-                if (Kc > 2) std::memmove(cs, cs + conv_ch, size_t(Kc - 2) * conv_ch * sizeof(float));
-                if (Kc > 1) std::memcpy(cs + size_t(Kc - 2) * conv_ch, xt, conv_ch * sizeof(float));
+                // 1. -O3 NEON causal depthwise conv over [state(Kc-1) | x_t] + SiLU + state roll
+                backend_->ssm_conv1d_silu_step(xt, cw, cs, co, conv_ch, Kc);
 
                 // 2. L2-normalize q and k per head: x / sqrt(sum(x^2) + eps)
                 float* q = co;
@@ -1874,47 +1860,17 @@ prt_status_t EngineImpl::forward_qwen35_hybrid(
                     Hk, Hv, Sk, Sv, out_scale
                 );
 
-                // 4. gated RMSNorm per head: RMSNorm(o) * w * SiLU(z)
-                for (uint32_t hv = 0; hv < Hv; ++hv) {
-                    float* od = core + size_t(t) * value_dim + size_t(hv) * Sv;
-                    const float* zd = zbuf + size_t(t) * value_dim + size_t(hv) * Sv;
-                    float ss = 0.0f;
-#if defined(__aarch64__) || defined(_M_ARM64)
-                    float32x4_t acc = vdupq_n_f32(0.0f);
-                    uint32_t j = 0;
-                    for (; j + 3 < Sv; j += 4) { const float32x4_t ov = vld1q_f32(od + j); acc = vfmaq_f32(acc, ov, ov); }
-                    ss = vaddvq_f32(acc);
-                    for (; j < Sv; ++j) ss += od[j] * od[j];
-#else
-                    for (uint32_t j = 0; j < Sv; ++j) ss += od[j] * od[j];
-#endif
-                    const float inv = 1.0f / std::sqrt(ss / float(Sv) + eps);
-#if defined(__APPLE__)
-                    float neg_z[256];
-                    const int sv_i = static_cast<int>(Sv);
-                    if (Sv <= 256) {
-                        for (uint32_t j = 0; j < Sv; ++j) neg_z[j] = -zd[j];
-                        vvexpf(neg_z, neg_z, &sv_i);
-                        for (uint32_t j = 0; j < Sv; ++j) od[j] = od[j] * inv * nw[j] * (zd[j] / (1.0f + neg_z[j]));
-                    } else {
-                        for (uint32_t j = 0; j < Sv; ++j) {
-                            const float zv = zd[j];
-                            od[j] = od[j] * inv * nw[j] * (zv / (1.0f + std::exp(-zv)));
-                        }
-                    }
-#else
-                    for (uint32_t j = 0; j < Sv; ++j) {
-                        const float zv = zd[j];
-                        od[j] = od[j] * inv * nw[j] * (zv / (1.0f + std::exp(-zv)));
-                    }
-#endif
-                }
+                // 4. -O3 NEON gated RMSNorm per head: RMSNorm(o) * w * SiLU(z)
+                backend_->gated_rmsnorm_silu(
+                    core + size_t(t) * value_dim,
+                    zbuf + size_t(t) * value_dim,
+                    nw, Hv, Sv, eps
+                );
             }
             linear(lw.ssm_out, core, proj, h, value_dim);
         } else {
             linear(lw.wq, xn, big,  2 * q_dim, h);
-            linear(lw.wk, xn, kbuf, kv_dim,    h);
-            linear(lw.wv, xn, vbuf, kv_dim,    h);
+            linear_pair(lw.wk, lw.wv, xn, kbuf, vbuf, kv_dim, kv_dim, h);
             // split interleaved [q | gate] per head
             for (uint32_t t = 0; t < M; ++t) {
                 for (uint32_t hh = 0; hh < nh; ++hh) {
@@ -1930,15 +1886,13 @@ prt_status_t EngineImpl::forward_qwen35_hybrid(
             float* attn_out = big; // q_full is consumed
             backend_->gqa_attention_q8kv(slot, core, kbuf, vbuf, attn_out, M, start_pos, nh, nkv, hd,
                                          1.0f / std::sqrt(float(hd)), kv, arena);
-            const size_t n_att = size_t(M) * q_dim;
-            for (size_t i = 0; i < n_att; ++i) attn_out[i] *= 1.0f / (1.0f + std::exp(-zbuf[i]));
+            backend_->mul_sigmoid_inplace(attn_out, zbuf, M * q_dim);
             linear(lw.wo, attn_out, proj, h, q_dim);
         }
         vec_add_scaled_inplace(x, proj, 1.0f, size_t(M) * h);
 
         backend_->rmsnorm(x, static_cast<const float*>(lw.post_attn_norm->data), xn, M, h, eps);
-        linear(lw.w_gate, xn, gate_buf, ffn, h);
-        linear(lw.w_up,   xn, up_buf,   ffn, h);
+        linear_pair(lw.w_gate, lw.w_up, xn, gate_buf, up_buf, ffn, ffn, h);
         backend_->swiglu(gate_buf, up_buf, act_buf, M * ffn);
         linear(lw.w_down, act_buf, proj, h, ffn);
         vec_add_scaled_inplace(x, proj, 1.0f, size_t(M) * h);
@@ -1950,7 +1904,13 @@ prt_status_t EngineImpl::forward_qwen35_hybrid(
     if (out_last_logits) {
         const float* last_hidden = x + size_t(M - 1) * h;
         backend_->rmsnorm(last_hidden, static_cast<const float*>(output_norm_->data), xn, 1, h, eps);
-        backend_->matvec(output_weight_->type, output_weight_->data, xn, out_last_logits, hp_.vocab_size, h, arena);
+        if (active_logit_rows && num_active_logit_rows > 0 && num_active_logit_rows * 8u < hp_.vocab_size &&
+            tokenizer_.vocab_size() <= hp_.vocab_size) {
+            backend_->matvec_rows(output_weight_->type, output_weight_->data, xn, out_last_logits,
+                                  active_logit_rows, num_active_logit_rows, h, arena);
+        } else {
+            backend_->matvec(output_weight_->type, output_weight_->data, xn, out_last_logits, hp_.vocab_size, h, arena);
+        }
     }
     return PRT_OK;
 }
@@ -2175,6 +2135,9 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
         }
 
         // Chunked prefill keeps StaticArena compact (<48 MB) even for multi-slice HD images!
+        const uint32_t* pre_sparse_ids = nullptr;
+        uint32_t pre_sparse_cnt = 0;
+        if (constrained) json_fsm_.sparse_candidate_tokens(pre_sparse_ids, pre_sparse_cnt);
         const uint32_t chunk_lim = std::max(1u, prefill_chunk_limit_);
         for (uint32_t off = 0; off < full_len; off += chunk_lim) {
             const uint32_t cnt = std::min(chunk_lim, full_len - off);
@@ -2187,7 +2150,9 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
                 kv_cache_,
                 arena_,
                 is_last ? logits : nullptr,
-                pos_ptr
+                pos_ptr,
+                is_last ? pre_sparse_ids : nullptr,
+                is_last ? pre_sparse_cnt : 0u
             );
             if (st != PRT_OK) return st;
         }
@@ -2226,8 +2191,12 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
                 if (!fast_embeds) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
                 engine_.embed_tokens(fast_toks.data(), k, fast_embeds);
 
+                const uint32_t* sparse_ids = nullptr;
+                uint32_t sparse_cnt = 0;
+                if (constrained) json_fsm_.sparse_candidate_tokens(sparse_ids, sparse_cnt);
                 prt_status_t st = engine_.forward_llm_embeddings(
-                    fast_embeds, k, kv_cache_.current_len(), kv_cache_, arena_, logits
+                    fast_embeds, k, kv_cache_.current_len(), kv_cache_, arena_, logits,
+                    nullptr, sparse_ids, sparse_cnt
                 );
                 if (st != PRT_OK) return st;
                 ++metrics.model_forward_steps;
@@ -2317,8 +2286,12 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
             if (!step_embeds) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
             engine_.embed_tokens(step_batch.data(), bm, step_embeds);
 
+            const uint32_t* sparse_ids = nullptr;
+            uint32_t sparse_cnt = 0;
+            if (constrained) json_fsm_.sparse_candidate_tokens(sparse_ids, sparse_cnt);
             prt_status_t st = engine_.forward_llm_embeddings(
-                step_embeds, bm, kv_cache_.current_len(), kv_cache_, arena_, logits
+                step_embeds, bm, kv_cache_.current_len(), kv_cache_, arena_, logits,
+                nullptr, sparse_ids, sparse_cnt
             );
             if (st != PRT_OK) return st;
             ++metrics.model_forward_steps;

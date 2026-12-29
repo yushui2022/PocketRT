@@ -552,7 +552,7 @@ static void bench_printf(BenchAppDelegate* app, NSMutableString* fullLog, const 
                     "Log a dining expense of 42.5 for lunch at Starbucks.");
                 const char* rtools = R"([
                     {"name":"add_expense","parameters":{"type":"object","properties":{"category":{"enum":["dining","transit","shopping"]},"amount":{"type":"number"}}}},
-                    {"name":"set_alarm","parameters":{"type":"object","properties":{"hour":{"type":"integer"},"minute":{"type":"integer"}}}}])";
+                    {"name":"set_alarm","parameters":{"type":"object","properties":{"hour":{"type":"integer","minimum":0,"maximum":23},"minute":{"type":"integer","minimum":0,"maximum":59}}}}])";
                 char rtool_out[2048] = {0};
                 prt_perf_metrics_t rmt {};
                 prt_session_reset(rsess, false);
