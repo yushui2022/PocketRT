@@ -66,6 +66,26 @@ uint64_t query_os_phys_footprint_bytes() noexcept {
         return static_cast<uint64_t>(vm_info.phys_footprint);
     }
 #elif defined(__linux__) || defined(__ANDROID__)
+    // Prefer smaps_rollup Private_Dirty + SwapPss for accurate Android dirty RAM telemetry.
+    if (FILE* sf = std::fopen("/proc/self/smaps_rollup", "r")) {
+        char line[256];
+        uint64_t private_dirty_kb = 0;
+        uint64_t swap_pss_kb = 0;
+        bool got_pd = false;
+        while (std::fgets(line, sizeof(line), sf)) {
+            unsigned long long val = 0;
+            if (std::sscanf(line, "Private_Dirty: %llu kB", &val) == 1) {
+                private_dirty_kb = static_cast<uint64_t>(val);
+                got_pd = true;
+            } else if (std::sscanf(line, "SwapPss: %llu kB", &val) == 1) {
+                swap_pss_kb = static_cast<uint64_t>(val);
+            }
+        }
+        std::fclose(sf);
+        if (got_pd) {
+            return (private_dirty_kb + swap_pss_kb) * 1024ULL;
+        }
+    }
     FILE* fp = std::fopen("/proc/self/statm", "r");
     if (fp) {
         unsigned long size_pages = 0, resident_pages = 0, shared_pages = 0;

@@ -1,4 +1,5 @@
 #include "model_runtime.hpp"
+#include "../../backends/kleidiai_cpu/kleidiai_cpu_dotprod.hpp"
 
 #include <chrono>
 #include <cmath>
@@ -424,7 +425,9 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
             backend_ = create_kleidiai_cpu_backend(cfg.num_threads);
             break;
         case PRT_BACKEND_METAL:
+#if defined(__APPLE__)
             backend_ = create_metal_backend(cpu_fallback_.get());
+#endif
             if (!backend_) return PRT_ERR_BACKEND_UNAVAILABLE;
             break;
         case PRT_BACKEND_VULKAN:
@@ -446,12 +449,61 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
 
     backend_->register_mmap_weights(gguf_.mmap_base(), gguf_.mmap_size());
 
+    // Optional whole-model resident single-command-buffer graph (e.g. Vulkan layer fusion).
+    if (!hp_.hybrid_qwen35 && backend_->type() == PRT_BACKEND_VULKAN &&
+        output_norm_ && output_weight_ && !llm_layers_.empty()) {
+        std::vector<LlmLayerGraphDesc> gl(hp_.n_layers);
+        for (uint32_t l = 0; l < hp_.n_layers; ++l) {
+            const auto& lw = llm_layers_[l];
+            auto ref = [](const TensorView* tv) -> GraphTensorRef {
+                return tv ? GraphTensorRef{tv->type, tv->data} : GraphTensorRef{};
+            };
+            gl[l].attn_norm = ref(lw.attn_norm);
+            gl[l].wq        = ref(lw.wq);
+            gl[l].wk        = ref(lw.wk);
+            gl[l].wv        = ref(lw.wv);
+            gl[l].bq        = ref(lw.bq);
+            gl[l].bk        = ref(lw.bk);
+            gl[l].bv        = ref(lw.bv);
+            gl[l].q_norm    = ref(lw.q_norm);
+            gl[l].k_norm    = ref(lw.k_norm);
+            gl[l].wo        = ref(lw.wo);
+            gl[l].ffn_norm  = ref(lw.ffn_norm);
+            gl[l].w_gate    = ref(lw.w_gate);
+            gl[l].w_up      = ref(lw.w_up);
+            gl[l].w_down    = ref(lw.w_down);
+        }
+        LlmModelGraphDesc gd {};
+        gd.n_layers = hp_.n_layers;
+        gd.hidden_dim = hp_.hidden_dim;
+        gd.ffn_dim = hp_.ffn_dim;
+        gd.n_heads = hp_.n_heads;
+        gd.n_kv_heads = hp_.n_kv_heads;
+        gd.head_dim = hp_.head_dim;
+        gd.vocab_size = hp_.vocab_size;
+        gd.rms_eps = hp_.rms_eps;
+        gd.rope_theta = hp_.rope_theta;
+        gd.rope_neox = hp_.rope_neox;
+        gd.scale_depth_factor = hp_.scale_depth_factor;
+        gd.logit_scale = hp_.logit_scale;
+        gd.layers = gl.data();
+        gd.output_norm = {output_norm_->type, output_norm_->data};
+        gd.output_weight = {output_weight_->type, output_weight_->data};
+
+        const uint64_t gpu_budget = (mem_policy_.tier == PRT_MEM_TIER_4GB_STRICT)
+            ? (175ULL * 1024ULL * 1024ULL)
+            : (mem_policy_.max_dirty_ram_bytes / 2ULL);
+        backend_->prepare_llm_graph(gd, mem_policy_.default_context_tokens, 64u, gpu_budget);
+    }
+
     // Optional NPU Vision Offload (CoreML ANE on iOS/macOS, Qualcomm QNN HTP plugin on Snapdragon)
     if (hp_.has_vision) {
         if (cfg.vision_accel == PRT_VISION_ACCEL_COREML_ANE ||
             (cfg.vision_accel == PRT_VISION_ACCEL_AUTO && cfg.coreml_vit_bundle_path)) {
+#if defined(__APPLE__)
             auto ane = create_coreml_ane_accelerator(cfg.coreml_vit_bundle_path);
             if (ane && ane->is_available()) vision_accel_ = std::move(ane);
+#endif
         } else if (cfg.vision_accel == PRT_VISION_ACCEL_QNN_HTP ||
                    (cfg.vision_accel == PRT_VISION_ACCEL_AUTO && cfg.qnn_plugin_lib_path)) {
             auto qnn = create_qnn_htp_plugin_accelerator(cfg.qnn_plugin_lib_path);
@@ -1604,6 +1656,13 @@ prt_status_t EngineImpl::forward_llm_embeddings(
         pos_ids[m] = pos_4d ? static_cast<uint32_t>(pos_4d[static_cast<size_t>(m) * 4]) : (rope_base + m);
     }
 
+    // Fast path: whole-model single-VkCommandBuffer fused GPU execution (0 per-layer fences!)
+    if (!pos_4d && backend_->forward_llm_graph(&kv_cache, input_embeds, batch_m, start_pos, pos_ids, out_last_logits)) {
+        kv_cache.advance_seq_len(start_pos + batch_m);
+        kv_cache.advance_rope_pos(batch_m);
+        return PRT_OK;
+    }
+
     const float attn_scale = 1.0f / std::sqrt(static_cast<float>(hp_.head_dim));
 
     auto linear_op = [&](const TensorView* w, const float* in, float* out, uint32_t out_d, uint32_t in_d) {
@@ -1988,6 +2047,9 @@ prt_status_t SessionImpl::init() {
 
 void SessionImpl::reset(bool keep_pinned_prefix) noexcept {
     kv_cache_.clear(keep_pinned_prefix);
+    if (!keep_pinned_prefix) {
+        engine_.backend().invalidate_llm_graph(&kv_cache_);
+    }
     arena_.reset();
 }
 
@@ -2424,12 +2486,8 @@ prt_status_t prt_probe_capabilities(prt_capabilities_t* out_caps) {
 
 #if defined(__aarch64__) || defined(_M_ARM64)
     out_caps->has_arm_neon = true;
-#  if defined(__ARM_FEATURE_DOTPROD)
-    out_caps->has_arm_dotprod = true;
-#  endif
-#  if defined(__ARM_FEATURE_MATMUL_INT8)
-    out_caps->has_arm_i8mm = true;
-#  endif
+    out_caps->has_arm_dotprod = pocketrt::has_runtime_arm_dotprod();
+    out_caps->has_arm_i8mm = pocketrt::has_runtime_arm_i8mm();
 #endif
 
 #if defined(__APPLE__)
@@ -2446,7 +2504,11 @@ prt_status_t prt_probe_capabilities(prt_capabilities_t* out_caps) {
     out_caps->has_vulkan_compute = (vk != nullptr);
     auto qnn = pocketrt::create_qnn_htp_plugin_accelerator(nullptr);
     out_caps->has_qualcomm_qnn_plugin = (qnn && qnn->is_available());
-    std::snprintf(out_caps->device_name, sizeof(out_caps->device_name), "Linux/Android Arm64 Host");
+    if (vk) {
+        std::snprintf(out_caps->device_name, sizeof(out_caps->device_name), "%s", vk->name());
+    } else {
+        std::snprintf(out_caps->device_name, sizeof(out_caps->device_name), "Linux/Android Arm64 Host");
+    }
 #endif
     return PRT_OK;
 }

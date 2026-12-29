@@ -1,7 +1,9 @@
 #include "../../core/internal/backend_iface.hpp"
 #include "../../core/runtime/memory_budget.hpp"
+#include "kleidiai_cpu_dotprod.hpp"
 
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <algorithm>
 #include <atomic>
@@ -12,6 +14,11 @@
 
 #if defined(__aarch64__) || defined(_M_ARM64)
 #  include <arm_neon.h>
+#endif
+
+#if defined(__ANDROID__) || defined(__linux__)
+#  include <sched.h>
+#  include <unistd.h>
 #endif
 
 #if defined(__APPLE__)
@@ -660,6 +667,38 @@ inline void dot_q6_k_q8_0_4m_neon(
 
 #endif // __aarch64__
 
+static std::vector<int> query_android_perf_cores() {
+    std::vector<int> selected;
+#if defined(__ANDROID__) || defined(__linux__)
+    struct CoreFreq { int cpu; uint64_t freq; };
+    std::vector<CoreFreq> all;
+    const uint32_t hw = std::min(query_logical_cpu_cores(), 64u);
+    uint64_t max_freq = 0;
+    for (uint32_t c = 0; c < hw; ++c) {
+        char path[96];
+        std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%u/cpufreq/cpuinfo_max_freq", c);
+        uint64_t freq = 0;
+        if (FILE* f = std::fopen(path, "r")) {
+            unsigned long long v = 0;
+            if (std::fscanf(f, "%llu", &v) == 1) freq = static_cast<uint64_t>(v);
+            std::fclose(f);
+        }
+        all.push_back({static_cast<int>(c), freq});
+        if (freq > max_freq) max_freq = freq;
+    }
+    if (max_freq > 0) {
+        const uint64_t cutoff = (max_freq * 70ULL) / 100ULL;
+        std::sort(all.begin(), all.end(), [](const CoreFreq& a, const CoreFreq& b) {
+            return (a.freq != b.freq) ? (a.freq > b.freq) : (a.cpu > b.cpu);
+        });
+        for (const auto& cf : all) {
+            if (cf.freq >= cutoff) selected.push_back(cf.cpu);
+        }
+    }
+#endif
+    return selected;
+}
+
 static uint32_t query_performance_cpu_cores() noexcept {
 #if defined(__APPLE__)
     int32_t pcores = 0;
@@ -667,6 +706,9 @@ static uint32_t query_performance_cpu_cores() noexcept {
     if (::sysctlbyname("hw.perflevel0.physicalcpu", &pcores, &sz, nullptr, 0) == 0 && pcores > 0) {
         return static_cast<uint32_t>(pcores);
     }
+#elif defined(__ANDROID__) || defined(__linux__)
+    auto perf = query_android_perf_cores();
+    if (!perf.empty()) return static_cast<uint32_t>(perf.size());
 #endif
     uint32_t hw = query_logical_cpu_cores();
     return std::max(1u, hw / 2);
@@ -680,12 +722,24 @@ public:
 
     explicit PersistentSpinPool(uint32_t num_threads)
         : num_threads_(std::max(1u, num_threads)) {
+#if defined(__ANDROID__) || defined(__linux__)
+        perf_cores_ = query_android_perf_cores();
+#endif
         if (num_threads_ > 1) {
             workers_.reserve(num_threads_ - 1);
             for (uint32_t t = 1; t < num_threads_; ++t) {
                 workers_.emplace_back([this]() {
 #if defined(__APPLE__)
                     ::pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#elif defined(__ANDROID__) || defined(__linux__)
+                    if (!perf_cores_.empty()) {
+                        cpu_set_t set;
+                        CPU_ZERO(&set);
+                        for (int c : perf_cores_) {
+                            if (c >= 0 && c < CPU_SETSIZE) CPU_SET(c, &set);
+                        }
+                        ::sched_setaffinity(0, sizeof(set), &set);
+                    }
 #endif
                     worker_loop();
                 });
@@ -783,6 +837,7 @@ private:
     }
 
     uint32_t num_threads_ = 1;
+    std::vector<int> perf_cores_;
     std::vector<std::thread> workers_;
     std::mutex call_mu_;
     std::mutex mu_;
@@ -807,6 +862,7 @@ public:
         : num_threads_(num_threads == 0
               ? std::clamp(query_performance_cpu_cores(), 1u, 8u)
               : std::clamp(num_threads, 1u, 16u)),
+          use_dotprod_(has_runtime_arm_dotprod()),
           pool_(num_threads_),
           ref_(create_cpu_ref_backend()) {}
 
@@ -842,7 +898,8 @@ public:
                     const float* x_d;
                     float* y;
                     uint32_t nb;
-                } ctx {w_type, base, row_bytes, x_q8, x_d, y, nb};
+                    bool use_dp;
+                } ctx {w_type, base, row_bytes, x_q8, x_d, y, nb, use_dotprod_};
 
                 auto task_fn = +[](void* raw, uint32_t r0, uint32_t r1) {
                     const auto& c = *static_cast<const MatvecCtx*>(raw);
@@ -851,32 +908,41 @@ public:
                         for (; r + 1 < r1; r += 2) {
                             const auto* row0 = reinterpret_cast<const BlockQ4_0*>(c.base + static_cast<size_t>(r) * c.row_bytes);
                             const auto* row1 = reinterpret_cast<const BlockQ4_0*>(c.base + static_cast<size_t>(r + 1) * c.row_bytes);
-                            dot_q4_0_q8_0_2r_neon(row0, row1, c.x_q8, c.x_d, c.nb, c.y[r], c.y[r + 1]);
+                            if (c.use_dp) dot_q4_0_q8_0_2r_dp(row0, row1, c.x_q8, c.x_d, c.nb, c.y[r], c.y[r + 1]);
+                            else          dot_q4_0_q8_0_2r_neon(row0, row1, c.x_q8, c.x_d, c.nb, c.y[r], c.y[r + 1]);
                         }
                         if (r < r1) {
                             const auto* row = reinterpret_cast<const BlockQ4_0*>(c.base + static_cast<size_t>(r) * c.row_bytes);
-                            c.y[r] = dot_q4_0_q8_0_neon(row, c.x_q8, c.x_d, c.nb);
+                            c.y[r] = c.use_dp
+                                ? dot_q4_0_q8_0_1r_dp(row, c.x_q8, c.x_d, c.nb)
+                                : dot_q4_0_q8_0_neon(row, c.x_q8, c.x_d, c.nb);
                         }
                     } else if (c.w_type == TensorType::Q6_K) {
                         const uint32_t nb256 = c.nb / 8;
                         for (; r + 1 < r1; r += 2) {
                             const auto* row0 = reinterpret_cast<const BlockQ6_K*>(c.base + static_cast<size_t>(r) * c.row_bytes);
                             const auto* row1 = reinterpret_cast<const BlockQ6_K*>(c.base + static_cast<size_t>(r + 1) * c.row_bytes);
-                            dot_q6_k_q8_0_2r_neon(row0, row1, c.x_q8, c.x_d, nb256, c.y[r], c.y[r + 1]);
+                            if (c.use_dp) dot_q6_k_q8_0_2r_dp(row0, row1, c.x_q8, c.x_d, nb256, c.y[r], c.y[r + 1]);
+                            else          dot_q6_k_q8_0_2r_neon(row0, row1, c.x_q8, c.x_d, nb256, c.y[r], c.y[r + 1]);
                         }
                         if (r < r1) {
                             const auto* row = reinterpret_cast<const BlockQ6_K*>(c.base + static_cast<size_t>(r) * c.row_bytes);
-                            c.y[r] = dot_q6_k_q8_0_neon(row, c.x_q8, c.x_d, nb256);
+                            c.y[r] = c.use_dp
+                                ? dot_q6_k_q8_0_1r_dp(row, c.x_q8, c.x_d, nb256)
+                                : dot_q6_k_q8_0_neon(row, c.x_q8, c.x_d, nb256);
                         }
                     } else {
                         for (; r + 1 < r1; r += 2) {
                             const auto* row0 = reinterpret_cast<const BlockQ8_0*>(c.base + static_cast<size_t>(r) * c.row_bytes);
                             const auto* row1 = reinterpret_cast<const BlockQ8_0*>(c.base + static_cast<size_t>(r + 1) * c.row_bytes);
-                            dot_q8_0_q8_0_2r_neon(row0, row1, c.x_q8, c.x_d, c.nb, c.y[r], c.y[r + 1]);
+                            if (c.use_dp) dot_q8_0_q8_0_2r_dp(row0, row1, c.x_q8, c.x_d, c.nb, c.y[r], c.y[r + 1]);
+                            else          dot_q8_0_q8_0_2r_neon(row0, row1, c.x_q8, c.x_d, c.nb, c.y[r], c.y[r + 1]);
                         }
                         if (r < r1) {
                             const auto* row = reinterpret_cast<const BlockQ8_0*>(c.base + static_cast<size_t>(r) * c.row_bytes);
-                            c.y[r] = dot_q8_0_q8_0_neon(row, c.x_q8, c.x_d, c.nb);
+                            c.y[r] = c.use_dp
+                                ? dot_q8_0_q8_0_1r_dp(row, c.x_q8, c.x_d, c.nb)
+                                : dot_q8_0_q8_0_neon(row, c.x_q8, c.x_d, c.nb);
                         }
                     }
                 };
@@ -1041,7 +1107,8 @@ public:
                     uint32_t batch_m;
                     uint32_t out_dim;
                     uint32_t nb;
-                } ctx {w_type, base, row_bytes, x_q8_all, x_d_all, y, batch_m, out_dim, nb};
+                    bool use_dp;
+                } ctx {w_type, base, row_bytes, x_q8_all, x_d_all, y, batch_m, out_dim, nb, use_dotprod_};
 
                 auto task_fn = +[](void* raw, uint32_t r0, uint32_t r1) {
                     const auto& c = *static_cast<const MatmulCtx*>(raw);
@@ -1053,77 +1120,145 @@ public:
                             const auto* w4 = reinterpret_cast<const BlockQ4_0*>(w_row);
                             for (; m + 3 < c.batch_m; m += 4) {
                                 float out4[4];
-                                dot_q4_0_q8_0_4m_neon(
-                                    w4,
-                                    c.x_q8_all + static_cast<size_t>(m + 0) * nb,
-                                    c.x_q8_all + static_cast<size_t>(m + 1) * nb,
-                                    c.x_q8_all + static_cast<size_t>(m + 2) * nb,
-                                    c.x_q8_all + static_cast<size_t>(m + 3) * nb,
-                                    c.x_d_all + static_cast<size_t>(m + 0) * nb,
-                                    c.x_d_all + static_cast<size_t>(m + 1) * nb,
-                                    c.x_d_all + static_cast<size_t>(m + 2) * nb,
-                                    c.x_d_all + static_cast<size_t>(m + 3) * nb,
-                                    nb, out4
-                                );
+                                if (c.use_dp) {
+                                    dot_q4_0_q8_0_4m_dp(
+                                        w4,
+                                        c.x_q8_all + static_cast<size_t>(m + 0) * nb,
+                                        c.x_q8_all + static_cast<size_t>(m + 1) * nb,
+                                        c.x_q8_all + static_cast<size_t>(m + 2) * nb,
+                                        c.x_q8_all + static_cast<size_t>(m + 3) * nb,
+                                        c.x_d_all + static_cast<size_t>(m + 0) * nb,
+                                        c.x_d_all + static_cast<size_t>(m + 1) * nb,
+                                        c.x_d_all + static_cast<size_t>(m + 2) * nb,
+                                        c.x_d_all + static_cast<size_t>(m + 3) * nb,
+                                        nb, out4);
+                                } else {
+                                    dot_q4_0_q8_0_4m_neon(
+                                        w4,
+                                        c.x_q8_all + static_cast<size_t>(m + 0) * nb,
+                                        c.x_q8_all + static_cast<size_t>(m + 1) * nb,
+                                        c.x_q8_all + static_cast<size_t>(m + 2) * nb,
+                                        c.x_q8_all + static_cast<size_t>(m + 3) * nb,
+                                        c.x_d_all + static_cast<size_t>(m + 0) * nb,
+                                        c.x_d_all + static_cast<size_t>(m + 1) * nb,
+                                        c.x_d_all + static_cast<size_t>(m + 2) * nb,
+                                        c.x_d_all + static_cast<size_t>(m + 3) * nb,
+                                        nb, out4);
+                                }
                                 c.y[static_cast<size_t>(m + 0) * c.out_dim + r] = out4[0];
                                 c.y[static_cast<size_t>(m + 1) * c.out_dim + r] = out4[1];
                                 c.y[static_cast<size_t>(m + 2) * c.out_dim + r] = out4[2];
                                 c.y[static_cast<size_t>(m + 3) * c.out_dim + r] = out4[3];
                             }
+                            if (m + 1 < c.batch_m && c.use_dp) {
+                                float out2[2];
+                                dot_q4_0_q8_0_2m_dp(
+                                    w4,
+                                    c.x_q8_all + static_cast<size_t>(m + 0) * nb,
+                                    c.x_q8_all + static_cast<size_t>(m + 1) * nb,
+                                    c.x_d_all + static_cast<size_t>(m + 0) * nb,
+                                    c.x_d_all + static_cast<size_t>(m + 1) * nb,
+                                    nb, out2);
+                                c.y[static_cast<size_t>(m + 0) * c.out_dim + r] = out2[0];
+                                c.y[static_cast<size_t>(m + 1) * c.out_dim + r] = out2[1];
+                                m += 2;
+                            }
                             for (; m < c.batch_m; ++m) {
-                                c.y[static_cast<size_t>(m) * c.out_dim + r] = dot_q4_0_q8_0_neon(
-                                    w4, c.x_q8_all + static_cast<size_t>(m) * nb, c.x_d_all + static_cast<size_t>(m) * nb, nb);
+                                c.y[static_cast<size_t>(m) * c.out_dim + r] = c.use_dp
+                                    ? dot_q4_0_q8_0_1r_dp(w4, c.x_q8_all + static_cast<size_t>(m) * nb, c.x_d_all + static_cast<size_t>(m) * nb, nb)
+                                    : dot_q4_0_q8_0_neon(w4, c.x_q8_all + static_cast<size_t>(m) * nb, c.x_d_all + static_cast<size_t>(m) * nb, nb);
                             }
                         } else if (c.w_type == TensorType::Q6_K) {
                             const auto* w6 = reinterpret_cast<const BlockQ6_K*>(w_row);
                             const uint32_t nb256 = nb / 8;
                             for (; m + 3 < c.batch_m; m += 4) {
                                 float out4[4];
-                                dot_q6_k_q8_0_4m_neon(
-                                    w6,
-                                    c.x_q8_all + static_cast<size_t>(m + 0) * nb,
-                                    c.x_q8_all + static_cast<size_t>(m + 1) * nb,
-                                    c.x_q8_all + static_cast<size_t>(m + 2) * nb,
-                                    c.x_q8_all + static_cast<size_t>(m + 3) * nb,
-                                    c.x_d_all + static_cast<size_t>(m + 0) * nb,
-                                    c.x_d_all + static_cast<size_t>(m + 1) * nb,
-                                    c.x_d_all + static_cast<size_t>(m + 2) * nb,
-                                    c.x_d_all + static_cast<size_t>(m + 3) * nb,
-                                    nb256, out4
-                                );
+                                if (c.use_dp) {
+                                    dot_q6_k_q8_0_4m_dp(
+                                        w6,
+                                        c.x_q8_all + static_cast<size_t>(m + 0) * nb,
+                                        c.x_q8_all + static_cast<size_t>(m + 1) * nb,
+                                        c.x_q8_all + static_cast<size_t>(m + 2) * nb,
+                                        c.x_q8_all + static_cast<size_t>(m + 3) * nb,
+                                        c.x_d_all + static_cast<size_t>(m + 0) * nb,
+                                        c.x_d_all + static_cast<size_t>(m + 1) * nb,
+                                        c.x_d_all + static_cast<size_t>(m + 2) * nb,
+                                        c.x_d_all + static_cast<size_t>(m + 3) * nb,
+                                        nb256, out4);
+                                } else {
+                                    dot_q6_k_q8_0_4m_neon(
+                                        w6,
+                                        c.x_q8_all + static_cast<size_t>(m + 0) * nb,
+                                        c.x_q8_all + static_cast<size_t>(m + 1) * nb,
+                                        c.x_q8_all + static_cast<size_t>(m + 2) * nb,
+                                        c.x_q8_all + static_cast<size_t>(m + 3) * nb,
+                                        c.x_d_all + static_cast<size_t>(m + 0) * nb,
+                                        c.x_d_all + static_cast<size_t>(m + 1) * nb,
+                                        c.x_d_all + static_cast<size_t>(m + 2) * nb,
+                                        c.x_d_all + static_cast<size_t>(m + 3) * nb,
+                                        nb256, out4);
+                                }
                                 c.y[static_cast<size_t>(m + 0) * c.out_dim + r] = out4[0];
                                 c.y[static_cast<size_t>(m + 1) * c.out_dim + r] = out4[1];
                                 c.y[static_cast<size_t>(m + 2) * c.out_dim + r] = out4[2];
                                 c.y[static_cast<size_t>(m + 3) * c.out_dim + r] = out4[3];
                             }
                             for (; m < c.batch_m; ++m) {
-                                c.y[static_cast<size_t>(m) * c.out_dim + r] = dot_q6_k_q8_0_neon(
-                                    w6, c.x_q8_all + static_cast<size_t>(m) * nb, c.x_d_all + static_cast<size_t>(m) * nb, nb256);
+                                c.y[static_cast<size_t>(m) * c.out_dim + r] = c.use_dp
+                                    ? dot_q6_k_q8_0_1r_dp(w6, c.x_q8_all + static_cast<size_t>(m) * nb, c.x_d_all + static_cast<size_t>(m) * nb, nb256)
+                                    : dot_q6_k_q8_0_neon(w6, c.x_q8_all + static_cast<size_t>(m) * nb, c.x_d_all + static_cast<size_t>(m) * nb, nb256);
                             }
                         } else {
                             const auto* w8 = reinterpret_cast<const BlockQ8_0*>(w_row);
                             for (; m + 3 < c.batch_m; m += 4) {
                                 float out4[4];
-                                dot_q8_0_q8_0_4m_neon(
-                                    w8,
-                                    c.x_q8_all + static_cast<size_t>(m + 0) * nb,
-                                    c.x_q8_all + static_cast<size_t>(m + 1) * nb,
-                                    c.x_q8_all + static_cast<size_t>(m + 2) * nb,
-                                    c.x_q8_all + static_cast<size_t>(m + 3) * nb,
-                                    c.x_d_all + static_cast<size_t>(m + 0) * nb,
-                                    c.x_d_all + static_cast<size_t>(m + 1) * nb,
-                                    c.x_d_all + static_cast<size_t>(m + 2) * nb,
-                                    c.x_d_all + static_cast<size_t>(m + 3) * nb,
-                                    nb, out4
-                                );
+                                if (c.use_dp) {
+                                    dot_q8_0_q8_0_4m_dp(
+                                        w8,
+                                        c.x_q8_all + static_cast<size_t>(m + 0) * nb,
+                                        c.x_q8_all + static_cast<size_t>(m + 1) * nb,
+                                        c.x_q8_all + static_cast<size_t>(m + 2) * nb,
+                                        c.x_q8_all + static_cast<size_t>(m + 3) * nb,
+                                        c.x_d_all + static_cast<size_t>(m + 0) * nb,
+                                        c.x_d_all + static_cast<size_t>(m + 1) * nb,
+                                        c.x_d_all + static_cast<size_t>(m + 2) * nb,
+                                        c.x_d_all + static_cast<size_t>(m + 3) * nb,
+                                        nb, out4);
+                                } else {
+                                    dot_q8_0_q8_0_4m_neon(
+                                        w8,
+                                        c.x_q8_all + static_cast<size_t>(m + 0) * nb,
+                                        c.x_q8_all + static_cast<size_t>(m + 1) * nb,
+                                        c.x_q8_all + static_cast<size_t>(m + 2) * nb,
+                                        c.x_q8_all + static_cast<size_t>(m + 3) * nb,
+                                        c.x_d_all + static_cast<size_t>(m + 0) * nb,
+                                        c.x_d_all + static_cast<size_t>(m + 1) * nb,
+                                        c.x_d_all + static_cast<size_t>(m + 2) * nb,
+                                        c.x_d_all + static_cast<size_t>(m + 3) * nb,
+                                        nb, out4);
+                                }
                                 c.y[static_cast<size_t>(m + 0) * c.out_dim + r] = out4[0];
                                 c.y[static_cast<size_t>(m + 1) * c.out_dim + r] = out4[1];
                                 c.y[static_cast<size_t>(m + 2) * c.out_dim + r] = out4[2];
                                 c.y[static_cast<size_t>(m + 3) * c.out_dim + r] = out4[3];
                             }
+                            if (m + 1 < c.batch_m && c.use_dp) {
+                                float out2[2];
+                                dot_q8_0_q8_0_2m_dp(
+                                    w8,
+                                    c.x_q8_all + static_cast<size_t>(m + 0) * nb,
+                                    c.x_q8_all + static_cast<size_t>(m + 1) * nb,
+                                    c.x_d_all + static_cast<size_t>(m + 0) * nb,
+                                    c.x_d_all + static_cast<size_t>(m + 1) * nb,
+                                    nb, out2);
+                                c.y[static_cast<size_t>(m + 0) * c.out_dim + r] = out2[0];
+                                c.y[static_cast<size_t>(m + 1) * c.out_dim + r] = out2[1];
+                                m += 2;
+                            }
                             for (; m < c.batch_m; ++m) {
-                                c.y[static_cast<size_t>(m) * c.out_dim + r] = dot_q8_0_q8_0_neon(
-                                    w8, c.x_q8_all + static_cast<size_t>(m) * nb, c.x_d_all + static_cast<size_t>(m) * nb, nb);
+                                c.y[static_cast<size_t>(m) * c.out_dim + r] = c.use_dp
+                                    ? dot_q8_0_q8_0_1r_dp(w8, c.x_q8_all + static_cast<size_t>(m) * nb, c.x_d_all + static_cast<size_t>(m) * nb, nb)
+                                    : dot_q8_0_q8_0_neon(w8, c.x_q8_all + static_cast<size_t>(m) * nb, c.x_d_all + static_cast<size_t>(m) * nb, nb);
                             }
                         }
                     }
@@ -1135,6 +1270,54 @@ public:
                 }
                 return;
             }
+        }
+        // 4-M weight-reusing NEON F32 GEMM (prevents Jump-Ahead from re-reading F32 output weights M times!)
+        if (w_type == TensorType::F32 && in_dim > 0) {
+            struct F32MatmulCtx {
+                const float* w;
+                const float* x;
+                float* y;
+                uint32_t batch_m, out_dim, in_dim;
+            } ctx {static_cast<const float*>(w_data), x, y, batch_m, out_dim, in_dim};
+            auto task_fn = +[](void* raw, uint32_t r0, uint32_t r1) {
+                const auto& c = *static_cast<const F32MatmulCtx*>(raw);
+                for (uint32_t r = r0; r < r1; ++r) {
+                    const float* w_row = c.w + static_cast<size_t>(r) * c.in_dim;
+                    uint32_t m = 0;
+                    for (; m + 3 < c.batch_m; m += 4) {
+                        const float* x0 = c.x + static_cast<size_t>(m + 0) * c.in_dim;
+                        const float* x1 = c.x + static_cast<size_t>(m + 1) * c.in_dim;
+                        const float* x2 = c.x + static_cast<size_t>(m + 2) * c.in_dim;
+                        const float* x3 = c.x + static_cast<size_t>(m + 3) * c.in_dim;
+                        float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+                        float32x4_t a2 = vdupq_n_f32(0.0f), a3 = vdupq_n_f32(0.0f);
+                        uint32_t i = 0;
+                        for (; i + 3 < c.in_dim; i += 4) {
+                            const float32x4_t wv = vld1q_f32(w_row + i);
+                            a0 = vfmaq_f32(a0, wv, vld1q_f32(x0 + i));
+                            a1 = vfmaq_f32(a1, wv, vld1q_f32(x1 + i));
+                            a2 = vfmaq_f32(a2, wv, vld1q_f32(x2 + i));
+                            a3 = vfmaq_f32(a3, wv, vld1q_f32(x3 + i));
+                        }
+                        float s0 = vaddvq_f32(a0), s1 = vaddvq_f32(a1), s2 = vaddvq_f32(a2), s3 = vaddvq_f32(a3);
+                        for (; i < c.in_dim; ++i) {
+                            const float wv = w_row[i];
+                            s0 += wv * x0[i]; s1 += wv * x1[i]; s2 += wv * x2[i]; s3 += wv * x3[i];
+                        }
+                        c.y[static_cast<size_t>(m + 0) * c.out_dim + r] = s0;
+                        c.y[static_cast<size_t>(m + 1) * c.out_dim + r] = s1;
+                        c.y[static_cast<size_t>(m + 2) * c.out_dim + r] = s2;
+                        c.y[static_cast<size_t>(m + 3) * c.out_dim + r] = s3;
+                    }
+                    for (; m < c.batch_m; ++m) {
+                        c.y[static_cast<size_t>(m) * c.out_dim + r] =
+                            dot_f32_f32_neon(w_row, c.x + static_cast<size_t>(m) * c.in_dim, c.in_dim);
+                    }
+                }
+            };
+            if (num_threads_ <= 1 || out_dim * batch_m < 256) task_fn(&ctx, 0, out_dim);
+            else pool_.parallel_for(out_dim, 64, task_fn, &ctx);
+            return;
         }
 #endif
         for (uint32_t m = 0; m < batch_m; ++m) {
@@ -1533,7 +1716,9 @@ public:
 
                     float max_s = -1e30f;
                     for (uint32_t t = 0; t < causal_len; ++t) {
-                        const float dot = dot_q8_0_q8_0_neon(kv_cache.k_blocks(layer_idx, t, kvh), q_q8, q_d, nb);
+                        const float dot = use_dotprod_
+                            ? dot_q8_0_q8_0_1r_dp(kv_cache.k_blocks(layer_idx, t, kvh), q_q8, q_d, nb)
+                            : dot_q8_0_q8_0_neon(kv_cache.k_blocks(layer_idx, t, kvh), q_q8, q_d, nb);
                         scores[t] = dot * scale;
                         if (scores[t] > max_s) max_s = scores[t];
                     }
@@ -1587,6 +1772,7 @@ public:
 
 private:
     uint32_t num_threads_ = 2;
+    bool use_dotprod_ = false;
     PersistentSpinPool pool_;
     std::unique_ptr<ComputeBackend> ref_;
 };
