@@ -16,7 +16,7 @@ void write_metrics(JNIEnv* env, jdoubleArray outMetricsArray, const prt_perf_met
     if (!outMetricsArray) return;
     const jsize len = env->GetArrayLength(outMetricsArray);
     if (len < 8) return;
-    jdouble mvals[11] = {
+    jdouble mvals[13] = {
         metrics.vision_preprocess_ms,
         metrics.vision_encode_ms,
         metrics.prefill_ms,
@@ -27,9 +27,11 @@ void write_metrics(JNIEnv* env, jdoubleArray outMetricsArray, const prt_perf_met
         metrics.effective_bandwidth_gbps,
         static_cast<jdouble>(metrics.model_forward_steps),
         static_cast<jdouble>(metrics.visual_patches_total),
-        static_cast<jdouble>(metrics.visual_patches_cached)
+        static_cast<jdouble>(metrics.visual_patches_cached),
+        static_cast<jdouble>(metrics.speculative_tokens_drafted),
+        static_cast<jdouble>(metrics.speculative_tokens_accepted)
     };
-    const jsize copy_len = len >= 11 ? 11 : 8;
+    const jsize copy_len = (len >= 13) ? 13 : ((len >= 11) ? 11 : 8);
     env->SetDoubleArrayRegion(outMetricsArray, 0, copy_len, mvals);
 }
 

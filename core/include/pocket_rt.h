@@ -130,6 +130,8 @@ typedef struct prt_perf_metrics_s {
     double effective_tokens_per_sec;    /* generated_tokens_total / (decode_ms/1e3)*/
     double single_step_tokens_per_sec;  /* model_forward_steps / (decode_ms/1e3)  */
     double effective_bandwidth_gbps;    /* Measured DRAM weight read throughput   */
+    uint32_t speculative_tokens_drafted;/* Draft tokens proposed by spec decoder  */
+    uint32_t speculative_tokens_accepted;/* Losslessly verified accepted drafts   */
 } prt_perf_metrics_t;
 
 /* ── Configuration & Image Views ──────────────────────────────────────── */
@@ -168,6 +170,8 @@ typedef struct prt_generation_options_s {
     int32_t seed;                       /* RNG seed when temperature > 0          */
     const char* json_schema;            /* Optional JSON Schema -> Jump-Ahead FSM */
     bool enable_jump_ahead_fsm;         /* Default true when json_schema != NULL  */
+    bool enable_speculative_decode;     /* Default true: lossless N-gram verify   */
+    uint32_t speculative_draft_tokens;  /* 0 = auto (3 drafts -> M=4 SDOT GEMM)   */
 } prt_generation_options_t;
 
 /* Return false from callback to abort generation early. */

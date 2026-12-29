@@ -893,6 +893,81 @@ void test_long_context_demand_paged_kv_and_sliding_sink() {
     }
 }
 
+void test_lossless_speculative_decoding() {
+    std::printf("\n[8/8] Lossless Speculative Decoding (M=4 Verify + Prompt-Lookup N-gram Draft)...\n");
+
+    const std::string gguf_path = get_tmp_path("pocketrt_spec_test.gguf");
+    CHECK(build_test_multimodal_gguf(gguf_path, "minicpmv"), "Failed to write speculative test GGUF");
+
+    prt_engine_config_t cfg = prt_default_engine_config();
+    cfg.backend = PRT_BACKEND_KLEIDIAI_CPU;
+    cfg.memory_tier = PRT_MEM_TIER_4GB_STRICT;
+    cfg.max_context_tokens = 256;
+
+    prt_engine_t* eng = nullptr;
+    prt_session_t* sess = nullptr;
+    CHECK(prt_engine_create(gguf_path.c_str(), &cfg, &eng) == PRT_OK, "Spec engine create failed");
+    CHECK(prt_session_create(eng, &sess) == PRT_OK, "Spec session create failed");
+
+    // 8A. Greedy exact bit-for-bit parity: Standard M=1 vs Speculative M=4
+    //     Because our synthetic model deterministically repeats high-logit tokens, N-gram drafts
+    //     match and must yield 100% identical text with far fewer forward steps and 0 decode allocs!
+    const char* prompt = "FamilyMart FamilyMart FamilyMart FamilyMart: ";
+    char std_buf[1024] = {0}, spec_buf[1024] = {0};
+    size_t std_len = 0, spec_len = 0;
+    prt_perf_metrics_t std_m {}, spec_m {};
+
+    prt_generation_options_t std_opts = prt_default_generation_options();
+    std_opts.max_new_tokens = 32;
+    std_opts.temperature = 0.0f;
+    std_opts.enable_speculative_decode = false;
+    prt_session_reset(sess, false);
+    CHECK(prt_session_generate(sess, prompt, nullptr, &std_opts, nullptr, nullptr, std_buf, sizeof(std_buf), &std_len, &std_m) == PRT_OK,
+          "Standard decode failed");
+
+    DecodeAllocationTracker::reset_violations();
+    prt_generation_options_t spec_opts = std_opts;
+    spec_opts.enable_speculative_decode = true;
+    spec_opts.speculative_draft_tokens = 3;
+    prt_session_reset(sess, false);
+    CHECK(prt_session_generate(sess, prompt, nullptr, &spec_opts, nullptr, nullptr, spec_buf, sizeof(spec_buf), &spec_len, &spec_m) == PRT_OK,
+          "Speculative decode failed");
+
+    CHECK(std::string(std_buf) == std::string(spec_buf),
+          "Greedy speculative output diverged!\n  Std : [%s]\n  Spec: [%s]", std_buf, spec_buf);
+    CHECK(spec_m.speculative_tokens_accepted > 0,
+          "Expected speculative_tokens_accepted > 0, got %u (drafted=%u)",
+          spec_m.speculative_tokens_accepted, spec_m.speculative_tokens_drafted);
+    CHECK(spec_m.model_forward_steps < std_m.model_forward_steps,
+          "Expected fewer forward steps (%u vs std %u)", spec_m.model_forward_steps, std_m.model_forward_steps);
+    CHECK(DecodeAllocationTracker::violation_count() == 0,
+          "Decode alloc violation during speculative verify!");
+
+    std::printf("  PASS Greedy Parity   | Exact Bit-Match (%u tok) | Steps: %u -> %u (%.2fx fewer) | Accepted: %u/%u | Allocs=0\n",
+                spec_m.generated_tokens_total, std_m.model_forward_steps, spec_m.model_forward_steps,
+                static_cast<double>(std_m.model_forward_steps) / std::max(1u, spec_m.model_forward_steps),
+                spec_m.speculative_tokens_accepted, spec_m.speculative_tokens_drafted);
+
+    // 8B. Stochastic speculative rejection sampling (temperature = 0.7f, 0 decode allocs)
+    DecodeAllocationTracker::reset_violations();
+    prt_generation_options_t stoch_opts = spec_opts;
+    stoch_opts.temperature = 0.7f;
+    stoch_opts.max_new_tokens = 24;
+    char stoch_buf[1024] = {0};
+    size_t stoch_len = 0;
+    prt_perf_metrics_t stoch_m {};
+    prt_session_reset(sess, false);
+    CHECK(prt_session_generate(sess, prompt, nullptr, &stoch_opts, nullptr, nullptr, stoch_buf, sizeof(stoch_buf), &stoch_len, &stoch_m) == PRT_OK
+          && stoch_len > 0, "Stochastic speculative decode failed");
+    CHECK(DecodeAllocationTracker::violation_count() == 0, "Decode alloc violation during stochastic spec decode!");
+    std::printf("  PASS Stochastic Spec | Temp=0.7f | Gen=%u tok | Drafted=%u Accepted=%u | Allocs=0\n",
+                stoch_m.generated_tokens_total, stoch_m.speculative_tokens_drafted, stoch_m.speculative_tokens_accepted);
+
+    prt_session_destroy(sess);
+    prt_engine_destroy(eng);
+    ::unlink(gguf_path.c_str());
+}
+
 } // namespace
 
 int main() {
@@ -904,9 +979,10 @@ int main() {
     test_pipelined_album_batch_and_patch_cache();
     test_production_hardening_q4kv_cancel_oversized_isolation();
     test_long_context_demand_paged_kv_and_sliding_sink();
+    test_lossless_speculative_decoding();
 
     if (g_failures == 0) {
-        std::printf("\nALL 7 POCKETRT ORACLE & RUNTIME SUITES PASSED (0 failures).\n");
+        std::printf("\nALL 8 POCKETRT ORACLE & RUNTIME SUITES PASSED (0 failures).\n");
         return 0;
     }
     std::fprintf(stderr, "\nFAILED with %d error(s).\n", g_failures);

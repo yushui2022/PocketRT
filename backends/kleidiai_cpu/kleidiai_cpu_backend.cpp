@@ -1785,6 +1785,53 @@ public:
                 auto task_fn = +[](void* raw, uint32_t r0, uint32_t r1) {
                     const auto& c = *static_cast<const MatmulCtx*>(raw);
                     const uint32_t nb = c.nb;
+                    // Dedicated M=4 (Speculative Verify / 4-token Micro-Prefill) fast path with 16-row
+                    // 64B cache-line write buffering (eliminates strided TLB/cache thrash on 150K-248K LM heads!).
+                    if (c.batch_m == 4u && c.use_dp) {
+                        const BlockQ8_0* x0 = c.x_q8_all + static_cast<size_t>(0) * nb;
+                        const BlockQ8_0* x1 = c.x_q8_all + static_cast<size_t>(1) * nb;
+                        const BlockQ8_0* x2 = c.x_q8_all + static_cast<size_t>(2) * nb;
+                        const BlockQ8_0* x3 = c.x_q8_all + static_cast<size_t>(3) * nb;
+                        const float* xd0 = c.x_d_all + static_cast<size_t>(0) * nb;
+                        const float* xd1 = c.x_d_all + static_cast<size_t>(1) * nb;
+                        const float* xd2 = c.x_d_all + static_cast<size_t>(2) * nb;
+                        const float* xd3 = c.x_d_all + static_cast<size_t>(3) * nb;
+                        float tile[4][16];
+                        for (uint32_t rb = r0; rb < r1; rb += 16u) {
+                            const uint32_t cnt = std::min<uint32_t>(16u, r1 - rb);
+                            for (uint32_t i = 0; i < cnt; ++i) {
+                                const uint8_t* w_row = c.base + static_cast<size_t>(rb + i) * c.row_bytes;
+                                float out4[4];
+                                if (c.w_type == TensorType::Q4_0) {
+                                    dot_q4_0_q8_0_4m_dp(reinterpret_cast<const BlockQ4_0*>(w_row),
+                                                        x0, x1, x2, x3, xd0, xd1, xd2, xd3, nb, out4);
+                                } else if (c.w_type == TensorType::Q6_K) {
+                                    dot_q6_k_q8_0_4m_dp(reinterpret_cast<const BlockQ6_K*>(w_row),
+                                                        x0, x1, x2, x3, xd0, xd1, xd2, xd3, nb / 8u, out4);
+                                } else if (c.w_type == TensorType::Q4_K) {
+                                    dot_q4_k_q8_0_4m_dp(reinterpret_cast<const BlockQ4_K*>(w_row),
+                                                        x0, x1, x2, x3, xd0, xd1, xd2, xd3,
+                                                        c.x_ds_all + static_cast<size_t>(0) * nb,
+                                                        c.x_ds_all + static_cast<size_t>(1) * nb,
+                                                        c.x_ds_all + static_cast<size_t>(2) * nb,
+                                                        c.x_ds_all + static_cast<size_t>(3) * nb,
+                                                        nb / 8u, out4);
+                                } else {
+                                    dot_q8_0_q8_0_4m_dp(reinterpret_cast<const BlockQ8_0*>(w_row),
+                                                        x0, x1, x2, x3, xd0, xd1, xd2, xd3, nb, out4);
+                                }
+                                tile[0][i] = out4[0];
+                                tile[1][i] = out4[1];
+                                tile[2][i] = out4[2];
+                                tile[3][i] = out4[3];
+                            }
+                            std::memcpy(c.y + static_cast<size_t>(0) * c.out_dim + rb, tile[0], cnt * sizeof(float));
+                            std::memcpy(c.y + static_cast<size_t>(1) * c.out_dim + rb, tile[1], cnt * sizeof(float));
+                            std::memcpy(c.y + static_cast<size_t>(2) * c.out_dim + rb, tile[2], cnt * sizeof(float));
+                            std::memcpy(c.y + static_cast<size_t>(3) * c.out_dim + rb, tile[3], cnt * sizeof(float));
+                        }
+                        return;
+                    }
                     for (uint32_t r = r0; r < r1; ++r) {
                         const uint8_t* w_row = c.base + static_cast<size_t>(r) * c.row_bytes;
                         uint32_t m = 0;

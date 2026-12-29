@@ -4,6 +4,7 @@
 #include "../internal/backend_iface.hpp"
 #include "gguf_loader.hpp"
 #include "memory_budget.hpp"
+#include "speculative_decoder.hpp"
 #include "tokenizer.hpp"
 #include "../structured/json_schema_fsm.hpp"
 #include "../vision/image_pipeline.hpp"
@@ -253,9 +254,11 @@ public:
 
     // Run Transformer LLM backbone on [batch_m, hidden_dim] input embeddings,
     // updating `kv_cache` at `start_pos..start_pos + batch_m - 1`, and writing
-    // next-token logits [vocab_size] for the final position (`batch_m - 1`).
-    // Optional `pos_4d` supplies [batch_m, 4] section-mapped IMRoPE positions; if nullptr,
-    // scalar positions `kv_cache.current_rope_pos() + t` are used.
+    // next-token logits [vocab_size] for the final position (`batch_m - 1`), OR
+    // when `compute_all_logits == true`, all `[batch_m, vocab_size]` logits in one
+    // batched 4-M weight sweep for lossless speculative decoding verification!
+    // Optional `out_rec_step_snapshots` ([batch_m, kv.recurrent_floats()]) captures
+    // per-token LFM2 ShortConv states for O(1) zero-replay speculative rollback.
     prt_status_t forward_llm_embeddings(
         const float* input_embeds,
         uint32_t batch_m,
@@ -266,7 +269,9 @@ public:
         const int32_t* pos_4d = nullptr,
         const uint32_t* active_logit_rows = nullptr,
         uint32_t num_active_logit_rows = 0,
-        const DeepStackBatchView* deepstack = nullptr
+        const DeepStackBatchView* deepstack = nullptr,
+        bool compute_all_logits = false,
+        float* out_rec_step_snapshots = nullptr
     );
 
 private:
@@ -279,7 +284,8 @@ private:
         float* out_last_logits,
         const int32_t* pos_4d = nullptr,
         const uint32_t* active_logit_rows = nullptr,
-        uint32_t num_active_logit_rows = 0
+        uint32_t num_active_logit_rows = 0,
+        bool compute_all_logits = false
     );
     prt_status_t forward_lfm2_hybrid(
         const float* input_embeds,
@@ -289,7 +295,9 @@ private:
         StaticArena& arena,
         float* out_last_logits,
         const uint32_t* active_logit_rows = nullptr,
-        uint32_t num_active_logit_rows = 0
+        uint32_t num_active_logit_rows = 0,
+        bool compute_all_logits = false,
+        float* out_rec_step_snapshots = nullptr
     );
     prt_status_t bind_qwen35_hybrid_layers();
     prt_status_t bind_lfm2_hybrid_layers();
@@ -389,6 +397,10 @@ private:
 class SessionImpl {
 public:
     explicit SessionImpl(EngineImpl& engine);
+    ~SessionImpl();
+
+    SessionImpl(const SessionImpl&) = delete;
+    SessionImpl& operator=(const SessionImpl&) = delete;
 
     prt_status_t init();
     void reset(bool keep_pinned_prefix) noexcept;
@@ -433,6 +445,9 @@ private:
     QuantizedKVCache kv_cache_;
     StaticArena arena_;
     JumpAheadJsonDecoder json_fsm_;
+    PromptLookupDraftProvider draft_provider_;
+    float* rec_verify_save_mmap_ = nullptr; // demand-paged anonymous mmap for qwen35 DeltaNet rollback
+    size_t rec_verify_save_bytes_ = 0;
     uint32_t prefill_chunk_limit_ = 128;
     std::atomic<bool> cancel_requested_{false};
 };

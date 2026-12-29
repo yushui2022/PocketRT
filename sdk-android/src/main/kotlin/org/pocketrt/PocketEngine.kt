@@ -45,7 +45,9 @@ data class PocketPerfMetrics(
     val effectiveBandwidthGBps: Double,
     val modelForwardSteps: Int = 0,
     val visualPatchesTotal: Int = 0,
-    val visualPatchesCached: Int = 0
+    val visualPatchesCached: Int = 0,
+    val speculativeTokensDrafted: Int = 0,
+    val speculativeTokensAccepted: Int = 0
 )
 
 data class ExtractionResult<T>(
@@ -239,7 +241,7 @@ class PocketEngine(
         callMutex.withLock {
             check(!closed.get() && handle != 0L && sessionHandle != 0L) { "PocketEngine is closed" }
             PocketNative.nativeClearCancelSession(sessionHandle)
-            val rawMetrics = DoubleArray(11)
+            val rawMetrics = DoubleArray(13)
             val text = PocketNative.nativeGenerateBitmap(
                 handle, sessionHandle, bitmap, prompt, maxNewTokens, temperature, rawMetrics
             ) ?: error("PocketRT nativeGenerateBitmap failed")
@@ -256,7 +258,7 @@ class PocketEngine(
         callMutex.withLock {
             check(!closed.get() && handle != 0L && sessionHandle != 0L) { "PocketEngine is closed" }
             PocketNative.nativeClearCancelSession(sessionHandle)
-            val rawMetrics = DoubleArray(11)
+            val rawMetrics = DoubleArray(13)
             val rawJson = PocketNative.nativeExtractJsonBitmap(
                 handle, sessionHandle, bitmap, instruction, jsonSchema, rawMetrics
             ) ?: error("PocketRT nativeExtractJsonBitmap failed")
@@ -280,7 +282,7 @@ class PocketEngine(
         callMutex.withLock {
             check(!closed.get() && handle != 0L && sessionHandle != 0L) { "PocketEngine is closed" }
             PocketNative.nativeClearCancelSession(sessionHandle)
-            val rawMetrics = DoubleArray(11)
+            val rawMetrics = DoubleArray(13)
             val rawJson = PocketNative.nativeExtractJsonNv12(
                 handle, sessionHandle, yPlane, yStride, uvPlane, uvStride, width, height,
                 instruction, jsonSchema, rawMetrics
@@ -298,7 +300,7 @@ class PocketEngine(
         callMutex.withLock {
             check(!closed.get() && handle != 0L && sessionHandle != 0L) { "PocketEngine is closed" }
             PocketNative.nativeClearCancelSession(sessionHandle)
-            val rawMetrics = DoubleArray(11)
+            val rawMetrics = DoubleArray(13)
             val callJson = PocketNative.nativeRouteToolCall(
                 handle, sessionHandle, query, toolsJson, rawMetrics
             ) ?: error("PocketRT nativeRouteToolCall failed")
@@ -318,7 +320,9 @@ class PocketEngine(
         effectiveBandwidthGBps = m[7],
         modelForwardSteps = if (m.size > 8) m[8].toInt() else 0,
         visualPatchesTotal = if (m.size > 9) m[9].toInt() else 0,
-        visualPatchesCached = if (m.size > 10) m[10].toInt() else 0
+        visualPatchesCached = if (m.size > 10) m[10].toInt() else 0,
+        speculativeTokensDrafted = if (m.size > 11) m[11].toInt() else 0,
+        speculativeTokensAccepted = if (m.size > 12) m[12].toInt() else 0
     )
 
     override fun close() {
