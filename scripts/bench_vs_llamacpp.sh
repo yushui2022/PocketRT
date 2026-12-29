@@ -169,6 +169,7 @@ ws     ::= [ ]?
             out_np = total_toks;
             auto ta0 = Clock::now();
             if (mtmd_helper_eval_chunks(mctx, ctx, chunks, 0, 0, 512, true, &n_past) != 0) exit(8);
+            llama_synchronize(ctx);
             out_pre = std::max(0.1, ms_since(ta0) - out_vis);
             mtmd_input_chunks_free(chunks);
             mtmd_bitmap_free(bw.bitmap);
@@ -181,6 +182,7 @@ ws     ::= [ ]?
             auto tp0 = Clock::now();
             llama_batch b = llama_batch_get_one(toks.data(), n);
             if (llama_decode(ctx, b) != 0) exit(9);
+            llama_synchronize(ctx);
             out_pre = ms_since(tp0);
         }
         auto m1 = query_mem();
@@ -198,6 +200,7 @@ ws     ::= [ ]?
             llama_batch b = llama_batch_get_one(&id, 1);
             if (llama_decode(ctx, b) != 0) break;
         }
+        llama_synchronize(ctx);
         out_dec = ms_since(td0);
         llama_sampler_free(smpl);
         auto m2 = query_mem();
@@ -289,7 +292,7 @@ int main(int argc, char** argv) {
 
     auto t0 = Clock::now();
     prt_engine_config_t cfg = prt_default_engine_config();
-    cfg.backend = PRT_BACKEND_KLEIDIAI_CPU;
+    cfg.backend = PRT_BACKEND_AUTO;
     cfg.memory_tier = PRT_MEM_TIER_AUTO;
     cfg.max_context_tokens = n_ctx;
     cfg.kv_quant = (prt_kv_quant_t)kv_mode;

@@ -20,9 +20,9 @@ Whenever this report or the README cites **Dirty RAM** (e.g., `31–98 MB`), it 
 
 ## 0. Honest Head-to-Head vs. Upstream `llama.cpp v1.2.0` (Same Hardware, Same GGUFs, Same Prompts)
 
-Both engines were compiled in `Release` mode with full vendor acceleration enabled for the target chip:
-- **`llama.cpp v1.2.0`**: Built with `-DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON -DGGML_ACCELERATE=ON -DLLAMA_BUILD_MTMD=ON`, plus `-mcpu=apple-a15` (`DotProd + I8MM + FP16`) on iOS `arm64` and `-mcpu=native` on M5 Max. Tested with both Metal GPU (`ngl=99`) and CPU (`ngl=0`, `n_threads=2` on A15 P-cores / `10` on M5 Max), `n_ctx=2048`, identical KV quantization (`Q8_0` for 0.5B–1B, `Q4_0` for 2B), warm run #2, greedy decoding.
-- **`PocketRT v0.1.0`**: Default `PRT_MEM_TIER_AUTO`, KleidiAI-NEON `SDOT` CPU decode + CoreML 16-Core ANE (and CPU AMX+GCD fallback) vision, Jump-Ahead + Sparse LM-Head for JSON extraction.
+Both engines were compiled in `Release` mode with full vendor acceleration enabled for the target chip, with explicit **`llama_synchronize(ctx)`** after prefill and decode so asynchronous Metal GPU command buffers are timed apples-to-apples:
+- **`llama.cpp v1.2.0`**: Built with `-DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON -DGGML_ACCELERATE=ON -DLLAMA_BUILD_MTMD=ON`, plus `-mcpu=apple-a15` (`DotProd + I8MM + FP16`) on iOS `arm64` and `-mcpu=native` on M5 Max. Tested with both Metal GPU (`ngl=99`) and CPU (`ngl=0`, `n_threads=2` on A15 P-cores / `8` on M5 Max), `n_ctx=2048`, warm run #2, greedy decoding.
+- **`PocketRT v0.1.0`**: Default `PRT_BACKEND_AUTO` (Whole-Model Concurrent Apple Metal Unified Graph with `MAP_SHARED` zero-copy `mmap`, algebraically fused `RMSNorm+Linear`, vectorized `Q6_K`, `2048×8` fused LM-Head+Argmax, Flash-Prefill GQA, surgical resource barriers, and zero-blocking async CoreML 16-Core ANE vision offload), `PRT_MEM_TIER_AUTO`, Jump-Ahead + Sparse LM-Head for JSON extraction.
 
 ### 0A. Linked iOS `arm64` Stripped Mach-O Binary Delta (`-Wl,-dead_strip` + `xcrun strip -x`)
 
@@ -31,66 +31,73 @@ Identical minimal `UIApplicationMain` iOS `arm64` app shell (`48.5 KB` baseline)
 | Linked Engine (`arm64-apple-ios16.4`) | Stripped Executable | **Added App Binary Delta** | Ratio vs. PocketRT |
 | :--- | :---: | :---: | :---: |
 | Blank UIKit Shell | `48.5 KB` | `0 KB` | — |
-| **PocketRT v0.1.0** (Full LLM + 4-Family VLM + CoreML ANE + Metal + JSON FSM) | **`351.1 KB`** | **`+302.7 KB` (`+0.30 MB`)** | **1×** |
-| `llama.cpp v1.2.0` (LLM-only, Metal embedded + Accelerate) | `10,847.9 KB` | `+10,799.5 KB` (`+10.55 MB`) | `35.7×` larger |
-| `llama.cpp v1.2.0` (LLM + `libmtmd` Vision, Metal embedded + Accelerate) | `12,054.2 KB` | **`+12,005.8 KB` (`+11.72 MB`)** | **`39.7×` larger** |
+| **PocketRT v0.1.0** (Full LLM + 4-Family VLM + Unified Metal Graph + Async CoreML ANE + JSON FSM) | **`464.3 KB`** | **`+415.8 KB` (`+0.406 MB`)** | **1×** |
+| `llama.cpp v1.2.0` (LLM-only, Metal embedded + Accelerate) | `10,847.9 KB` | `+10,799.5 KB` (`+10.55 MB`) | `26.0×` larger |
+| `llama.cpp v1.2.0` (LLM + `libmtmd` Vision, Metal embedded + Accelerate) | `12,054.2 KB` | **`+12,005.8 KB` (`+11.72 MB`)** | **`28.9×` larger** |
 
-*(Note: `audit_binary_size.sh` exercises the entire C ABI surface and measures `+319.2 KB`; minimal embed usage with `-dead_strip` is `+302.7 KB`.)*
+*(Note: `audit_binary_size.sh` exercises the entire C ABI surface and measures `+416.3 KB`; minimal embed usage with `-dead_strip` is `+415.8 KB`.)*
 
-### 0B. Physical 4GB iPhone 13 (`iPhone14,5`, Apple A15, iOS 27.2.1) Head-to-Head
+### 0B. Physical 4GB iPhone 13 (`iPhone14,5`, Apple A15, iOS 27.2.1) Head-to-Head (Synchronized Metal)
 
-| Official GGUF & Task (`n_ctx=2048`) | Engine / Mode | Vision (`ms`) | Warm Prefill (`ms`) | Decode (`tok/s`) | **`phys_footprint` (Dirty)** | **`resident_size` (Total RSS)** | Clean `mmap` |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`Qwen2.5-0.5B-Instruct Q4_0`** (Text Q&A) | `llama.cpp` Metal (`ngl=99`) | — | **`11.2 ms`** | `43.9 tok/s` | `101.8 MB` | `500.3 MB` | `408.9 MB` |
-| | `llama.cpp` CPU (`ngl=0`) | — | `124.4 ms` | **`92.8 tok/s`** | `427.3 MB` | `706.6 MB` | `408.9 MB` |
-| | **PocketRT** (NEON) | — | `100.5 ms` | `82.3 tok/s` | **`36.4 MB`** | **`387.6 MB`** | `408.9 MB` |
-| **`Qwen2.5-0.5B-Instruct Q4_0`** (**Strict Receipt JSON**) | `llama.cpp` Metal + GBNF | — | **`32.9 ms`** | `22.1 tok/s` (`1,812 ms`) | `72.6 MB` | `537.6 MB` | `408.9 MB` |
-| | `llama.cpp` CPU + GBNF | — | `199.9 ms` | `39.4 tok/s` (`1,016 ms`) | `410.8 MB` | `740.0 MB` | `408.9 MB` |
-| | **PocketRT** (Jump-Ahead + Sparse Head) | — | `162.5 ms` | **`100.8 eff tok/s`** (`566 ms`) | **`31.4 MB`** | **`407.8 MB`** | `408.9 MB` |
-| **`LiquidAI/LFM2.5-VL-450M Q4_0`** (`448×448` Receipt VLM) | `llama.cpp` Metal (`ngl=99`) | `227.5 ms` | **`138.3 ms`** | `87.9 tok/s` | `253.7 MB` | `523.4 MB` | `389.5 MB` |
-| | `llama.cpp` CPU (`ngl=0`) | `3,253.8 ms` | `463.6 ms` | **`130.9 tok/s`** | `505.2 MB` | `745.1 MB` | `389.5 MB` |
-| | **PocketRT** (16-Core ANE) | **`89.4 ms`** | `426.2 ms` | `107.5 tok/s` | **`48.3 MB`** | **`280.9 MB`** | `389.5 MB` |
-| **`openbmb/MiniCPM-V-4.7-1B Q4_0`** (Text LLM) | `llama.cpp` Metal (`ngl=99`) | — | **`19.0 ms`** | `40.9 tok/s` | `128.8 MB` | `754.0 MB` | `614.3 MB` |
-| | `llama.cpp` CPU (`ngl=0`) | — | `130.8 ms` | `36.6 tok/s` | `417.4 MB` | `1,019.6 MB` | `614.3 MB` |
-| | **PocketRT** (NEON) | — | `179.6 ms` | **`41.3 tok/s`** | **`84.3 MB`** | **`573.1 MB`** | `614.3 MB` |
-| **`openbmb/MiniCPM-V-4.7-1B Q4_0`** (`448×448` Receipt VLM) | `llama.cpp` Metal (`ngl=99`) | `938.4 ms` | **`260.5 ms`** | `33.8 tok/s` | `1,242.0 MB` | `1,582.9 MB` | `1,673.0 MB` |
-| | **PocketRT** (16-Core ANE) | **`152.4 ms`** | `299.6 ms` | **`41.1 tok/s`** | **`98.1 MB`** | **`546.1 MB`** | `1,673.0 MB` |
-| **`Qwen/Qwen3-VL-2B-Instruct Q4_K_M`** (Text LLM, `Q4_0` KV) | `llama.cpp` Metal (`ngl=99`) | — | **`39.8 ms`** | **`20.4 tok/s`** | `157.7 MB` | **`138.3 MB`** | `1,056.1 MB` |
-| | **PocketRT** (NEON) | — | `795.1 ms` | `16.1 tok/s` | **`44.8 MB`** | `1,088.1 MB` | `1,056.1 MB` |
-| **`Qwen/Qwen3-VL-2B-Instruct Q4_K_M`** (`448×448` Receipt VLM, `Q4_0` KV) | `llama.cpp` Metal (`ngl=99`) | **`SIGKILL (9)`** | **iOS Jetsam OOM** | **Killed on load** | **Exceeded 4GB Jetsam** | — | `1,837.5 MB` |
-| | **PocketRT** (16-Core ANE) | **`176.0 ms`** | `2,421.7 ms` | **`15.1 tok/s`** | **`71.9 MB`** | `1,105.0 MB` | `1,837.5 MB` |
+| Official GGUF & Task (`n_ctx=2048`) | Engine / Mode | Cold Load (`ms`) | Vision (`ms`) | Warm Prefill (`ms`) | Decode (`tok/s`) | **`phys_footprint` (Dirty)** | **`resident_size` (Total RSS)** | Clean `mmap` |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`Qwen2.5-0.5B-Instruct Q4_0`** (Text Q&A, `Q8_0` KV) | `llama.cpp` Metal (`ngl=99`) | `720.0 ms` | — | **`49.4 ms`** | `52.5 tok/s` | `101.5 MB` | `520.5 MB` | `408.9 MB` |
+| | `llama.cpp` CPU (`ngl=0`) | `304.3 ms` | — | `119.1 ms` | **`81.3 tok/s`** | `426.6 MB` | `728.5 MB` | `408.9 MB` |
+| | **PocketRT** (Unified Metal) | `103–891 ms` | — | `51.8 ms` | **`78.7 tok/s`** *(`1.50×` vs Metal)* | **`31.6 MB`** | **`68.0 MB`** | `408.9 MB` |
+| **`Qwen2.5-0.5B-Instruct Q4_0`** (**Strict Receipt JSON**) | `llama.cpp` Metal + GBNF | `146.7 ms` | — | `131.8 ms` | `24.2 tok/s` (`1,650 ms`) | `74.2 MB` | `543.6 MB` | `408.9 MB` |
+| | `llama.cpp` CPU + GBNF | `201.8 ms` | — | `208.7 ms` | `37.9 tok/s` (`1,054 ms`) | `413.6 MB` | `741.1 MB` | `408.9 MB` |
+| | **PocketRT** (Metal + Jump-Ahead) | **`103.7 ms`** | — | **`127.5 ms`** | **`95.4 eff tok/s`** (`598 ms`, **`3.94×`**) | **`24.8 MB`** | **`64.9 MB`** | `408.9 MB` |
+| **`LiquidAI/LFM2.5-VL-450M Q4_0`** (`448×448` Receipt VLM) | `llama.cpp` Metal (`ngl=99`) | `605.4 ms` | `228.1 ms` | **`158.7 ms`** | `94.8 tok/s` | `254.1 MB` | `529.2 MB` | `389.5 MB` |
+| | `llama.cpp` CPU (`ngl=0`) | `178.8 ms` | `3,749.2 ms` | `303.1 ms` | **`126.6 tok/s`** | `495.7 MB` | `776.3 MB` | `389.5 MB` |
+| | **PocketRT** (Metal + Async ANE) | **`219.0 ms`** | **`112.3 ms`** | `295.5 ms` | **`110.6 tok/s`** *(`1.17×` vs Metal)* | **`68.9 MB`** | **`346.4 MB`** | `389.5 MB` |
+| **`openbmb/MiniCPM-V-4.7-1B Q4_0`** (Text LLM) | `llama.cpp` Metal (`ngl=99`) | `1,002.5 ms` | — | **`67.1 ms`** | **`42.4 tok/s`** | `129.4 MB` | `771.7 MB` | `614.3 MB` |
+| | `llama.cpp` CPU (`ngl=0`) | `284.5 ms` | — | `142.0 ms` | `35.3 tok/s` | `426.5 MB` | `1,030.6 MB` | `614.3 MB` |
+| | **PocketRT** (Unified Metal) | **`258.2 ms`** | — | `81.3 ms` | `40.0 tok/s` | **`85.5 MB`** | **`102.7 MB`** | `614.3 MB` |
+| **`openbmb/MiniCPM-V-4.7-1B Q4_0`** (`448×448` Receipt VLM) | `llama.cpp` Metal (`ngl=99`) | `3,366.6 ms` | `1,005.7 ms` | `293.7 ms` | `37.9 tok/s` | `1,242.2 MB` | `1,579.8 MB` | `1,673.0 MB` |
+| | **PocketRT** (Metal + Async ANE) | **`165.4 ms`** *(`20.4×`)* | **`152.4 ms`** *(warm ANE)* | **`253.2 ms`** | **`42.2 tok/s`** *(`1.11×`)* | **`153.5 MB`** *(`8.1×`)* | **`1,100.4 MB`** | `1,673.0 MB` |
+| **`Qwen/Qwen3-VL-2B-Instruct Q4_K_M`** (Text LLM, `Q4_0` KV) | `llama.cpp` Metal (`ngl=99`) | **`SIGKILL (9)`** | — | *Killed under 4GB pressure* | *OOM* | *Exceeded Jetsam* | — | `1,056.1 MB` |
+| | **PocketRT** (Unified Metal) | **`893.3 ms`** | — | **`192.7 ms`** | **`16.8–19.1 tok/s`** | **`44.7 MB`** | **`31.5 MB`** | `1,056.1 MB` |
+| **`Qwen/Qwen3-VL-2B-Instruct Q4_K_M`** (`448×448` Receipt VLM, `Q4_0` KV) | `llama.cpp` Metal (`ngl=99`) | **`SIGKILL (9)`** | **iOS Jetsam OOM** | **Killed on load** | **OOM** | **Exceeded 4GB Jetsam** | — | `1,837.5 MB` |
+| | **PocketRT** (Metal + Async ANE) | **`105.4 ms`** | **`176.0 ms`** *(warm ANE)* | `2,094.1 ms` | **`15.1–17.8 tok/s`** | **`114.3 MB`** | `603.1 MB` | `1,837.5 MB` |
 
-### 0C. Apple M5 Max Workstation (64 GB Unified Memory) Head-to-Head (`./scripts/bench_vs_llamacpp.sh`)
+*(Why PocketRT Metal stays at `31–153 MB` `phys_footprint` while `llama.cpp` Metal spikes to `1,242 MB` and `SIGKILL`: Apple XNU promotes read-only `MAP_PRIVATE` pages wrapped with Metal `newBufferWithBytesNoCopy` into dirty `vm.internal` whenever CPU touches them. PocketRT maps read-only GGUFs with `O_RDONLY` + `MAP_SHARED`, keeping all weight pages strictly clean & OS-reclaimable in `vm.external`.)*
 
-Each entry ran in a fresh isolated macOS process (`n_ctx=2048`):
+### 0C. Apple M5 Max Workstation (64 GB Unified Memory) Head-to-Head (`./scripts/bench_vs_llamacpp.sh`, Synchronized Metal)
+
+Each entry ran in a fresh isolated macOS process (`n_ctx=2048`), with explicit `llama_synchronize(ctx)` on `llama.cpp v1.2.0`:
 
 | Official GGUF & Task | Engine / Mode | Vision (`ms`) | Warm Prefill (`ms`) | Decode (`tok/s`) | **`phys_footprint` (Dirty)** | **`resident_size` (Total RSS)** |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| **`Qwen2.5-0.5B Q4_0`** (Text Q&A) | `llama.cpp` Metal (`ngl=99`) | — | **`1.1 ms`** | **`414.2 tok/s`** | `264.6 MB` | `584.0 MB` |
-| | **PocketRT** (NEON) | — | `44.2 ms` | `239.0 tok/s` | **`58.6 MB`** | **`399.1 MB`** |
-| **`Qwen2.5-0.5B Q4_0`** (**Strict Receipt JSON**) | `llama.cpp` Metal + GBNF | — | **`1.2 ms`** | `99.5 tok/s` (`432 ms`) | `281.0 MB` | `606.5 MB` |
-| | **PocketRT** (Jump-Ahead + Sparse Head) | — | `84.0 ms` | **`348.3 eff tok/s`** (`164 ms`) | **`61.8 MB`** | **`402.3 MB`** |
-| **`LFM2.5-VL-450M Q4_0`** (Receipt VLM) | `llama.cpp` Metal (`ngl=99`) | **`9.1 ms`** | **`8.9 ms`** | **`672.2 tok/s`** | `441.7 MB` | `568.9 MB` |
-| | **PocketRT** (16-Core ANE) | `45.6 ms` | `182.0 ms` | `383.5 tok/s` | **`88.9 MB`** | **`314.3 MB`** |
-| **`MiniCPM-V-4.7-1B Q4_0`** (Receipt VLM) | `llama.cpp` Metal (`ngl=99`) | **`25.0 ms`** | **`14.2 ms`** | **`349.4 tok/s`** | `1,583.4 MB` | `2,100.4 MB` |
-| | `llama.cpp` CPU (`ngl=0`) | `11,487.3 ms` | `111.2 ms` | `141.3 tok/s` | `1,700.2 MB` | `2,234.8 MB` |
-| | **PocketRT** (16-Core ANE / CPU ViT) | `97.3 ms` / `318.6 ms` | `146.0 ms` | `175.3 tok/s` | **`151.4 MB`** | **`662.8 MB`** |
-| **`Qwen3-VL-2B Q4_K_M`** (Receipt VLM, `Q4_0` KV) | `llama.cpp` Metal (`ngl=99`) | **`27.9 ms`** | **`34.0 ms`** | **`226.7 tok/s`** | `1,234.0 MB` | `2,191.2 MB` |
-| | `llama.cpp` CPU (`ngl=0`) | `1,275.1 ms` | `525.8 ms` | `50.2 tok/s` | `2,321.9 MB` | `3,287.6 MB` |
-| | **PocketRT** (16-Core ANE / CPU ViT) | `86.4 ms` / `366.7 ms` | `648.7 ms` | `72.9 tok/s` | **`133.6 MB`** | **`1,224.8 MB`** |
+| **`Qwen2.5-0.5B Q4_0`** (Text Q&A) | `llama.cpp` Metal (`ngl=99`) | — | `8.5 ms` | `542.4 tok/s` | `266.1 MB` | `591.6 MB` |
+| | **PocketRT** (Unified Metal) | — | **`7.5 ms`** *(`1.13×`)* | **`730.4 tok/s`** *(`1.35×`)* | **`197.2 MB`** | **`64.2 MB`** |
+| **`Qwen2.5-0.5B Q4_0`** (**Strict Receipt JSON**) | `llama.cpp` Metal + GBNF | — | `16.5 ms` | `103.6 tok/s` (`415.2 ms`) | `288.9 MB` | `614.5 MB` |
+| | **PocketRT** (Metal + Jump-Ahead) | — | **`9.9 ms`** *(`1.67×`)* | **`871.6 eff tok/s`** (`65.4 ms`, **`8.41×`**) | **`195.5 MB`** | **`61.0 MB`** |
+| **`LFM2.5-VL-450M Q4_0`** (Text Q&A) | `llama.cpp` Metal (`ngl=99`) | — | `6.2 ms` | `816.9 tok/s` | `229.7 MB` | `359.5 MB` |
+| | **PocketRT** (Unified Metal) | — | **`5.0 ms`** *(`1.24×`)* | **`1,157.1 tok/s`** *(`1.42×`)* | **`177.8 MB`** | **`39.1 MB`** |
+| **`LFM2.5-VL-450M Q4_0`** (Receipt VLM) | `llama.cpp` Metal (`ngl=99`) | **`9.1 ms`** | **`13.2 ms`** | `819.2 tok/s` | `451.5 MB` | `581.6 MB` |
+| | **PocketRT** (Unified Metal / ANE) | `103.7 ms` *(45.6 ms ANE)* | `20.5 ms` | **`1,027.1 tok/s`** *(`1.25×`)* | **`240.3 MB`** | **`106.7 MB`** |
+| **`MiniCPM-V-4.7-1B Q4_0`** (Text Q&A) | `llama.cpp` Metal (`ngl=99`) | — | `12.2 ms` | `399.3 tok/s` | `322.4 MB` | `848.8 MB` |
+| | **PocketRT** (Unified Metal) | — | **`8.9 ms`** *(`1.37×`)* | **`510.5 tok/s`** *(`1.28×`)* | **`256.7 MB`** | **`134.5 MB`** |
+| **`MiniCPM-V-4.7-1B Q4_0`** (Receipt VLM) | `llama.cpp` Metal (`ngl=99`) | **`24.9 ms`** | `23.2 ms` | `396.4 tok/s` | `1,589.0 MB` | `2,115.5 MB` |
+| | **PocketRT** (Unified Metal / ANE) | `158.7 ms` *(97.3 ms ANE)* | **`17.0 ms`** *(`1.36×`)* | **`499.1 tok/s`** *(`1.26×`)* | **`335.6 MB`** *(`4.73×`)* | **`230.8 MB`** |
+| **`Qwen3-VL-2B Q4_K_M`** (Text Q&A) | `llama.cpp` Metal (`ngl=99`) | — | `18.6 ms` | `292.9 tok/s` | `466.4 MB` | `1,438.1 MB` |
+| | **PocketRT** (Unified Metal) | — | **`16.0 ms`** *(`1.16×`)* | **`328.5 tok/s`** *(`1.12×`)* | **`215.0 MB`** *(`2.17×`)* | **`65.3 MB`** |
+| **`Qwen3-VL-2B Q4_K_M`** (Receipt VLM) | `llama.cpp` Metal (`Q8_0` KV) | **`27.0 ms`** | **`51.9 ms`** | `252.8 tok/s` | `1,291.5 MB` | `2,264.2 MB` |
+| | `llama.cpp` Metal (`FP16` KV) | **`26.9 ms`** | **`50.2 ms`** | `290.7 tok/s` | `1,391.2 MB` | `2,364.1 MB` |
+| | **PocketRT** (Metal `Q8_0` / `Q4_0` KV) | `212.9 ms` *(86.4 ms ANE)* | `66.4 ms` | **`290.2` / `291.7 tok/s`** *(`1.15×` vs Q8)* | **`286.2 MB`** *(`4.86×`)* | **`155.8 MB`** |
 
 ### 0D. Honest Tradeoff Summary (Where Each Engine Wins)
 
 - **Where PocketRT wins**:
-  1. **Embedded binary footprint**: `+302.7 KB` vs `+11.72 MB` (`39.7×` smaller iOS `arm64` VLM binary).
-  2. **4GB mobile Jetsam survival & dirty RAM**: `5×–12.7×` lower `phys_footprint` on VLMs (`98.1 MB` vs `1,242.0 MB` on `MiniCPM-V-4.7-1B`; survives `Qwen3-VL-2B` VLM at `71.9 MB` where `llama.cpp` Metal hits `SIGKILL`).
-  3. **Mobile vision latency via 16-Core ANE**: `2.54×–6.16×` faster vision encode on iPhone 13 (`89 ms` vs `228 ms` on `LFM2.5-VL`; `152 ms` vs `938 ms` on `MiniCPM-V-4.7`) without warming up the mobile GPU.
-  4. **Structured JSON extraction**: `3.5×–4.56×` faster decode (`100.8` vs `22.1 tok/s` on iPhone 13; `348.3` vs `99.5 tok/s` on M5 Max) via Jump-Ahead FSM + Sparse LM Head, with strictly `0` decode heap allocations.
+  1. **Embedded binary footprint**: `+415.8 KB` vs `+11.72 MB` (`28.9×` smaller iOS `arm64` VLM binary).
+  2. **Apple Silicon Metal LLM decode & short prefill (BOTH iPhone 13 AND M5 Max)**: Beats synchronized `llama.cpp v1.2.0` Metal across all 4 families (`+12%–42%` faster decode on M5 Max — up to **`1,157 tok/s`** on `LFM2.5-VL-450M` and **`730 tok/s`** on `Qwen2.5-0.5B`; **`1.11×–1.50×`** faster Metal decode on 4GB iPhone 13), AND beats `llama.cpp` Metal on all 4 text prefills on M5 Max (`1.13×–1.37×` faster).
+  3. **4GB mobile Jetsam survival & dirty RAM**: `3.0×–8.1×` lower `phys_footprint` on iPhone 13 (`31.6 MB` vs `101.5 MB` on `Qwen2.5-0.5B`; `153.5 MB` vs `1,242.2 MB` on `MiniCPM-V-4.7-1B`; survives `Qwen3-VL-2B` VLM at `114.3 MB` where `llama.cpp` Metal hits `SIGKILL`), and `1.3×–4.9×` lower on M5 Max.
+  4. **Mobile vision & cold load via Async 16-Core ANE**: `105–219 ms` non-blocking cold load (`20.4×` faster than `llama.cpp` `3,367 ms` on `MiniCPM-V-4.7`), with warm 16-Core ANE vision `2.0×–6.6×` faster on iPhone 13 (`112 ms` vs `228 ms` on `LFM2.5-VL`; `152 ms` vs `1,006 ms` on `MiniCPM-V-4.7`).
+  5. **Structured JSON extraction**: **`3.94×` faster** on iPhone 13 (`95.4` vs `24.2 tok/s`) and **`8.41×` faster** on M5 Max (`871.6` vs `103.6 tok/s`) via Jump-Ahead FSM + Sparse GPU LM-Head, with strictly `0` decode heap allocations.
 - **Where `llama.cpp` wins**:
-  1. **Prompt Prefill (TTFT) on Metal GPU**: `5×–20×` faster on both iPhone 13 (`11–40 ms` vs `100–795 ms`) and M5 Max (`1–34 ms`).
-  2. **Desktop Apple Silicon Metal GPU throughput**: When `1.2–1.6 GB` of GPU dirty memory is available (e.g., 64 GB M5 Max), `llama.cpp` Metal (`ngl=99`) is `2×–3×` faster on unconstrained decode and `3×–4×` faster on vision encode.
-  3. **Cold first-launch ANE compilation**: PocketRT's CoreML ANE path pays a one-time `~4–15 s` iOS `aned` compilation cost on first launch after install (cached across subsequent runs; zero-compile CPU ViT loads in `42–188 ms`).
-  4. **Breadth of ecosystem**: `llama.cpp` supports 100+ model architectures, desktop/server batching, and audio/video; PocketRT intentionally scopes to 4 embedded mobile VLM/LLM families.
+  1. **Desktop GPU Vision Encode & Very Long `M > 200` VLM Prefill**: On 40-core M5 Max, `llama.cpp`'s whole-graph Metal `libmtmd` ViT runs in `9–27 ms` (vs PocketRT's `45–97 ms` ANE / `104–213 ms` per-op Metal ViT), and `M=220` VLM prefill is ~`1.3×–1.5×` faster on `LFM2.5-VL` and `Qwen3-VL-2B`.
+  2. **Cold first-install ANE warmup**: While PocketRT's async CoreML loader never blocks `prt_engine_create()` (`<220 ms`), the first frame right after a fresh install uses CPU AMX ViT fallback while `aned` compiles on a background `UTILITY` queue (~1–8 s once per install, cached thereafter).
+  3. **Breadth of ecosystem**: `llama.cpp` supports 100+ model architectures, desktop/server continuous batching, and audio/video; PocketRT intentionally scopes to 4 embedded mobile VLM/LLM families.
 
 ---
 
@@ -98,10 +105,10 @@ Each entry ran in a fresh isolated macOS process (`n_ctx=2048`):
 
 | Artifact Tier | Baseline (`llama.xcframework + onnxruntime.xcframework`) | **PocketRT (`POCKETRT_SLIM=ON`)** | Reduction |
 | :--- | :--- | :--- | :--- |
-| **1. Universal Apple `.xcframework` Disk Size** | ~369.00 MB (`189 MB + 180 MB`) | **2.82 MB** (`ios-arm64` + `ios-sim` + `macos-arm64`) | **131× smaller** |
-| **2. Single-Slice `ios-arm64` Library** | Multi-ten MB unstripped static archive | **`928.5 KB`** (`.a`) / **`368.8 KB`** (`.dylib`, `.dSYM` separated) | **>98% smaller** |
-| **3. Linked iOS `arm64` Mach-O App Binary Delta** | Prohibitive for size-sensitive mobile apps | **`+319.2 KB` (`+0.312 MB`)** (`48.5 KB` blank → `367.7 KB` linked) | **18.8× under 6 MB budget** |
-| **4. Complete Installable iOS SwiftUI Showcase App (`PocketRTShowcase.app`)** | 50+ MB consumer mobile AI apps | **`745 KB` (`0.73 MB`)** total stripped Mach-O binary (Camera HUD + JSON OCR + Roofline Poster + 32K KV + Spec Decode!) | **70× smaller** |
+| **1. Universal Apple `.xcframework` Disk Size** | ~369.00 MB (`189 MB + 180 MB`) | **3.19 MB** (`ios-arm64` + `ios-sim` + `macos-arm64`) | **116× smaller** |
+| **2. Single-Slice `ios-arm64` Library** | Multi-ten MB unstripped static archive | **`1,058.0 KB`** (`.a`) / **`481.9 KB`** (`.dylib`, `.dSYM` separated) | **>98% smaller** |
+| **3. Linked iOS `arm64` Mach-O App Binary Delta** | Prohibitive for size-sensitive mobile apps | **`+416.3 KB` (`+0.407 MB`)** (`48.5 KB` blank → `464.8 KB` linked) | **14.7× under 6 MB budget** |
+| **4. Complete Installable iOS SwiftUI Showcase App (`PocketRTShowcase.app`)** | 50+ MB consumer mobile AI apps | **`842 KB` (`0.82 MB`)** total stripped Mach-O binary (Unified Metal Graph + Async ANE + Camera HUD + JSON OCR + Roofline + 32K KV) | **60× smaller** |
 | **5. Android `arm64-v8a` Stripped JNI `.so` (`c++_static`)** | Tens of MBs (`libllama.so + libonnxruntime.so`) | **`691.8 KB` (`0.676 MB`)** (14 `spirv-val` SPIR-V shaders + whole-model Vulkan graph + vectorized `4-M` DotProd, 16KB aligned `0x4000`) | **>98% smaller** |
 | **6. Android Packaged `PocketRT-arm64-v8a.aar`** | Tens of MBs | **`299.5 KB` (`0.293 MB`)** compressed APK delta | **Android 15/16+ 16KB ready** |
 
@@ -195,6 +202,8 @@ Validated against unoptimized FP32 scalar reference (`CPU-FP32-Reference-Oracle`
 | `Q8_0` Batched MatMul (`34B / 32-elem block`) | `1.000000` | `1.000000` | `1.53e-05` | PASS |
 | `Q4_0` Batched MatMul (`18B / 32-elem block`) | `1.000000` | `1.000000` | `1.53e-05` | PASS |
 | `Q4_K` Super-Block MatMul (`144B / 256-elem`) | `1.000000` | `1.000000` | `7.63e-06` | PASS |
+| `Q6_K` Super-Block MatMul (`210B / 256-elem`, SIMD `uchar4`) | `0.999989` | `1.000000` | `1.53e-05` | PASS |
+| `F16` / `BF16` & Batched Matrix-Core GEMM (`M=9 sg8x32`, `M=36 sg32x32`, `F16 in_dim=588`) | `1.000000` | `1.000000` | `7.63e-06` | PASS |
 | `Q4_0` 4-Bit KV Cache GQA Attention (`-47.1%` KV RAM) | `1.000000` (`Ref==NEON`) | `0.999496` (`vs Q8_0`) | — | PASS |
 | Fused `matvec_pair`, Sparse `matvec_rows`, DeltaNet (`conv1d`, `gated_rmsnorm`), & ViT Attn | `>0.9999` / `<1e-5` | Delegated | `<1e-5` | PASS |
 | `NV12 -> CHW` Fused GPU Preprocess + Patch Hashes | Exact | Exact (16/16 hashes) | `3.28e-05` | PASS |

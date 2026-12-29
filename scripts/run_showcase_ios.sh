@@ -29,7 +29,7 @@ ENT_PLIST="${OUT_ROOT}/showcase_entitlements.plist"
 rm -rf "${APP_DIR}" "${OBJ_DIR}"
 mkdir -p "${APP_DIR}" "${OBJ_DIR}"
 
-echo "==> [1/4] Compiling PocketRTShowcase SwiftUI App (arm64-apple-ios16.4, linking +303 KB libpocketrt.a)..."
+echo "==> [1/4] Compiling PocketRTShowcase SwiftUI App (arm64-apple-ios16.4, linking +416 KB libpocketrt.a)..."
 xcrun clang++ -target arm64-apple-ios16.4 -isysroot "${IOS_SDK}" \
     -std=c++20 -O3 -fobjc-arc \
     -I"${ROOT_DIR}/core" -I"${ROOT_DIR}/core/include" -I"${ROOT_DIR}/core/internal" \

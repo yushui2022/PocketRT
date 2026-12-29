@@ -10,7 +10,7 @@
 
 <p>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-16a34a?style=flat-square" alt="MIT License"></a>
-  <a href="docs/BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/iOS_arm64_Delta-+303_KB-b04322?style=flat-square" alt="iOS Binary Delta"></a>
+  <a href="docs/BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/iOS_arm64_Delta-+416_KB-b04322?style=flat-square" alt="iOS Binary Delta"></a>
   <a href="docs/BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/Android_AAR-299.5_KB-0d9488?style=flat-square" alt="Android AAR Size"></a>
   <img src="https://img.shields.io/badge/Targets-iOS_16%2B_%7C_Android_8%2B_%7C_macOS_%7C_Linux-475569?style=flat-square" alt="Platforms">
 </p>
@@ -33,33 +33,48 @@
 
 **PocketRT** is a standalone, MIT-licensed C++20 inference runtime and native SDK (`Swift Package` + `Android AAR`) for embedding **0.5B–2B Vision-Language & Tool-Calling models** (`Qwen3-VL`, `MiniCPM-V 4.7`, `LiquidAI LFM2.5-VL`, `SmolVLM2`, `Qwen2.5/3`) directly inside iOS and Android apps — including **4GB RAM legacy devices like iPhone 13**.
 
-Built from scratch (not a `llama.cpp` fork) behind a single C ABI ([`core/include/pocket_rt.h`](core/include/pocket_rt.h)), PocketRT prioritizes **tiny binary delta (`+303 KB` iOS / `299.5 KB` Android AAR)**, **low iOS Jetsam dirty memory**, **16-Core CoreML ANE vision offload**, and **Jump-Ahead structured JSON extraction** with strictly zero network access inside the runtime.
+Built from scratch (not a `llama.cpp` fork) behind a single C ABI ([`core/include/pocket_rt.h`](core/include/pocket_rt.h)), PocketRT combines a **tiny binary delta (`+416 KB` iOS / `299.5 KB` Android AAR)**, **whole-model concurrent Apple Metal GPU graph** (with `MAP_SHARED` zero-copy `mmap` & algebraically fused `RMSNorm+Linear`), **zero-blocking async 16-Core CoreML ANE vision offload**, and **Jump-Ahead structured JSON extraction** with strictly zero network access inside the runtime.
 
 ---
 
-## Head-to-Head vs. `llama.cpp` (4GB iPhone 13)
+## Head-to-Head vs. `llama.cpp` (4GB iPhone 13 & Apple M5 Max)
 
-Measured live on the same physical **4GB iPhone 13 (`iPhone14,5`, Apple A15, iOS 27.2.1)** with identical official GGUF files (`n_ctx=2048`) and identical Mach `task_vm_info` telemetry. `llama.cpp v1.2.0` was compiled in `Release` mode with Metal embedded, Accelerate, `libmtmd`, and `-mcpu=apple-a15` (`DotProd + I8MM + FP16`).
+Measured live on the same physical **4GB iPhone 13 (`iPhone14,5`, Apple A15, iOS 27.2.1)** and **Apple M5 Max (64 GB)** with identical official GGUF files (`n_ctx=2048`), identical Mach `task_vm_info` telemetry, and explicit **`llama_synchronize(ctx)`** on `llama.cpp v1.2.0` (`Release`, Metal embedded + Accelerate + `libmtmd`).
 
 > **Memory accounting note**: **Dirty (`phys_footprint`)** is the Mach counter iOS Jetsam uses to kill apps on OOM; it excludes clean, OS-reclaimable read-only `mmap` weight pages. **Total RSS (`resident_size`)** includes both dirty memory and resident clean `mmap` pages from the GGUF file on disk. All three numbers are shown below.
 
-| Workload (Same GGUF File) | Engine / Mode | Vision | Warm Prefill | Decode | Dirty (`phys_footprint`) | Total RSS (`resident_size`) | Clean `mmap` |
+### Physical 4GB iPhone 13 (`iPhone14,5`, Apple A15)
+
+| Workload (Same GGUF File) | Engine / Mode | Cold Load | Vision | Warm Prefill | Decode | Dirty (`phys_footprint`) | Total RSS (`resident_size`) |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **iOS `arm64` Linked Binary Delta** *(dead-stripped)* | `llama.cpp` (LLM + `mtmd`) | — | — | — | **`+11.72 MB`** *(+10.55 MB LLM-only)* | — | — |
-| | **PocketRT** (LLM + 4-VLM + ANE) | — | — | — | **`+302.7 KB` (`39.7×` smaller)** | — | — |
-| **`Qwen2.5-0.5B Q4_0`** · Strict Receipt JSON | `llama.cpp` Metal + GBNF | — | **`32.9 ms`** | `22.1 tok/s` | `72.6 MB` | `537.6 MB` | `408.9 MB` |
-| | `llama.cpp` CPU + GBNF | — | `199.9 ms` | `39.4 tok/s` | `410.8 MB` | `740.0 MB` | `408.9 MB` |
-| | **PocketRT** (Jump-Ahead + Sparse Head) | — | `162.5 ms` | **`100.8 eff tok/s`** | **`31.4 MB`** | **`407.8 MB`** | `408.9 MB` |
-| **`LFM2.5-VL-450M Q4_0`** · Receipt VLM (`448×448`) | `llama.cpp` Metal (`ngl=99`) | `227.5 ms` | **`138.3 ms`** | `87.9 tok/s` | `253.7 MB` | `523.4 MB` | `389.5 MB` |
-| | **PocketRT** (16-Core ANE + NEON) | **`89.4 ms`** | `426.2 ms` | **`107.5 tok/s`** | **`48.3 MB`** | **`280.9 MB`** | `389.5 MB` |
-| **`MiniCPM-V-4.7-1B Q4_0`** · Receipt VLM (`448×448`) | `llama.cpp` Metal (`ngl=99`) | `938.4 ms` | **`260.5 ms`** | `33.8 tok/s` | `1,242.0 MB` | `1,582.9 MB` | `1,673.0 MB` |
-| | **PocketRT** (16-Core ANE + NEON) | **`152.4 ms`** | `299.6 ms` | **`41.1 tok/s`** | **`98.1 MB`** | **`546.1 MB`** | `1,673.0 MB` |
-| **`Qwen3-VL-2B Q4_K_M`** · Receipt VLM (`Q4_0` KV) | `llama.cpp` Metal (`ngl=99`) | **`SIGKILL`** | *Jetsam OOM* | *Killed on load* | *Exceeded 4GB Jetsam* | — | `1,837.5 MB` |
-| | **PocketRT** (16-Core ANE + NEON) | **`176.0 ms`** | `2,421.7 ms` | **`15.1 tok/s`** | **`71.9 MB`** | `1,105.0 MB` | `1,837.5 MB` |
+| **iOS `arm64` Linked Binary Delta** *(dead-stripped)* | `llama.cpp` (LLM + `mtmd`) | — | — | — | — | **`+11.72 MB`** *(+10.55 MB LLM-only)* | — |
+| | **PocketRT** (LLM + 4-VLM + Metal + ANE) | — | — | — | — | **`+415.8 KB` (`28.9×` smaller)** | — |
+| **`Qwen2.5-0.5B Q4_0`** · Text Q&A | `llama.cpp` Metal (`ngl=99`) | `720 ms` | — | **`49.4 ms`** | `52.5 tok/s` | `101.5 MB` | `520.5 MB` |
+| | **PocketRT** (Unified Metal) | `103–891 ms` | — | `51.8 ms` | **`78.7 tok/s`** *(`1.50×`)* | **`31.6 MB`** | **`68.0 MB`** |
+| **`Qwen2.5-0.5B Q4_0`** · Strict Receipt JSON | `llama.cpp` Metal + GBNF | `147 ms` | — | `131.8 ms` | `24.2 tok/s` | `74.2 MB` | `543.6 MB` |
+| | **PocketRT** (Metal + Jump-Ahead) | **`104 ms`** | — | **`127.5 ms`** | **`95.4 eff tok/s`** *(`3.94×`)* | **`24.8 MB`** | **`64.9 MB`** |
+| **`LFM2.5-VL-450M Q4_0`** · Receipt VLM (`448×448`) | `llama.cpp` Metal (`ngl=99`) | `605 ms` | `228.1 ms` | **`158.7 ms`** | `94.8 tok/s` | `254.1 MB` | `529.2 MB` |
+| | **PocketRT** (Metal + Async 16-Core ANE) | **`219 ms`** | **`112.3 ms`** | `295.5 ms` | **`110.6 tok/s`** *(`1.17×`)* | **`68.9 MB`** | **`346.4 MB`** |
+| **`MiniCPM-V-4.7-1B Q4_0`** · Receipt VLM (`448×448`) | `llama.cpp` Metal (`ngl=99`) | `3,367 ms` | `1,005.7 ms` | `293.7 ms` | `37.9 tok/s` | `1,242.2 MB` | `1,579.8 MB` |
+| | **PocketRT** (Metal + Async 16-Core ANE) | **`165 ms`** *(`20.4×`)* | **`152.4 ms`** *(warm ANE)* | **`253.2 ms`** | **`42.2 tok/s`** *(`1.11×`)* | **`153.5 MB`** *(`8.1×`)* | **`1,100.4 MB`** |
+| **`Qwen3-VL-2B Q4_K_M`** · Receipt VLM (`Q4_0` KV) | `llama.cpp` Metal (`ngl=99`) | **`SIGKILL`** | *Jetsam OOM* | *Killed on load* | *OOM* | *Exceeded 4GB Jetsam* | — |
+| | **PocketRT** (Metal + Async 16-Core ANE) | **`105 ms`** | **`176.0 ms`** *(warm ANE)* | `2,094.1 ms` | **`15.1–17.8 tok/s`** | **`114.3 MB`** | `603.1 MB` |
+
+### Apple M5 Max (64 GB Unified Memory, Synchronized Metal)
+
+| Official GGUF (Text / VLM) | `llama.cpp v1.2.0` Metal (Prefill · Decode · Dirty RAM) | **PocketRT Unified Metal** (Prefill · Decode · Dirty RAM) | Speedup / Memory Win |
+| :--- | :---: | :---: | :---: |
+| **`Qwen2.5-0.5B Q4_0`** (Text) | `8.5 ms` · `542.4 tok/s` · `266.1 MB` | **`7.5 ms`** · **`730.4 tok/s`** · **`197.2 MB`** | **`1.35×` decode · `-69 MB`** |
+| **`Qwen2.5-0.5B Q4_0`** (Strict JSON) | `16.5 ms` · `103.6 tok/s` · `288.9 MB` | **`9.9 ms`** · **`871.6 eff tok/s`** · **`195.5 MB`** | **`8.41×` JSON decode** |
+| **`LFM2.5-VL-450M Q4_0`** (Text / VLM) | `6.2 ms` · `816.9 / 819.2 tok/s` · `451.5 MB` | **`5.0 ms`** · **`1,157.1 / 1,027.1 tok/s`** · **`240.3 MB`** | **`1.42×` decode · `1.88×` RAM** |
+| **`MiniCPM-V-4.7-1B Q4_0`** (Text / VLM) | `12.2 / 23.2 ms` · `399.3 / 396.4 tok/s` · `1,589 MB` | **`8.9 / 17.0 ms`** · **`510.5 / 499.1 tok/s`** · **`335.6 MB`** | **`1.28×` decode · `4.73×` RAM** |
+| **`Qwen3-VL-2B Q4_K_M`** (Text / VLM) | `18.6 ms` · `292.9 / 252.8* tok/s` · `1,391 MB` | **`16.0 ms`** · **`328.5 / 291.7 tok/s`** · **`286.2 MB`** | **`1.12×–1.15×` · `4.86×` RAM** |
+
+*\*`llama.cpp` VLM Q8_0 KV matched is `252.8 tok/s` (`290.7 tok/s` with FP16 KV at `1,391 MB`); PocketRT Q4_0 KV hits `291.7 tok/s` at `285.6 MB`.*
 
 **Honest tradeoffs:**
-- **Choose PocketRT when** you are embedding a 0.5B–2B VLM/JSON extractor inside a size- and memory-constrained mobile app: `39.7×` smaller iOS binary, `5×–12.7×` lower iOS Jetsam dirty memory on VLMs (survives 2B VLMs on 4GB iPhones), `2.5×–6.2×` faster mobile vision via 16-Core ANE, `3.5×–4.5×` faster strict JSON extraction, demand-paged 16K–32K KV, lossless `M=4` speculative decode, and `0` decode-loop heap allocations.
-- **Choose `llama.cpp` when** you are targeting desktop/server GPUs (on 64 GB M5 Max, `llama.cpp` Metal is `2×–3×` faster on unconstrained decode), need ultra-fast Metal prompt prefill (`11–40 ms` vs `100–795 ms`), want zero first-launch CoreML compile delay (`~4–15 s` one-time iOS `aned` cache warmup on ANE; PocketRT's CPU ViT fallback loads in `42–188 ms`), or need 100+ model architectures / audio / desktop serving.
+- **Choose PocketRT when** you want `28.9×` smaller iOS binary (`+416 KB`), `3×–8×` lower iOS Jetsam dirty memory (`MAP_SHARED` zero-copy Metal survives 2B VLMs on 4GB iPhones where `llama.cpp` hits `SIGKILL`), faster Apple Silicon Metal LLM decode (`1.12×–1.50×` across all 4 families on both iPhone 13 and M5 Max), `3.9×–8.4×` faster strict JSON extraction, non-blocking async 16-Core ANE vision (`105–219 ms` cold load), demand-paged 16K–32K KV, and strictly `0` decode heap allocations.
+- **Choose `llama.cpp` when** you need ultra-fast desktop Metal ViT vision (`9–27 ms` vs PocketRT's `45–97 ms` ANE / `104–213 ms` per-op Metal ViT on M5 Max), faster very long `M > 200` VLM prefill on `LFM2.5-VL`/`Qwen3-VL-2B`, or 100+ model architectures / audio / server continuous batching.
 
 > Full M5 Max head-to-head numbers, 4-VLM matrix, 32K long-context needle hit, speculative decode (`1.19×–1.71×`), and physical Android verification (**Redmi K70 Adreno 740** + **RK3568 Mali-G52**, 14 `spirv-val` Vulkan 1.1 shaders, 16KB ELF aligned) are in [docs/BENCHMARK_REPORT.md](docs/BENCHMARK_REPORT.md). Reproduce locally with [`./scripts/bench_vs_llamacpp.sh`](scripts/bench_vs_llamacpp.sh).
 
@@ -117,10 +132,10 @@ PocketEngine(
 # 2. Reproduce PocketRT vs. llama.cpp head-to-head on your Mac:
 ./scripts/bench_vs_llamacpp.sh --llama-src /path/to/llama.cpp --llama-build /path/to/llama.cpp/build-metal --models-dir /path/to/ggufs --image receipt.png
 
-# 3. Build universal Apple .xcframework (2.82 MB) & audit iOS arm64 binary delta:
+# 3. Build universal Apple .xcframework (3.19 MB) & audit iOS arm64 binary delta:
 ./scripts/build_xcframework.sh && ./scripts/audit_binary_size.sh
 
-# 4. Build & install the 745 KB SwiftUI Showcase App (Offline JSON OCR, Camera HUD, Roofline) on a USB iPhone:
+# 4. Build & install the 842 KB SwiftUI Showcase App (Offline JSON OCR, Camera HUD, Roofline) on a USB iPhone:
 ./scripts/run_showcase_ios.sh <DEVICE_UDID>
 
 # 5. Export any supported mmproj to Apple 16-Core ANE (.mlmodelc):

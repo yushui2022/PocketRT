@@ -18,6 +18,8 @@ struct GraphTensorRef {
 };
 
 struct LlmLayerGraphDesc {
+    uint8_t is_recurrent = 0;
+    uint32_t slot = 0;
     GraphTensorRef attn_norm;
     GraphTensorRef wq;
     GraphTensorRef wk;
@@ -32,6 +34,23 @@ struct LlmLayerGraphDesc {
     GraphTensorRef w_gate;
     GraphTensorRef w_up;
     GraphTensorRef w_down;
+
+    // Optional Qwen3.5 Gated DeltaNet hybrid tensors
+    GraphTensorRef post_attn_norm;
+    GraphTensorRef ssm_qkv;
+    GraphTensorRef ssm_z;
+    GraphTensorRef ssm_alpha;
+    GraphTensorRef ssm_beta;
+    GraphTensorRef ssm_a;
+    GraphTensorRef ssm_dt_bias;
+    GraphTensorRef ssm_conv1d;
+    GraphTensorRef ssm_norm;
+    GraphTensorRef ssm_out;
+
+    // Optional LiquidAI LFM2 ShortConv hybrid tensors
+    GraphTensorRef sc_conv;
+    GraphTensorRef sc_in_proj;
+    GraphTensorRef sc_out_proj;
 };
 
 struct LlmModelGraphDesc {
@@ -45,11 +64,42 @@ struct LlmModelGraphDesc {
     float rms_eps = 1e-5f;
     float rope_theta = 10000.0f;
     bool rope_neox = true;
+    uint32_t rope_dims = 0;
+    bool use_imrope = false;
+    int32_t mrope_sections[4] = {11, 11, 10, 0};
     float scale_depth_factor = 1.0f;
     float logit_scale = 1.0f;
+    bool hybrid_qwen35 = false;
+    bool hybrid_lfm2 = false;
+    uint32_t ssm_conv_kernel = 4;
+    uint32_t ssm_head_k_dim = 128;
+    uint32_t ssm_n_k_heads = 16;
+    uint32_t ssm_n_v_heads = 16;
+    uint32_t ssm_head_v_dim = 128;
     const LlmLayerGraphDesc* layers = nullptr;
     GraphTensorRef output_norm;
     GraphTensorRef output_weight;
+};
+
+struct LlmGraphRunParams {
+    QuantizedKVCache* kv_cache = nullptr;
+    const float* input_embeds = nullptr;
+    uint32_t batch_m = 0;
+    uint32_t start_pos = 0;
+    uint32_t rope_base = 0;
+    const int32_t* pos_4d = nullptr;
+    const float* deepstack_data = nullptr;
+    uint32_t deepstack_offset = 0;
+    uint32_t deepstack_count = 0;
+    uint32_t deepstack_n_layers = 0;
+    const uint32_t* active_logit_rows = nullptr;
+    uint32_t num_active_logit_rows = 0;
+    bool compute_all_logits = false;
+    float* out_logits = nullptr;
+    // Optional on-GPU greedy argmax: skips 600KB-1MB logit memcpy + CPU scan!
+    uint32_t* out_argmax_token = nullptr;
+    bool* out_argmax_computed = nullptr;
+    float* out_rec_step_snapshots = nullptr;
 };
 
 // Pluggable Hardware Execution Interface (Metal / Vulkan / Arm KleidiAI-NEON / FP32 Reference)
@@ -414,6 +464,10 @@ public:
         float*,
         float* = nullptr
     ) {
+        return false;
+    }
+
+    virtual bool forward_llm_unified_graph(const LlmGraphRunParams&) {
         return false;
     }
 

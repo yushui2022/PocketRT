@@ -270,6 +270,49 @@ void test_kernel_differential_oracle() {
     verify_type(TensorType::Q4_0, w_q4.data(),  "Q4_0");
     verify_type(TensorType::Q4_K, w_qk.data(),  "Q4_K");
 
+    // Verify Q6_K, F16, BF16, and batched matrix-core GEMM (M=9 sg8x32, M=36 sg32x32, non-32-aligned F16 in_dim=588)
+    {
+        std::vector<BlockQ6_K> w_q6(static_cast<size_t>(out_dim) * (in_dim / QK_K));
+        for (size_t bi = 0; bi < w_q6.size(); ++bi) {
+            w_q6[bi].d = fp32_to_fp16(0.015f);
+            for (int g = 0; g < 16; ++g) w_q6[bi].scales[g] = static_cast<int8_t>(((bi * 7 + g * 5) % 31) - 15);
+            for (int j = 0; j < 128; ++j) w_q6[bi].ql[j] = static_cast<uint8_t>((bi * 13 + j * 37 + 11) & 0xFF);
+            for (int j = 0; j < 64; ++j)  w_q6[bi].qh[j] = static_cast<uint8_t>((bi * 19 + j * 29 + 3) & 0xFF);
+        }
+        std::vector<uint16_t> w_f16(w_f32.size()), w_bf16(w_f32.size());
+        for (size_t i = 0; i < w_f32.size(); ++i) {
+            w_f16[i] = fp32_to_fp16(w_f32[i]);
+            uint32_t bits = 0;
+            std::memcpy(&bits, &w_f32[i], sizeof(bits));
+            w_bf16[i] = static_cast<uint16_t>(bits >> 16);
+        }
+        verify_type(TensorType::Q6_K, w_q6.data(),   "Q6_K");
+        verify_type(TensorType::F16,  w_f16.data(),  "F16");
+        verify_type(TensorType::BF16, w_bf16.data(), "BF16");
+
+        if (gpu) {
+            auto verify_gemm = [&](TensorType t, const void* w_ptr, uint32_t bm, uint32_t od, uint32_t id, const char* lbl) {
+                auto xm = make_det_floats(static_cast<size_t>(bm) * id, 0.5f, 77 + bm);
+                std::vector<float> yr(static_cast<size_t>(bm) * od), yg(static_cast<size_t>(bm) * od);
+                ref->matmul(t, w_ptr, xm.data(), yr.data(), bm, od, id, arena);
+                gpu->matmul(t, w_ptr, xm.data(), yg.data(), bm, od, id, arena);
+                const double cg = cosine_similarity(yr.data(), yg.data(), yr.size());
+                CHECK(cg > 0.9999, "%s %s GEMM cosine=%.6f", lbl, gpu_label, cg);
+                std::printf("  PASS %-14s | %s GEMM cos=%.6f\n", lbl, gpu_label, cg);
+            };
+            verify_gemm(TensorType::Q4_0, w_q4.data(),  9,  out_dim, in_dim, "Q4_0-M9-sg8");
+            verify_gemm(TensorType::Q4_0, w_q4.data(),  36, out_dim, in_dim, "Q4_0-M36-sg32");
+            verify_gemm(TensorType::Q4_K, w_qk.data(),  36, out_dim, in_dim, "Q4_K-M36-sg32");
+            verify_gemm(TensorType::Q6_K, w_q6.data(),  36, out_dim, in_dim, "Q6_K-M36-sg32");
+            // Non-32-aligned ViT patch-embed shape (in_dim=588, out_dim=115, F16)
+            const uint32_t vit_in = 588, vit_out = 115;
+            auto wf_vit = make_det_floats(static_cast<size_t>(vit_out) * vit_in, 0.3f, 91);
+            std::vector<uint16_t> wh_vit(wf_vit.size());
+            for (size_t i = 0; i < wf_vit.size(); ++i) wh_vit[i] = fp32_to_fp16(wf_vit[i]);
+            verify_gemm(TensorType::F16, wh_vit.data(), 36, vit_out, vit_in, "F16-588-sg32");
+        }
+    }
+
     if (gpu) {
         // Verify non-matmul compute shaders: RMSNorm, LayerNorm, RoPE (NeoX + pair), SwiGLU, GELU, GELU-erf, GQA Q8-KV
         const uint32_t m_op = 4, dim = 256, n_heads = 4, n_kv_heads = 2, hd = 64;
