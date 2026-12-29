@@ -210,6 +210,23 @@ void QuantizedKVCache::clear(bool keep_pinned_prefix) noexcept {
         pinned_len_ = 0;
         cur_len_ = 0;
     }
+    if (!rec_state_.empty()) {
+        // Recurrent state cannot be truncated like a KV cache: restore the pinned snapshot or zero it.
+        if (cur_len_ > 0 && rec_snapshot_.size() == rec_state_.size()) {
+            std::memcpy(rec_state_.data(), rec_snapshot_.data(), rec_state_.size() * sizeof(float));
+        } else {
+            std::memset(rec_state_.data(), 0, rec_state_.size() * sizeof(float));
+        }
+    }
+}
+
+bool QuantizedKVCache::init_recurrent(uint32_t num_rec_layers, uint32_t conv_len, uint32_t conv_channels, size_t ssm_elems) {
+    num_rec_layers_ = num_rec_layers;
+    conv_elems_ = static_cast<size_t>(conv_len) * conv_channels;
+    rec_stride_ = conv_elems_ + ssm_elems;
+    rec_state_.assign(static_cast<size_t>(num_rec_layers) * rec_stride_, 0.0f);
+    rec_snapshot_.clear();
+    return num_rec_layers == 0 || !rec_state_.empty();
 }
 
 bool QuantizedKVCache::write_kv_batch(

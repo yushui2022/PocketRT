@@ -33,6 +33,20 @@ struct ModelHyperparams {
     float scale_emb = 1.0f;
     float scale_depth_factor = 1.0f; // MiniCPM muP residual scale: scale_depth / sqrt(n_layers)
     float logit_scale = 1.0f;        // MiniCPM muP output scale: 1 / (hidden_dim / dim_model_base)
+    uint32_t rope_dims = 0;          // partial rotary dims (0 = full head_dim)
+
+    // Qwen3.5 / MiniCPM-V 4.7 hybrid stack: Gated DeltaNet linear-attention layers + gated full-attention layers
+    bool hybrid_qwen35 = false;
+    std::vector<uint8_t> is_recurrent;   // per layer: 1 = Gated DeltaNet, 0 = gated full attention
+    std::vector<uint32_t> layer_slot;    // per layer: index into recurrent state (if recurrent) or KV cache (if attention)
+    uint32_t n_rec_layers = 0;
+    uint32_t n_attn_layers = 0;
+    uint32_t ssm_conv_kernel = 4;
+    uint32_t ssm_head_k_dim = 128;       // ssm.state_size
+    uint32_t ssm_n_k_heads = 16;         // ssm.group_count
+    uint32_t ssm_n_v_heads = 16;         // ssm.time_step_rank
+    uint32_t ssm_head_v_dim = 128;       // ssm.inner_size / n_v_heads
+    uint32_t ssm_conv_channels() const noexcept { return 2 * ssm_n_k_heads * ssm_head_k_dim + ssm_n_v_heads * ssm_head_v_dim; }
 
     // Vision Tower + Projector (optional; has_vision = true when present)
     bool has_vision = false;
@@ -73,6 +87,18 @@ struct LLMLayerWeights {
     const TensorView* w_gate = nullptr;
     const TensorView* w_up = nullptr;
     const TensorView* w_down = nullptr;
+
+    // Qwen3.5 hybrid extras
+    const TensorView* post_attn_norm = nullptr; // pre-FFN RMSNorm ("post_attention_norm")
+    const TensorView* ssm_qkv = nullptr;        // attn_qkv  [n_embd -> 2*key_dim + value_dim]
+    const TensorView* ssm_z = nullptr;          // attn_gate [n_embd -> value_dim]
+    const TensorView* ssm_alpha = nullptr;      // [n_embd -> n_v_heads]
+    const TensorView* ssm_beta = nullptr;       // [n_embd -> n_v_heads]
+    const TensorView* ssm_a = nullptr;          // [n_v_heads] = -exp(A_log)
+    const TensorView* ssm_dt_bias = nullptr;    // [n_v_heads]
+    const TensorView* ssm_conv1d = nullptr;     // [conv_channels x conv_kernel] F32
+    const TensorView* ssm_norm = nullptr;       // [head_v_dim] gated RMSNorm weight
+    const TensorView* ssm_out = nullptr;        // [value_dim -> n_embd]
 };
 
 struct VisionLayerWeights {
@@ -140,6 +166,15 @@ public:
     );
 
 private:
+    prt_status_t forward_qwen35_hybrid(
+        const float* input_embeds,
+        uint32_t batch_m,
+        uint32_t start_pos,
+        QuantizedKVCache& kv_cache,
+        StaticArena& arena,
+        float* out_last_logits
+    );
+    prt_status_t bind_qwen35_hybrid_layers();
     prt_status_t parse_hyperparams_and_bind_weights();
     void encode_single_slice_vit(
         const float* chw_rgb,

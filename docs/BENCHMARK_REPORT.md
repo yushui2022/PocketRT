@@ -42,6 +42,9 @@ All three official checkpoints loaded back-to-back inside one app process from `
 | `Qwen/Qwen2.5-0.5B-Instruct` | `qwen2` · `Q4_0` | 403.2 MB | 118.5 ms | **66.4 tok/s** | 71.0 → **83.5 eff tok/s** (35 → 22 steps) | ✅ `add_expense(dining, 42.5)` | **43.13 MB** |
 | `Qwen/Qwen3-0.6B` | `qwen3` (QK-Norm) · `Q8_0` | 604.1 MB | 123.5 ms | **43.0 tok/s** | 47.5 → **54.5 eff tok/s** (40 → 27 steps) | ⚠️ picked `set_alarm` with out-of-range ints (schema had no bounds; host run picked `add_expense`) | **75.47 MB** |
 | `openbmb/MiniCPM5-1B` | `llama` (NORM RoPE, GQA 16/2) · `Q8_0` | 1095.2 MB | 112.2 ms | **29.5 tok/s** | 33.3 → **40.7 eff tok/s** (32 → 18 steps) | ✅ `add_expense(dining, 42.5)` | **53.08 MB** |
+| `openbmb/MiniCPM-V-4.7-1B` (LLM tower) | `qwen35` hybrid: 18 Gated DeltaNet + 6 gated-attention layers · `Q4_0` + `Q6_K` head | 603.9 MB | 243.1 ms | **25.5 tok/s** | 25.9 → **31.1 eff tok/s** (35 → 22 steps) | ✅ `add_expense(dining, 42.50)` | **75.22 MB** |
+
+**MiniCPM-V-4.7 numerical parity vs llama.cpp v1.2.0 (same GGUF, M5 Max):** identical 32-token prompt tokenization, identical top-10 next-token ranking (top logit 23.67 vs 23.94), and identical greedy continuations on Chinese Q&A (15/15 tokens) and receipt JSON (52/52 tokens). On a long English answer the two diverge at token 17 on a near-tie (`" a"` 21.28 vs `" where"` 21.17 in llama.cpp); PocketRT's FP32 reference backend picks the same token as llama.cpp, so the flip comes from Q8 activation quantization, not from the architecture math. Vision tower (SigLIP-400M + vit_merger + merger) is not implemented yet.
 
 Real outputs on device (`用一句话介绍上海东方明珠。`):
 - **Qwen2.5-0.5B**: 上海东方明珠是上海的一座标志性建筑，位于上海市中心，是一座现代化的国际大都市的标志性建筑。
