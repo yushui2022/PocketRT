@@ -337,6 +337,66 @@ void test_kernel_differential_oracle() {
         CHECK(err < 1e-3f && cos_a > 0.9999, "gqa_attention_q8kv cos=%.6f max_err=%.2e", cos_a, err);
         std::printf("  PASS gqa_q8kv  | %s cos=%.6f (max_err=%.2e)\n", gpu_label, cos_a, err);
     }
+
+    // Verify fused matvec_pair + sparse matvec_rows (Q4_0, Q4_K, Q8_0) + DeltaNet & ViT attention NEON kernels
+    {
+        std::vector<float> ra(out_dim), rb(out_dim), na(out_dim), nb_(out_dim);
+        ref->matvec_pair(TensorType::Q4_0, w_q4.data(), w_q4.data(), x_f32.data(), ra.data(), rb.data(), out_dim, out_dim, in_dim, arena);
+        neon->matvec_pair(TensorType::Q4_0, w_q4.data(), w_q4.data(), x_f32.data(), na.data(), nb_.data(), out_dim, out_dim, in_dim, arena);
+        CHECK(cosine_similarity(ra.data(), na.data(), out_dim) > 0.999 &&
+              cosine_similarity(rb.data(), nb_.data(), out_dim) > 0.999, "Q4_0 matvec_pair mismatch");
+
+        ref->matvec_pair(TensorType::Q4_K, w_qk.data(), w_qk.data(), x_f32.data(), ra.data(), rb.data(), out_dim, out_dim, in_dim, arena);
+        neon->matvec_pair(TensorType::Q4_K, w_qk.data(), w_qk.data(), x_f32.data(), na.data(), nb_.data(), out_dim, out_dim, in_dim, arena);
+        CHECK(cosine_similarity(ra.data(), na.data(), out_dim) > 0.999 &&
+              cosine_similarity(rb.data(), nb_.data(), out_dim) > 0.999, "Q4_K matvec_pair mismatch");
+
+        std::vector<uint32_t> subset = {0, 3, 7, 15, 64, 127, 255, 383};
+        std::vector<float> y_sp_ref(out_dim, -999.0f), y_sp_neon(out_dim, -999.0f);
+        ref->matvec_rows(TensorType::Q8_0, w_q8.data(), x_f32.data(), y_sp_ref.data(), subset.data(), static_cast<uint32_t>(subset.size()), in_dim, arena);
+        neon->matvec_rows(TensorType::Q8_0, w_q8.data(), x_f32.data(), y_sp_neon.data(), subset.data(), static_cast<uint32_t>(subset.size()), in_dim, arena);
+        std::vector<float> sr(subset.size()), sn(subset.size());
+        for (size_t i = 0; i < subset.size(); ++i) { sr[i] = y_sp_ref[subset[i]]; sn[i] = y_sp_neon[subset[i]]; }
+        CHECK(cosine_similarity(sr.data(), sn.data(), sr.size()) > 0.999, "Q8_0 sparse matvec_rows mismatch");
+
+        // ssm_conv1d_silu_step + gated_rmsnorm_silu + mul_sigmoid_inplace
+        const uint32_t cch = 256, Kc = 4;
+        auto xt = make_det_floats(cch, 0.7f, 101);
+        auto cw = make_det_floats(cch * Kc, 0.5f, 102);
+        auto cs_r = make_det_floats((Kc - 1) * cch, 0.6f, 103);
+        auto cs_n = cs_r;
+        std::vector<float> co_r(cch), co_n(cch);
+        ref->ssm_conv1d_silu_step(xt.data(), cw.data(), cs_r.data(), co_r.data(), cch, Kc);
+        neon->ssm_conv1d_silu_step(xt.data(), cw.data(), cs_n.data(), co_n.data(), cch, Kc);
+        CHECK(max_abs_diff(co_r.data(), co_n.data(), cch) < 1e-5f, "ssm_conv1d_silu_step mismatch");
+
+        auto gr_r = make_det_floats(cch, 0.8f, 104);
+        auto gr_n = gr_r;
+        auto gz   = make_det_floats(cch, 1.5f, 105);
+        auto gw   = make_det_floats(32, 0.9f, 106);
+        ref->gated_rmsnorm_silu(gr_r.data(), gz.data(), gw.data(), 8, 32, 1e-6f);
+        neon->gated_rmsnorm_silu(gr_n.data(), gz.data(), gw.data(), 8, 32, 1e-6f);
+        CHECK(max_abs_diff(gr_r.data(), gr_n.data(), cch) < 1e-5f, "gated_rmsnorm_silu mismatch");
+
+        ref->mul_sigmoid_inplace(gr_r.data(), gz.data(), cch);
+        neon->mul_sigmoid_inplace(gr_n.data(), gz.data(), cch);
+        CHECK(max_abs_diff(gr_r.data(), gr_n.data(), cch) < 1e-5f, "mul_sigmoid_inplace mismatch");
+
+        // ViT bidirectional attn & 4x4 window attn
+        const uint32_t nt = 64, nh = 4, hd = 32;
+        auto vq = make_det_floats(nt * nh * hd, 0.3f, 201);
+        auto vk = make_det_floats(nt * nh * hd, 0.3f, 202);
+        auto vv = make_det_floats(nt * nh * hd, 0.3f, 203);
+        std::vector<float> vo_r(nt * nh * hd), vo_n(nt * nh * hd);
+        ref->vit_bidirectional_attn(vq.data(), vk.data(), vv.data(), vo_r.data(), nt, nh, hd, 0.1767767f, arena);
+        neon->vit_bidirectional_attn(vq.data(), vk.data(), vv.data(), vo_n.data(), nt, nh, hd, 0.1767767f, arena);
+        CHECK(max_abs_diff(vo_r.data(), vo_n.data(), vo_r.size()) < 1e-5f, "vit_bidirectional_attn mismatch");
+
+        ref->vit_window_attn_4x4(vq.data(), vk.data(), vv.data(), vo_r.data(), nt / 4, nh, hd, 0.1767767f);
+        neon->vit_window_attn_4x4(vq.data(), vk.data(), vv.data(), vo_n.data(), nt / 4, nh, hd, 0.1767767f);
+        CHECK(max_abs_diff(vo_r.data(), vo_n.data(), vo_r.size()) < 1e-5f, "vit_window_attn_4x4 mismatch");
+        std::printf("  PASS Fused/Sparse/DeltaNet/ViT-Attn Oracles (matvec_pair, matvec_rows, conv1d, gated_rmsnorm, vit_attn)\n");
+    }
 }
 
 void test_fused_image_preprocess_oracle() {
@@ -531,7 +591,7 @@ void test_jump_ahead_json_and_tool_calling() {
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "hour": {"type": "integer"}
+                    "hour": {"type": "integer", "minimum": 0, "maximum": 23}
                 }
             }
         }

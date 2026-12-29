@@ -83,6 +83,44 @@ public:
         StaticArena& scratch
     ) = 0;
 
+    // Fused dual-output M = 1 decode matvec sharing one input vector `x` (single activation quant + single sync barrier):
+    // y_a[out_a] = W_a[out_a, in_dim] * x, y_b[out_b] = W_b[out_b, in_dim] * x (same w_type).
+    virtual void matvec_pair(
+        TensorType w_type,
+        const void* w_a,
+        const void* w_b,
+        const float* x,
+        float* y_a,
+        float* y_b,
+        uint32_t out_a,
+        uint32_t out_b,
+        uint32_t in_dim,
+        StaticArena& scratch
+    ) {
+        matvec(w_type, w_a, x, y_a, out_a, in_dim, scratch);
+        matvec(w_type, w_b, x, y_b, out_b, in_dim, scratch);
+    }
+
+    // Sparse row-subset M = 1 matvec for FSM-constrained LM Head:
+    // computes y_sparse_by_id[row_ids[k]] = W[row_ids[k], :] * x ONLY for k in [0, num_rows).
+    virtual void matvec_rows(
+        TensorType w_type,
+        const void* w_data,
+        const float* x,
+        float* y_sparse_by_id,
+        const uint32_t* row_ids,
+        uint32_t num_rows,
+        uint32_t in_dim,
+        StaticArena& scratch
+    ) {
+        const size_t row_bytes = tensor_row_bytes(w_type, in_dim);
+        const auto* base = static_cast<const uint8_t*>(w_data);
+        for (uint32_t k = 0; k < num_rows; ++k) {
+            const uint32_t rid = row_ids[k];
+            matvec(w_type, base + static_cast<size_t>(rid) * row_bytes, x, y_sparse_by_id + rid, 1, in_dim, scratch);
+        }
+    }
+
     // M >= 1 batched matrix multiply (Prefill, ViT, & Jump-Ahead Micro-Prefill):
     // Y[batch_m, out_dim] = X[batch_m, in_dim] * W^T[in_dim, out_dim]
     virtual void matmul(
@@ -194,6 +232,101 @@ public:
         }
     }
 
+    // Causal depthwise Conv1D (kernel Kc) + SiLU + state roll for Gated DeltaNet recurrent layers.
+    // conv_state: [(Kc-1) * conv_ch] oldest first; cw: [conv_ch * Kc].
+    virtual void ssm_conv1d_silu_step(
+        const float* xt,
+        const float* cw,
+        float* conv_state,
+        float* out,
+        uint32_t conv_ch,
+        uint32_t Kc
+    ) {
+        for (uint32_t c = 0; c < conv_ch; ++c) {
+            const float* wc = cw + static_cast<size_t>(c) * Kc;
+            float sum = xt[c] * wc[Kc - 1];
+            for (uint32_t i = 0; i + 1 < Kc; ++i) sum += conv_state[static_cast<size_t>(i) * conv_ch + c] * wc[i];
+            out[c] = sum / (1.0f + std::exp(-sum));
+        }
+        if (Kc > 2) std::memmove(conv_state, conv_state + conv_ch, static_cast<size_t>(Kc - 2) * conv_ch * sizeof(float));
+        if (Kc > 1) std::memcpy(conv_state + static_cast<size_t>(Kc - 2) * conv_ch, xt, static_cast<size_t>(conv_ch) * sizeof(float));
+    }
+
+    // Per-head gated RMSNorm: out[h, j] = RMSNorm(out[h, :]) * weight[j] * SiLU(z[h, j])
+    virtual void gated_rmsnorm_silu(
+        float* inout,
+        const float* z,
+        const float* weight,
+        uint32_t n_heads,
+        uint32_t head_dim,
+        float eps
+    ) {
+        for (uint32_t h = 0; h < n_heads; ++h) {
+            float* od = inout + static_cast<size_t>(h) * head_dim;
+            const float* zd = z + static_cast<size_t>(h) * head_dim;
+            float ss = 0.0f;
+            for (uint32_t j = 0; j < head_dim; ++j) ss += od[j] * od[j];
+            const float inv = 1.0f / std::sqrt(ss / static_cast<float>(head_dim) + eps);
+            for (uint32_t j = 0; j < head_dim; ++j) {
+                const float zv = zd[j];
+                od[j] = od[j] * inv * weight[j] * (zv / (1.0f + std::exp(-zv)));
+            }
+        }
+    }
+
+    // In-place sigmoid gate: y[i] *= sigmoid(gate[i])
+    virtual void mul_sigmoid_inplace(
+        float* y,
+        const float* gate,
+        uint32_t n
+    ) {
+        for (uint32_t i = 0; i < n; ++i) {
+            y[i] *= 1.0f / (1.0f + std::exp(-gate[i]));
+        }
+    }
+
+    // Exact 4x4 per-window multi-head self-attention for MiniCPM-V 4.7 ViT merger (n_win * 4 tokens).
+    virtual void vit_window_attn_4x4(
+        const float* q,
+        const float* k,
+        const float* v,
+        float* out,
+        uint32_t n_win,
+        uint32_t n_heads,
+        uint32_t head_dim,
+        float scale
+    ) {
+        const uint32_t vh = n_heads * head_dim;
+        for (uint32_t w = 0; w < n_win; ++w) {
+            const size_t base_t = static_cast<size_t>(w) * 4;
+            for (uint32_t h = 0; h < n_heads; ++h) {
+                const uint32_t hoff = h * head_dim;
+                for (uint32_t i = 0; i < 4; ++i) {
+                    const float* qi = q + (base_t + i) * vh + hoff;
+                    float s[4];
+                    float max_s = -1e30f;
+                    for (uint32_t j = 0; j < 4; ++j) {
+                        const float* kj = k + (base_t + j) * vh + hoff;
+                        float dot = 0.0f;
+                        for (uint32_t d = 0; d < head_dim; ++d) dot += qi[d] * kj[d];
+                        s[j] = dot * scale;
+                        if (s[j] > max_s) max_s = s[j];
+                    }
+                    float sum = 0.0f;
+                    for (uint32_t j = 0; j < 4; ++j) { s[j] = std::exp(s[j] - max_s); sum += s[j]; }
+                    const float inv = 1.0f / sum;
+                    float* oi = out + (base_t + i) * vh + hoff;
+                    for (uint32_t d = 0; d < head_dim; ++d) oi[d] = 0.0f;
+                    for (uint32_t j = 0; j < 4; ++j) {
+                        const float wj = s[j] * inv;
+                        const float* vj = v + (base_t + j) * vh + hoff;
+                        for (uint32_t d = 0; d < head_dim; ++d) oi[d] += wj * vj[d];
+                    }
+                }
+            }
+        }
+    }
+
     // Bidirectional multi-head self-attention for ViT layers: Q,K,V,Out [n_tok, n_heads * head_dim].
     virtual void vit_bidirectional_attn(
         const float* q,
@@ -284,6 +417,10 @@ public:
     }
 
     virtual void invalidate_llm_graph(const void*) noexcept {}
+
+    virtual bool has_active_llm_graph_session(const void*) const noexcept {
+        return false;
+    }
 };
 
 // Optional Fixed-Shape NPU Vision Offload Interface (Apple CoreML ANE / Qualcomm QNN HTP Plugin)

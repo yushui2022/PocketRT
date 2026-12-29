@@ -3,6 +3,7 @@ package org.pocketrt
 import android.content.ComponentCallbacks2
 import android.graphics.Bitmap
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -59,8 +60,10 @@ internal object PocketNative {
     }
 
     @JvmStatic external fun nativeVersion(): String
+    @JvmStatic external fun nativeProbeCapabilitiesJson(): String
     @JvmStatic external fun nativeCreateEngine(
         modelPath: String,
+        mmprojPath: String?,
         backendType: Int,
         memoryTier: Int,
         maxContextTokens: Int,
@@ -73,6 +76,15 @@ internal object PocketNative {
     @JvmStatic external fun nativeDestroySession(sessionHandle: Long)
     @JvmStatic external fun nativePinSystemPrefix(sessionHandle: Long, systemPrompt: String): Boolean
     @JvmStatic external fun nativeGetMemoryStats(engineHandle: Long): LongArray
+    @JvmStatic external fun nativeGenerateBitmap(
+        engineHandle: Long,
+        sessionHandle: Long,
+        bitmap: Bitmap?,
+        prompt: String,
+        maxNewTokens: Int,
+        temperature: Float,
+        outMetrics: DoubleArray
+    ): String?
     @JvmStatic external fun nativeExtractJsonBitmap(
         engineHandle: Long,
         sessionHandle: Long,
@@ -104,13 +116,15 @@ internal object PocketNative {
 }
 
 /**
- * PocketRT Android SDK (<1 MB stripped arm64 .so delta, MIT licensed).
- * Supports Vulkan 1.1+ GPU (Adreno/Mali), runtime AT_HWCAP dotprod Arm64 CPU fallback,
- * persistent reusable Session (prefix KV pinning), zero-copy NV12 ByteBuffer intake,
- * and lifecycle / onTrimMemory guards.
+ * PocketRT Android SDK (<1 MB stripped arm64-v8a .so delta, MIT licensed).
+ * Supports Khronos Vulkan 1.1+ GPU (Adreno/Mali), runtime AT_HWCAP dotprod Arm64 CPU fallback,
+ * external multimodal `mmproj` encoders (4 VLM families), persistent reusable Session
+ * (prefix KV pinning), zero-copy NV12 ByteBuffer intake, lifecycle/onTrimMemory guards,
+ * and optional Qualcomm QNN HTP plugin.
  */
 class PocketEngine(
     modelPath: String,
+    mmprojPath: String? = null,
     backend: PocketBackend = PocketBackend.AUTO,
     memoryTier: PocketMemoryTier = PocketMemoryTier.AUTO,
     maxContextTokens: Int = 0,
@@ -120,7 +134,7 @@ class PocketEngine(
 
     @PublishedApi
     internal var handle: Long = PocketNative.nativeCreateEngine(
-        modelPath, backend.code, memoryTier.code, maxContextTokens, qnnPluginPath
+        modelPath, mmprojPath, backend.code, memoryTier.code, maxContextTokens, qnnPluginPath
     )
 
     @PublishedApi
@@ -186,6 +200,23 @@ class PocketEngine(
         check(!closed.get() && handle != 0L) { "PocketEngine is closed" }
         val raw = PocketNative.nativeGetMemoryStats(handle)
         return PocketMemoryStats(raw[0], raw[1], raw[2], raw[3])
+    }
+
+    /** Multimodal or text-only Q&A generation. */
+    suspend fun generate(
+        prompt: String,
+        bitmap: Bitmap? = null,
+        maxNewTokens: Int = 128,
+        temperature: Float = 0.0f
+    ): Pair<String, PocketPerfMetrics> = withContext(Dispatchers.Default) {
+        callMutex.withLock {
+            check(!closed.get() && handle != 0L && sessionHandle != 0L) { "PocketEngine is closed" }
+            val rawMetrics = DoubleArray(11)
+            val text = PocketNative.nativeGenerateBitmap(
+                handle, sessionHandle, bitmap, prompt, maxNewTokens, temperature, rawMetrics
+            ) ?: error("PocketRT nativeGenerateBitmap failed")
+            text to parseMetrics(rawMetrics)
+        }
     }
 
     /** Scenario 1: 3-Line Offline Receipt / Screenshot -> Strongly-Typed Kotlin Serializable! */
@@ -261,15 +292,21 @@ class PocketEngine(
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
-        val s = sessionHandle
-        val e = handle
-        sessionHandle = 0L
-        handle = 0L
-        if (s != 0L) PocketNative.nativeDestroySession(s)
-        if (e != 0L) PocketNative.nativeDestroyEngine(e)
+        // Drain any in-flight native inference call under callMutex before freeing C++ handles (zero UAF).
+        runBlocking {
+            callMutex.withLock {
+                val s = sessionHandle
+                val e = handle
+                sessionHandle = 0L
+                handle = 0L
+                if (s != 0L) PocketNative.nativeDestroySession(s)
+                if (e != 0L) PocketNative.nativeDestroyEngine(e)
+            }
+        }
     }
 
     companion object {
         val version: String get() = PocketNative.nativeVersion()
+        val capabilitiesJson: String get() = PocketNative.nativeProbeCapabilitiesJson()
     }
 }

@@ -1211,17 +1211,43 @@ public:
         float* out_last_logits
     ) override {
         if (!graph_ready_ || !gpu_usable() || batch_m == 0 ||
-            batch_m > graph_max_batch_ || start_pos + batch_m > graph_max_seq_) {
+            graph_max_batch_ == 0 || start_pos + batch_m > graph_max_seq_) {
             return false;
         }
         std::lock_guard<std::mutex> lk(gpu_mu_);
-        if (!graph_ready_ || device_lost_.load(std::memory_order_relaxed)) return false;
+        if (!graph_ready_ || !gpu_usable()) return false;
 
         if (start_pos == 0) {
             graph_kv_owner_ = session_tag;
         } else if (graph_kv_owner_ != session_tag) {
             return false;
         }
+
+        // Automatically chunk prompts larger than graph_max_batch_ so long prefills stay on GPU KV!
+        for (uint32_t off = 0; off < batch_m; off += graph_max_batch_) {
+            const uint32_t chunk_m = std::min(graph_max_batch_, batch_m - off);
+            const bool is_last = (off + chunk_m == batch_m);
+            if (!forward_llm_graph_chunk_locked(
+                    input_embeds + static_cast<size_t>(off) * gd_.hidden_dim,
+                    chunk_m,
+                    start_pos + off,
+                    pos_ids + off,
+                    is_last ? out_last_logits : nullptr)) {
+                graph_kv_owner_ = nullptr;
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool forward_llm_graph_chunk_locked(
+        const float* input_embeds,
+        uint32_t batch_m,
+        uint32_t start_pos,
+        const uint32_t* pos_ids,
+        float* out_last_logits
+    ) {
+        if (!gpu_usable()) return false;
 
         const uint32_t h = gd_.hidden_dim;
         const uint32_t q_dim = gd_.n_heads * gd_.head_dim;
@@ -1382,6 +1408,11 @@ public:
     void invalidate_llm_graph(const void* session_tag) noexcept override {
         std::lock_guard<std::mutex> lk(gpu_mu_);
         if (graph_kv_owner_ == session_tag) graph_kv_owner_ = nullptr;
+    }
+
+    bool has_active_llm_graph_session(const void* session_tag) const noexcept override {
+        std::lock_guard<std::mutex> lk(gpu_mu_);
+        return graph_ready_ && graph_kv_owner_ == session_tag;
     }
 
 private:
@@ -2161,7 +2192,7 @@ private:
     bool hybrid_dispatch_ = true;
     std::atomic<bool> is_foreground_{true};
     std::atomic<bool> device_lost_{false};
-    std::mutex gpu_mu_;
+    mutable std::mutex gpu_mu_;
     char display_name_[128] {};
 
     void* vk_lib_ = nullptr;

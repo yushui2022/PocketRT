@@ -240,8 +240,20 @@ std::shared_ptr<SchemaValueSpec> JumpAheadJsonDecoder::build_spec_from_node(cons
         }
     } else if (t == "integer") {
         spec->kind = SchemaValueSpec::Kind::INTEGER;
+        if (const JsonNode* mn = node.find("minimum"); mn && mn->kind == JsonNode::Kind::NUMBER) {
+            spec->has_min = true; spec->min_val = mn->num_val;
+        }
+        if (const JsonNode* mx = node.find("maximum"); mx && mx->kind == JsonNode::Kind::NUMBER) {
+            spec->has_max = true; spec->max_val = mx->num_val;
+        }
     } else if (t == "number") {
         spec->kind = SchemaValueSpec::Kind::NUMBER;
+        if (const JsonNode* mn = node.find("minimum"); mn && mn->kind == JsonNode::Kind::NUMBER) {
+            spec->has_min = true; spec->min_val = mn->num_val;
+        }
+        if (const JsonNode* mx = node.find("maximum"); mx && mx->kind == JsonNode::Kind::NUMBER) {
+            spec->has_max = true; spec->max_val = mx->num_val;
+        }
     } else if (t == "boolean") {
         spec->kind = SchemaValueSpec::Kind::BOOLEAN;
     } else {
@@ -261,6 +273,7 @@ bool JumpAheadJsonDecoder::compile_json_schema(const std::string& schema_json, c
     is_tool_mode_ = false;
     tools_.clear();
     root_spec_ = build_spec_from_node(root);
+    build_sparse_token_subsets();
     reset();
     return true;
 }
@@ -289,8 +302,122 @@ bool JumpAheadJsonDecoder::compile_tool_catalog(const std::string& tools_json, c
     }
     if (tools_.empty()) return false;
     root_spec_.reset();
+    build_sparse_token_subsets();
     reset();
     return true;
+}
+
+void JumpAheadJsonDecoder::collect_enum_subsets(SchemaValueSpec& spec) {
+    if (spec.kind == SchemaValueSpec::Kind::ENUM_STRING && tokenizer_) {
+        spec.allowed_token_ids.clear();
+        const uint32_t vs = tokenizer_->vocab_size();
+        for (uint32_t id = 0; id < vs; ++id) {
+            const std::string& p = tokenizer_->decode_token(id);
+            if (p.empty()) continue;
+            for (const auto& ev : spec.enum_values) {
+                if (ev.find(p) != std::string::npos) {
+                    spec.allowed_token_ids.push_back(id);
+                    break;
+                }
+            }
+        }
+    }
+    for (auto& kv : spec.fields) {
+        if (kv.second) collect_enum_subsets(*kv.second);
+    }
+    if (spec.array_item) collect_enum_subsets(*spec.array_item);
+}
+
+void JumpAheadJsonDecoder::build_sparse_token_subsets() {
+    numeric_token_ids_.clear();
+    bool_token_ids_.clear();
+    arr_delim_token_ids_.clear();
+    tool_name_token_ids_.clear();
+    if (!tokenizer_) return;
+
+    const uint32_t vs = tokenizer_->vocab_size();
+    std::vector<std::string> quoted_tools;
+    if (is_tool_mode_ && tools_.size() > 1) {
+        quoted_tools.reserve(tools_.size());
+        for (const auto& te : tools_) {
+            quoted_tools.push_back("\"" + escape_json_key(te.name) + "\"");
+        }
+    }
+
+    const std::string kTrue = "true", kFalse = "false";
+    for (uint32_t id = 0; id < vs; ++id) {
+        const std::string& p = tokenizer_->decode_token(id);
+        if (p.empty()) continue;
+
+        if (p == "," || p == "]") {
+            arr_delim_token_ids_.push_back(id);
+        }
+        if (p.size() <= 5 && (kTrue.find(p) != std::string::npos || kFalse.find(p) != std::string::npos)) {
+            bool_token_ids_.push_back(id);
+        }
+        bool all_num = (p.size() <= 18);
+        for (size_t i = 0; all_num && i < p.size(); ++i) {
+            const char ch = p[i];
+            if (!((ch >= '0' && ch <= '9') || ch == '-' || ch == '.' || ch == ',' || ch == '}' || ch == ']')) {
+                all_num = false;
+            }
+        }
+        if (all_num) {
+            numeric_token_ids_.push_back(id);
+        }
+        if (!quoted_tools.empty()) {
+            for (const auto& qt : quoted_tools) {
+                if (qt.find(p) != std::string::npos) {
+                    tool_name_token_ids_.push_back(id);
+                    break;
+                }
+            }
+        }
+    }
+
+    if (root_spec_) collect_enum_subsets(*root_spec_);
+    for (auto& te : tools_) {
+        if (te.params_spec) collect_enum_subsets(*te.params_spec);
+    }
+}
+
+bool JumpAheadJsonDecoder::sparse_candidate_tokens(const uint32_t*& out_ids, uint32_t& out_count) const noexcept {
+    out_ids = nullptr;
+    out_count = 0;
+    if (finished_ || stack_.empty() || pending_tok_cursor_ < pending_literal_tokens_.size()) {
+        return false;
+    }
+    const Frame& top = stack_.back();
+    if (top.phase == Frame::Phase::TOOL_SELECT_NAME && !tool_name_token_ids_.empty()) {
+        out_ids = tool_name_token_ids_.data();
+        out_count = static_cast<uint32_t>(tool_name_token_ids_.size());
+        return true;
+    }
+    if (top.phase == Frame::Phase::ARR_AFTER_ELEM && !arr_delim_token_ids_.empty()) {
+        out_ids = arr_delim_token_ids_.data();
+        out_count = static_cast<uint32_t>(arr_delim_token_ids_.size());
+        return true;
+    }
+    if (top.phase == Frame::Phase::PRIMITIVE_ACTIVE && top.spec) {
+        const SchemaValueSpec& sp = *top.spec;
+        if (sp.kind == SchemaValueSpec::Kind::ENUM_STRING && !sp.allowed_token_ids.empty()) {
+            out_ids = sp.allowed_token_ids.data();
+            out_count = static_cast<uint32_t>(sp.allowed_token_ids.size());
+            return true;
+        }
+        if (sp.kind == SchemaValueSpec::Kind::BOOLEAN && !bool_token_ids_.empty()) {
+            out_ids = bool_token_ids_.data();
+            out_count = static_cast<uint32_t>(bool_token_ids_.size());
+            return true;
+        }
+        if ((sp.kind == SchemaValueSpec::Kind::INTEGER || sp.kind == SchemaValueSpec::Kind::NUMBER) &&
+            !numeric_token_ids_.empty()) {
+            out_ids = numeric_token_ids_.data();
+            out_count = static_cast<uint32_t>(numeric_token_ids_.size());
+            return true;
+        }
+    }
+    return false;
 }
 
 void JumpAheadJsonDecoder::reset() {
@@ -562,6 +689,11 @@ bool JumpAheadJsonDecoder::try_apply_char(
             // Delimiter terminates a valid number and must match the enclosing container's next delimiter!
             if (c == ',' || c == '}' || c == ']') {
                 if (!top.num_has_digit || top.prim_buf.back() == '.' || top.prim_buf.back() == '-') return false;
+                if (sp.has_min || sp.has_max) {
+                    const double val = std::strtod(top.prim_buf.c_str(), nullptr);
+                    if (sp.has_min && val < sp.min_val) return false;
+                    if (sp.has_max && val > sp.max_val) return false;
+                }
                 // Check enclosing container expects this delimiter
                 if (st.size() < 2) return false;
                 const Frame& parent = st[st.size() - 2];
@@ -603,9 +735,11 @@ bool JumpAheadJsonDecoder::try_apply_char(
                 return false;
             }
 
-            if (top.prim_buf.size() >= 18) return false;
+            const size_t max_chars = (sp.kind == SchemaValueSpec::Kind::INTEGER && !sp.has_max && !sp.has_min) ? 10u : 16u;
+            if (top.prim_buf.size() >= max_chars) return false;
             if (c == '-') {
                 if (!top.prim_buf.empty()) return false;
+                if (sp.has_min && sp.min_val >= 0.0) return false;
                 top.prim_buf.push_back(c);
                 return true;
             }
@@ -625,6 +759,11 @@ bool JumpAheadJsonDecoder::try_apply_char(
                 }
                 top.num_has_digit = true;
                 top.prim_buf.push_back(c);
+                // Prune non-negative prefixes that already exceed schema maximum immediately!
+                if (sp.has_max && !top.prim_buf.empty() && top.prim_buf[0] != '-' && !top.num_has_dot) {
+                    const double cur = std::strtod(top.prim_buf.c_str(), nullptr);
+                    if (cur > sp.max_val) return false;
+                }
                 return true;
             }
             return false;
@@ -662,6 +801,18 @@ bool JumpAheadJsonDecoder::try_apply_piece(
         }
     }
 
+    // Inside JSON string values, reject Unicode smart/curly double quotes U+201C/U+201D (\xE2\x80\x9C / \xE2\x80\x9D)
+    // so bilingual VLMs emit a clean ASCII closing `"` instead of `...”, "`!
+    if (!st.empty() && st.back().phase == Frame::Phase::PRIMITIVE_ACTIVE &&
+        st.back().spec && st.back().spec->kind == SchemaValueSpec::Kind::STRING) {
+        for (size_t u = 0; u + 2 < piece.size(); ++u) {
+            if (static_cast<uint8_t>(piece[u]) == 0xE2u && static_cast<uint8_t>(piece[u + 1]) == 0x80u &&
+                (static_cast<uint8_t>(piece[u + 2]) == 0x9Cu || static_cast<uint8_t>(piece[u + 2]) == 0x9Du)) {
+                return false;
+            }
+        }
+    }
+
     for (size_t i = 0; i < piece.size(); ++i) {
         if (!try_apply_char(st, out_auto_suffix, piece[i])) return false;
         // Note: if the primitive completed mid-piece and the next frame requires deterministic setup,
@@ -695,46 +846,16 @@ bool JumpAheadJsonDecoder::select_next_value_token(
     std::vector<ValidCandidate> valid;
     valid.reserve(need_k);
 
-    // Fast O(V) Top-64 scan first (200x faster than full O(V log V) sort on 151k-token vocabs!)
-    constexpr size_t kFastTopK = 64;
-    std::pair<float, uint32_t> top_buf[kFastTopK];
-    size_t top_n = 0;
-    float min_top = -1e38f;
-    size_t min_idx = 0;
-    for (uint32_t id = 0; id < vocab_size; ++id) {
-        const float lv = logits[id];
-        if (top_n < kFastTopK) {
-            top_buf[top_n] = {lv, id};
-            if (lv < min_top || top_n == 0) { min_top = lv; min_idx = top_n; }
-            ++top_n;
-        } else if (lv > min_top) {
-            top_buf[min_idx] = {lv, id};
-            min_top = top_buf[0].first;
-            min_idx = 0;
-            for (size_t j = 1; j < kFastTopK; ++j) {
-                if (top_buf[j].first < min_top) { min_top = top_buf[j].first; min_idx = j; }
-            }
-        }
-    }
-    std::sort(top_buf, top_buf + top_n, [](const auto& a, const auto& b) { return a.first > b.first; });
-
-    for (size_t i = 0; i < top_n; ++i) {
-        const uint32_t id = top_buf[i].second;
-        const std::string& piece = tokenizer_->decode_token(id);
-        if (piece.empty()) continue;
-        std::vector<Frame> st_copy = stack_;
-        std::string auto_suffix;
-        if (try_apply_piece(st_copy, auto_suffix, piece)) {
-            valid.push_back(ValidCandidate{id, top_buf[i].first, std::move(st_copy), std::move(auto_suffix)});
-            if (valid.size() >= need_k) break;
-        }
-    }
-
-    // Fallback linear O(V) scan only if top-64 didn't satisfy need_k (no full vocab sort!)
-    if (valid.size() < need_k) {
-        valid.clear();
+    // Fast Sparse Candidate Path: when the current FSM state has a precomputed vocab subset
+    // (enum, boolean, integer, number, tool name, array delimiter), ONLY inspect those K IDs!
+    // Matches the Sparse LM Head (`matvec_rows`) bit-for-bit and avoids scanning 152k-248k floats.
+    const uint32_t* sparse_ids = nullptr;
+    uint32_t sparse_cnt = 0;
+    if (sparse_candidate_tokens(sparse_ids, sparse_cnt)) {
         float worst_valid = -1e38f;
-        for (uint32_t id = 0; id < vocab_size; ++id) {
+        for (uint32_t k = 0; k < sparse_cnt; ++k) {
+            const uint32_t id = sparse_ids[k];
+            if (id >= vocab_size) continue;
             const float lv = logits[id];
             if (valid.size() >= need_k && lv <= worst_valid) continue;
             const std::string& piece = tokenizer_->decode_token(id);
@@ -746,6 +867,61 @@ bool JumpAheadJsonDecoder::select_next_value_token(
                 std::sort(valid.begin(), valid.end(), [](const auto& a, const auto& b) { return a.logit > b.logit; });
                 if (valid.size() > need_k) valid.pop_back();
                 worst_valid = valid.back().logit;
+            }
+        }
+    } else {
+        // Fast O(V) Top-64 scan first (200x faster than full O(V log V) sort on 151k-248k vocabs!)
+        constexpr size_t kFastTopK = 64;
+        std::pair<float, uint32_t> top_buf[kFastTopK];
+        size_t top_n = 0;
+        float min_top = -1e38f;
+        size_t min_idx = 0;
+        for (uint32_t id = 0; id < vocab_size; ++id) {
+            const float lv = logits[id];
+            if (top_n < kFastTopK) {
+                top_buf[top_n] = {lv, id};
+                if (lv < min_top || top_n == 0) { min_top = lv; min_idx = top_n; }
+                ++top_n;
+            } else if (lv > min_top) {
+                top_buf[min_idx] = {lv, id};
+                min_top = top_buf[0].first;
+                min_idx = 0;
+                for (size_t j = 1; j < kFastTopK; ++j) {
+                    if (top_buf[j].first < min_top) { min_top = top_buf[j].first; min_idx = j; }
+                }
+            }
+        }
+        std::sort(top_buf, top_buf + top_n, [](const auto& a, const auto& b) { return a.first > b.first; });
+
+        for (size_t i = 0; i < top_n; ++i) {
+            const uint32_t id = top_buf[i].second;
+            const std::string& piece = tokenizer_->decode_token(id);
+            if (piece.empty()) continue;
+            std::vector<Frame> st_copy = stack_;
+            std::string auto_suffix;
+            if (try_apply_piece(st_copy, auto_suffix, piece)) {
+                valid.push_back(ValidCandidate{id, top_buf[i].first, std::move(st_copy), std::move(auto_suffix)});
+                if (valid.size() >= need_k) break;
+            }
+        }
+
+        // Fallback linear O(V) scan only if top-64 didn't satisfy need_k (no full vocab sort!)
+        if (valid.size() < need_k) {
+            valid.clear();
+            float worst_valid = -1e38f;
+            for (uint32_t id = 0; id < vocab_size; ++id) {
+                const float lv = logits[id];
+                if (valid.size() >= need_k && lv <= worst_valid) continue;
+                const std::string& piece = tokenizer_->decode_token(id);
+                if (piece.empty()) continue;
+                std::vector<Frame> st_copy = stack_;
+                std::string auto_suffix;
+                if (try_apply_piece(st_copy, auto_suffix, piece)) {
+                    valid.push_back(ValidCandidate{id, lv, std::move(st_copy), std::move(auto_suffix)});
+                    std::sort(valid.begin(), valid.end(), [](const auto& a, const auto& b) { return a.logit > b.logit; });
+                    if (valid.size() > need_k) valid.pop_back();
+                    worst_valid = valid.back().logit;
+                }
             }
         }
     }

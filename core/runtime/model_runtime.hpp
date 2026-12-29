@@ -15,6 +15,15 @@
 
 namespace pocketrt {
 
+enum class VisionProjectorType : uint8_t {
+    None = 0,
+    EmbeddedLegacy = 1,
+    MiniCPMV47 = 2,   // openbmb/MiniCPM-V-4.7 / 4.6 / MiniCPM-OCR (SigLIP + intra-ViT merger + 4D ZYXT canvas)
+    Idefics3 = 3,     // HuggingFaceTB/SmolVLM2-500M (SigLIP + 4x4 PixelShuffle + mm.model.fc)
+    LFM2 = 4,         // LiquidAI/LFM2.5-VL-450M / 1.6B (SigLIP2 + 2x2 PixelUnshuffle + mm.1/mm.2)
+    Qwen3VL = 5,      // Qwen/Qwen3-VL-2B / 4B / 8B (2D-RoPE ViT + DeepStack + 3D TYXZ IMRoPE)
+};
+
 struct VisualTileMeta {
     uint32_t tok_w = 0;         // output visual token columns for this tile
     uint32_t tok_h = 0;         // output visual token rows for this tile
@@ -23,12 +32,25 @@ struct VisualTileMeta {
 };
 
 struct VisualCanvasInfo {
+    VisionProjectorType projector = VisionProjectorType::None;
     bool is_minicpmv47_canvas = false;
     uint32_t grid_x = 0;        // 0 when overview-only
     uint32_t grid_y = 0;        // 0 when overview-only
     uint32_t ref_nx = 0;        // token columns of last slice (or overview if untiled)
     uint32_t ref_ny = 0;        // token rows of last slice (or overview if untiled)
     std::vector<VisualTileMeta> tiles; // tiles[0] = overview, tiles[1..] = row-major slices
+
+    // Qwen3-VL DeepStack visual features: [num_visual_tokens * n_deepstack_layers * hidden_dim]
+    // Layout: for visual token `v` and deepstack layer `l` (0..n_ds-1), offset is `(v * n_ds + l) * hidden_dim`.
+    uint32_t n_deepstack_layers = 0;
+    std::vector<float> deepstack_embeds;
+};
+
+struct DeepStackBatchView {
+    const float* data = nullptr;       // [count * n_layers * hidden_dim]
+    uint32_t batch_offset = 0;         // first index inside current `batch_m` carrying visual tokens
+    uint32_t count = 0;                // number of visual tokens in current `batch_m`
+    uint32_t n_layers = 0;             // number of DeepStack layers (3 for Qwen3-VL)
 };
 
 struct ModelHyperparams {
@@ -52,30 +74,36 @@ struct ModelHyperparams {
     uint32_t rope_dims = 0;          // partial rotary dims (0 = full head_dim)
     int32_t mrope_sections[4] = {11, 11, 10, 0}; // IMRoPE / MRoPE dimension sections
     bool rope_section_order_zyxt = false;        // MiniCPM-V 4.7 sets "zyxt" (time last)
+    bool use_imrope = false;                     // Qwen3-VL / Qwen3.5 interleaved 3D M-RoPE
+    uint32_t n_deepstack_layers = 0;             // Qwen3-VL DeepStack visual injection layers (3)
 
-    // Qwen3.5 / MiniCPM-V 4.7 hybrid stack: Gated DeltaNet linear-attention layers + gated full-attention layers
+    // Hybrid stack flags (Qwen3.5 Gated DeltaNet OR LiquidAI LFM2 ShortConv + GQA)
     bool hybrid_qwen35 = false;
-    std::vector<uint8_t> is_recurrent;   // per layer: 1 = Gated DeltaNet, 0 = gated full attention
-    std::vector<uint32_t> layer_slot;    // per layer: index into recurrent state (if recurrent) or KV cache (if attention)
+    bool hybrid_lfm2 = false;
+    std::vector<uint8_t> is_recurrent;   // per layer: 1 = DeltaNet/ShortConv, 0 = full GQA attention
+    std::vector<uint32_t> layer_slot;    // per layer: index into recurrent state or KV cache
     uint32_t n_rec_layers = 0;
     uint32_t n_attn_layers = 0;
-    uint32_t ssm_conv_kernel = 4;
+    uint32_t ssm_conv_kernel = 4;        // Qwen3.5 conv_kernel (4) or LFM2 shortconv.l_cache (3)
     uint32_t ssm_head_k_dim = 128;       // ssm.state_size
     uint32_t ssm_n_k_heads = 16;         // ssm.group_count
     uint32_t ssm_n_v_heads = 16;         // ssm.time_step_rank
     uint32_t ssm_head_v_dim = 128;       // ssm.inner_size / n_v_heads
-    uint32_t ssm_conv_channels() const noexcept { return 2 * ssm_n_k_heads * ssm_head_k_dim + ssm_n_v_heads * ssm_head_v_dim; }
+    uint32_t ssm_conv_channels() const noexcept {
+        return hybrid_lfm2 ? hidden_dim : (2 * ssm_n_k_heads * ssm_head_k_dim + ssm_n_v_heads * ssm_head_v_dim);
+    }
 
     // Vision Tower + Projector (optional; embedded or loaded from external mmproj_gguf_path)
     bool has_vision = false;
-    bool vis_minicpmv47 = false;         // SigLIP + intra-ViT merger + DownsampleMLP + tok_embd_sep
+    VisionProjectorType vis_projector = VisionProjectorType::None;
+    bool vis_minicpmv47 = false;         // legacy alias: true iff vis_projector == MiniCPMV47
     uint32_t vis_image_size = 224;
     uint32_t vis_patch_size = 14;
     uint32_t vis_hidden_dim = 0;
     uint32_t vis_ffn_dim = 0;
     uint32_t vis_n_layers = 0;
     uint32_t vis_n_heads = 0;
-    uint32_t vis_spatial_merge = 2;      // 2 for 4x mode, 4 for MiniCPM-V 4.7 16x mode
+    uint32_t vis_spatial_merge = 2;      // 2 for Qwen3-VL/LFM2, 4 for MiniCPM-V 4.7 16x & SmolVLM2 Idefics3
     uint32_t vis_insert_layer_id = 6;    // wa_layer_indexes[0]: vit_merger insertion layer
     uint32_t vis_max_slice_nums = 9;
     float vis_ln_eps = 1e-6f;
@@ -120,6 +148,11 @@ struct LLMLayerWeights {
     const TensorView* ssm_conv1d = nullptr;     // [conv_channels x conv_kernel] F32
     const TensorView* ssm_norm = nullptr;       // [head_v_dim] gated RMSNorm weight
     const TensorView* ssm_out = nullptr;        // [value_dim -> n_embd]
+
+    // LiquidAI LFM2 ShortConv extras
+    const TensorView* sc_conv = nullptr;        // shortconv.conv.weight [l_cache, n_embd] F32
+    const TensorView* sc_in_proj = nullptr;     // shortconv.in_proj.weight [n_embd, 3*n_embd]
+    const TensorView* sc_out_proj = nullptr;    // shortconv.out_proj.weight [n_embd, n_embd]
 };
 
 struct VisionLayerWeights {
@@ -131,6 +164,8 @@ struct VisionLayerWeights {
     const TensorView* kb = nullptr;
     const TensorView* wv = nullptr;
     const TensorView* vb = nullptr;
+    const TensorView* wqkv = nullptr;           // Qwen3-VL fused QKV weight [vh, 3*vh]
+    const TensorView* qkvb = nullptr;           // Qwen3-VL fused QKV bias [3*vh]
     const TensorView* wo = nullptr;
     const TensorView* ob = nullptr;
     const TensorView* ln2_w = nullptr;
@@ -139,6 +174,15 @@ struct VisionLayerWeights {
     const TensorView* fc1_b = nullptr;
     const TensorView* fc2_w = nullptr;
     const TensorView* fc2_b = nullptr;
+
+    // Optional Qwen3-VL DeepStack visual branch at selected ViT layers (5, 11, 17)
+    const TensorView* ds_norm_w = nullptr;
+    const TensorView* ds_norm_b = nullptr;
+    const TensorView* ds_fc1_w = nullptr;
+    const TensorView* ds_fc1_b = nullptr;
+    const TensorView* ds_fc2_w = nullptr;
+    const TensorView* ds_fc2_b = nullptr;
+    bool has_deepstack() const noexcept { return ds_norm_w && ds_fc1_w && ds_fc2_w; }
 };
 
 struct ViTMergerWeights {
@@ -168,6 +212,7 @@ public:
     prt_status_t init(const char* gguf_path, const prt_engine_config_t& cfg);
 
     const ModelHyperparams& hparams() const noexcept { return hp_; }
+    const prt_engine_config_t& config() const noexcept { return config_; }
     const Tokenizer& tokenizer() const noexcept { return tokenizer_; }
     const ResolvedMemoryPolicy& memory_policy() const noexcept { return mem_policy_; }
     ComputeBackend& backend() noexcept { return *backend_; }
@@ -215,7 +260,10 @@ public:
         QuantizedKVCache& kv_cache,
         StaticArena& arena,
         float* out_last_logits,
-        const int32_t* pos_4d = nullptr
+        const int32_t* pos_4d = nullptr,
+        const uint32_t* active_logit_rows = nullptr,
+        uint32_t num_active_logit_rows = 0,
+        const DeepStackBatchView* deepstack = nullptr
     );
 
 private:
@@ -226,9 +274,22 @@ private:
         QuantizedKVCache& kv_cache,
         StaticArena& arena,
         float* out_last_logits,
-        const int32_t* pos_4d = nullptr
+        const int32_t* pos_4d = nullptr,
+        const uint32_t* active_logit_rows = nullptr,
+        uint32_t num_active_logit_rows = 0
+    );
+    prt_status_t forward_lfm2_hybrid(
+        const float* input_embeds,
+        uint32_t batch_m,
+        uint32_t start_pos,
+        QuantizedKVCache& kv_cache,
+        StaticArena& arena,
+        float* out_last_logits,
+        const uint32_t* active_logit_rows = nullptr,
+        uint32_t num_active_logit_rows = 0
     );
     prt_status_t bind_qwen35_hybrid_layers();
+    prt_status_t bind_lfm2_hybrid_layers();
     prt_status_t bind_external_mmproj();
     prt_status_t parse_hyperparams_and_bind_weights();
     void encode_single_slice_vit(
@@ -257,6 +318,28 @@ private:
         StaticArena& arena,
         float* out_tile_embeds
     );
+    prt_status_t encode_image_siglip_projector(
+        const prt_image_view_t& img,
+        StaticArena& vision_arena,
+        std::vector<float>& out_visual_embeds,
+        uint32_t& out_num_visual_tokens,
+        uint32_t& out_patches_total,
+        uint32_t& out_patches_cached,
+        double& out_preprocess_ms,
+        double& out_encode_ms,
+        VisualCanvasInfo* out_canvas
+    );
+    prt_status_t encode_image_qwen3vl(
+        const prt_image_view_t& img,
+        StaticArena& vision_arena,
+        std::vector<float>& out_visual_embeds,
+        uint32_t& out_num_visual_tokens,
+        uint32_t& out_patches_total,
+        uint32_t& out_patches_cached,
+        double& out_preprocess_ms,
+        double& out_encode_ms,
+        VisualCanvasInfo* out_canvas
+    );
 
     prt_engine_config_t config_{};
     ResolvedMemoryPolicy mem_policy_{};
@@ -273,12 +356,13 @@ private:
 
     // Bound Vision tensors (either embedded in gguf_ or external mmproj_gguf_)
     const TensorView* vis_patch_w_ = nullptr;
+    const TensorView* vis_patch_w1_ = nullptr;  // Qwen3-VL temporal conv2d pair (v.patch_embd.weight.1)
     const TensorView* vis_patch_b_ = nullptr;
     const TensorView* vis_pos_embd_ = nullptr;
     std::vector<VisionLayerWeights> vis_layers_;
     const TensorView* mm_proj_w_ = nullptr;
 
-    // MiniCPM-V 4.7 mmproj tensors
+    // External mmproj projector tensors (MiniCPM-V 4.7 / Idefics3 / LFM2 / Qwen3-VL)
     ViTMergerWeights vit_merger_{};
     const TensorView* vis_post_ln_w_ = nullptr;
     const TensorView* vis_post_ln_b_ = nullptr;

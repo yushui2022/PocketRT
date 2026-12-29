@@ -26,6 +26,7 @@ CORE_SRCS=(
 KERNEL_CPP_SRCS=(
     "${ROOT_DIR}/backends/kleidiai_cpu/cpu_ref_backend.cpp"
     "${ROOT_DIR}/backends/kleidiai_cpu/kleidiai_cpu_backend.cpp"
+    "${ROOT_DIR}/backends/kleidiai_cpu/kleidiai_cpu_dotprod.cpp"
     "${ROOT_DIR}/backends/vulkan/vulkan_backend.cpp"
     "${ROOT_DIR}/backends/qnn_plugin/qnn_htp_plugin.cpp"
 )
@@ -57,8 +58,14 @@ build_slice() {
 
     for src in "${KERNEL_CPP_SRCS[@]}"; do
         local obj="${obj_dir}/$(basename "${src}").o"
+        local extra_flag=""
+        if [[ "$(basename "${src}")" == "kleidiai_cpu_dotprod.cpp" ]]; then
+            # Runtime-dispatched via sysctlbyname("hw.optional.arm.FEAT_DotProd") -> zero SIGILL on A11/A12, full SDOT on A13-A20/M-series!
+            extra_flag="-march=armv8.2-a+dotprod"
+        fi
+        # shellcheck disable=SC2086
         xcrun clang++ -target "${target_triple}" -isysroot "${sdk_path}" \
-            -std=c++20 -O3 -g -ffunction-sections -fdata-sections -fvisibility=hidden \
+            -std=c++20 -O3 -g ${extra_flag} -ffunction-sections -fdata-sections -fvisibility=hidden \
             -DPOCKETRT_SLIM=1 \
             -I"${ROOT_DIR}/core" -I"${ROOT_DIR}/core/include" -I"${ROOT_DIR}/core/internal" \
             -c "${src}" -o "${obj}"

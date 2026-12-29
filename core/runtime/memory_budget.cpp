@@ -86,6 +86,20 @@ uint64_t query_os_phys_footprint_bytes() noexcept {
             return (private_dirty_kb + swap_pss_kb) * 1024ULL;
         }
     }
+    // Fallback: kernel `RssAnon` from /proc/self/status (anonymous dirty RAM, excluding clean mmap RssFile).
+    if (FILE* sf = std::fopen("/proc/self/status", "r")) {
+        char line[256];
+        unsigned long rss_anon_kb = 0;
+        bool found = false;
+        while (std::fgets(line, sizeof(line), sf)) {
+            if (std::strncmp(line, "RssAnon:", 8) == 0) {
+                if (std::sscanf(line + 8, "%lu", &rss_anon_kb) == 1) found = true;
+                break;
+            }
+        }
+        std::fclose(sf);
+        if (found) return static_cast<uint64_t>(rss_anon_kb) * 1024ULL;
+    }
     FILE* fp = std::fopen("/proc/self/statm", "r");
     if (fp) {
         unsigned long size_pages = 0, resident_pages = 0, shared_pages = 0;

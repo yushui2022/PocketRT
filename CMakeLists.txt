@@ -66,15 +66,15 @@ if(POCKETRT_SLIM)
         COMPILE_OPTIONS "-O3;-ffunction-sections;-fdata-sections;-fvisibility=hidden"
     )
     if((ANDROID AND ANDROID_ABI STREQUAL "arm64-v8a") OR
-       (NOT APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64"))
-        # Runtime-dispatched via getauxval(AT_HWCAP) & HWCAP_ASIMDDP (safe on ARMv8.0 devices!)
+       (CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64"))
+        # Runtime-dispatched via AT_HWCAP (Android/Linux) or sysctl FEAT_DotProd (Apple) -> safe on ARMv8.0 / A11-A12!
         set_source_files_properties(backends/kleidiai_cpu/kleidiai_cpu_dotprod.cpp PROPERTIES
             COMPILE_OPTIONS "-O3;-march=armv8.2-a+dotprod;-ffunction-sections;-fdata-sections;-fvisibility=hidden"
         )
     endif()
 else()
     if((ANDROID AND ANDROID_ABI STREQUAL "arm64-v8a") OR
-       (NOT APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64"))
+       (CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64"))
         set_source_files_properties(backends/kleidiai_cpu/kleidiai_cpu_dotprod.cpp PROPERTIES
             COMPILE_OPTIONS "-O3;-march=armv8.2-a+dotprod"
         )

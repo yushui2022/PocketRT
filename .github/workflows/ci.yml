@@ -72,4 +72,5 @@ jobs:
           echo "Stripped libpocketrt_jni.so: ${SIZE} bytes"
           test "$SIZE" -lt 6291456
           ! "$READELF" -d build-android-arm64/libpocketrt_jni.stripped.so | grep -q "libvulkan.so"
-          "$READELF" -l build-android-arm64/libpocketrt_jni.stripped.so | grep "LOAD" | awk '{print $NF}' | grep -vq "0x1000"
+          "$READELF" -l build-android-arm64/libpocketrt_jni.stripped.so | grep -q "LOAD"
+          ! "$READELF" -l build-android-arm64/libpocketrt_jni.stripped.so | grep "LOAD" | awk '{print $NF}' | grep -qv "0x4000"

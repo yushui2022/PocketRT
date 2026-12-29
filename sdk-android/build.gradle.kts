@@ -7,7 +7,7 @@ plugins {
 android {
     namespace = "org.pocketrt"
     compileSdk = 35
-    ndkVersion = "27.1.12297006"
+    ndkVersion = "28.2.13676358"
 
     defaultConfig {
         minSdk = 26 // Android 8.0+ (Vulkan 1.1 & AHardwareBuffer baseline)

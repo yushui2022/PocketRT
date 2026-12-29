@@ -76,7 +76,7 @@ let package = Package(
                 .headerSearchPath("../../core"),
                 .headerSearchPath("../../core/include"),
                 .headerSearchPath("../../core/internal"),
-                .unsafeFlags(["-std=c++20", "-Oz", "-fobjc-arc"])
+                .unsafeFlags(["-std=c++20", "-O3", "-fobjc-arc"])
             ],
             linkerSettings: [
                 .linkedFramework("Foundation", .when(platforms: [.iOS, .macOS])),
