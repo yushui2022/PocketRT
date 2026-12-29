@@ -140,35 +140,63 @@ Validated against unoptimized FP32 scalar reference (`CPU-FP32-Reference-Oracle`
 
 ---
 
-## 5. Physical Android Hardware Verification (Qualcomm Adreno 740 + ARM Mali-G52) & `arm64-v8a` SDK Audit
+## 5. Android `arm64-v8a` Native SDK / AAR & Khronos Vulkan 1.1+ Physical Device Verification
 
-### 5A. Live Physical Android Device Benchmarks (Verified via `adb` in PR #17 by `@xwhder`)
-
-Verified end-to-end across **both Qualcomm Adreno and low-end ARM Mali** Android devices with **14 `spirv-val`-verified Vulkan 1.1+ SPIR-V shaders (93.4 KB)**, whole-model single-`VkCommandBuffer` layer fusion, runtime `AT_HWCAP` `HWCAP_ASIMDDP` `SDOT` (safe on ARMv8.0), and `cpufreq` `big.LITTLE` `sched_setaffinity` pinning:
-
-| Physical Android Device | Metric | Baseline | **PocketRT (Vulkan 1.1+ Layer-Fused + Runtime DotProd)** |
-| :--- | :--- | :--- | :--- |
-| **Xiaomi Redmi K70 (`SM8550` · Snapdragon 8 Gen 2 · Adreno 740 · Android 16)** | `Capabilities` | `DotProd=0 I8MM=0` | **`DotProd=1 I8MM=1 Vulkan=1`** |
-| **SM8550 (Adreno 740)** | `Q4_0` 16-op Vulkan HW (`subgroupAdd`) | `0.696 ms` (`6.31 GB/s`) | **`0.331 ms` (`13.27 GB/s`, `2.10×`)** |
-| **SM8550 (Adreno 740)** | `Bench 3` CPU Standard FSM | `178.56 ms` (`767 tok/s`) | **`134.84 ms` (`1,016.1 tok/s`)** |
-| **SM8550 (Adreno 740)** | `Bench 3` CPU Jump-Ahead FSM | `358.62 ms` (`0.49×`) | **`95.55 ms` (`1,433.8 tok/s`, `1.41×` speedup)** |
-| **SM8550 (Adreno 740)** | `Bench 3` Vulkan Layer-Fused `1CmdBuf` | `1,157.36 ms` | **`356.92 ms` (`3.24×` speedup)** |
-| **SM8550 (Adreno 740)** | Oracle + 4GB Strict Gate (`/proc/self/smaps_rollup`) | — | **`5/5 PASS (cos=1.000000)` · Dirty RAM `17.2 MB / 350 MB` · `0` decode allocs** |
-| **RK3568 (`4× Cortex-A55` · Mali-G52 · 3.4 GB · Android 11)** | `1080p NV12 → 448×448` + 1,024 FNV-1a Hashes | `71.739 ms/frame` | **`8.314 ms/frame` (`8.63×` speedup on Mali-G52!)** |
-| **RK3568 (Mali-G52)** | `Bench 3` CPU Jump-Ahead FSM | `1,909.11 ms` (`0.69×`) | **`611.00 ms` (`224.2 tok/s`, `1.42×` speedup)** |
-| **RK3568 (Mali-G52)** | `Bench 3` Vulkan Layer-Fused `1CmdBuf` | `3,744.00 ms` | **`2,886.51 ms` (`1.30×` speedup)** |
-| **RK3568 (Mali-G52)** | Oracle + 4GB Strict Gate | — | **`5/5 PASS (cos=1.000000)` · Dirty RAM `17.1 MB / 350 MB` · `0` decode allocs** |
-
-### 5B. Android `arm64-v8a` Binary, ELF & JNI Audit (`./scripts/build_android_aar.sh` & GitHub Actions `android-ndk-arm64-size-gate`)
-
-Cross-compiled and ELF-audited using **Android NDK `28.2.13676358`** (`-march=armv8-a` ARMv8.0-safe baseline + isolated `-march=armv8.2-a+dotprod` runtime `AT_HWCAP` TU, `0` compiler warnings, `0` errors):
+Cross-compiled and ELF-audited using **Android NDK `28.2.13676358`** (`CMAKE_BUILD_TYPE=Release`, `-DPOCKETRT_SLIM=ON`, `c++_static`, `0` compiler warnings, `0` errors), and verified live over ADB on two physical `arm64-v8a` devices (**Qualcomm `SM8550` / Adreno 740** and **Rockchip `RK3568` / Mali-G52**):
 
 | Android `arm64-v8a` Artifact & Audit Gate | Verified Result | Details |
 | :--- | :--- | :--- |
-| **Stripped JNI Library (`libpocketrt_jni.so`)** | **`685.5 KB` (`0.669 MB`)** | `c++_static`, `-Oz` slim glue + `-O3` KleidiAI-NEON/DotProd/Vulkan compute, hidden visibility, `--gc-sections` |
-| **Packaged AAR (`PocketRT-arm64-v8a.aar`)** | **`295.5 KB` (`0.289 MB`)** | Ready-to-drop Android AAR with `jni/arm64-v8a/libpocketrt_jni.so`, `AndroidManifest.xml`, `prefab`, `classes.jar` |
-| **Standalone ADB Device Binaries** | **`888.0 KB`** (`pocketrt_android_bench`) + `test_oracle_and_runtime` + `bench_roofline` | Runs 6/6 Oracle, Roofline GEMV, Jump-Ahead FSM, and real 4-VLM GGUF benchmarks over ADB |
-| **Android 15/16+ 16 KB ELF Page Alignment (`llvm-readelf -l`)** | **PASS (`4/4` `PT_LOAD` segments strictly `Align = 0x4000`)** | Enforced locally & on GitHub Actions CI (`-Wl,-z,max-page-size=16384`) |
-| **Dynamic Link Dependencies (`llvm-readelf -d`)** | **Zero external/3rd-party `.so` dependencies (`0` `libvulkan.so`)** | Links ONLY NDK system libs (`libdl`, `liblog`, `libandroid`, `libjnigraphics`, `libm`, `libc`); `libvulkan.so` loaded dynamically via `dlopen` (`VK_NO_PROTOTYPES`) |
-| **JNI Symbol Exports (`llvm-readelf --dyn-syms`)** | **16/16 `Java_org_pocketrt_PocketNative_*` exported** | Full Session reuse (`pinSystemPrefix`, `resetSession`, `cancel`, `clearCancel`), zero-copy CameraX `extractNv12`, `generate`, `extract`, `routeToolCall`, `notifyForeground`, `onTrimMemory` |
-| **Embedded Vulkan 1.1+ SPIR-V Compute Shaders** | **14 `spirv-val`-verified GLSL 4.50 shaders (`93.40 KB`)** | `image_preprocess`, `patch_hash` (`uvec2` 64-bit FNV-1a), `q4_0`/`q4_0_sg`/`q8_0`/`q4_k`/`f32_matmul`, `rmsnorm`, `layernorm`, `rope`, `elementwise`, `gqa_attention_q8kv`, `vec_add_bias`, race-free paired-block `kv_write_q8` |
+| **Stripped JNI Library (`libpocketrt_jni.so`, `-O3` CMake Release)** | **`991.15 KB` (`1,014,936 bytes`)** | `c++_static`, `--gc-sections`, hidden visibility, 26 embedded SPIR-V shaders (`218.70 KB`) |
+| **Android 15/16+ 16 KB ELF Page Alignment (`llvm-readelf -l`)** | **PASS (`3/3` `PT_LOAD` segments `Align = 0x4000`)** | Linked with `-Wl,-z,max-page-size=16384` |
+| **Dynamic Link Dependencies (`llvm-readelf -d`)** | **Zero external/3rd-party `.so` dependencies** | Links ONLY `liblog.so`, `libandroid.so`, `libjnigraphics.so`, `libdl.so`, `libm.so`, `libc.so`; `libvulkan.so` loaded via `dlopen` (`VK_NO_PROTOTYPES`) |
+| **JNI Symbol Exports (`llvm-readelf --dyn-syms`, PR #17 baseline)** | **16/16 `Java_org_pocketrt_PocketNative_*` exported** | Full Session reuse (`pinSystemPrefix`, `resetSession`, `cancel`, `clearCancel`), zero-copy CameraX `extractNv12`, `generate`, `extract`, `routeToolCall`, `notifyForeground`, `onTrimMemory` |
+| **Embedded Vulkan 1.0/1.1+ SPIR-V Shaders (`spirv-val` PASS)** | **26 GLSL 4.50 shaders (`218.70 KB`)** | Baseline v1.0 + wave-agnostic v1.1 `subgroupAdd` (`Q4_0`, `Q8_0`, `Q4_K`, `RMSNorm`, `GQA-Q8KV`), wide-wave `TILE_M=4` GEMM (`Q4_0`, `Q8_0`, `Q4_K`), fused `add_rmsnorm_sg` & `rope_k_kv_write_q8` (12 → 8 barriers/layer), `SPV_KHR_integer_dot_product` (`dp4a` `OpSDot` for `Q4_0`/`Q8_0`, wave64/wave128-safe dual-64-lane `subgroupShuffleXor`) |
+| **Startup Self-Tests & Runtime Fallback** | **PASS on both Adreno 740 & Mali-G52** | Validates each optional `*_sg`/`*_gemm_sg`/`*_dp4a`/`add_rmsnorm_sg`/`rope_k_kv_write_q8` pipeline independently with NaN sentinel & strict `max_err` check; runtime `getauxval(AT_HWCAP)` `dotprod` TU keeps baseline `arm64-v8a` SIGILL-safe |
+
+*(Prior PR #17 baseline by `@xwhder`: `14` shaders / `93.40 KB`, `685.5 KB` `.so` / `295.5 KB` AAR / `888.0 KB` `pocketrt_android_bench`, `SM8550` `0.331 ms` `13.27 GB/s`, `Bench 3` Vulkan `356.92 ms`, `RK3568` `NV12` `8.314 ms/frame`, `Bench 3` Vulkan `2,886.51 ms`.)*
+
+### 5A. Physical Android Device Differential Oracle (`test_oracle_and_runtime`)
+
+| Device (SoC · GPU · Wave · OS · RAM) | Oracle Result | `F32 / Q8_0 / Q4_0 / Q4_K` (`M=4`) | `Q4_0 / Q8_0` (`M=1`) | `GQA-Q8KV` (`d=64` / `d=256`) | `NV12` `160×120→56×56` | Dirty RAM (`smaps_rollup`) | Decode Allocs |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`23113RKC6C` (`SM8550` · Adreno 740 · wave64/128 · Android 16 · 14.8 GB)** | **5/5 PASS (0 fail)** | `cos=1.000000` (`max_err ≤ 1.53e-05`) | `dp4a` `cos=1.000000` (`2.71e-02 / 2.58e-02`) | `max_err = 1.79e-07 / 1.19e-07` | `max_err = 3.28e-05` (`16/16` hashes) | **`18.0 MB / 350.0 MB`** | **`0`** |
+| **`3568KiWAN` (`RK3568` · Mali-G52 · wave8 · Android 11 · 3.4 GB)** | **5/5 PASS (0 fail)** | `cos=1.000000` (`max_err ≤ 1.53e-05`) | `SG` `cos=1.000000` (`7.63e-06 / 1.53e-05`) | `max_err = 1.19e-07 / 1.19e-07` | `max_err = 3.28e-05` (`16/16` hashes) | **`15.4 MB / 350.0 MB`** | **`0`** |
+
+### 5B. Physical `SM8550` / Adreno 740 Roofline & Ablation (`bench_roofline`, `311e3bcb`)
+
+`Capabilities: NEON=1 DotProd=1 I8MM=1 Vulkan=1` (Vulkan `1.3.128`, `subgroupSize=64`, `VK_KHR_shader_integer_dot_product=1`, `memType[6]` `HOST_CACHED` unified RAM). *Note*: Adreno 740 dynamically selects `gl_SubgroupSize=128` at `local_size_x=128`, so `q4_0_matmul_dp4a` / `q8_0_matmul_dp4a` use dual fixed 64-lane groups (`tid >> 6`) + `subgroupShuffleXor(32..1)` (verified exact across all rows).
+
+| Benchmark (`SM8550` / Adreno 740) | `SG=OFF` Baseline | `SG=ON` (`dp4a=OFF`, 12→8 bar) | `SG=ON + dp4a=ON` | Notes / Speedup vs `SG=OFF` |
+| :--- | ---: | ---: | ---: | :--- |
+| **`Q4_0` 16-op GPU HW `[4096×2048]` (`4.50 MB`)** | `0.693 ms` (`6.34 GB/s`) | `0.310 ms` (`14.16 GB/s`) | **`0.2038 ms` (`21.56 GB/s` peak)** / `0.234 ms` (`18.76 GB/s` avg) | **`3.40×` peak** (`98.5%` of `4.5 MB` raw `uvec4` ceiling `21.88 GB/s`); `1.62×` vs FP32 SG (`0.3303 ms` peak) |
+| **`Q4_0` 1B-FFN `Arm64-KleidiAI-NEON-SIMD`** | — | `0.143–0.170 ms` (`25.8–30.8 GB/s`) | — | Runtime `AT_HWCAP` `dotprod` + 4-row SDOT |
+| **`Q8_0` GEMV `[4096×2048]` (`8.70 MB`, wall)** | `1.822 ms` (`4.56 GB/s`) | `0.640–1.113 ms` (`7.46–12.97 GB/s`) | `0.567–0.760 ms` (`10.92–14.63 GB/s`) | **`2.40×–3.21×`** (incl. `quantize_x_q8` + barrier) |
+| **`Q4_K` GEMV `[4096×2048]` (`4.61 MB`, wall)** | `3.066 ms` (`1.43 GB/s`) | **`1.140–1.183 ms` (`3.71–3.85 GB/s`)** | *(same FP32 SG path)* | **`2.60×–2.69×`** |
+| **`Q8_0 / Q4_K` GEMM `[M=8, 4096×2048]`** | — | **`3.570 ms` (`37.6 GFLOP/s`) / `3.669 ms` (`36.6 GFLOP/s`)** | *(wide-wave `TILE_M=4`)* | 4× fewer weight reads & unpacks |
+| **`RMSNorm [64×2048]` (wall)** | `1.143 ms` | **`0.867–1.026 ms`** | — | **`1.11×–1.32×`** |
+| **`GQA-Q8KV [M=1, ctx=256, 16h/4kv, d=128]`** | `3.839 ms` | **`2.378–2.514 ms`** | — | **`1.53×–1.61×`** (`vec4` aligned Q8 load + `exp2`) |
+| **`1080p NV12 → 448×448` + 1024 Hashes** | `1.514 ms/frame` | **`1.028–1.370 ms/frame`** | — | Single-pass Vulkan compute |
+| **`Bench 3` Vulkan-LayerFused Std FSM (`129` steps)** | `924.15 ms` (`148.2 tok/s`) | **`480.61 ms` (`285.1 tok/s`)** | `529–887 ms`\* | **`1.92×`** (12→8 barriers/layer + `TILE_M=4` prefill) |
+| **`Bench 3` Vulkan-LayerFused Jump-Ahead (`35` steps)** | `379.27 ms` (`361.2 tok/s`) | **`173.48 ms` (`789.7 tok/s`)** | `193–296 ms`\* | **`2.19×`** (`2.77×` Jump-Ahead speedup!) |
+
+\* `Bench 3` uses `forward_llm_graph` (FP32 SG + `TILE_M=4` prefill + 12→8 merged barriers) without `dp4a` inside the graph yet; cross-run variation reflects Android DVFS/thermal scheduling on Redmi K70 (cool-clock `Arm64-NEON` `Bench 3`: `117.7–133.1 ms` Std / `89.2–91.9 ms` Jump-Ahead).
+
+### 5C. Physical `RK3568` / Mali-G52 Roofline & Ablation (`bench_roofline`, `0593e92411bc38e3`)
+
+`Capabilities: NEON=1 DotProd=1 I8MM=0 Vulkan=1` (Vulkan `1.1.149`, `subgroupSize=8` Bifrost, `int_dot_prod=0`, `memType[1]` non-coherent `HOST_CACHED` unified RAM). Hardware-gated `subgroup_size_ >= 32` keeps narrow-wave Mali-G52 on the faster 4-row/SG `subgroupAdd` path rather than `TILE_M=4` `subgroupShuffleXor` GEMM (which spilled registers and regressed `Jump-Ahead` `2397 → 3184 ms` during ablation).
+
+| Benchmark (`RK3568` / Mali-G52) | `SG=OFF` Baseline | Final `SG=ON` + Merged Barriers | Speedup |
+| :--- | ---: | ---: | ---: |
+| **`Q4_0` 16-op GPU HW `[4096×2048]` (`4.50 MB`)** | `6.639 ms` (`0.66 GB/s`) | **`4.671 ms` (`0.94 GB/s`)** | **`1.42×`** |
+| **`Q4_0` 1B-FFN `Arm64-KleidiAI-NEON-SIMD`** | — | `7.514–7.710 ms` (`0.57–0.58 GB/s`) | — |
+| **`Q8_0` GEMV `[4096×2048]` (`8.70 MB`)** | `17.546 ms` (`0.47 GB/s`) | **`7.840 ms` (`1.06 GB/s`)** | **`2.24×`** |
+| **`Q4_K` GEMV `[4096×2048]` (`4.61 MB`)** | `23.243 ms` (`0.19 GB/s`) | **`8.130 ms` (`0.54 GB/s`)** | **`2.86×`** |
+| **`Q8_0 / Q4_K` GEMM `[M=8, 4096×2048]`** | — | `58.991 ms` / `53.821 ms` | *(uses 4-row/SG path)* |
+| **`RMSNorm [64×2048]`** | `4.369 ms` | **`2.582–3.809 ms`** | **`1.15×–1.69×`** |
+| **`GQA-Q8KV [M=1, ctx=256, 16h/4kv, d=128]`** | `10.634 ms` | **`3.544 ms`** | **`3.00×`** |
+| **`1080p NV12 → 448×448` + 1024 Hashes** | `8.916 ms/frame` | **`8.362 ms/frame`** | **`1.07×`** |
+| **`Bench 3` Arm64-NEON Std / Jump-Ahead** | — | `1166.89 ms` / **`651.09 ms` (`210.4 tok/s`)** | `1.79×` Jump-Ahead |
+| **`Bench 3` Vulkan-LayerFused Std FSM (`129` steps)** | `4397.72 ms` (`31.2 tok/s`) | **`3009.38 ms` (`45.5 tok/s`)** | **`1.46×`** |
+| **`Bench 3` Vulkan-LayerFused Jump-Ahead (`35` steps)** | `3662.44 ms` (`37.4 tok/s`) | **`2262.41 ms` (`60.6 tok/s`)** | **`1.62×`** |
+
+> **Honest scope notes**: Real-model multi-GB GGUF Android CLI runs (`./scripts/run_on_android.sh --models-dir <dir>`), Linux/macOS CI, and Gradle/Kotlin compilation of `PocketEngine.kt` (no Gradle wrapper checked in) were not run on this Windows host. All `Bench 3` results above use the built-in synthetic 6-layer `H=512` checkpoint generated by `bench_roofline`.

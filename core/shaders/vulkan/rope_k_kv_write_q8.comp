@@ -1,0 +1,133 @@
+#version 450
+
+// Fused K-RoPE + K/V Q8_0 KV-Cache Write (eliminates rope_k writeback + 1 global barrier/layer!).
+// Grid: (n_kv_heads, batch_m, 1), local_size_x = 64.
+// Requires: contiguous pos_ids (pos = start_pos + m), head_dim <= 256, (head_dim % 64u) == 0
+//           (so blocks_per_head is even -> strictly disjoint 17-word pairs, 100% race-free!).
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer SrcKBuf  { float src_k[]; };
+layout(std430, binding = 1) readonly buffer SrcVBuf  { vec4 src_v_v4[]; };
+layout(std430, binding = 2) writeonly buffer DstKBuf { uint dst_k_words[]; };
+layout(std430, binding = 3) writeonly buffer DstVBuf { uint dst_v_words[]; };
+
+layout(push_constant) uniform RopeKvPush {
+    uint batch_m;
+    uint start_pos;
+    uint n_kv_heads;
+    uint head_dim;
+    uint blocks_per_head;
+    float rope_theta;
+    uint neox_style;
+    uint pad0;
+} pc;
+
+shared float s_k[256];
+
+int rha(float v) {
+    return (v >= 0.0) ? int(floor(v + 0.5)) : -int(floor(-v + 0.5));
+}
+
+uint quant_u8(float val, float id) {
+    return uint(clamp(rha(val * id), -127, 127)) & 0xFFu;
+}
+
+uint pack4_f(float a, float b, float c, float d, float id) {
+    return quant_u8(a, id)
+         | (quant_u8(b, id) << 8)
+         | (quant_u8(c, id) << 16)
+         | (quant_u8(d, id) << 24);
+}
+
+uint pack_vec4(vec4 v, float id) {
+    return pack4_f(v.x, v.y, v.z, v.w, id);
+}
+
+void main() {
+    uint kvh = gl_WorkGroupID.x;
+    uint m = gl_WorkGroupID.y;
+    if (kvh >= pc.n_kv_heads || m >= pc.batch_m) return;
+
+    uint tid = gl_LocalInvocationID.x;
+    uint half_d = pc.head_dim >> 1;
+    uint pos = pc.start_pos + m;
+    uint head_base = (m * pc.n_kv_heads + kvh) * pc.head_dim;
+
+    for (uint d = tid; d < half_d; d += 64u) {
+        uint i0 = (pc.neox_style != 0u) ? d : (d * 2u);
+        uint i1 = (pc.neox_style != 0u) ? (d + half_d) : (d * 2u + 1u);
+        float freq = pow(pc.rope_theta, -float(2u * d) / float(pc.head_dim));
+        float ang = float(pos) * freq;
+        float ca = cos(ang);
+        float sa = sin(ang);
+        float x0 = src_k[head_base + i0];
+        float x1 = src_k[head_base + i1];
+        s_k[i0] = x0 * ca - x1 * sa;
+        s_k[i1] = x0 * sa + x1 * ca;
+    }
+    memoryBarrierShared();
+    barrier();
+
+    uint pairs_per_head = pc.blocks_per_head >> 1;
+    uint blocks_per_pos = pc.n_kv_heads * pc.blocks_per_head;
+
+    for (uint p = tid; p < pairs_per_head; p += 64u) {
+        uint b0 = kvh * pc.blocks_per_head + p * 2u;
+        uint base_word = ((pos * blocks_per_pos + b0) * 34u) >> 2;
+
+        // K pair from shared s_k[]
+        uint sk0 = p * 64u;
+        uint sk1 = sk0 + 32u;
+        float amax0 = 0.0, amax1 = 0.0;
+        for (uint j = 0u; j < 32u; ++j) {
+            amax0 = max(amax0, abs(s_k[sk0 + j]));
+            amax1 = max(amax1, abs(s_k[sk1 + j]));
+        }
+        float d0 = amax0 / 127.0, id0 = (d0 != 0.0) ? (1.0 / d0) : 0.0;
+        float d1 = amax1 / 127.0, id1 = (d1 != 0.0) ? (1.0 / d1) : 0.0;
+        uint d0_16 = packHalf2x16(vec2(d0, 0.0)) & 0xFFFFu;
+        uint d1_16 = packHalf2x16(vec2(d1, 0.0)) & 0xFFFFu;
+
+        uint prev = pack4_f(s_k[sk0], s_k[sk0 + 1u], s_k[sk0 + 2u], s_k[sk0 + 3u], id0);
+        dst_k_words[base_word] = d0_16 | (prev << 16);
+        for (uint k = 1u; k < 8u; ++k) {
+            uint o = sk0 + k * 4u;
+            uint cur = pack4_f(s_k[o], s_k[o + 1u], s_k[o + 2u], s_k[o + 3u], id0);
+            dst_k_words[base_word + k] = (prev >> 16) | (cur << 16);
+            prev = cur;
+        }
+        dst_k_words[base_word + 8u] = (prev >> 16) | (d1_16 << 16);
+        for (uint k = 0u; k < 8u; ++k) {
+            uint o = sk1 + k * 4u;
+            dst_k_words[base_word + 9u + k] = pack4_f(s_k[o], s_k[o + 1u], s_k[o + 2u], s_k[o + 3u], id1);
+        }
+
+        // V pair straight from global vec4 src_v_v4[]
+        uint s0_v4 = (m * blocks_per_pos + b0) * 8u;
+        uint s1_v4 = s0_v4 + 8u;
+        amax0 = 0.0; amax1 = 0.0;
+        for (uint k = 0u; k < 8u; ++k) {
+            vec4 va = abs(src_v_v4[s0_v4 + k]);
+            vec4 vb = abs(src_v_v4[s1_v4 + k]);
+            amax0 = max(amax0, max(max(va.x, va.y), max(va.z, va.w)));
+            amax1 = max(amax1, max(max(vb.x, vb.y), max(vb.z, vb.w)));
+        }
+        d0 = amax0 / 127.0; id0 = (d0 != 0.0) ? (1.0 / d0) : 0.0;
+        d1 = amax1 / 127.0; id1 = (d1 != 0.0) ? (1.0 / d1) : 0.0;
+        d0_16 = packHalf2x16(vec2(d0, 0.0)) & 0xFFFFu;
+        d1_16 = packHalf2x16(vec2(d1, 0.0)) & 0xFFFFu;
+
+        prev = pack_vec4(src_v_v4[s0_v4], id0);
+        dst_v_words[base_word] = d0_16 | (prev << 16);
+        for (uint k = 1u; k < 8u; ++k) {
+            uint cur = pack_vec4(src_v_v4[s0_v4 + k], id0);
+            dst_v_words[base_word + k] = (prev >> 16) | (cur << 16);
+            prev = cur;
+        }
+        dst_v_words[base_word + 8u] = (prev >> 16) | (d1_16 << 16);
+        for (uint k = 0u; k < 8u; ++k) {
+            dst_v_words[base_word + 9u + k] = pack_vec4(src_v_v4[s1_v4 + k], id1);
+        }
+    }
+}

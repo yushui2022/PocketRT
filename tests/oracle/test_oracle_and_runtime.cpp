@@ -271,6 +271,21 @@ void test_kernel_differential_oracle() {
     verify_type(TensorType::Q4_K, w_qk.data(),  "Q4_K");
 
     if (gpu) {
+        // Also exercise M=1 decode path (dp4a Q4_0/Q8_0 on Adreno, FP32 SG elsewhere).
+        auto check_m1 = [&](TensorType t, const void* wp, const char* lbl) {
+            std::vector<float> yr(out_dim), yg(out_dim);
+            ref->matvec(t, wp, x_f32.data(), yr.data(), out_dim, in_dim, arena);
+            gpu->matvec(t, wp, x_f32.data(), yg.data(), out_dim, in_dim, arena);
+            const double cs = cosine_similarity(yr.data(), yg.data(), out_dim);
+            const float err = max_abs_diff(yr.data(), yg.data(), out_dim);
+            CHECK(cs > 0.999 && err < 0.1f, "%s M=1 %s cosine=%.6f max_err=%.2e", lbl, gpu_label, cs, err);
+            std::printf("  PASS %-6s M=1 | %s cos=%.6f (max_err=%.2e)\n", lbl, gpu_label, cs, err);
+        };
+        check_m1(TensorType::Q4_0, w_q4.data(), "Q4_0");
+        check_m1(TensorType::Q8_0, w_q8.data(), "Q8_0");
+    }
+
+    if (gpu) {
         // Verify non-matmul compute shaders: RMSNorm, LayerNorm, RoPE (NeoX + pair), SwiGLU, GELU, GELU-erf, GQA Q8-KV
         const uint32_t m_op = 4, dim = 256, n_heads = 4, n_kv_heads = 2, hd = 64;
         auto op_x = make_det_floats(m_op * dim, 1.2f, 31);

@@ -102,9 +102,21 @@ int main() {
             double gbps = (static_cast<double>(wb) / (1024.0 * 1024.0 * 1024.0)) / (ms / 1000.0);
             std::printf("  %-38s : %7.3f ms/op | %7.2f GB/s effective BW\n", label, ms, gbps);
         };
-        std::printf("\n[Bench 1b] Q8_0 / Q4_K [4096 x 2048], RMSNorm & GQA-Q8KV (GPU standalone):\n");
+        std::printf("\n[Bench 1b] Q8_0 / Q4_K [4096 x 2048], Prefill M=8, RMSNorm & GQA-Q8KV (GPU standalone):\n");
         bench_typed("Q8_0 GEMV (8.70 MB)", TensorType::Q8_0, w_q8.data(), q8_bytes, 5, 25);
         bench_typed("Q4_K GEMV (4.61 MB)", TensorType::Q4_K, w_qk.data(), qk_bytes, 5, 25);
+
+        std::vector<float> x8(8u * in_dim, 0.15f), y8(8u * out_dim, 0.0f);
+        auto bench_m8 = [&](const char* label, TensorType t, const void* wp, int warm, int iters) {
+            for (int i = 0; i < warm; ++i) gpu_b->matmul(t, wp, x8.data(), y8.data(), 8u, out_dim, in_dim, arena);
+            auto t0 = Clock::now();
+            for (int i = 0; i < iters; ++i) gpu_b->matmul(t, wp, x8.data(), y8.data(), 8u, out_dim, in_dim, arena);
+            double ms = ms_between(t0, Clock::now()) / iters;
+            double gflops = (2.0 * 8.0 * out_dim * in_dim) / (ms * 1e6);
+            std::printf("  %-38s : %7.3f ms/op | %7.1f GFLOP/s\n", label, ms, gflops);
+        };
+        bench_m8("Q8_0 GEMM [M=8, 4096x2048]", TensorType::Q8_0, w_q8.data(), 3, 15);
+        bench_m8("Q4_K GEMM [M=8, 4096x2048]", TensorType::Q4_K, w_qk.data(), 3, 15);
 
         const uint32_t rm_m = 64, rm_d = 2048;
         std::vector<float> rx(rm_m * rm_d, 0.25f), rw(rm_d, 1.0f), ry(rm_m * rm_d, 0.0f);

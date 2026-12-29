@@ -1,0 +1,71 @@
+#version 450
+
+// Quantizes FP32 activation matrix X [batch_m, in_dim] into block-32 Q8_0-compatible
+// SoA layout for SPV_KHR_integer_dot_product (dp4a) Q4_0 / Q8_0 matrix-vector kernels.
+//   - binding 1 (xq_words): 8 aligned uint32 words (32 signed int8 quants) per block
+//   - binding 2 (x_meta)  : vec2(d_x, -8.0 * d_x * sum(q_x)) per block
+// Zero 8/16-bit storage extensions required. Requires: (in_dim % 32u) == 0.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer SrcXBuf  { vec4 x_vec4[]; };
+layout(std430, binding = 1) writeonly buffer DstQBuf { uint xq_words[]; };
+layout(std430, binding = 2) writeonly buffer DstMBuf { vec2 x_meta[]; };
+
+layout(push_constant) uniform QuantXPush {
+    uint batch_m;
+    uint in_dim;
+    uint x_elem_off;
+    uint pad0;
+} pc;
+
+int rha(float v) {
+    return (v >= 0.0) ? int(floor(v + 0.5)) : -int(floor(-v + 0.5));
+}
+
+void main() {
+    uint nb = pc.in_dim >> 5;
+    uint b = gl_GlobalInvocationID.x;
+    uint m = gl_WorkGroupID.y;
+    if (b >= nb || m >= pc.batch_m) return;
+
+    uint xv_base = ((pc.x_elem_off + m * pc.in_dim) >> 2) + (b << 3);
+    vec4 x0 = x_vec4[xv_base + 0u];
+    vec4 x1 = x_vec4[xv_base + 1u];
+    vec4 x2 = x_vec4[xv_base + 2u];
+    vec4 x3 = x_vec4[xv_base + 3u];
+    vec4 x4 = x_vec4[xv_base + 4u];
+    vec4 x5 = x_vec4[xv_base + 5u];
+    vec4 x6 = x_vec4[xv_base + 6u];
+    vec4 x7 = x_vec4[xv_base + 7u];
+
+    vec4 mx = max(max(max(abs(x0), abs(x1)), max(abs(x2), abs(x3))),
+                  max(max(abs(x4), abs(x5)), max(abs(x6), abs(x7))));
+    float amax = max(max(mx.x, mx.y), max(mx.z, mx.w));
+    float d = amax / 127.0;
+    float id = (d != 0.0) ? (1.0 / d) : 0.0;
+
+    uint q_base = (m * nb + b) << 3;
+    int qsum = 0;
+
+    #define PACK_VEC4_Q(IDX, V) { \
+        int i0 = clamp(rha((V).x * id), -127, 127); \
+        int i1 = clamp(rha((V).y * id), -127, 127); \
+        int i2 = clamp(rha((V).z * id), -127, 127); \
+        int i3 = clamp(rha((V).w * id), -127, 127); \
+        qsum += (i0 + i1) + (i2 + i3); \
+        xq_words[q_base + (IDX)] = (uint(i0) & 0xFFu) | ((uint(i1) & 0xFFu) << 8) \
+                                 | ((uint(i2) & 0xFFu) << 16) | ((uint(i3) & 0xFFu) << 24); \
+    }
+    PACK_VEC4_Q(0u, x0)
+    PACK_VEC4_Q(1u, x1)
+    PACK_VEC4_Q(2u, x2)
+    PACK_VEC4_Q(3u, x3)
+    PACK_VEC4_Q(4u, x4)
+    PACK_VEC4_Q(5u, x5)
+    PACK_VEC4_Q(6u, x6)
+    PACK_VEC4_Q(7u, x7)
+    #undef PACK_VEC4_Q
+
+    x_meta[m * nb + b] = vec2(d, -8.0 * d * float(qsum));
+}
