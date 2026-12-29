@@ -685,6 +685,81 @@ static void bench_printf(BenchAppDelegate* app, NSMutableString* fullLog, const 
                 prt_session_destroy(vsess);
                 prt_engine_destroy(veng);
             }
+
+            // 7. Apple CoreML 16-Core ANE Offload for 27-Layer SigLIP mmproj (if staged in Documents!)
+            NSString* anePath = [docsDir stringByAppendingPathComponent:@"MiniCPMV47_ViT_448_ANE.mlmodelc"];
+            if ([[NSFileManager defaultManager] fileExistsAtPath:anePath] &&
+                [[NSFileManager defaultManager] fileExistsAtPath:receiptPath]) {
+                bench_printf(self, report, "");
+                bench_printf(self, report, "[REAL VLM + COREML 16-CORE ANE] MiniCPM-V-4.7-1B + 27-Layer SigLIP ANE (.mlmodelc) LIVE ON 4GB IPHONE 13:");
+                DecodeAllocationTracker::reset_violations();
+
+                prt_engine_config_t acfg = prt_default_engine_config();
+                acfg.backend = PRT_BACKEND_KLEIDIAI_CPU;
+                acfg.vision_accel = PRT_VISION_ACCEL_COREML_ANE;
+                acfg.memory_tier = PRT_MEM_TIER_AUTO;
+                acfg.max_context_tokens = 512;
+                acfg.mmproj_gguf_path = [vlmProjPath UTF8String];
+                acfg.coreml_vit_bundle_path = [anePath UTF8String];
+
+                auto ta0 = Clock::now();
+                prt_engine_t* aeng = nullptr;
+                prt_status_t ast = prt_engine_create([vlmLlmPath UTF8String], &acfg, &aeng);
+                const double aload_ms = ms_between(ta0, Clock::now());
+                prt_session_t* asess = nullptr;
+                if (ast == PRT_OK && aeng) ast = prt_session_create(aeng, &asess);
+                if (ast != PRT_OK || !asess) {
+                    bench_printf(self, report, "  FAIL: ANE VLM init status %d (%s)", int(ast), prt_status_message(ast));
+                    all_pass = false;
+                    if (aeng) prt_engine_destroy(aeng);
+                } else {
+                    prt_memory_stats_t ams0 {};
+                    prt_engine_get_memory_stats(aeng, &ams0);
+                    bench_printf(self, report, "  Loaded LLM+mmproj+ANE in %.1f ms | Dirty RAM: %.2f MB / %.1f MB",
+                         aload_ms, ams0.os_phys_footprint_bytes / 1048576.0, ams0.budget_limit_bytes / 1048576.0);
+
+                    std::vector<uint8_t> rgba; uint32_t iw = 0, ih = 0;
+                    if (load_uiimage_rgba(receiptPath, rgba, iw, ih)) {
+                        prt_image_view_t img {PRT_PIXEL_RGBA8888, iw, ih, iw * 4, rgba.data(), nullptr, 0, nullptr};
+                        prt_generation_options_t vo = prt_default_generation_options();
+                        vo.max_new_tokens = 48; vo.temperature = 0.0f;
+                        char abuf[4096] = {0}; prt_perf_metrics_t am {};
+                        // Run 1: Cold ANE compile/load + Receipt Q&A
+                        prt_session_reset(asess, false);
+                        prt_status_t qst = prt_session_generate(
+                            asess, "What store is this receipt from and what is the total amount?",
+                            &img, &vo, nullptr, nullptr, abuf, sizeof(abuf), nullptr, &am);
+                        bench_printf(self, report, "  [ANE Receipt Q&A %ux%u (cold)] st=%d | Preproc %.1f ms | ANE Vision %.1f ms | Prefill %.1f ms | Decode %.1f ms (%.1f tok/s)",
+                             iw, ih, int(qst), am.vision_preprocess_ms, am.vision_encode_ms,
+                             am.prefill_ms, am.decode_ms, am.effective_tokens_per_sec);
+                        bench_printf(self, report, "    Out : %s", abuf);
+
+                        // Run 2: Warm ANE + Receipt Jump-Ahead Strict JSON!
+                        const char* jschema = R"({"type":"object","properties":{"merchant":{"type":"string","maxLength":48},"date":{"type":"string","maxLength":24},"total":{"type":"number"},"currency":{"enum":["CNY","USD"]}},"required":["merchant","date","total","currency"]})";
+                        std::memset(abuf, 0, sizeof(abuf));
+                        prt_session_reset(asess, false);
+                        prt_status_t jst = prt_extract_json(
+                            asess, &img,
+                            "Extract the store name (merchant), date, total amount, and currency from this receipt image as strict JSON.",
+                            jschema, abuf, sizeof(abuf), nullptr, &am);
+                        JsonNode jn;
+                        const bool jok = (jst == PRT_OK) && parse_json_strict(abuf, jn);
+                        if (!jok) all_pass = false;
+                        bench_printf(self, report, "  [ANE Receipt JSON %ux%u (warm)] %s (%s)", iw, ih, abuf, jok ? "VALID" : "INVALID");
+                        bench_printf(self, report, "    ANE Vision %.1f ms | Prefill %.1f ms | Decode %.1f ms (%u tok, %u jump-ahead, %.1f eff tok/s)",
+                             am.vision_encode_ms, am.prefill_ms, am.decode_ms,
+                             am.generated_tokens_total, am.jump_ahead_tokens_fast, am.effective_tokens_per_sec);
+                    }
+                    prt_memory_stats_t ams1 {};
+                    prt_engine_get_memory_stats(aeng, &ams1);
+                    bench_printf(self, report, "  [ANE 4GB Gate] Peak iOS Dirty RAM: %.2f MB / %.1f MB | Decode Heap Allocs: %llu",
+                         ams1.os_phys_footprint_bytes / 1048576.0, ams1.budget_limit_bytes / 1048576.0,
+                         (unsigned long long)ams1.decode_heap_alloc_count);
+                    if (ams1.decode_heap_alloc_count != 0 || ams1.os_phys_footprint_bytes >= ams1.budget_limit_bytes) all_pass = false;
+                    prt_session_destroy(asess);
+                    prt_engine_destroy(aeng);
+                }
+            }
         }
 
         bench_printf(self, report, "");

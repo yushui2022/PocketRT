@@ -17,6 +17,8 @@
 #if defined(__APPLE__)
 #  include <Accelerate/Accelerate.h>
 #  include <sys/sysctl.h>
+#elif defined(__ANDROID__)
+#  include <sys/system_properties.h>
 #endif
 
 namespace pocketrt {
@@ -424,7 +426,9 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
             backend_ = create_kleidiai_cpu_backend(cfg.num_threads);
             break;
         case PRT_BACKEND_METAL:
+#if defined(__APPLE__)
             backend_ = create_metal_backend(cpu_fallback_.get());
+#endif
             if (!backend_) return PRT_ERR_BACKEND_UNAVAILABLE;
             break;
         case PRT_BACKEND_VULKAN:
@@ -450,8 +454,10 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
     if (hp_.has_vision) {
         if (cfg.vision_accel == PRT_VISION_ACCEL_COREML_ANE ||
             (cfg.vision_accel == PRT_VISION_ACCEL_AUTO && cfg.coreml_vit_bundle_path)) {
+#if defined(__APPLE__)
             auto ane = create_coreml_ane_accelerator(cfg.coreml_vit_bundle_path);
             if (ane && ane->is_available()) vision_accel_ = std::move(ane);
+#endif
         } else if (cfg.vision_accel == PRT_VISION_ACCEL_QNN_HTP ||
                    (cfg.vision_accel == PRT_VISION_ACCEL_AUTO && cfg.qnn_plugin_lib_path)) {
             auto qnn = create_qnn_htp_plugin_accelerator(cfg.qnn_plugin_lib_path);
@@ -983,6 +989,22 @@ prt_status_t EngineImpl::encode_minicpmv47_tile(
     StaticArena& arena,
     float* out_tile_embeds
 ) {
+    // Fast-path: Fixed-shape 448x448 NPU offload (Apple CoreML 16-core ANE or Qualcomm QNN HTP plugin)!
+    // Non-square aspect-ratio HD slices automatically fall through to AMX+GCD CPU SigLIP.
+    if (vision_accel_ && vision_accel_->is_available() &&
+        tile_w == hp_.vis_image_size && tile_h == hp_.vis_image_size) {
+        const uint32_t n_out = meta.tok_w * meta.tok_h;
+        if (vision_accel_->encode_fixed_slice(chw_rgb, tile_w, out_tile_embeds, n_out, hp_.hidden_dim)) {
+            if (vis_tok_embd_sep_ && meta.n_suffix > 0) {
+                for (uint32_t s = 0; s < meta.n_suffix; ++s) {
+                    float* dst = out_tile_embeds + static_cast<size_t>(n_out + s) * hp_.hidden_dim;
+                    read_tensor_row_to_f32(*vis_tok_embd_sep_, meta.suffix_rows[s], hp_.hidden_dim, dst);
+                }
+            }
+            return PRT_OK;
+        }
+    }
+
     StaticArena::Scope tile_scope(arena);
     const uint32_t ps = hp_.vis_patch_size;
     const uint32_t pos_w = tile_w / ps;
@@ -2419,7 +2441,21 @@ prt_status_t prt_probe_capabilities(prt_capabilities_t* out_caps) {
     out_caps->has_vulkan_compute = (vk != nullptr);
     auto qnn = pocketrt::create_qnn_htp_plugin_accelerator(nullptr);
     out_caps->has_qualcomm_qnn_plugin = (qnn && qnn->is_available());
-    std::snprintf(out_caps->device_name, sizeof(out_caps->device_name), "Linux/Android Arm64 Host");
+#  if defined(__ANDROID__)
+    char model[PROP_VALUE_MAX] = {0}, soc[PROP_VALUE_MAX] = {0};
+    __system_property_get("ro.product.model", model);
+    __system_property_get("ro.soc.model", soc);
+    if (soc[0] == '\0') __system_property_get("ro.hardware", soc);
+    if (model[0] != '\0' && soc[0] != '\0') {
+        std::snprintf(out_caps->device_name, sizeof(out_caps->device_name), "%s (%s)", model, soc);
+    } else if (model[0] != '\0') {
+        std::snprintf(out_caps->device_name, sizeof(out_caps->device_name), "%s", model);
+    } else {
+        std::snprintf(out_caps->device_name, sizeof(out_caps->device_name), "Android Arm64 Device");
+    }
+#  else
+    std::snprintf(out_caps->device_name, sizeof(out_caps->device_name), "Linux Arm64 Host");
+#  endif
 #endif
     return PRT_OK;
 }
