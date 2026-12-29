@@ -411,7 +411,8 @@ public:
         uint32_t,
         uint32_t,
         const uint32_t*,
-        float*
+        float*,
+        float* = nullptr
     ) {
         return false;
     }

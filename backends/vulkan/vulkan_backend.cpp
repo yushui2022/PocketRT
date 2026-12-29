@@ -1208,7 +1208,8 @@ public:
         uint32_t batch_m,
         uint32_t start_pos,
         const uint32_t* pos_ids,
-        float* out_last_logits
+        float* out_last_logits,
+        float* out_last_norm = nullptr
     ) override {
         if (!graph_ready_ || !gpu_usable() || batch_m == 0 ||
             graph_max_batch_ == 0 || start_pos + batch_m > graph_max_seq_) {
@@ -1232,7 +1233,8 @@ public:
                     chunk_m,
                     start_pos + off,
                     pos_ids + off,
-                    is_last ? out_last_logits : nullptr)) {
+                    is_last ? out_last_logits : nullptr,
+                    is_last ? out_last_norm : nullptr)) {
                 graph_kv_owner_ = nullptr;
                 return false;
             }
@@ -1245,7 +1247,8 @@ public:
         uint32_t batch_m,
         uint32_t start_pos,
         const uint32_t* pos_ids,
-        float* out_last_logits
+        float* out_last_logits,
+        float* out_last_norm
     ) {
         if (!gpu_usable()) return false;
 
@@ -1383,7 +1386,9 @@ public:
             emit_bar();
         }
 
-        if (out_last_logits) {
+        if (out_last_norm) {
+            emit_rms(g_ds_out_norm_, batch_m, h);
+        } else if (out_last_logits) {
             emit_rms(g_ds_out_norm_, batch_m, h);
             emit_bar();
             emit_lin(g_ds_out_w_, g_out_weight_.type, 1u, gd_.vocab_size, h, (batch_m - 1u) * h);
@@ -1394,7 +1399,12 @@ public:
             return false;
         }
 
-        if (out_last_logits) {
+        if (out_last_norm) {
+            const VkDeviceSize row_bytes = static_cast<VkDeviceSize>(h) * sizeof(float);
+            const VkDeviceSize norm_off = g_x_norm_off_ + static_cast<VkDeviceSize>(batch_m - 1u) * row_bytes;
+            invalidate_buffer(graph_act_buf_, norm_off, row_bytes);
+            std::memcpy(out_last_norm, act_base + norm_off, static_cast<size_t>(row_bytes));
+        } else if (out_last_logits) {
             const VkDeviceSize l_bytes = static_cast<VkDeviceSize>(gd_.vocab_size) * sizeof(float);
             invalidate_buffer(graph_act_buf_, g_logits_off_, l_bytes);
             std::memcpy(out_last_logits, act_base + g_logits_off_, static_cast<size_t>(l_bytes));

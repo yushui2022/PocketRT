@@ -2482,11 +2482,32 @@ prt_status_t EngineImpl::forward_llm_embeddings(
     }
 
     // Fast path: whole-model single-VkCommandBuffer fused GPU execution (0 per-layer fences!)
-    const bool graph_eligible = (!pos_4d && !deepstack && !active_logit_rows);
-    if (graph_eligible && backend_->forward_llm_graph(&kv_cache, input_embeds, batch_m, start_pos, pos_ids, out_last_logits)) {
-        kv_cache.advance_seq_len(start_pos + batch_m);
-        kv_cache.advance_rope_pos(batch_m);
-        return PRT_OK;
+    const bool use_sparse_head = (out_last_logits && active_logit_rows && num_active_logit_rows > 0 &&
+                                  num_active_logit_rows * 8u < hp_.vocab_size &&
+                                  tokenizer_.vocab_size() <= hp_.vocab_size);
+    const bool graph_eligible = (!pos_4d && !deepstack);
+    if (graph_eligible) {
+        bool graph_ok = false;
+        if (use_sparse_head) {
+            if (backend_->forward_llm_graph(&kv_cache, input_embeds, batch_m, start_pos, pos_ids, nullptr, x_norm)) {
+                backend_->matvec_rows(output_weight_->type, output_weight_->data, x_norm, out_last_logits,
+                                      active_logit_rows, num_active_logit_rows, h, arena);
+                if (hp_.logit_scale != 1.0f) {
+                    for (uint32_t k = 0; k < num_active_logit_rows; ++k) {
+                        const uint32_t v = active_logit_rows[k];
+                        if (v < hp_.vocab_size) out_last_logits[v] *= hp_.logit_scale;
+                    }
+                }
+                graph_ok = true;
+            }
+        } else {
+            graph_ok = backend_->forward_llm_graph(&kv_cache, input_embeds, batch_m, start_pos, pos_ids, out_last_logits, nullptr);
+        }
+        if (graph_ok) {
+            kv_cache.advance_seq_len(start_pos + batch_m);
+            kv_cache.advance_rope_pos(batch_m);
+            return PRT_OK;
+        }
     }
     // Never silently fall back to an empty CPU KV cache if this session already populated
     // GPU-resident KV history at [0..start_pos) (e.g. interrupted by backgrounding or DEVICE_LOST).
