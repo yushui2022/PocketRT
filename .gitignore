@@ -1,0 +1,36 @@
+# Build outputs
+build/
+build-*/
+.build/
+.swiftpm/
+DerivedData/
+*.xcframework/
+*.dSYM/
+*.o
+*.a
+*.so
+*.dylib
+*.metallib
+*.air
+*.spv
+
+# Android / Gradle
+.gradle/
+local.properties
+sdk-android/build/
+apps/android-showcase/build/
+*.iml
+*.apk
+*.aab
+*.aar
+
+# Models & benchmark artifacts
+models/*.gguf
+*.gguf
+*.mbin
+/tmp_*
+
+# OS & Editors
+.DS_Store
+.vscode/
+.idea/

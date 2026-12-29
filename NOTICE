@@ -1,0 +1,28 @@
+PocketRT
+Copyright (c) 2026 Orlando Liu and PocketRT Contributors
+Licensed under the MIT License (see LICENSE).
+
+Third-Party Open-Source Specifications, Patterns & Attribution:
+===============================================================
+
+1. GGUF Binary File Format & Block Quantization Layouts (Q4_0, Q8_0, Q4_K)
+   Compatible with the open GGUF v2/v3 specification and block quantization
+   structures originated by Georgi Gerganov and ggml contributors:
+     https://github.com/ggml-org/ggml
+     Copyright (c) 2023-2026 Georgi Gerganov (MIT License)
+
+2. Arm64 SIMD / Integer Dot-Product Micro-Kernel Patterns
+   Inspired by AArch64 NEON / dotprod / i8mm integer micro-kernel scheduling
+   patterns pioneered by Arm KleidiAI:
+     https://github.com/ARM-software/kleidiai
+     Copyright (c) 2024-2026 Arm Limited and/or its affiliates (Apache-2.0 / BSD-3-Clause)
+
+3. Platform System Frameworks & Optional Vendor Accelerators
+   - Apple Metal, Accelerate, CoreVideo, and CoreML are system frameworks of
+     Apple Inc. linked dynamically from iOS / macOS SDKs (0 bytes bundled).
+   - Khronos Vulkan 1.1+ interfaces follow the Vulkan Specification (Apache-2.0)
+     and are resolved dynamically via libvulkan.so on Android / Linux.
+   - The optional Qualcomm QNN vision offload plugin (backends/qnn_plugin)
+     dynamically resolves Qualcomm AI Engine Direct (QAIRT / QNN) runtime
+     symbols via dlopen("libQnnHtp.so") when deployed on Snapdragon devices;
+     no proprietary Qualcomm SDK binaries are bundled in this repository.
