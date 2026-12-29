@@ -1,0 +1,296 @@
+#ifndef POCKET_RT_H
+#define POCKET_RT_H
+
+/*
+ * PocketRT — Ultra-Lightweight Cross-Platform Heterogeneous Multimodal Runtime
+ * Single-Header Stable C ABI (iOS / Android / macOS / Linux)
+ *
+ * License: MIT
+ */
+
+#include <stddef.h>
+#include <stdint.h>
+#include <stdbool.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#if defined(_WIN32)
+#  define PRT_API __declspec(dllexport)
+#elif defined(__GNUC__) || defined(__clang__)
+#  define PRT_API __attribute__((visibility("default")))
+#else
+#  define PRT_API
+#endif
+
+#define PRT_ABI_VERSION_MAJOR 0
+#define PRT_ABI_VERSION_MINOR 1
+#define PRT_ABI_VERSION_PATCH 0
+
+/* ── Status Codes ─────────────────────────────────────────────────────── */
+
+typedef enum prt_status_e {
+    PRT_OK                        = 0,
+    PRT_ERR_INVALID_ARGUMENT      = -1,
+    PRT_ERR_IO_MMAP_FAILED        = -2,
+    PRT_ERR_CORRUPT_GGUF          = -3,
+    PRT_ERR_UNSUPPORTED_ARCH      = -4,
+    PRT_ERR_UNSUPPORTED_QUANT     = -5,
+    PRT_ERR_MEMORY_BUDGET_EXCEEDED= -6,
+    PRT_ERR_BACKEND_UNAVAILABLE   = -7,
+    PRT_ERR_SCHEMA_INVALID        = -8,
+    PRT_ERR_CANCELLED             = -9,
+    PRT_ERR_INTERNAL              = -100
+} prt_status_t;
+
+/* ── Hardware Backends & Memory Tiers ─────────────────────────────────── */
+
+typedef enum prt_backend_type_e {
+    PRT_BACKEND_AUTO         = 0, /* Metal on Apple, Vulkan->KleidiAI on Android */
+    PRT_BACKEND_CPU_REF      = 1, /* Unoptimized FP32 scalar reference (Oracle)  */
+    PRT_BACKEND_KLEIDIAI_CPU = 2, /* Arm64 NEON dotprod/i8mm + Accelerate SIMD   */
+    PRT_BACKEND_METAL        = 3, /* Apple Metal GPU (A15-A20 / M-Series)        */
+    PRT_BACKEND_VULKAN       = 4  /* Android / Linux Khronos Vulkan 1.1+ Compute */
+} prt_backend_type_t;
+
+typedef enum prt_vision_accel_e {
+    PRT_VISION_ACCEL_AUTO       = 0, /* CoreML ANE (iOS) / QNN HTP (Snapdragon) / GPU */
+    PRT_VISION_ACCEL_GPU_SHARED = 1, /* Same GPU backend as LLM decoder               */
+    PRT_VISION_ACCEL_COREML_ANE = 2, /* Apple Neural Engine fixed-shape CoreML ViT    */
+    PRT_VISION_ACCEL_QNN_HTP    = 3  /* Qualcomm QNN Hexagon HTP dynamic plugin       */
+} prt_vision_accel_t;
+
+typedef enum prt_memory_tier_e {
+    PRT_MEM_TIER_AUTO          = 0, /* Auto-detect device physical RAM            */
+    PRT_MEM_TIER_4GB_STRICT    = 1, /* <350MB dirty RAM, Q8_0 KV, <=4 HD slices   */
+    PRT_MEM_TIER_6GB_BALANCED  = 2, /* <600MB dirty RAM, Q8_0 KV, <=6 HD slices   */
+    PRT_MEM_TIER_8GB_PRO       = 3  /* <1200MB dirty RAM, Q8_0/FP16 KV, <=9 slices*/
+} prt_memory_tier_t;
+
+typedef enum prt_pixel_format_e {
+    PRT_PIXEL_RGBA8888 = 0, /* 4 bytes/px interleaved R,G,B,A                */
+    PRT_PIXEL_BGRA8888 = 1, /* iOS CVPixelBuffer / CGImage default B,G,R,A   */
+    PRT_PIXEL_RGB888   = 2, /* 3 bytes/px interleaved R,G,B                  */
+    PRT_PIXEL_NV12     = 3  /* Bi-planar YUV 4:2:0 (Y plane + interleaved UV)*/
+} prt_pixel_format_t;
+
+typedef enum prt_model_family_e {
+    PRT_FAMILY_UNKNOWN    = 0,
+    PRT_FAMILY_MINICPM_V  = 1, /* MiniCPM-V 4.7 1B / MiniCPM-OCR 1.0 / MiniCPM5 */
+    PRT_FAMILY_QWEN3_VL   = 2, /* Qwen2-VL / Qwen3-VL 0.6B - 2B                 */
+    PRT_FAMILY_LFM2_VL    = 3, /* LiquidAI LFM2.5-VL 450M - 1.6B                */
+    PRT_FAMILY_SMOLVLM2   = 4  /* HuggingFace SmolVLM2 500M                     */
+} prt_model_family_t;
+
+/* ── Capability & Telemetry Structs ───────────────────────────────────── */
+
+typedef struct prt_capabilities_s {
+    uint64_t total_physical_ram_bytes;
+    prt_memory_tier_t recommended_tier;
+    uint32_t cpu_logical_cores;
+    bool has_arm_neon;
+    bool has_arm_dotprod;
+    bool has_arm_i8mm;
+    bool has_apple_metal;
+    bool has_apple_coreml_ane;
+    bool has_vulkan_compute;
+    bool has_qualcomm_qnn_plugin;
+    char device_name[128];
+} prt_capabilities_t;
+
+typedef struct prt_memory_stats_s {
+    uint64_t mmap_clean_weight_bytes;   /* Clean read-only mapped GGUF pages      */
+    uint64_t arena_capacity_bytes;      /* Static activation scratchpad capacity  */
+    uint64_t arena_peak_used_bytes;     /* Peak scratchpad watermark              */
+    uint64_t kv_cache_allocated_bytes;  /* Quantized Q8_0 KV ring/pool allocation */
+    uint64_t os_phys_footprint_bytes;   /* Kernel dirty RAM (iOS Jetsam metric!)  */
+    uint64_t budget_limit_bytes;        /* Enforced dirty RAM ceiling             */
+    uint64_t decode_heap_alloc_count;   /* Must remain 0 during decode loop       */
+} prt_memory_stats_t;
+
+typedef struct prt_perf_metrics_s {
+    double vision_preprocess_ms;
+    double vision_encode_ms;
+    double prefill_ms;
+    double decode_ms;
+    uint32_t prompt_tokens;
+    uint32_t visual_tokens;
+    uint32_t visual_patches_total;
+    uint32_t visual_patches_cached;     /* Patches skipped via template cache     */
+    uint32_t generated_tokens_total;    /* Total tokens in output                 */
+    uint32_t jump_ahead_tokens_fast;    /* Deterministic JSON tokens fast-forwarded*/
+    uint32_t model_forward_steps;       /* Actual serial decode weight-read steps */
+    double effective_tokens_per_sec;    /* generated_tokens_total / (decode_ms/1e3)*/
+    double single_step_tokens_per_sec;  /* model_forward_steps / (decode_ms/1e3)  */
+    double effective_bandwidth_gbps;    /* Measured DRAM weight read throughput   */
+} prt_perf_metrics_t;
+
+/* ── Configuration & Image Views ──────────────────────────────────────── */
+
+typedef struct prt_engine_config_s {
+    prt_backend_type_t backend;
+    prt_vision_accel_t vision_accel;
+    prt_memory_tier_t memory_tier;
+    uint32_t max_context_tokens;        /* 0 = auto from memory_tier (e.g. 2048)  */
+    uint32_t max_image_slices;          /* 0 = auto (4 on 4GB, 9 on 8GB+)         */
+    uint32_t num_threads;               /* 0 = auto optimal performance cores     */
+    uint64_t max_dirty_ram_bytes;       /* 0 = auto from tier (350MB for 4GB)     */
+    const char* coreml_vit_bundle_path; /* Optional .mlmodelc path for Apple ANE  */
+    const char* qnn_plugin_lib_path;    /* Optional libpocketrt_qnn.so path       */
+    bool enable_template_patch_cache;   /* Reuse shared screenshot header patches */
+    bool enable_prefix_kv_pinning;      /* Lock system/schema KV prefix across runs*/
+} prt_engine_config_t;
+
+typedef struct prt_image_view_s {
+    prt_pixel_format_t format;
+    uint32_t width;
+    uint32_t height;
+    uint32_t stride_bytes;              /* Row bytes for plane 0 (0 = tight)      */
+    const uint8_t* plane0_data;         /* RGBA/BGRA/RGB pixels or NV12 Y plane   */
+    const uint8_t* plane1_data;         /* NV12 interleaved UV plane (optional)   */
+    uint32_t plane1_stride_bytes;
+    void* platform_native_handle;       /* Optional CVPixelBufferRef / AHardwareBuffer* */
+} prt_image_view_t;
+
+typedef struct prt_generation_options_s {
+    uint32_t max_new_tokens;            /* Default 256                            */
+    float temperature;                  /* 0.0f = deterministic greedy            */
+    int32_t seed;                       /* RNG seed when temperature > 0          */
+    const char* json_schema;            /* Optional JSON Schema -> Jump-Ahead FSM */
+    bool enable_jump_ahead_fsm;         /* Default true when json_schema != NULL  */
+} prt_generation_options_t;
+
+/* Return false from callback to abort generation early. */
+typedef bool (*prt_token_callback_fn)(
+    const char* token_utf8,
+    uint32_t token_id,
+    bool is_jump_ahead_fast_token,
+    void* user_data
+);
+
+/* Opaque Handles */
+typedef struct prt_engine_s prt_engine_t;
+typedef struct prt_session_s prt_session_t;
+
+/* ── Lifecycle & Probing API ──────────────────────────────────────────── */
+
+PRT_API const char* prt_version_string(void);
+PRT_API const char* prt_status_message(prt_status_t status);
+PRT_API prt_status_t prt_probe_capabilities(prt_capabilities_t* out_caps);
+PRT_API prt_engine_config_t prt_default_engine_config(void);
+PRT_API prt_generation_options_t prt_default_generation_options(void);
+
+/* Load GGUF model via read-only mmap and initialize hardware backend + static arena. */
+PRT_API prt_status_t prt_engine_create(
+    const char* gguf_model_path,
+    const prt_engine_config_t* config,
+    prt_engine_t** out_engine
+);
+
+PRT_API void prt_engine_destroy(prt_engine_t* engine);
+
+PRT_API prt_model_family_t prt_engine_model_family(const prt_engine_t* engine);
+PRT_API prt_backend_type_t prt_engine_active_backend(const prt_engine_t* engine);
+PRT_API uint64_t prt_engine_weight_bytes(const prt_engine_t* engine);
+PRT_API prt_status_t prt_engine_get_memory_stats(
+    const prt_engine_t* engine,
+    prt_memory_stats_t* out_stats
+);
+
+/* Set background/foreground state explicitly on iOS to guard Metal command submission. */
+PRT_API void prt_engine_notify_app_foreground(prt_engine_t* engine, bool is_foreground);
+
+/* ── Session & High-Level Structured Multimodal APIs ──────────────────── */
+
+PRT_API prt_status_t prt_session_create(
+    prt_engine_t* engine,
+    prt_session_t** out_session
+);
+
+PRT_API void prt_session_reset(prt_session_t* session, bool keep_pinned_prefix);
+PRT_API void prt_session_destroy(prt_session_t* session);
+
+/* Pin a system prompt / schema prefix into the quantized KV cache for 0-cost reuse. */
+PRT_API prt_status_t prt_session_pin_system_prefix(
+    prt_session_t* session,
+    const char* system_prompt_utf8
+);
+
+/*
+ * General multimodal / text generation (supports optional JSON Schema constraint).
+ * Writes NUL-terminated UTF-8 output into out_text_buf.
+ */
+PRT_API prt_status_t prt_session_generate(
+    prt_session_t* session,
+    const char* prompt_utf8,
+    const prt_image_view_t* optional_image,
+    const prt_generation_options_t* options,
+    prt_token_callback_fn callback,
+    void* callback_user_data,
+    char* out_text_buf,
+    size_t out_text_buf_cap,
+    size_t* out_text_len,
+    prt_perf_metrics_t* out_metrics
+);
+
+/*
+ * Scenario 1: Offline Receipt / Document / Screenshot -> Strictly Valid Typed JSON.
+ * Uses Compressed FSM Jump-Ahead Decoding to fast-forward deterministic JSON keys.
+ */
+PRT_API prt_status_t prt_extract_json(
+    prt_session_t* session,
+    const prt_image_view_t* image,
+    const char* instruction_utf8,
+    const char* json_schema_utf8,
+    char* out_json_buf,
+    size_t out_json_buf_cap,
+    size_t* out_json_len,
+    prt_perf_metrics_t* out_metrics
+);
+
+/*
+ * Scenario 2: In-App Offline Function Calling & Multimodal Intent Router.
+ * tools_json_utf8 accepts an array of tool definitions:
+ *   [{"name":"add_expense","description":"...","parameters":{...JSON Schema...}}]
+ * Outputs strictly valid JSON: {"tool":"<name>","arguments":{...}}
+ */
+PRT_API prt_status_t prt_route_tool_call(
+    prt_session_t* session,
+    const char* user_query_utf8,
+    const prt_image_view_t* optional_image,
+    const char* tools_json_utf8,
+    char* out_tool_call_json_buf,
+    size_t out_tool_call_json_cap,
+    size_t* out_tool_call_len,
+    prt_perf_metrics_t* out_metrics
+);
+
+/*
+ * Scenario 1B: Asynchronous NPU + GPU Overlapped Album / Document Batch Pipeline.
+ * Encodes image N+1 on Vision queue while decoding JSON for image N on LLM queue.
+ */
+typedef void (*prt_batch_item_callback_fn)(
+    size_t item_index,
+    prt_status_t item_status,
+    const char* json_utf8,
+    const prt_perf_metrics_t* item_metrics,
+    void* user_data
+);
+
+PRT_API prt_status_t prt_extract_json_batch_pipelined(
+    prt_engine_t* engine,
+    const prt_image_view_t* images,
+    size_t num_images,
+    const char* instruction_utf8,
+    const char* json_schema_utf8,
+    prt_batch_item_callback_fn item_callback,
+    void* user_data,
+    prt_perf_metrics_t* out_aggregate_metrics
+);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* POCKET_RT_H */
