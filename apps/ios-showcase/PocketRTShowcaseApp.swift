@@ -60,6 +60,8 @@ struct PocketRTShowcaseApp: App {
                 AppDivider()
 
                 TabView {
+                    ChatView()
+                        .tabItem { Label("Chat", systemImage: "bubble.left.and.bubble.right") }
                     RooflineBenchView()
                         .tabItem { Label("Performance", systemImage: "gauge.medium") }
                     ReceiptExtractorView()

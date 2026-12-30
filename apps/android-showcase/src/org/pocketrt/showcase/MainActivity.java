@@ -43,7 +43,9 @@ import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Comparator;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
@@ -62,15 +64,44 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 public final class MainActivity extends Activity {
 
-    private static final int REQ_PICK_IMAGE = 1001;
-    private static final int REQ_PICK_GGUF  = 1002;
+    private static final int REQ_PICK_IMAGE      = 1001;
+    private static final int REQ_PICK_GGUF       = 1002;
+    private static final int REQ_PICK_CHAT_IMAGE = 1003;
 
-    private static final String DEFAULT_SCHEMA =
-            "{\"type\":\"object\",\"properties\":{" +
-            "\"title\":{\"type\":\"string\",\"maxLength\":64}," +
-            "\"summary\":{\"type\":\"string\",\"maxLength\":128}," +
-            "\"value\":{\"type\":\"number\"}" +
-            "}}";
+    private static final String[] SCHEMA_PRESET_NAMES = {"General", "Invoice", "Contact", "Custom"};
+    private static final String[] SCHEMA_PRESETS = {
+            "{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\",\"maxLength\":64},\"summary\":{\"type\":\"string\",\"maxLength\":128},\"value\":{\"type\":\"number\"}}}",
+            "{\"type\":\"object\",\"properties\":{\"merchant\":{\"type\":\"string\",\"maxLength\":48},\"date\":{\"type\":\"string\",\"maxLength\":24},\"currency\":{\"type\":\"string\",\"maxLength\":8},\"total\":{\"type\":\"number\"}}}",
+            "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"maxLength\":48},\"organization\":{\"type\":\"string\",\"maxLength\":64},\"email\":{\"type\":\"string\",\"maxLength\":64},\"phone\":{\"type\":\"string\",\"maxLength\":32}}}",
+            "{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\",\"maxLength\":64},\"value\":{\"type\":\"string\",\"maxLength\":128}}}"
+    };
+    private static final String DEFAULT_SCHEMA = SCHEMA_PRESETS[0];
+
+    private static final String[] STARTER_PROMPTS = {
+            "Explain how KV cache quantization saves memory on mobile GPUs.",
+            "Write a concise lock-free ring buffer in modern C++20.",
+            "Compare Arm64 NEON dot-product and GPU GEMV bottlenecks."
+    };
+
+    private static final class ChatMsg {
+        final boolean isUser;
+        String text;
+        final String modelName;
+        final Bitmap attachedImage;
+        double tokPerSec;
+        int genTokens;
+        double ttftMs;
+        boolean streaming;
+        boolean cancelled;
+
+        ChatMsg(boolean isUser, String text, String modelName, Bitmap img, boolean streaming) {
+            this.isUser = isUser;
+            this.text = text;
+            this.modelName = modelName;
+            this.attachedImage = img;
+            this.streaming = streaming;
+        }
+    }
 
     private static final class ModelEntry {
         final String label;
@@ -165,7 +196,7 @@ public final class MainActivity extends Activity {
     private Bitmap selectedBitmap = null;
 
     // Navigation & Profiler State
-    private int activeTab = 0;   // 0=Performance, 1=Chat, 2=Extract
+    private int activeTab = 0;   // 0=Chat, 1=Performance, 2=Extract
     private int benchMode = 0;   // 0=Roofline, 1=Profiler, 2=Sweep
     private int profPromptTier = 0; // 0=32t, 1=256t, 2=1024t
     private int profMaxTokensIdx = 1; // 0=32, 1=64, 2=128
@@ -181,9 +212,20 @@ public final class MainActivity extends Activity {
     private SweepRun lastSweepRun = null;
     private ImportedRef importedRef = null;
 
-    // Chat toggle states
+    // Chat state
+    private final List<ChatMsg> chatMessages = new ArrayList<>();
     private boolean chatSkipThink = true;
-    private boolean chatAttachImg = false;
+    private int chatMaxTokens = 256;
+    private Bitmap chatPendingBitmap = null;
+
+    // Extract state
+    private int extractPresetIdx = 0;
+    private boolean extractShowRawSchema = false;
+    private int extractOutputTab = 0; // 0=Fields, 1=JSON
+    private String lastExtractRaw = "";
+    private boolean lastExtractValid = false;
+    private int lastExtractJumpAhead = 0;
+    private String lastExtractTelemetry = "";
 
     // Top bar views
     private TextView tvMemTag;
@@ -197,10 +239,11 @@ public final class MainActivity extends Activity {
 
     // Bottom nav views
     private final View[] navIndicators = new View[3];
+    private final DesignSystem.NavIconView[] navIcons = new DesignSystem.NavIconView[3];
     private final TextView[] navLabels = new TextView[3];
     private final View[] tabPanels = new View[3];
 
-    // Tab 0: Performance Profiler views
+    // Performance Profiler views
     private Button btnModeKernel;
     private Button btnModeModel;
     private Button btnModeSweep;
@@ -218,28 +261,37 @@ public final class MainActivity extends Activity {
     private LinearLayout llHistorySection;
     private LinearLayout llHistoryCard;
 
-    // Tab 1: Chat views
-    private Button btnToggleThink;
-    private Button btnToggleImg;
-    private EditText etPrompt;
-    private LinearLayout llChatEmpty;
-    private TextView tvChatLog;
+    // Chat views
+    private TextView tvChatModelTitle;
+    private TextView tvChatKvTag;
+    private Button btnNewChat;
     private ScrollView svChat;
-    private TextView tvChatMetrics;
+    private LinearLayout llChatWelcome;
+    private TextView tvChatWelcomeSub;
+    private LinearLayout llChatStarters;
+    private LinearLayout llChatMessages;
+    private LinearLayout llChatAttachStrip;
+    private ImageView ivChatAttachThumb;
+    private Button btnChatAttach;
+    private Button btnToggleThink;
+    private Button btnChatMaxTok;
+    private EditText etPrompt;
     private Button btnSend;
     private Button btnStopChat;
 
-    // Tab 2: Extract views
+    // Extract views
     private ImageView ivPreview;
     private TextView tvImageStatus;
     private EditText etExtractInput;
+    private final Button[] btnSchemaPresets = new Button[4];
+    private Button btnToggleSchemaEditor;
     private EditText etSchema;
     private Button btnPickImage;
     private Button btnClearImage;
     private Button btnExtract;
     private Button btnStopExtract;
-    private TextView tvExtractMetrics;
-    private TextView tvExtractOut;
+    private LinearLayout llExtractOutSection;
+    private LinearLayout llExtractOutCard;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -417,10 +469,10 @@ public final class MainActivity extends Activity {
         root.addView(topBar);
         root.addView(DesignSystem.divider(this));
 
-        // ── 2. Active Tab Content Host ──
+        // ── 2. Active Tab Content Host (Chat | Performance | Extract) ──
         FrameLayout content = new FrameLayout(this);
-        tabPanels[0] = buildPerformanceTab();
-        tabPanels[1] = buildChatTab();
+        tabPanels[0] = buildChatTab();
+        tabPanels[1] = buildPerformanceTab();
         tabPanels[2] = buildExtractTab();
         for (View p : tabPanels) {
             content.addView(p, new FrameLayout.LayoutParams(
@@ -428,7 +480,7 @@ public final class MainActivity extends Activity {
         }
         root.addView(content, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        // ── 3. Bottom Navigation Bar (Flat surface + 2dp indicator — ZERO capsule indicators) ──
+        // ── 3. Bottom Navigation Bar (24dp linear icons + 12sp label + 2dp bar — ZERO capsules) ──
         root.addView(DesignSystem.divider(this));
         LinearLayout navBar = new LinearLayout(this);
         navBar.setOrientation(LinearLayout.HORIZONTAL);
@@ -441,25 +493,32 @@ public final class MainActivity extends Activity {
             return insets;
         });
 
-        final String[] navTitles = {"Performance", "Chat", "Extract"};
+        final String[] navTitles = {"Chat", "Performance", "Extract"};
+        final int[] iconKinds = {1, 0, 2};
         for (int i = 0; i < 3; ++i) {
             final int idx = i;
             LinearLayout item = new LinearLayout(this);
             item.setOrientation(LinearLayout.VERTICAL);
             item.setGravity(Gravity.CENTER_HORIZONTAL);
-            item.setMinimumHeight(dp(56));
+            item.setMinimumHeight(dp(60));
             item.setOnClickListener(v -> selectTab(idx));
 
             View bar = new View(this);
             bar.setBackgroundColor(AppColors.TRANSPARENT);
             item.addView(bar, new LinearLayout.LayoutParams(dp(32), dp(2)));
 
-            TextView lbl = DesignSystem.text(this, navTitles[i], AppType.LABEL, AppType.W_MEDIUM, AppColors.ON_SURFACE_VARIANT, false);
+            DesignSystem.NavIconView icon = new DesignSystem.NavIconView(this, iconKinds[i]);
+            LinearLayout.LayoutParams lpIc = new LinearLayout.LayoutParams(dp(24), dp(24));
+            lpIc.setMargins(0, dp(AppSpacing.S8), 0, dp(AppSpacing.S4));
+            item.addView(icon, lpIc);
+
+            TextView lbl = DesignSystem.text(this, navTitles[i], AppType.CAPTION, AppType.W_MEDIUM, AppColors.ON_SURFACE_VARIANT, false);
             lbl.setGravity(Gravity.CENTER);
-            lbl.setPadding(0, dp(AppSpacing.S12), 0, dp(AppSpacing.S16));
+            lbl.setPadding(0, 0, 0, dp(AppSpacing.S8));
             item.addView(lbl);
 
             navIndicators[i] = bar;
+            navIcons[i] = icon;
             navLabels[i] = lbl;
             navBar.addView(item, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         }
@@ -490,6 +549,7 @@ public final class MainActivity extends Activity {
         DesignSystem.showPickerDialog(this, "Select Local Model", names, selectedModelIdx, idx -> {
             selectedModelIdx = idx;
             btnPickModel.setText(currentModelTitle() + "  ▾");
+            refreshChatHeader();
             if ((benchMode == 1 && modelHistory.isEmpty()) || (benchMode == 2 && lastSweepRun == null)) renderBenchView();
         });
     }
@@ -1609,87 +1669,190 @@ public final class MainActivity extends Activity {
     }
 
     // =========================================================================
-    // TAB 1: LOCAL CHAT (Sleek 8dp Toggle Controls — Zero Stock CheckBox)
+    // TAB 0: CONVERSATIONAL LOCAL CHAT (Real Bubbles + Live Streaming + <think> Fold)
     // =========================================================================
     private View buildChatTab() {
         LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL);
-        col.setPadding(dp(AppSpacing.S16), dp(AppSpacing.S16), dp(AppSpacing.S16), dp(AppSpacing.S16));
+        col.setBackgroundColor(AppColors.BG);
 
-        FrameLayout logHost = new FrameLayout(this);
-        logHost.setBackground(DesignSystem.box(this, AppColors.SURFACE, AppColors.OUTLINE, AppRadius.CARD));
+        // Session Strip: active model + live KV tag + New Chat
+        LinearLayout strip = new LinearLayout(this);
+        strip.setOrientation(LinearLayout.HORIZONTAL);
+        strip.setGravity(Gravity.CENTER_VERTICAL);
+        strip.setBackgroundColor(AppColors.SURFACE);
+        strip.setPadding(dp(AppSpacing.S16), dp(AppSpacing.S4), dp(AppSpacing.S12), dp(AppSpacing.S4));
 
+        tvChatModelTitle = DesignSystem.text(this, currentModelTitle(), AppType.LABEL, AppType.W_MEDIUM, AppColors.ON_SURFACE, false);
+        tvChatModelTitle.setSingleLine(true);
+        tvChatKvTag = DesignSystem.tag(this, "KV 0", AppColors.ON_SURFACE_VARIANT, AppColors.SURFACE_HIGH);
+        tvChatKvTag.setVisibility(View.GONE);
+        btnNewChat = DesignSystem.button(this, "New Chat", ButtonVariant.TEXT);
+        btnNewChat.setOnClickListener(v -> startNewChat());
+
+        strip.addView(tvChatModelTitle);
+        LinearLayout.LayoutParams lpKv = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lpKv.setMargins(dp(AppSpacing.S8), 0, 0, 0);
+        strip.addView(tvChatKvTag, lpKv);
+        strip.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
+        strip.addView(btnNewChat);
+        col.addView(strip);
+        col.addView(DesignSystem.divider(this));
+
+        // Conversational Message Canvas
         svChat = new ScrollView(this);
-        svChat.setPadding(dp(AppSpacing.S16), dp(AppSpacing.S16), dp(AppSpacing.S16), dp(AppSpacing.S16));
-        tvChatLog = DesignSystem.text(this, "", AppType.BODY, AppType.W_REGULAR, AppColors.ON_SURFACE, false);
-        tvChatLog.setTextIsSelectable(true);
-        svChat.addView(tvChatLog);
-        svChat.setVisibility(View.GONE);
+        svChat.setFillViewport(true);
+        svChat.setBackgroundColor(AppColors.BG);
 
-        llChatEmpty = DesignSystem.emptyState(this, "Local Session",
-                "Select a local GGUF model and enter a prompt below to run inference on-device.", null);
+        LinearLayout canvas = new LinearLayout(this);
+        canvas.setOrientation(LinearLayout.VERTICAL);
+        canvas.setPadding(dp(AppSpacing.S16), dp(AppSpacing.S16), dp(AppSpacing.S16), dp(AppSpacing.S16));
 
-        logHost.addView(svChat, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        logHost.addView(llChatEmpty, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
-        col.addView(logHost, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        // Clean Welcome View (Kangaroo mark + 3 tappable starter cards)
+        llChatWelcome = new LinearLayout(this);
+        llChatWelcome.setOrientation(LinearLayout.VERTICAL);
+        llChatWelcome.setGravity(Gravity.CENTER_HORIZONTAL);
+        llChatWelcome.setPadding(0, dp(AppSpacing.S24), 0, dp(AppSpacing.S24));
 
-        tvChatMetrics = DesignSystem.text(this, "Idle · 0 KV tokens", AppType.CAPTION, AppType.W_REGULAR, AppColors.ON_SURFACE_VARIANT, true);
-        tvChatMetrics.setPadding(0, dp(AppSpacing.S8), 0, dp(AppSpacing.S8));
-        col.addView(tvChatMetrics);
+        DesignSystem.BrandLogoView bigLogo = new DesignSystem.BrandLogoView(this);
+        bigLogo.setBackground(DesignSystem.box(this, AppColors.SURFACE, AppColors.OUTLINE, AppRadius.CONTROL));
+        llChatWelcome.addView(bigLogo, new LinearLayout.LayoutParams(dp(48), dp(48)));
 
+        TextView wTitle = DesignSystem.text(this, "Local Offline Chat", AppType.HEADLINE, AppType.W_SEMIBOLD, AppColors.ON_SURFACE, false);
+        wTitle.setPadding(0, dp(AppSpacing.S12), 0, dp(AppSpacing.S4));
+        llChatWelcome.addView(wTitle);
+
+        tvChatWelcomeSub = DesignSystem.text(this, "", AppType.BODY, AppType.W_REGULAR, AppColors.ON_SURFACE_VARIANT, false);
+        tvChatWelcomeSub.setGravity(Gravity.CENTER);
+        tvChatWelcomeSub.setPadding(dp(AppSpacing.S16), 0, dp(AppSpacing.S16), dp(AppSpacing.S24));
+        llChatWelcome.addView(tvChatWelcomeSub);
+
+        llChatStarters = new LinearLayout(this);
+        llChatStarters.setOrientation(LinearLayout.VERTICAL);
+        TextView sHdr = DesignSystem.text(this, "Suggested prompts", AppType.CAPTION, AppType.W_MEDIUM, AppColors.ON_SURFACE_VARIANT, false);
+        sHdr.setPadding(dp(AppSpacing.S4), 0, 0, dp(AppSpacing.S8));
+        llChatStarters.addView(sHdr);
+        for (String starter : STARTER_PROMPTS) {
+            LinearLayout card = new LinearLayout(this);
+            card.setOrientation(LinearLayout.HORIZONTAL);
+            card.setGravity(Gravity.CENTER_VERTICAL);
+            card.setBackground(DesignSystem.box(this, AppColors.SURFACE, AppColors.OUTLINE, AppRadius.CONTROL));
+            card.setPadding(dp(AppSpacing.S12), dp(AppSpacing.S12), dp(AppSpacing.S12), dp(AppSpacing.S12));
+            card.addView(DesignSystem.text(this, starter, AppType.LABEL, AppType.W_MEDIUM, AppColors.ON_SURFACE, false),
+                    new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            TextView arr = DesignSystem.text(this, "↗", AppType.LABEL, AppType.W_MEDIUM, AppColors.ON_SURFACE_VARIANT, false);
+            arr.setPadding(dp(AppSpacing.S8), 0, 0, 0);
+            card.addView(arr);
+            DesignSystem.attachPressFeedback(card);
+            card.setOnClickListener(v -> sendChatPrompt(starter));
+            LinearLayout.LayoutParams lpS = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lpS.setMargins(0, 0, 0, dp(AppSpacing.S8));
+            llChatStarters.addView(card, lpS);
+        }
+        llChatWelcome.addView(llChatStarters, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        llChatMessages = new LinearLayout(this);
+        llChatMessages.setOrientation(LinearLayout.VERTICAL);
+        llChatMessages.setVisibility(View.GONE);
+
+        canvas.addView(llChatWelcome, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        canvas.addView(llChatMessages, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        svChat.addView(canvas);
+        col.addView(svChat, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        // Floating White Composer Dock
+        col.addView(DesignSystem.divider(this));
+        LinearLayout dock = new LinearLayout(this);
+        dock.setOrientation(LinearLayout.VERTICAL);
+        dock.setBackgroundColor(AppColors.SURFACE);
+        dock.setPadding(dp(AppSpacing.S16), dp(AppSpacing.S12), dp(AppSpacing.S16), dp(AppSpacing.S12));
+
+        // Pending image preview strip
+        llChatAttachStrip = new LinearLayout(this);
+        llChatAttachStrip.setOrientation(LinearLayout.HORIZONTAL);
+        llChatAttachStrip.setGravity(Gravity.CENTER_VERTICAL);
+        llChatAttachStrip.setBackground(DesignSystem.box(this, AppColors.BG, AppColors.OUTLINE, AppRadius.CONTROL));
+        llChatAttachStrip.setPadding(dp(AppSpacing.S8), dp(AppSpacing.S8), dp(AppSpacing.S8), dp(AppSpacing.S8));
+        llChatAttachStrip.setVisibility(View.GONE);
+
+        ivChatAttachThumb = new ImageView(this);
+        ivChatAttachThumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        ivChatAttachThumb.setBackground(DesignSystem.box(this, AppColors.SURFACE_HIGH, AppColors.OUTLINE, AppRadius.TAG));
+        LinearLayout.LayoutParams lpTh = new LinearLayout.LayoutParams(dp(44), dp(44));
+        lpTh.setMargins(0, 0, dp(AppSpacing.S12), 0);
+        llChatAttachStrip.addView(ivChatAttachThumb, lpTh);
+
+        LinearLayout attInfo = new LinearLayout(this);
+        attInfo.setOrientation(LinearLayout.VERTICAL);
+        attInfo.addView(DesignSystem.text(this, "Image attached", AppType.LABEL, AppType.W_MEDIUM, AppColors.ON_SURFACE, false));
+        attInfo.addView(DesignSystem.text(this, "Sent with next prompt to VLM", AppType.CAPTION, AppType.W_REGULAR, AppColors.ON_SURFACE_VARIANT, false));
+        llChatAttachStrip.addView(attInfo, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        Button btnRemAtt = DesignSystem.button(this, "Remove", ButtonVariant.TEXT);
+        btnRemAtt.setOnClickListener(v -> {
+            chatPendingBitmap = null;
+            ivChatAttachThumb.setImageDrawable(null);
+            llChatAttachStrip.setVisibility(View.GONE);
+            styleToggleChip(btnChatAttach, false);
+        });
+        llChatAttachStrip.addView(btnRemAtt);
+        LinearLayout.LayoutParams lpStrip = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lpStrip.setMargins(0, 0, 0, dp(AppSpacing.S8));
+        dock.addView(llChatAttachStrip, lpStrip);
+
+        // Compact composer controls row (+ Image | Fast/Reasoning | 256 max)
         LinearLayout optRow = new LinearLayout(this);
         optRow.setOrientation(LinearLayout.HORIZONTAL);
         optRow.setGravity(Gravity.CENTER_VERTICAL);
 
-        btnToggleThink = makeToggleChip("Skip <think>", chatSkipThink);
+        btnChatAttach = makeToggleChip("+ Image", false);
+        btnChatAttach.setOnClickListener(v -> {
+            Intent intent = new Intent(Intent.ACTION_GET_CONTENT);
+            intent.setType("image/*");
+            startActivityForResult(Intent.createChooser(intent, "Attach Image"), REQ_PICK_CHAT_IMAGE);
+        });
+
+        btnToggleThink = makeToggleChip("Fast", false);
         btnToggleThink.setOnClickListener(v -> {
             chatSkipThink = !chatSkipThink;
-            styleToggleChip(btnToggleThink, chatSkipThink);
+            btnToggleThink.setText(chatSkipThink ? "Fast" : "Reasoning");
+            styleToggleChip(btnToggleThink, !chatSkipThink);
         });
 
-        btnToggleImg = makeToggleChip("Attach Image", chatAttachImg);
-        btnToggleImg.setOnClickListener(v -> {
-            chatAttachImg = !chatAttachImg;
-            styleToggleChip(btnToggleImg, chatAttachImg);
+        btnChatMaxTok = makeToggleChip(chatMaxTokens + " max", false);
+        btnChatMaxTok.setOnClickListener(v -> {
+            chatMaxTokens = (chatMaxTokens == 128) ? 256 : ((chatMaxTokens == 256) ? 512 : 128);
+            btnChatMaxTok.setText(chatMaxTokens + " max");
         });
 
-        Button btnReset = DesignSystem.button(this, "Reset KV", ButtonVariant.TEXT);
-        btnReset.setOnClickListener(v -> worker.execute(() -> {
-            if (sessionHandle != 0L) PocketNative.nativeResetSession(sessionHandle, false);
-            ui.post(() -> {
-                tvChatLog.setText("");
-                svChat.setVisibility(View.GONE);
-                llChatEmpty.setVisibility(View.VISIBLE);
-                tvChatMetrics.setText("KV reset · 0 tokens");
-            });
-        }));
+        LinearLayout.LayoutParams lpC1 = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32));
+        lpC1.setMargins(0, 0, dp(AppSpacing.S8), 0);
+        LinearLayout.LayoutParams lpC2 = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32));
+        lpC2.setMargins(0, 0, dp(AppSpacing.S8), 0);
+        optRow.addView(btnChatAttach, lpC1);
+        optRow.addView(btnToggleThink, lpC2);
+        optRow.addView(btnChatMaxTok, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)));
+        dock.addView(optRow);
 
-        LinearLayout.LayoutParams lpT1 = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(36));
-        lpT1.setMargins(0, 0, dp(AppSpacing.S8), 0);
-        optRow.addView(btnToggleThink, lpT1);
-        optRow.addView(btnToggleImg, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(36)));
-        optRow.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
-        optRow.addView(btnReset);
-        col.addView(optRow);
-
+        // Input + Send / Stop row
         LinearLayout inRow = new LinearLayout(this);
         inRow.setOrientation(LinearLayout.HORIZONTAL);
-        inRow.setGravity(Gravity.CENTER_VERTICAL);
+        inRow.setGravity(Gravity.BOTTOM);
         inRow.setPadding(0, dp(AppSpacing.S8), 0, 0);
 
         etPrompt = new EditText(this);
-        etPrompt.setHint("Enter prompt...");
+        etPrompt.setHint("Message PocketRT...");
         etPrompt.setTextColor(AppColors.ON_SURFACE);
         etPrompt.setHintTextColor(AppColors.ON_SURFACE_VARIANT);
         etPrompt.setTextSize(TypedValue.COMPLEX_UNIT_SP, AppType.BODY);
         etPrompt.setTypeface(DesignSystem.font(AppType.W_REGULAR));
-        etPrompt.setBackground(DesignSystem.box(this, AppColors.SURFACE, AppColors.OUTLINE_STRONG, AppRadius.CONTROL));
+        etPrompt.setBackground(DesignSystem.box(this, AppColors.BG, AppColors.OUTLINE_STRONG, AppRadius.CONTROL));
         etPrompt.setPadding(dp(AppSpacing.S12), dp(AppSpacing.S12), dp(AppSpacing.S12), dp(AppSpacing.S12));
         etPrompt.setMinHeight(dp(48));
-        etPrompt.setMaxLines(3);
+        etPrompt.setMaxLines(4);
 
         btnSend = DesignSystem.button(this, "Send", ButtonVariant.FILLED);
-        btnSend.setOnClickListener(v -> runChatAsync());
+        btnSend.setOnClickListener(v -> sendChatPrompt(etPrompt.getText().toString()));
 
         btnStopChat = DesignSystem.button(this, "Stop", ButtonVariant.OUTLINED);
         btnStopChat.setTextColor(AppColors.ERROR);
@@ -1701,9 +1864,212 @@ public final class MainActivity extends Activity {
         inRow.addView(etPrompt, lpEt);
         inRow.addView(btnSend, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(48)));
         inRow.addView(btnStopChat, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(48)));
-        col.addView(inRow);
+        dock.addView(inRow);
 
+        col.addView(dock);
+        refreshChatHeader();
         return col;
+    }
+
+    private void refreshChatHeader() {
+        if (tvChatModelTitle == null) return;
+        tvChatModelTitle.setText(models.isEmpty() ? "No local model" : currentModelTitle());
+        if (tvChatWelcomeSub != null) {
+            tvChatWelcomeSub.setText(models.isEmpty()
+                    ? "Import a local .gguf model from the top bar to start chatting on-device."
+                    : "Running " + currentModelTitle() + " directly on device with zero network calls.");
+        }
+        if (llChatStarters != null) {
+            llChatStarters.setVisibility(models.isEmpty() ? View.GONE : View.VISIBLE);
+        }
+    }
+
+    private void updateChatKvTag(int used, int max) {
+        if (tvChatKvTag == null) return;
+        if (max <= 0) {
+            tvChatKvTag.setVisibility(View.GONE);
+            return;
+        }
+        tvChatKvTag.setVisibility(View.VISIBLE);
+        tvChatKvTag.setText(String.format(Locale.US, "KV %d/%d", used, max));
+        boolean warn = (double) used / Math.max(1, max) > 0.85;
+        tvChatKvTag.setTextColor(warn ? AppColors.WARNING : AppColors.ON_SURFACE_VARIANT);
+        tvChatKvTag.setBackground(DesignSystem.box(this,
+                warn ? AppColors.WARNING_CONTAINER : AppColors.SURFACE_HIGH, AppColors.OUTLINE, AppRadius.TAG));
+    }
+
+    private void startNewChat() {
+        if (busy.get()) return;
+        chatMessages.clear();
+        chatPendingBitmap = null;
+        if (ivChatAttachThumb != null) ivChatAttachThumb.setImageDrawable(null);
+        if (llChatAttachStrip != null) llChatAttachStrip.setVisibility(View.GONE);
+        if (btnChatAttach != null) styleToggleChip(btnChatAttach, false);
+        llChatMessages.removeAllViews();
+        llChatMessages.setVisibility(View.GONE);
+        llChatWelcome.setVisibility(View.VISIBLE);
+        worker.execute(() -> {
+            if (sessionHandle != 0L) {
+                PocketNative.nativeResetSession(sessionHandle, false);
+                int max = PocketNative.nativeMaxContextTokens(sessionHandle);
+                ui.post(() -> updateChatKvTag(0, max));
+            }
+        });
+    }
+
+    private String[] splitThinkAndAnswer(String raw) {
+        String s = raw == null ? "" : raw.trim();
+        int open = s.indexOf("<think>");
+        if (open < 0) return new String[]{"", s};
+        String after = s.substring(open + 7);
+        int close = after.indexOf("</think>");
+        if (close >= 0) {
+            return new String[]{after.substring(0, close).trim(), after.substring(close + 8).trim()};
+        }
+        return new String[]{after.trim(), ""};
+    }
+
+    private void renderChatMessages() {
+        llChatMessages.removeAllViews();
+        if (chatMessages.isEmpty()) {
+            llChatMessages.setVisibility(View.GONE);
+            llChatWelcome.setVisibility(View.VISIBLE);
+            return;
+        }
+        llChatWelcome.setVisibility(View.GONE);
+        llChatMessages.setVisibility(View.VISIBLE);
+
+        for (ChatMsg msg : chatMessages) {
+            if (msg.isUser) {
+                llChatMessages.addView(buildUserBubbleRow(msg));
+            } else {
+                llChatMessages.addView(buildAssistantBubbleRow(msg));
+            }
+        }
+        svChat.post(() -> svChat.fullScroll(View.FOCUS_DOWN));
+    }
+
+    private View buildUserBubbleRow(ChatMsg msg) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.END);
+        row.setPadding(dp(48), 0, 0, dp(AppSpacing.S16));
+
+        LinearLayout bubble = new LinearLayout(this);
+        bubble.setOrientation(LinearLayout.VERTICAL);
+        bubble.setBackground(DesignSystem.bubbleBox(this, AppColors.SURFACE_HIGH, AppColors.OUTLINE, 16, 16, 4, 16));
+        bubble.setPadding(dp(AppSpacing.S16), dp(AppSpacing.S12), dp(AppSpacing.S16), dp(AppSpacing.S12));
+
+        if (msg.attachedImage != null) {
+            ImageView iv = new ImageView(this);
+            iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            iv.setImageBitmap(msg.attachedImage);
+            iv.setBackground(DesignSystem.box(this, AppColors.SURFACE, AppColors.OUTLINE, AppRadius.CONTROL));
+            LinearLayout.LayoutParams lpIv = new LinearLayout.LayoutParams(dp(160), dp(120));
+            lpIv.setMargins(0, 0, 0, dp(AppSpacing.S8));
+            bubble.addView(iv, lpIv);
+        }
+
+        TextView tv = DesignSystem.text(this, msg.text, AppType.BODY, AppType.W_REGULAR, AppColors.ON_SURFACE, false);
+        tv.setLineSpacing(0f, 1.25f);
+        tv.setTextIsSelectable(true);
+        bubble.addView(tv);
+
+        row.addView(bubble, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        return row;
+    }
+
+    private View buildAssistantBubbleRow(ChatMsg msg) {
+        LinearLayout wrap = new LinearLayout(this);
+        wrap.setOrientation(LinearLayout.VERTICAL);
+        wrap.setPadding(0, 0, dp(AppSpacing.S16), dp(AppSpacing.S16));
+
+        String[] parts = splitThinkAndAnswer(msg.text);
+        final String thought = parts[0];
+        final String answer = parts[1];
+
+        // Speaker header: 20dp Kangaroo + Model Name + Copy action
+        LinearLayout hdr = new LinearLayout(this);
+        hdr.setOrientation(LinearLayout.HORIZONTAL);
+        hdr.setGravity(Gravity.CENTER_VERTICAL);
+        hdr.setPadding(0, 0, 0, dp(AppSpacing.S8));
+
+        DesignSystem.BrandLogoView miniLogo = new DesignSystem.BrandLogoView(this);
+        LinearLayout.LayoutParams lpMl = new LinearLayout.LayoutParams(dp(20), dp(20));
+        lpMl.setMargins(0, 0, dp(AppSpacing.S8), 0);
+        hdr.addView(miniLogo, lpMl);
+        hdr.addView(DesignSystem.text(this, msg.modelName, AppType.CAPTION, AppType.W_MEDIUM, AppColors.ON_SURFACE_VARIANT, false),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        if (!msg.streaming && !answer.isEmpty()) {
+            TextView tvCopy = DesignSystem.text(this, "Copy", AppType.CAPTION, AppType.W_MEDIUM, AppColors.ON_SURFACE_VARIANT, false);
+            tvCopy.setPadding(dp(AppSpacing.S8), dp(AppSpacing.S4), dp(AppSpacing.S4), dp(AppSpacing.S4));
+            tvCopy.setOnClickListener(v -> {
+                DesignSystem.copyToClipboard(this, "PocketRT Reply", answer);
+                tvCopy.setText("Copied");
+                tvCopy.setTextColor(AppColors.SUCCESS);
+                ui.postDelayed(() -> {
+                    tvCopy.setText("Copy");
+                    tvCopy.setTextColor(AppColors.ON_SURFACE_VARIANT);
+                }, 1400);
+            });
+            hdr.addView(tvCopy);
+        }
+        wrap.addView(hdr);
+
+        // Pure-white asymmetric Assistant card
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(DesignSystem.bubbleBox(this, AppColors.SURFACE, AppColors.OUTLINE, 4, 16, 16, 16));
+        card.setPadding(dp(AppSpacing.S16), dp(AppSpacing.S16), dp(AppSpacing.S16), dp(AppSpacing.S16));
+
+        // Optional collapsible <think> reasoning block
+        if (!thought.isEmpty()) {
+            LinearLayout thinkBox = new LinearLayout(this);
+            thinkBox.setOrientation(LinearLayout.VERTICAL);
+            thinkBox.setBackground(DesignSystem.box(this, AppColors.BG, AppColors.OUTLINE, AppRadius.CONTROL));
+            thinkBox.setPadding(dp(AppSpacing.S12), dp(AppSpacing.S8), dp(AppSpacing.S12), dp(AppSpacing.S8));
+
+            TextView tvThinkHdr = DesignSystem.text(this,
+                    (msg.streaming && answer.isEmpty()) ? "Reasoning... ▾" : "Thought process ▾",
+                    AppType.CAPTION, AppType.W_MEDIUM, AppColors.ON_SURFACE_VARIANT, false);
+            TextView tvThinkBody = DesignSystem.text(this, thought, AppType.CAPTION, AppType.W_REGULAR, AppColors.ON_SURFACE_VARIANT, false);
+            tvThinkBody.setLineSpacing(0f, 1.2f);
+            tvThinkBody.setPadding(0, dp(AppSpacing.S8), 0, 0);
+            tvThinkBody.setVisibility(View.GONE);
+            thinkBox.addView(tvThinkHdr);
+            thinkBox.addView(tvThinkBody);
+            thinkBox.setOnClickListener(v -> {
+                boolean show = tvThinkBody.getVisibility() != View.VISIBLE;
+                tvThinkBody.setVisibility(show ? View.VISIBLE : View.GONE);
+                tvThinkHdr.setText(show ? "Thought process ▴" : "Thought process ▾");
+            });
+            LinearLayout.LayoutParams lpTb = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lpTb.setMargins(0, 0, 0, !answer.isEmpty() ? dp(AppSpacing.S12) : 0);
+            card.addView(thinkBox, lpTb);
+        }
+
+        if (msg.streaming && answer.isEmpty() && thought.isEmpty()) {
+            card.addView(DesignSystem.text(this, "Generating response...", AppType.LABEL, AppType.W_REGULAR, AppColors.ON_SURFACE_VARIANT, false));
+        } else if (!answer.isEmpty()) {
+            TextView tvAns = DesignSystem.text(this, msg.streaming ? (answer + " ▍") : answer,
+                    AppType.BODY, AppType.W_REGULAR, AppColors.ON_SURFACE, false);
+            tvAns.setLineSpacing(0f, 1.3f);
+            tvAns.setTextIsSelectable(true);
+            card.addView(tvAns);
+        }
+        wrap.addView(card, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // Per-message telemetry footer
+        if (!msg.streaming && msg.genTokens > 0) {
+            String meta = msg.cancelled
+                    ? String.format(Locale.US, "Stopped · %d tok", msg.genTokens)
+                    : String.format(Locale.US, "%.1f tok/s · %d tok · %.0f ms TTFT", msg.tokPerSec, msg.genTokens, msg.ttftMs);
+            TextView tvMeta = DesignSystem.text(this, meta, AppType.CAPTION, AppType.W_REGULAR, AppColors.ON_SURFACE_VARIANT, true);
+            tvMeta.setPadding(dp(AppSpacing.S4), dp(AppSpacing.S4), 0, 0);
+            wrap.addView(tvMeta);
+        }
+        return wrap;
     }
 
     private Button makeToggleChip(String title, boolean active) {
@@ -1714,7 +2080,7 @@ public final class MainActivity extends Activity {
         b.setTextSize(TypedValue.COMPLEX_UNIT_SP, AppType.CAPTION);
         b.setTypeface(DesignSystem.font(AppType.W_MEDIUM));
         b.setMinHeight(0);
-        b.setMinimumHeight(dp(36));
+        b.setMinimumHeight(dp(32));
         b.setStateListAnimator(null);
         b.setPadding(dp(AppSpacing.S12), 0, dp(AppSpacing.S12), 0);
         styleToggleChip(b, active);
@@ -1724,47 +2090,47 @@ public final class MainActivity extends Activity {
 
     private void styleToggleChip(Button b, boolean active) {
         b.setBackground(DesignSystem.box(this,
-                active ? AppColors.PRIMARY_CONTAINER : AppColors.SURFACE,
-                active ? AppColors.PRIMARY : AppColors.OUTLINE_STRONG, AppRadius.TAG));
+                active ? AppColors.PRIMARY_CONTAINER : AppColors.BG,
+                active ? AppColors.PRIMARY : AppColors.OUTLINE, AppRadius.TAG));
         b.setTextColor(active ? AppColors.PRIMARY : AppColors.ON_SURFACE_VARIANT);
     }
 
     // =========================================================================
-    // TAB 2: STRUCTURED JSON EXTRACTION (Zero Bundled Demo Receipt)
+    // TAB 2: STRUCTURED JSON EXTRACTION WORKBENCH (Presets + Fields/JSON Inspector)
     // =========================================================================
     private View buildExtractTab() {
         ScrollView sv = new ScrollView(this);
+        sv.setFillViewport(true);
         LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL);
-        col.setPadding(dp(AppSpacing.S16), dp(AppSpacing.S16), dp(AppSpacing.S16), dp(AppSpacing.S24));
+        col.setPadding(dp(AppSpacing.S16), dp(AppSpacing.S16), dp(AppSpacing.S16), dp(AppSpacing.S32));
 
         col.addView(DesignSystem.text(this, "Structured Extraction", AppType.HEADLINE, AppType.W_SEMIBOLD, AppColors.ON_SURFACE, false));
         TextView sub = DesignSystem.text(this, "Schema-constrained JSON output via Jump-Ahead FSM.", AppType.CAPTION, AppType.W_REGULAR, AppColors.ON_SURFACE_VARIANT, false);
         sub.setPadding(0, dp(AppSpacing.S4), 0, dp(AppSpacing.S16));
         col.addView(sub);
 
+        // Source Card with explicit field labels
         LinearLayout inputCard = DesignSystem.card(this);
-        LinearLayout imgRow = new LinearLayout(this);
-        imgRow.setOrientation(LinearLayout.HORIZONTAL);
-        imgRow.setGravity(Gravity.CENTER_VERTICAL);
+        inputCard.addView(DesignSystem.text(this, "Source Document or Photo", AppType.LABEL, AppType.W_MEDIUM, AppColors.ON_SURFACE, false));
+
+        LinearLayout imgBox = new LinearLayout(this);
+        imgBox.setOrientation(LinearLayout.HORIZONTAL);
+        imgBox.setGravity(Gravity.CENTER_VERTICAL);
+        imgBox.setBackground(DesignSystem.box(this, AppColors.BG, AppColors.OUTLINE, AppRadius.CONTROL));
+        imgBox.setPadding(dp(AppSpacing.S12), dp(AppSpacing.S12), dp(AppSpacing.S12), dp(AppSpacing.S12));
 
         ivPreview = new ImageView(this);
         ivPreview.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        ivPreview.setBackground(DesignSystem.box(this, AppColors.SURFACE_HIGH, AppColors.OUTLINE, AppRadius.CONTROL));
+        ivPreview.setBackground(DesignSystem.box(this, AppColors.SURFACE_HIGH, AppColors.OUTLINE, AppRadius.TAG));
         ivPreview.setVisibility(View.GONE);
         LinearLayout.LayoutParams lpImg = new LinearLayout.LayoutParams(dp(56), dp(56));
         lpImg.setMargins(0, 0, dp(AppSpacing.S12), 0);
-        imgRow.addView(ivPreview, lpImg);
+        imgBox.addView(ivPreview, lpImg);
 
-        tvImageStatus = DesignSystem.text(this, "No image selected (optional for VLM)", AppType.LABEL, AppType.W_REGULAR, AppColors.ON_SURFACE_VARIANT, false);
-        imgRow.addView(tvImageStatus, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        tvImageStatus = DesignSystem.text(this, "Optional image input for VLM", AppType.CAPTION, AppType.W_REGULAR, AppColors.ON_SURFACE_VARIANT, false);
+        imgBox.addView(tvImageStatus, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        btnPickImage = DesignSystem.button(this, "Select Image", ButtonVariant.OUTLINED);
-        btnPickImage.setOnClickListener(v -> {
-            Intent intent = new Intent(Intent.ACTION_GET_CONTENT);
-            intent.setType("image/*");
-            startActivityForResult(Intent.createChooser(intent, "Select Image"), REQ_PICK_IMAGE);
-        });
         btnClearImage = DesignSystem.button(this, "Clear", ButtonVariant.TEXT);
         btnClearImage.setVisibility(View.GONE);
         btnClearImage.setOnClickListener(v -> {
@@ -1772,14 +2138,28 @@ public final class MainActivity extends Activity {
             ivPreview.setImageDrawable(null);
             ivPreview.setVisibility(View.GONE);
             btnClearImage.setVisibility(View.GONE);
-            tvImageStatus.setText("No image selected (optional for VLM)");
+            tvImageStatus.setText("Optional image input for VLM");
         });
-        imgRow.addView(btnClearImage);
-        imgRow.addView(btnPickImage);
-        inputCard.addView(imgRow);
+        btnPickImage = DesignSystem.button(this, "Select Image", ButtonVariant.OUTLINED);
+        btnPickImage.setOnClickListener(v -> {
+            Intent intent = new Intent(Intent.ACTION_GET_CONTENT);
+            intent.setType("image/*");
+            startActivityForResult(Intent.createChooser(intent, "Select Image"), REQ_PICK_IMAGE);
+        });
+        imgBox.addView(btnClearImage);
+        imgBox.addView(btnPickImage);
+        LinearLayout.LayoutParams lpImgBox = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lpImgBox.setMargins(0, dp(AppSpacing.S8), 0, dp(AppSpacing.S12));
+        inputCard.addView(imgBox, lpImgBox);
+
+        inputCard.addView(DesignSystem.divider(this));
+
+        TextView lblSrcText = DesignSystem.text(this, "Source Text or Instruction", AppType.LABEL, AppType.W_MEDIUM, AppColors.ON_SURFACE, false);
+        lblSrcText.setPadding(0, dp(AppSpacing.S12), 0, dp(AppSpacing.S8));
+        inputCard.addView(lblSrcText);
 
         etExtractInput = new EditText(this);
-        etExtractInput.setHint("Instruction or source text...");
+        etExtractInput.setHint("Paste text to parse or enter extraction instruction...");
         etExtractInput.setTextColor(AppColors.ON_SURFACE);
         etExtractInput.setHintTextColor(AppColors.ON_SURFACE_VARIANT);
         etExtractInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, AppType.BODY);
@@ -1787,30 +2167,64 @@ public final class MainActivity extends Activity {
         etExtractInput.setBackground(DesignSystem.box(this, AppColors.BG, AppColors.OUTLINE_STRONG, AppRadius.CONTROL));
         etExtractInput.setPadding(dp(AppSpacing.S12), dp(AppSpacing.S12), dp(AppSpacing.S12), dp(AppSpacing.S12));
         etExtractInput.setMinHeight(dp(56));
-        LinearLayout.LayoutParams lpIn = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lpIn.setMargins(0, dp(AppSpacing.S12), 0, dp(AppSpacing.S12));
-        inputCard.addView(etExtractInput, lpIn);
+        etExtractInput.setMaxLines(4);
+        inputCard.addView(etExtractInput, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        inputCard.addView(DesignSystem.text(this, "JSON Schema", AppType.CAPTION, AppType.W_MEDIUM, AppColors.ON_SURFACE_VARIANT, false));
+        LinearLayout.LayoutParams lpCard = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lpCard.setMargins(0, 0, 0, dp(AppSpacing.S16));
+        col.addView(inputCard, lpCard);
+
+        // Target Schema Presets + Collapsible Raw JSON Schema Editor
+        LinearLayout schHdr = new LinearLayout(this);
+        schHdr.setOrientation(LinearLayout.HORIZONTAL);
+        schHdr.setGravity(Gravity.CENTER_VERTICAL);
+        schHdr.addView(DesignSystem.sectionHeader(this, "Target Schema"),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        btnToggleSchemaEditor = DesignSystem.button(this, "Edit Schema", ButtonVariant.TEXT);
+        btnToggleSchemaEditor.setOnClickListener(v -> {
+            extractShowRawSchema = !extractShowRawSchema;
+            etSchema.setVisibility(extractShowRawSchema ? View.VISIBLE : View.GONE);
+            btnToggleSchemaEditor.setText(extractShowRawSchema ? "Hide JSON" : "Edit Schema");
+        });
+        schHdr.addView(btnToggleSchemaEditor);
+        col.addView(schHdr);
+
+        LinearLayout schCard = DesignSystem.card(this);
+        LinearLayout presetBar = new LinearLayout(this);
+        presetBar.setOrientation(LinearLayout.HORIZONTAL);
+        presetBar.setBackground(DesignSystem.box(this, AppColors.SURFACE_HIGH, AppColors.OUTLINE, AppRadius.CONTROL));
+        presetBar.setPadding(dp(AppSpacing.S4), dp(AppSpacing.S4), dp(AppSpacing.S4), dp(AppSpacing.S4));
+        for (int i = 0; i < 4; ++i) {
+            final int idx = i;
+            Button b = makeSegmentButton(SCHEMA_PRESET_NAMES[i]);
+            b.setOnClickListener(v -> selectExtractPreset(idx));
+            btnSchemaPresets[i] = b;
+            presetBar.addView(b, new LinearLayout.LayoutParams(0, dp(36), 1f));
+        }
+        schCard.addView(presetBar);
+
         etSchema = new EditText(this);
         etSchema.setText(DEFAULT_SCHEMA);
         etSchema.setTextColor(AppColors.ON_SURFACE);
         etSchema.setTextSize(TypedValue.COMPLEX_UNIT_SP, AppType.CAPTION);
         etSchema.setTypeface(Typeface.MONOSPACE);
-        etSchema.setBackground(DesignSystem.box(this, AppColors.BG, AppColors.OUTLINE, AppRadius.CONTROL));
+        etSchema.setBackground(DesignSystem.box(this, AppColors.BG, AppColors.OUTLINE_STRONG, AppRadius.CONTROL));
         etSchema.setPadding(dp(AppSpacing.S12), dp(AppSpacing.S12), dp(AppSpacing.S12), dp(AppSpacing.S12));
-        etSchema.setMaxLines(5);
+        etSchema.setMaxLines(6);
+        etSchema.setVisibility(View.GONE);
         LinearLayout.LayoutParams lpSc = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lpSc.setMargins(0, dp(AppSpacing.S8), 0, 0);
-        inputCard.addView(etSchema, lpSc);
+        lpSc.setMargins(0, dp(AppSpacing.S12), 0, 0);
+        schCard.addView(etSchema, lpSc);
 
-        LinearLayout.LayoutParams lpCard = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lpCard.setMargins(0, 0, 0, dp(AppSpacing.S12));
-        col.addView(inputCard, lpCard);
+        LinearLayout.LayoutParams lpSchCard = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lpSchCard.setMargins(0, 0, 0, dp(AppSpacing.S16));
+        col.addView(schCard, lpSchCard);
+        selectExtractPreset(0);
 
+        // Single primary FILLED CTA
         LinearLayout actions = new LinearLayout(this);
         actions.setOrientation(LinearLayout.HORIZONTAL);
-        btnExtract = DesignSystem.button(this, "Extract JSON", ButtonVariant.FILLED);
+        btnExtract = DesignSystem.button(this, "Extract Structured Data", ButtonVariant.FILLED);
         btnExtract.setOnClickListener(v -> runExtractAsync());
         btnStopExtract = DesignSystem.button(this, "Cancel", ButtonVariant.OUTLINED);
         btnStopExtract.setTextColor(AppColors.ERROR);
@@ -1821,21 +2235,143 @@ public final class MainActivity extends Activity {
         lpSt.setMargins(dp(AppSpacing.S8), 0, 0, 0);
         actions.addView(btnStopExtract, lpSt);
         LinearLayout.LayoutParams lpAc = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lpAc.setMargins(0, 0, 0, dp(AppSpacing.S16));
+        lpAc.setMargins(0, 0, 0, dp(AppSpacing.S24));
         col.addView(actions, lpAc);
 
-        LinearLayout outCard = DesignSystem.card(this);
-        tvExtractMetrics = DesignSystem.text(this, "Awaiting extraction run", AppType.CAPTION, AppType.W_REGULAR, AppColors.ON_SURFACE_VARIANT, true);
-        outCard.addView(tvExtractMetrics);
-        tvExtractOut = DesignSystem.text(this, "—", AppType.LABEL, AppType.W_REGULAR, AppColors.ON_SURFACE, true);
-        tvExtractOut.setTypeface(Typeface.MONOSPACE);
-        tvExtractOut.setTextIsSelectable(true);
-        tvExtractOut.setPadding(0, dp(AppSpacing.S12), 0, 0);
-        outCard.addView(tvExtractOut);
-        col.addView(outCard);
+        // Dual-Mode Structured Output Section (Fields | JSON + Copy)
+        llExtractOutSection = new LinearLayout(this);
+        llExtractOutSection.setOrientation(LinearLayout.VERTICAL);
+        llExtractOutSection.setVisibility(View.GONE);
+        LinearLayout outHdr = new LinearLayout(this);
+        outHdr.setOrientation(LinearLayout.HORIZONTAL);
+        outHdr.setGravity(Gravity.CENTER_VERTICAL);
+        outHdr.addView(DesignSystem.sectionHeader(this, "Extracted Output"),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        Button btnCopyJson = DesignSystem.button(this, "Copy JSON", ButtonVariant.TEXT);
+        btnCopyJson.setOnClickListener(v -> {
+            if (!lastExtractRaw.isEmpty()) {
+                DesignSystem.copyToClipboard(this, "PocketRT JSON", lastExtractRaw);
+                btnCopyJson.setText("Copied");
+                btnCopyJson.setTextColor(AppColors.SUCCESS);
+                ui.postDelayed(() -> {
+                    btnCopyJson.setText("Copy JSON");
+                    btnCopyJson.setTextColor(AppColors.ON_SURFACE_VARIANT);
+                }, 1400);
+            }
+        });
+        outHdr.addView(btnCopyJson);
+        llExtractOutSection.addView(outHdr);
+
+        llExtractOutCard = DesignSystem.card(this);
+        llExtractOutSection.addView(llExtractOutCard);
+        col.addView(llExtractOutSection);
 
         sv.addView(col);
         return sv;
+    }
+
+    private void selectExtractPreset(int idx) {
+        extractPresetIdx = idx;
+        for (int i = 0; i < btnSchemaPresets.length; ++i) {
+            styleSegmentButton(btnSchemaPresets[i], i == idx);
+        }
+        etSchema.setText(SCHEMA_PRESETS[idx]);
+        if (idx == 3) {
+            extractShowRawSchema = true;
+            etSchema.setVisibility(View.VISIBLE);
+            btnToggleSchemaEditor.setText("Hide JSON");
+        }
+    }
+
+    private void renderExtractOutput() {
+        if (lastExtractRaw.isEmpty() && lastExtractTelemetry.isEmpty()) {
+            llExtractOutSection.setVisibility(View.GONE);
+            return;
+        }
+        llExtractOutSection.setVisibility(View.VISIBLE);
+        llExtractOutCard.removeAllViews();
+
+        List<String[]> parsedPairs = new ArrayList<>();
+        String prettyJson = lastExtractRaw;
+        if (lastExtractValid && !lastExtractRaw.isEmpty()) {
+            try {
+                JSONObject obj = new JSONObject(lastExtractRaw);
+                prettyJson = obj.toString(2);
+                List<String> keys = new ArrayList<>();
+                Iterator<String> it = obj.keys();
+                while (it.hasNext()) keys.add(it.next());
+                Collections.sort(keys);
+                for (String k : keys) {
+                    Object v = obj.opt(k);
+                    parsedPairs.add(new String[]{k, v == null ? "null" : String.valueOf(v)});
+                }
+            } catch (Throwable ignored) {}
+        }
+
+        // Top tags + Fields / JSON switch
+        LinearLayout topRow = new LinearLayout(this);
+        topRow.setOrientation(LinearLayout.HORIZONTAL);
+        topRow.setGravity(Gravity.CENTER_VERTICAL);
+        topRow.setPadding(0, 0, 0, dp(AppSpacing.S12));
+
+        TextView stTag = DesignSystem.tag(this,
+                lastExtractValid ? "Valid JSON" : (busy.get() ? "Extracting..." : "Raw Output"),
+                lastExtractValid ? AppColors.SUCCESS : AppColors.WARNING,
+                lastExtractValid ? AppColors.SUCCESS_CONTAINER : AppColors.WARNING_CONTAINER);
+        topRow.addView(stTag);
+        if (lastExtractJumpAhead > 0) {
+            TextView jaTag = DesignSystem.tag(this, "+" + lastExtractJumpAhead + " fast tok",
+                    AppColors.PRIMARY, AppColors.PRIMARY_CONTAINER);
+            LinearLayout.LayoutParams lpJa = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lpJa.setMargins(dp(AppSpacing.S8), 0, 0, 0);
+            topRow.addView(jaTag, lpJa);
+        }
+        topRow.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
+
+        if (!parsedPairs.isEmpty()) {
+            LinearLayout sw = new LinearLayout(this);
+            sw.setOrientation(LinearLayout.HORIZONTAL);
+            sw.setBackground(DesignSystem.box(this, AppColors.SURFACE_HIGH, AppColors.OUTLINE, AppRadius.TAG));
+            sw.setPadding(dp(2), dp(2), dp(2), dp(2));
+            Button bF = makeToggleChip("Fields", false);
+            bF.setMinimumHeight(dp(28));
+            bF.setBackground(DesignSystem.box(this, extractOutputTab == 0 ? AppColors.SURFACE : AppColors.TRANSPARENT, 0, AppRadius.TAG));
+            bF.setTextColor(extractOutputTab == 0 ? AppColors.ON_SURFACE : AppColors.ON_SURFACE_VARIANT);
+            bF.setOnClickListener(v -> { extractOutputTab = 0; renderExtractOutput(); });
+
+            Button bJ = makeToggleChip("JSON", false);
+            bJ.setMinimumHeight(dp(28));
+            bJ.setBackground(DesignSystem.box(this, extractOutputTab == 1 ? AppColors.SURFACE : AppColors.TRANSPARENT, 0, AppRadius.TAG));
+            bJ.setTextColor(extractOutputTab == 1 ? AppColors.ON_SURFACE : AppColors.ON_SURFACE_VARIANT);
+            bJ.setOnClickListener(v -> { extractOutputTab = 1; renderExtractOutput(); });
+
+            sw.addView(bF, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(28)));
+            sw.addView(bJ, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(28)));
+            topRow.addView(sw);
+        }
+        llExtractOutCard.addView(topRow);
+
+        if (extractOutputTab == 0 && !parsedPairs.isEmpty()) {
+            for (int i = 0; i < parsedPairs.size(); ++i) {
+                llExtractOutCard.addView(DesignSystem.metricRow(this, parsedPairs.get(i)[0], parsedPairs.get(i)[1],
+                        AppColors.ON_SURFACE, 0f, false, i < parsedPairs.size() - 1));
+            }
+        } else if (!prettyJson.isEmpty()) {
+            TextView tvJson = DesignSystem.text(this, prettyJson, AppType.CAPTION, AppType.W_REGULAR, AppColors.ON_SURFACE, true);
+            tvJson.setTypeface(Typeface.MONOSPACE);
+            tvJson.setTextIsSelectable(true);
+            tvJson.setBackground(DesignSystem.box(this, AppColors.BG, AppColors.OUTLINE, AppRadius.CONTROL));
+            tvJson.setPadding(dp(AppSpacing.S12), dp(AppSpacing.S12), dp(AppSpacing.S12), dp(AppSpacing.S12));
+            llExtractOutCard.addView(tvJson, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        }
+
+        if (!lastExtractTelemetry.isEmpty()) {
+            View d = DesignSystem.divider(this);
+            LinearLayout.LayoutParams lpD = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1));
+            lpD.setMargins(0, dp(AppSpacing.S12), 0, dp(AppSpacing.S8));
+            llExtractOutCard.addView(d, lpD);
+            llExtractOutCard.addView(DesignSystem.text(this, lastExtractTelemetry, AppType.CAPTION, AppType.W_REGULAR, AppColors.ON_SURFACE_VARIANT, true));
+        }
     }
 
     // =========================================================================
@@ -1847,6 +2383,7 @@ public final class MainActivity extends Activity {
             boolean sel = (i == idx);
             tabPanels[i].setVisibility(sel ? View.VISIBLE : View.GONE);
             navIndicators[i].setBackgroundColor(sel ? AppColors.PRIMARY : AppColors.TRANSPARENT);
+            navIcons[i].setTintColor(sel ? AppColors.PRIMARY : AppColors.ON_SURFACE_VARIANT);
             navLabels[i].setTextColor(sel ? AppColors.PRIMARY : AppColors.ON_SURFACE_VARIANT);
             navLabels[i].setTypeface(DesignSystem.font(sel ? AppType.W_SEMIBOLD : AppType.W_MEDIUM));
         }
@@ -1991,6 +2528,7 @@ public final class MainActivity extends Activity {
             tvStatus.setText(String.format(Locale.US, "%s · %.0f ms · %s · %d ctx · %.0f MB mmap",
                     target.label, loadMs, backendLabel(activeBe), maxCtx, mmapMb));
             tvMemTag.setText(String.format(Locale.US, "%.1f MB", dirtyMb));
+            updateChatKvTag(0, maxCtx);
         });
         return true;
     }
@@ -2015,61 +2553,109 @@ public final class MainActivity extends Activity {
         });
     }
 
-    private void runChatAsync() {
+    private void sendChatPrompt(String rawInput) {
         if (models.isEmpty()) {
             tvStatus.setText("Import a local .gguf model first");
             return;
         }
-        String userPrompt = etPrompt.getText().toString().trim();
-        if (userPrompt.isEmpty()) return;
+        String trimmed = rawInput == null ? "" : rawInput.trim();
+        if (trimmed.isEmpty() && chatPendingBitmap == null) return;
         if (!busy.compareAndSet(false, true)) return;
 
-        ModelEntry entry = models.get(selectedModelIdx);
-        int be = selectedBackendCode();
-        int kvQ = profKvQuant;
-        boolean withImg = chatAttachImg && entry.hasVision && selectedBitmap != null;
-        boolean skipThink = chatSkipThink;
-        Bitmap bmp = withImg ? selectedBitmap : null;
+        final ModelEntry entry = models.get(selectedModelIdx);
+        final int be = selectedBackendCode();
+        final int kvQ = profKvQuant;
+        final Bitmap bmp = (entry.hasVision && chatPendingBitmap != null) ? chatPendingBitmap : null;
+        final Bitmap attachedThumb = chatPendingBitmap;
+        final String userText = trimmed.isEmpty() ? "Describe this image." : trimmed;
+        final boolean continueTurn = !chatMessages.isEmpty() && bmp == null;
+        final boolean skipThink = chatSkipThink;
+        final int maxToks = chatMaxTokens;
+
+        etPrompt.setText("");
+        chatPendingBitmap = null;
+        ivChatAttachThumb.setImageDrawable(null);
+        llChatAttachStrip.setVisibility(View.GONE);
+        styleToggleChip(btnChatAttach, false);
+
+        ChatMsg userMsg = new ChatMsg(true, userText, "You", attachedThumb, false);
+        final ChatMsg assistantMsg = new ChatMsg(false, "", entry.label, null, true);
+        chatMessages.add(userMsg);
+        chatMessages.add(assistantMsg);
+        renderChatMessages();
 
         setButtonsRunning(true);
         btnSend.setVisibility(View.GONE);
         btnStopChat.setVisibility(View.VISIBLE);
-        llChatEmpty.setVisibility(View.GONE);
-        svChat.setVisibility(View.VISIBLE);
-        tvChatLog.append("User: " + userPrompt + "\n");
-        etPrompt.setText("");
-        tvChatMetrics.setText("Running inference...");
 
         worker.execute(() -> {
+            final long tStart = System.nanoTime();
+            final double[] ttftHolder = {0.0};
+            final StringBuilder liveAcc = new StringBuilder();
+            final long[] lastUiPush = {0L};
             try {
-                if (!ensureEngineLoadedLocked(entry, be, kvQ)) return;
-                PocketNative.nativeResetSession(sessionHandle, false);
+                if (!ensureEngineLoadedLocked(entry, be, kvQ)) {
+                    ui.post(() -> {
+                        assistantMsg.text = "Failed to load " + entry.label;
+                        assistantMsg.streaming = false;
+                        renderChatMessages();
+                    });
+                    return;
+                }
+                if (!continueTurn) {
+                    PocketNative.nativeResetSession(sessionHandle, false);
+                }
                 PocketNative.nativeClearCancelSession(sessionHandle);
                 double[] m = new double[13];
                 String thinkSuf = skipThink ? "<think>\n\n</think>\n\n" : "";
-                String formatted = withImg
-                        ? userPrompt
-                        : "<|im_start|>user\n" + userPrompt + "<|im_end|>\n<|im_start|>assistant\n" + thinkSuf;
-                String reply = PocketNative.nativeGenerateBitmap(engineHandle, sessionHandle, bmp, formatted, 128, 0.0f, false, m);
+                String formatted = (bmp != null)
+                        ? userText
+                        : "<|im_start|>user\n" + userText + "<|im_end|>\n<|im_start|>assistant\n" + thinkSuf;
+
+                PocketNative.TokenCallback streamCb = piece -> {
+                    long now = System.nanoTime();
+                    if (ttftHolder[0] == 0.0) ttftHolder[0] = (now - tStart) / 1e6;
+                    liveAcc.append(piece);
+                    if (now - lastUiPush[0] >= 80_000_000L) { // smooth streaming UI updates
+                        lastUiPush[0] = now;
+                        final String snap = liveAcc.toString();
+                        ui.post(() -> {
+                            assistantMsg.text = snap;
+                            renderChatMessages();
+                        });
+                    }
+                    return true;
+                };
+
+                String reply = PocketNative.nativeGenerateStreamBitmap(
+                        engineHandle, sessionHandle, bmp, formatted, maxToks, 0.0f, continueTurn, streamCb, m);
                 long[] ms = PocketNative.nativeGetMemoryStats(engineHandle);
                 double dirtyMb = ms[1] / 1048576.0;
-                int ctxTok = PocketNative.nativeCurrentContextTokens(sessionHandle);
-                String out = (reply != null && !reply.isEmpty()) ? reply.trim() : "(empty)";
-                String mline = String.format(Locale.US,
-                        "Prefill %.0f ms · Decode %.1f tok/s (%d tok) · KV %d · %.1f MB · %d allocs",
-                        m[2], m[6], (int) m[4], ctxTok, dirtyMb, ms[3]);
+                int ctxUsed = PocketNative.nativeCurrentContextTokens(sessionHandle);
+                int ctxMax = PocketNative.nativeMaxContextTokens(sessionHandle);
+
+                String finalOut = (reply != null && !reply.trim().isEmpty())
+                        ? reply.trim()
+                        : (liveAcc.length() > 0 ? liveAcc.toString().trim() : "(empty)");
+                double ttft = ttftHolder[0] > 0 ? ttftHolder[0] : m[2];
                 ui.post(() -> {
-                    tvChatLog.append("Model: " + out + "\n\n");
-                    tvChatMetrics.setText(mline);
+                    assistantMsg.text = finalOut;
+                    assistantMsg.tokPerSec = m[6];
+                    assistantMsg.genTokens = (int) m[4];
+                    assistantMsg.ttftMs = ttft;
+                    assistantMsg.streaming = false;
                     tvMemTag.setText(String.format(Locale.US, "%.1f MB", dirtyMb));
-                    svChat.post(() -> svChat.fullScroll(View.FOCUS_DOWN));
+                    updateChatKvTag(ctxUsed, ctxMax);
+                    renderChatMessages();
                 });
             } finally {
                 busy.set(false);
                 ui.post(() -> {
+                    assistantMsg.streaming = false;
                     btnStopChat.setVisibility(View.GONE);
                     btnSend.setVisibility(View.VISIBLE);
                     setButtonsRunning(false);
+                    renderChatMessages();
                 });
             }
         });
@@ -2077,14 +2663,18 @@ public final class MainActivity extends Activity {
 
     private void runExtractAsync() {
         if (models.isEmpty()) {
-            tvExtractMetrics.setText("Import a local .gguf model first");
+            tvStatus.setText("Import a local .gguf model first");
             return;
         }
         String inst = etExtractInput.getText().toString().trim();
         String schema = etSchema.getText().toString().trim();
         if (schema.isEmpty()) schema = DEFAULT_SCHEMA;
         if (inst.isEmpty() && selectedBitmap == null) {
-            tvExtractMetrics.setText("Provide source text or select an image");
+            lastExtractRaw = "";
+            lastExtractValid = false;
+            lastExtractJumpAhead = 0;
+            lastExtractTelemetry = "Provide source text or select an image first.";
+            renderExtractOutput();
             return;
         }
         if (inst.isEmpty()) inst = "Extract the requested fields as JSON.";
@@ -2099,7 +2689,11 @@ public final class MainActivity extends Activity {
 
         setButtonsRunning(true);
         btnStopExtract.setVisibility(View.VISIBLE);
-        tvExtractMetrics.setText("Extracting structured JSON...");
+        lastExtractRaw = "";
+        lastExtractValid = false;
+        lastExtractJumpAhead = 0;
+        lastExtractTelemetry = "Running schema-constrained Jump-Ahead extraction...";
+        renderExtractOutput();
 
         worker.execute(() -> {
             try {
@@ -2111,25 +2705,28 @@ public final class MainActivity extends Activity {
                 long[] ms = PocketNative.nativeGetMemoryStats(engineHandle);
                 double dirtyMb = ms[1] / 1048576.0;
                 boolean valid = false;
-                String pretty = "Extraction returned null";
+                String outRaw = "Extraction returned null";
                 if (raw != null) {
+                    outRaw = raw;
                     try {
-                        pretty = new JSONObject(raw).toString(2);
+                        new JSONObject(raw);
                         valid = true;
-                    } catch (Throwable ignored) {
-                        pretty = raw;
-                    }
+                    } catch (Throwable ignored) {}
                 }
                 final boolean ok = valid;
-                final String outText = pretty;
+                final String finalOut = outRaw;
+                final int ja = (int) m[5];
                 final String mline = String.format(Locale.US,
-                        "%s · Vision %.0f ms · Prefill %.0f ms · %.1f eff tok/s · %d JA · %.1f MB",
-                        ok ? "Valid JSON" : "Raw Output", m[1], m[2], m[6], (int) m[5], dirtyMb);
+                        "%.1f tok/s · Vision %.0f ms · Prefill %.0f ms · Dirty %.1f MB · %d allocs",
+                        m[6], m[1], m[2], dirtyMb, ms[3]);
                 ui.post(() -> {
-                    tvExtractMetrics.setText(mline);
-                    tvExtractMetrics.setTextColor(ok ? AppColors.SUCCESS : AppColors.WARNING);
-                    tvExtractOut.setText(outText);
+                    lastExtractRaw = finalOut;
+                    lastExtractValid = ok;
+                    lastExtractJumpAhead = ja;
+                    lastExtractTelemetry = mline;
                     tvMemTag.setText(String.format(Locale.US, "%.1f MB", dirtyMb));
+                    renderExtractOutput();
+                    DesignSystem.animateReveal(this, llExtractOutCard);
                 });
             } finally {
                 busy.set(false);
@@ -2154,6 +2751,7 @@ public final class MainActivity extends Activity {
         btnPickBackend.setEnabled(!running); btnPickBackend.setAlpha(a);
         btnRunBench.setEnabled(!running); btnRunBench.setAlpha(a);
         btnSend.setEnabled(!running); btnSend.setAlpha(a);
+        btnNewChat.setEnabled(!running); btnNewChat.setAlpha(a);
         btnExtract.setEnabled(!running); btnExtract.setAlpha(a);
     }
 
@@ -2203,6 +2801,7 @@ public final class MainActivity extends Activity {
                 ui.post(() -> {
                     discoverModels();
                     btnPickModel.setText(currentModelTitle() + "  ▾");
+                    refreshChatHeader();
                     tvStatus.setText(String.format(Locale.US, "Imported %s (%.1f MB)", name, mb));
                     if ((benchMode == 1 && modelHistory.isEmpty()) || (benchMode == 2 && lastSweepRun == null)) renderBenchView();
                 });
@@ -2235,6 +2834,18 @@ public final class MainActivity extends Activity {
             } catch (Throwable t) {
                 tvImageStatus.setText("Failed to decode image");
             }
+        } else if (requestCode == REQ_PICK_CHAT_IMAGE) {
+            try (InputStream is = getContentResolver().openInputStream(uri)) {
+                BitmapFactory.Options opts = new BitmapFactory.Options();
+                opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
+                Bitmap bmp = BitmapFactory.decodeStream(is, null, opts);
+                if (bmp != null) {
+                    chatPendingBitmap = bmp;
+                    ivChatAttachThumb.setImageBitmap(bmp);
+                    llChatAttachStrip.setVisibility(View.VISIBLE);
+                    styleToggleChip(btnChatAttach, true);
+                }
+            } catch (Throwable ignored) {}
         } else if (requestCode == REQ_PICK_GGUF) {
             importGgufFromUriAsync(uri);
         }

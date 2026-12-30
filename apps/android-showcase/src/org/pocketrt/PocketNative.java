@@ -43,6 +43,10 @@ public final class PocketNative {
     public static native void nativeTrimUnusedKv(long sessionHandle);
     public static native boolean nativePinSystemPrefix(long sessionHandle, String systemPrompt);
     public static native long[] nativeGetMemoryStats(long engineHandle);
+    public interface TokenCallback {
+        boolean onToken(String piece);
+    }
+
     public static native String nativeGenerateBitmap(
             long engineHandle,
             long sessionHandle,
@@ -51,6 +55,16 @@ public final class PocketNative {
             int maxNewTokens,
             float temperature,
             boolean continueConversation,
+            double[] outMetrics);
+    public static native String nativeGenerateStreamBitmap(
+            long engineHandle,
+            long sessionHandle,
+            Bitmap bitmap,
+            String prompt,
+            int maxNewTokens,
+            float temperature,
+            boolean continueConversation,
+            TokenCallback callback,
             double[] outMetrics);
     public static native String nativeExtractJsonBitmap(
             long engineHandle,

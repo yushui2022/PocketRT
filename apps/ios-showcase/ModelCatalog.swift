@@ -60,6 +60,7 @@ final class EngineManager: ObservableObject {
     @Published var budgetMB: Double = 350
     @Published var mmapWeightMB: Double = 0
     @Published var maxContextTokens: UInt32 = 0
+    @Published var currentContextTokens: UInt32 = 0
     @Published var activeKVLabel: String = "AUTO"
     @Published var decodeAllocs: UInt64 = 0
     @Published var machineID: String = "iPhone"
@@ -107,6 +108,7 @@ final class EngineManager: ObservableObject {
         dirtyRamMB = prt_showcase_dirty_ram_mb()
         if let s = native.sessionPtr {
             maxContextTokens = prt_session_max_context_tokens(s)
+            currentContextTokens = prt_session_current_context_tokens(s)
             activeKVLabel = (prt_session_kv_quant(s) == PRT_KV_QUANT_Q4_0) ? "Q4" : "Q8"
         }
         if let e = native.enginePtr {
@@ -122,6 +124,7 @@ final class EngineManager: ObservableObject {
     func notifyForeground(_ fg: Bool) {
         if let s = native.sessionPtr {
             maxContextTokens = prt_session_max_context_tokens(s)
+            currentContextTokens = prt_session_current_context_tokens(s)
             activeKVLabel = (prt_session_kv_quant(s) == PRT_KV_QUANT_Q4_0) ? "Q4" : "Q8"
         }
         if let e = native.enginePtr { prt_engine_notify_app_foreground(e, fg) }
@@ -142,6 +145,20 @@ final class EngineManager: ObservableObject {
             }
             Task { @MainActor [weak self] in
                 self?.refreshMemory()
+            }
+        }
+    }
+
+    func resetSession() {
+        let holder = native
+        worker.async { [weak self] in
+            if let s = holder.sessionPtr {
+                prt_session_reset(s, false)
+            }
+            Task { @MainActor [weak self] in
+                self?.streamedText = ""
+                self?.refreshMemory()
+                self?.statusLine = "New session · KV cleared"
             }
         }
     }
@@ -314,7 +331,8 @@ final class EngineManager: ObservableObject {
         prompt: String,
         jsonSchema: String? = nil,
         maxTokens: UInt32 = 96,
-        streamToUI: Bool = true
+        streamToUI: Bool = true,
+        continueConversation: Bool = false
     ) async -> (text: String, telemetry: RunTelemetry) {
         guard let model = selectedModel else {
             statusLine = "No GGUF model found in Documents/"
@@ -393,13 +411,16 @@ final class EngineManager: ObservableObject {
                     return
                 }
                 prt_session_clear_cancel(sess)
-                prt_session_reset(sess, false)
+                if !continueConversation {
+                    prt_session_reset(sess, false)
+                }
 
                 var opts = prt_default_generation_options()
                 opts.max_new_tokens = maxTokens
                 opts.temperature = 0.0
                 opts.enable_jump_ahead_fsm = jumpAhead
                 opts.enable_speculative_decode = useSpec && (jsonSchema == nil)
+                opts.continue_conversation = continueConversation
 
                 var outBuf = [CChar](repeating: 0, count: 32768)
                 var outLen: Int = 0

@@ -1,6 +1,7 @@
 package org.pocketrt.showcase;
 
 import android.app.Dialog;
+import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.graphics.Canvas;
@@ -130,6 +131,30 @@ public final class DesignSystem {
             d.setStroke(dp(ctx, 1), strokeColor);
         }
         return d;
+    }
+
+    /** Asymmetric rounded chat bubble container (16dp main corners, 4dp anchor corner — zero capsules). */
+    public static GradientDrawable bubbleBox(
+            Context ctx, int fillColor, int strokeColor,
+            int tlDp, int trDp, int brDp, int blDp
+    ) {
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(fillColor);
+        float tl = dp(ctx, tlDp), tr = dp(ctx, trDp), br = dp(ctx, brDp), bl = dp(ctx, blDp);
+        d.setCornerRadii(new float[]{tl, tl, tr, tr, br, br, bl, bl});
+        if (strokeColor != 0) {
+            d.setStroke(dp(ctx, 1), strokeColor);
+        }
+        return d;
+    }
+
+    public static void copyToClipboard(Context ctx, String label, String text) {
+        try {
+            ClipboardManager cm = (ClipboardManager) ctx.getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm != null) {
+                cm.setPrimaryClip(ClipData.newPlainText(label, text));
+            }
+        } catch (Throwable ignored) {}
     }
 
     public static void attachPressFeedback(View v) {
@@ -735,6 +760,66 @@ public final class DesignSystem {
             rawPath.transform(matrix, drawPath);
             drawPath.setFillType(Path.FillType.EVEN_ODD);
             canvas.drawPath(drawPath, paint);
+        }
+    }
+
+    /** Crisp 24dp 1.5dp-stroke linear navigation icons (0=Performance, 1=Chat, 2=Extract). */
+    public static final class NavIconView extends View {
+        private final int kind;
+        private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path path = new Path();
+
+        public NavIconView(Context ctx, int kind) {
+            super(ctx);
+            this.kind = kind;
+            p.setStyle(Paint.Style.STROKE);
+            p.setStrokeWidth(dp(ctx, 2) * 0.8f);
+            p.setStrokeCap(Paint.Cap.ROUND);
+            p.setStrokeJoin(Paint.Join.ROUND);
+            p.setColor(AppColors.ON_SURFACE_VARIANT);
+        }
+
+        public void setTintColor(int color) {
+            p.setColor(color);
+            invalidate();
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            float w = getWidth(), h = getHeight();
+            if (w <= 0 || h <= 0) return;
+            float s = Math.min(w, h) / 24.0f;
+            float ox = (w - 24f * s) * 0.5f;
+            float oy = (h - 24f * s) * 0.5f;
+            path.reset();
+            if (kind == 0) {
+                // Performance gauge / pulse waveform
+                path.moveTo(ox + 3f * s, oy + 13f * s);
+                path.lineTo(ox + 7f * s, oy + 13f * s);
+                path.lineTo(ox + 10f * s, oy + 5.5f * s);
+                path.lineTo(ox + 14f * s, oy + 18.5f * s);
+                path.lineTo(ox + 17f * s, oy + 13f * s);
+                path.lineTo(ox + 21f * s, oy + 13f * s);
+                canvas.drawPath(path, p);
+            } else if (kind == 1) {
+                // Conversational chat bubble with 2 subtle message lines
+                android.graphics.RectF r = new android.graphics.RectF(ox + 3.5f * s, oy + 4.5f * s, ox + 20.5f * s, oy + 16.5f * s);
+                path.moveTo(ox + 6.5f * s, oy + 16.5f * s);
+                path.lineTo(ox + 4.5f * s, oy + 20.0f * s);
+                path.lineTo(ox + 10.5f * s, oy + 16.5f * s);
+                canvas.drawRoundRect(r, 3.5f * s, 3.5f * s, p);
+                canvas.drawPath(path, p);
+                canvas.drawLine(ox + 7.5f * s, oy + 9.2f * s, ox + 16.5f * s, oy + 9.2f * s, p);
+                canvas.drawLine(ox + 7.5f * s, oy + 12.6f * s, ox + 13.5f * s, oy + 12.6f * s, p);
+            } else {
+                // Structured extraction document
+                android.graphics.RectF r = new android.graphics.RectF(ox + 5f * s, oy + 3.5f * s, ox + 19f * s, oy + 20.5f * s);
+                canvas.drawRoundRect(r, 2.5f * s, 2.5f * s, p);
+                canvas.drawLine(ox + 8.5f * s, oy + 8.5f * s, ox + 15.5f * s, oy + 8.5f * s, p);
+                canvas.drawLine(ox + 8.5f * s, oy + 12.0f * s, ox + 15.5f * s, oy + 12.0f * s, p);
+                canvas.drawLine(ox + 8.5f * s, oy + 15.5f * s, ox + 12.5f * s, oy + 15.5f * s, p);
+            }
         }
     }
 

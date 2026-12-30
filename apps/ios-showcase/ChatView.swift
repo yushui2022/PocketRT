@@ -1,0 +1,497 @@
+import SwiftUI
+import PhotosUI
+import UIKit
+
+private struct ChatMessageItem: Identifiable, Equatable {
+    let id: UUID
+    let isUser: Bool
+    var text: String
+    var modelName: String
+    var attachedImage: UIImage?
+    var tokPerSec: Double = 0
+    var generatedTokens: UInt32 = 0
+    var ttftMs: Double = 0
+    var isStreaming: Bool = false
+    var wasCancelled: Bool = false
+
+    static func == (lhs: ChatMessageItem, rhs: ChatMessageItem) -> Bool {
+        lhs.id == rhs.id &&
+        lhs.isUser == rhs.isUser &&
+        lhs.text == rhs.text &&
+        lhs.modelName == rhs.modelName &&
+        lhs.tokPerSec == rhs.tokPerSec &&
+        lhs.generatedTokens == rhs.generatedTokens &&
+        lhs.isStreaming == rhs.isStreaming &&
+        lhs.wasCancelled == rhs.wasCancelled &&
+        (lhs.attachedImage == nil) == (rhs.attachedImage == nil)
+    }
+}
+
+struct ChatView: View {
+    @EnvironmentObject var engine: EngineManager
+    @State private var messages: [ChatMessageItem] = []
+    @State private var draftText: String = ""
+    @State private var selectedPhotoItem: PhotosPickerItem?
+    @State private var pendingImage: UIImage?
+    @State private var maxReplyTokens: UInt32 = 256
+    @State private var copiedMessageID: UUID?
+    @FocusState private var composerFocused: Bool
+
+    private let starterPrompts: [String] = [
+        "Explain how KV cache quantization saves memory on mobile GPUs.",
+        "Write a concise lock-free ring buffer in modern C++20.",
+        "Compare Arm64 NEON dot-product and GPU GEMV bottlenecks."
+    ]
+
+    var body: some View {
+        VStack(spacing: 0) {
+            chatSessionStrip
+            AppDivider()
+
+            ScrollViewReader { proxy in
+                ScrollView {
+                    if messages.isEmpty {
+                        welcomeView
+                    } else {
+                        LazyVStack(spacing: AppSpacing.s16) {
+                            ForEach(messages) { msg in
+                                messageRow(msg)
+                                    .id(msg.id)
+                            }
+                            Color.clear
+                                .frame(height: AppSpacing.s8)
+                                .id("chat_bottom_anchor")
+                        }
+                        .padding(.horizontal, AppSpacing.s16)
+                        .padding(.vertical, AppSpacing.s16)
+                    }
+                }
+                .background(AppColors.bg)
+                .scrollDismissesKeyboard(.interactively)
+                .onChange(of: messages.count) { _ in
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        proxy.scrollTo("chat_bottom_anchor", anchor: .bottom)
+                    }
+                }
+                .onChange(of: engine.streamedText) { live in
+                    guard let lastIdx = messages.indices.last, messages[lastIdx].isStreaming else { return }
+                    if !live.isEmpty {
+                        messages[lastIdx].text = live
+                    }
+                    proxy.scrollTo("chat_bottom_anchor", anchor: .bottom)
+                }
+            }
+
+            AppDivider()
+            composerDock
+        }
+        .background(AppColors.bg.ignoresSafeArea())
+        .onChange(of: selectedPhotoItem) { item in
+            Task {
+                if let data = try? await item?.loadTransferable(type: Data.self),
+                   let img = UIImage(data: data) {
+                    pendingImage = img
+                }
+                selectedPhotoItem = nil
+            }
+        }
+    }
+
+    private var chatSessionStrip: some View {
+        let maxCtx = max(1, engine.maxContextTokens)
+        let kvPct = Double(engine.currentContextTokens) / Double(maxCtx)
+        let kvColor: Color = kvPct > 0.85 ? AppColors.warning : AppColors.onSurfaceVariant
+
+        return HStack(spacing: AppSpacing.s8) {
+            Text(engine.selectedModel?.displayName ?? "No model loaded")
+                .font(AppType.label)
+                .foregroundColor(AppColors.onSurface)
+                .lineLimit(1)
+
+            if engine.maxContextTokens > 0 {
+                AppTag(
+                    text: "KV \(engine.currentContextTokens)/\(engine.maxContextTokens)",
+                    fg: kvColor,
+                    bg: AppColors.surfaceHigh
+                )
+            }
+
+            Spacer(minLength: AppSpacing.s8)
+
+            Button("New Chat") {
+                startNewChat()
+            }
+            .buttonStyle(AppButtonStyle(.text))
+            .disabled(engine.isRunning)
+            .opacity(engine.isRunning ? 0.38 : 1.0)
+        }
+        .padding(.horizontal, AppSpacing.s16)
+        .padding(.vertical, AppSpacing.s4)
+        .background(AppColors.surface)
+    }
+
+    private var welcomeView: some View {
+        VStack(spacing: AppSpacing.s24) {
+            Spacer(minLength: AppSpacing.s32)
+
+            VStack(spacing: AppSpacing.s12) {
+                AppBrandLogo(size: 48)
+                Text("Local Offline Chat")
+                    .font(AppType.headline)
+                    .foregroundColor(AppColors.onSurface)
+                Text(engine.selectedModel != nil
+                     ? "Running \(engine.selectedModel?.displayName ?? "") directly on device with zero network calls."
+                     : "Import a local .gguf model from Models in the top bar to start chatting.")
+                    .font(AppType.body)
+                    .foregroundColor(AppColors.onSurfaceVariant)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, AppSpacing.s16)
+            }
+
+            if engine.selectedModel != nil {
+                VStack(alignment: .leading, spacing: AppSpacing.s8) {
+                    Text("Suggested prompts")
+                        .font(AppType.caption)
+                        .foregroundColor(AppColors.onSurfaceVariant)
+                        .padding(.leading, AppSpacing.s4)
+
+                    ForEach(starterPrompts, id: \.self) { prompt in
+                        Button {
+                            sendMessage(prompt)
+                        } label: {
+                            HStack(spacing: AppSpacing.s12) {
+                                Text(prompt)
+                                    .font(AppType.label)
+                                    .foregroundColor(AppColors.onSurface)
+                                    .multilineTextAlignment(.leading)
+                                Spacer(minLength: AppSpacing.s8)
+                                Image(systemName: "arrow.up.right")
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundColor(AppColors.onSurfaceVariant)
+                            }
+                            .padding(AppSpacing.s12)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(AppColors.surface)
+                            .clipShape(RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
+                                    .stroke(AppColors.outline, lineWidth: 1)
+                            )
+                        }
+                        .disabled(engine.isRunning)
+                    }
+                }
+            }
+
+            Spacer(minLength: AppSpacing.s24)
+        }
+        .padding(.horizontal, AppSpacing.s16)
+        .frame(maxWidth: .infinity)
+    }
+
+    @ViewBuilder
+    private func messageRow(_ msg: ChatMessageItem) -> some View {
+        if msg.isUser {
+            HStack {
+                Spacer(minLength: 48)
+                VStack(alignment: .trailing, spacing: AppSpacing.s8) {
+                    if let img = msg.attachedImage {
+                        Image(uiImage: img)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: 160, height: 120)
+                            .clipShape(RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
+                                    .stroke(AppColors.outline, lineWidth: 1)
+                            )
+                    }
+                    Text(msg.text)
+                        .font(AppType.body)
+                        .foregroundColor(AppColors.onSurface)
+                        .lineSpacing(3)
+                        .textSelection(.enabled)
+                }
+                .padding(.horizontal, AppSpacing.s16)
+                .padding(.vertical, AppSpacing.s12)
+                .background(AppColors.surfaceHigh)
+                .clipShape(AppChatBubbleShape(isUser: true))
+                .overlay(
+                    AppChatBubbleShape(isUser: true)
+                        .stroke(AppColors.outline, lineWidth: 1)
+                )
+            }
+        } else {
+            let parsed = splitThinkAndAnswer(msg.text)
+            VStack(alignment: .leading, spacing: AppSpacing.s8) {
+                HStack(spacing: AppSpacing.s8) {
+                    AppBrandLogo(size: 20)
+                    Text(msg.modelName)
+                        .font(AppType.caption)
+                        .foregroundColor(AppColors.onSurfaceVariant)
+                    Spacer()
+                    if !msg.isStreaming && !parsed.answer.isEmpty {
+                        Button {
+                            UIPasteboard.general.string = parsed.answer
+                            copiedMessageID = msg.id
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) {
+                                if copiedMessageID == msg.id { copiedMessageID = nil }
+                            }
+                        } label: {
+                            HStack(spacing: AppSpacing.s4) {
+                                Image(systemName: copiedMessageID == msg.id ? "checkmark" : "doc.on.doc")
+                                    .font(.system(size: 11, weight: .medium))
+                                Text(copiedMessageID == msg.id ? "Copied" : "Copy")
+                                    .font(AppType.caption)
+                            }
+                            .foregroundColor(copiedMessageID == msg.id ? AppColors.success : AppColors.onSurfaceVariant)
+                        }
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: AppSpacing.s12) {
+                    if !parsed.thought.isEmpty {
+                        AppThinkDisclosure(
+                            thought: parsed.thought,
+                            isStreaming: msg.isStreaming && parsed.answer.isEmpty
+                        )
+                    }
+
+                    if msg.isStreaming && parsed.answer.isEmpty && parsed.thought.isEmpty {
+                        HStack(spacing: AppSpacing.s8) {
+                            ProgressView()
+                                .controlSize(.small)
+                                .tint(AppColors.primary)
+                            Text("Generating response...")
+                                .font(AppType.label)
+                                .foregroundColor(AppColors.onSurfaceVariant)
+                        }
+                    } else if !parsed.answer.isEmpty {
+                        Text(msg.isStreaming ? (parsed.answer + " ▍") : parsed.answer)
+                            .font(AppType.body)
+                            .foregroundColor(AppColors.onSurface)
+                            .lineSpacing(4)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                .padding(AppSpacing.s16)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(AppColors.surface)
+                .clipShape(AppChatBubbleShape(isUser: false))
+                .overlay(
+                    AppChatBubbleShape(isUser: false)
+                        .stroke(AppColors.outline, lineWidth: 1)
+                )
+
+                if !msg.isStreaming && msg.generatedTokens > 0 {
+                    Text(msg.wasCancelled
+                         ? "Stopped · \(msg.generatedTokens) tok"
+                         : String(format: "%.1f tok/s · %u tok · %.0f ms TTFT", msg.tokPerSec, msg.generatedTokens, msg.ttftMs))
+                        .font(Font.system(size: 12, weight: .regular).monospacedDigit())
+                        .foregroundColor(AppColors.onSurfaceVariant)
+                        .padding(.leading, AppSpacing.s4)
+                }
+            }
+            .padding(.trailing, AppSpacing.s16)
+        }
+    }
+
+    private var composerDock: some View {
+        VStack(alignment: .leading, spacing: AppSpacing.s8) {
+            if let img = pendingImage {
+                HStack(spacing: AppSpacing.s12) {
+                    Image(uiImage: img)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 44, height: 44)
+                        .clipShape(RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Image attached")
+                            .font(AppType.label)
+                            .foregroundColor(AppColors.onSurface)
+                        Text("Sent with next prompt to VLM")
+                            .font(AppType.caption)
+                            .foregroundColor(AppColors.onSurfaceVariant)
+                    }
+                    Spacer()
+                    Button("Remove") { pendingImage = nil }
+                        .buttonStyle(AppButtonStyle(.text))
+                }
+                .padding(AppSpacing.s8)
+                .background(AppColors.bg)
+                .clipShape(RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
+                        .stroke(AppColors.outline, lineWidth: 1)
+                )
+            }
+
+            HStack(spacing: AppSpacing.s8) {
+                PhotosPicker(selection: $selectedPhotoItem, matching: .images) {
+                    HStack(spacing: AppSpacing.s4) {
+                        Image(systemName: "photo")
+                            .font(.system(size: 12, weight: .medium))
+                        Text("Image")
+                            .font(AppType.caption)
+                    }
+                    .foregroundColor(pendingImage != nil ? AppColors.primary : AppColors.onSurfaceVariant)
+                    .padding(.horizontal, AppSpacing.s12)
+                    .frame(height: 32)
+                    .background(pendingImage != nil ? AppColors.primaryContainer : AppColors.bg)
+                    .clipShape(RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous)
+                            .stroke(pendingImage != nil ? AppColors.primary : AppColors.outline, lineWidth: 1)
+                    )
+                }
+
+                Button {
+                    engine.skipThinking.toggle()
+                } label: {
+                    Text(engine.skipThinking ? "Fast" : "Reasoning")
+                        .font(AppType.caption)
+                        .foregroundColor(engine.skipThinking ? AppColors.onSurfaceVariant : AppColors.primary)
+                        .padding(.horizontal, AppSpacing.s12)
+                        .frame(height: 32)
+                        .background(engine.skipThinking ? AppColors.bg : AppColors.primaryContainer)
+                        .clipShape(RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous)
+                                .stroke(engine.skipThinking ? AppColors.outline : AppColors.primary, lineWidth: 1)
+                        )
+                }
+
+                Button {
+                    maxReplyTokens = (maxReplyTokens == 128) ? 256 : ((maxReplyTokens == 256) ? 512 : 128)
+                } label: {
+                    Text("\(maxReplyTokens) max")
+                        .font(Font.system(size: 12, weight: .medium).monospacedDigit())
+                        .foregroundColor(AppColors.onSurfaceVariant)
+                        .padding(.horizontal, AppSpacing.s12)
+                        .frame(height: 32)
+                        .background(AppColors.bg)
+                        .clipShape(RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous)
+                                .stroke(AppColors.outline, lineWidth: 1)
+                        )
+                }
+
+                Spacer()
+            }
+
+            HStack(alignment: .bottom, spacing: AppSpacing.s8) {
+                TextField("Message PocketRT...", text: $draftText, axis: .vertical)
+                    .font(AppType.body)
+                    .foregroundColor(AppColors.onSurface)
+                    .lineLimit(1...4)
+                    .focused($composerFocused)
+                    .padding(.horizontal, AppSpacing.s12)
+                    .padding(.vertical, AppSpacing.s12)
+                    .frame(minHeight: 48)
+                    .background(AppColors.bg)
+                    .clipShape(RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
+                            .stroke(composerFocused ? AppColors.primary : AppColors.outlineStrong, lineWidth: 1)
+                    )
+
+                if engine.isRunning {
+                    Button("Stop") {
+                        engine.cancelActive()
+                    }
+                    .buttonStyle(AppButtonStyle(.outlined))
+                    .foregroundColor(AppColors.error)
+                    .frame(minHeight: 48)
+                } else {
+                    Button("Send") {
+                        sendMessage(draftText)
+                    }
+                    .buttonStyle(AppButtonStyle(.filled))
+                    .disabled(engine.selectedModel == nil || (draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && pendingImage == nil))
+                    .opacity((engine.selectedModel == nil || (draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && pendingImage == nil)) ? 0.38 : 1.0)
+                }
+            }
+        }
+        .padding(.horizontal, AppSpacing.s16)
+        .padding(.top, AppSpacing.s12)
+        .padding(.bottom, AppSpacing.s12)
+        .background(AppColors.surface)
+    }
+
+    private func startNewChat() {
+        messages.removeAll()
+        pendingImage = nil
+        engine.resetSession()
+    }
+
+    private func sendMessage(_ raw: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty || pendingImage != nil else { return }
+        guard let model = engine.selectedModel, !engine.isRunning else { return }
+
+        let userText = trimmed.isEmpty ? "Describe this image." : trimmed
+        let img = pendingImage
+        let continueTurn = !messages.isEmpty && img == nil
+        draftText = ""
+        pendingImage = nil
+        composerFocused = false
+
+        let userMsg = ChatMessageItem(
+            id: UUID(),
+            isUser: true,
+            text: userText,
+            modelName: "You",
+            attachedImage: img
+        )
+        let assistantID = UUID()
+        let placeholder = ChatMessageItem(
+            id: assistantID,
+            isUser: false,
+            text: "",
+            modelName: model.displayName,
+            attachedImage: nil,
+            isStreaming: true
+        )
+        messages.append(userMsg)
+        messages.append(placeholder)
+
+        let tokenLimit = maxReplyTokens
+        Task {
+            let res = await engine.runInference(
+                image: img,
+                prompt: userText,
+                jsonSchema: nil,
+                maxTokens: tokenLimit,
+                streamToUI: true,
+                continueConversation: continueTurn
+            )
+            if let idx = messages.firstIndex(where: { $0.id == assistantID }) {
+                let finalBody = res.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                messages[idx].text = finalBody.isEmpty ? (engine.streamedText.isEmpty ? "(No output)" : engine.streamedText) : finalBody
+                messages[idx].tokPerSec = res.telemetry.effectiveTokPerSec
+                messages[idx].generatedTokens = res.telemetry.generatedTokens
+                messages[idx].ttftMs = res.telemetry.ttftMs
+                messages[idx].isStreaming = false
+                messages[idx].wasCancelled = engine.statusLine.contains("Cancelled")
+            }
+        }
+    }
+
+    private func splitThinkAndAnswer(_ raw: String) -> (thought: String, answer: String) {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let openRange = s.range(of: "<think>") else {
+            return ("", s)
+        }
+        let afterOpen = s[openRange.upperBound...]
+        if let closeRange = afterOpen.range(of: "</think>") {
+            let thought = String(afterOpen[..<closeRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let answer = String(afterOpen[closeRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            return (thought, answer)
+        } else {
+            let thought = String(afterOpen).trimmingCharacters(in: .whitespacesAndNewlines)
+            return (thought, "")
+        }
+    }
+}

@@ -36,6 +36,7 @@ env -u SDKROOT xcrun swiftc -target arm64-apple-ios16.4 -sdk "${IOS_SDK}" -O \
     -I "${ROOT_DIR}/core/include" \
     "${ROOT_DIR}/apps/ios-showcase/DesignSystem.swift" \
     "${ROOT_DIR}/apps/ios-showcase/ModelCatalog.swift" \
+    "${ROOT_DIR}/apps/ios-showcase/ChatView.swift" \
     "${ROOT_DIR}/apps/ios-showcase/CameraHUDView.swift" \
     "${ROOT_DIR}/apps/ios-showcase/ReceiptExtractorView.swift" \
     "${ROOT_DIR}/apps/ios-showcase/RooflineBenchView.swift" \

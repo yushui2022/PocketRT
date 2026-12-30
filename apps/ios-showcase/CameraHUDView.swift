@@ -1,5 +1,6 @@
 import SwiftUI
 import AVFoundation
+import UIKit
 
 final class LiveCameraController: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     let session = AVCaptureSession()
@@ -95,8 +96,11 @@ struct CameraPreviewLayer: UIViewRepresentable {
 
 struct CameraHUDView: View {
     @EnvironmentObject var engine: EngineManager
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @StateObject private var camera = LiveCameraController()
     @State private var promptText = ""
+    @State private var lastPrompt = ""
+    @State private var copied = false
 
     var body: some View {
         ZStack {
@@ -131,41 +135,72 @@ struct CameraHUDView: View {
             AppTag(
                 text: String(format: "RAM %.0f/%.0fM", engine.dirtyRamMB, engine.budgetMB),
                 fg: engine.dirtyRamMB < engine.budgetMB ? AppColors.onSurface : AppColors.error,
-                bg: AppColors.surface.opacity(0.88)
+                bg: AppColors.surface.opacity(0.92)
             )
             AppTag(
                 text: String(format: "ViT %.0f ms", engine.lastTelemetry.visionEncodeMs),
                 fg: AppColors.onSurface,
-                bg: AppColors.surface.opacity(0.88)
+                bg: AppColors.surface.opacity(0.92)
             )
             AppTag(
                 text: String(format: "%.1f t/s", engine.lastTelemetry.effectiveTokPerSec),
                 fg: AppColors.onSurface,
-                bg: AppColors.surface.opacity(0.88)
+                bg: AppColors.surface.opacity(0.92)
             )
             Spacer()
             Button {
                 engine.skipThinking.toggle()
             } label: {
                 AppTag(
-                    text: engine.skipThinking ? "Fast" : "<think>",
+                    text: engine.skipThinking ? "Fast" : "Reasoning",
                     fg: engine.skipThinking ? AppColors.onSurfaceVariant : AppColors.primary,
-                    bg: AppColors.surface.opacity(0.88)
+                    bg: AppColors.surface.opacity(0.92)
                 )
             }
         }
     }
 
     private var responsePanel: some View {
-        ScrollView {
-            Text(engine.streamedText.isEmpty ? "Encoding frame..." : engine.streamedText)
-                .font(AppType.body)
-                .foregroundColor(AppColors.onSurface)
-                .frame(maxWidth: .infinity, alignment: .leading)
+        VStack(alignment: .leading, spacing: AppSpacing.s8) {
+            HStack(spacing: AppSpacing.s8) {
+                AppBrandLogo(size: 20)
+                Text(engine.selectedModel?.displayName ?? "Vision Model")
+                    .font(AppType.caption)
+                    .foregroundColor(AppColors.onSurfaceVariant)
+                Spacer()
+                if !engine.streamedText.isEmpty && !engine.isRunning {
+                    Button(copied ? "Copied" : "Copy") {
+                        UIPasteboard.general.string = engine.streamedText
+                        copied = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { copied = false }
+                    }
+                    .font(AppType.caption)
+                    .foregroundColor(copied ? AppColors.success : AppColors.onSurfaceVariant)
+                }
+            }
+            if !lastPrompt.isEmpty {
+                Text(lastPrompt)
+                    .font(AppType.caption)
+                    .foregroundColor(AppColors.onSurfaceVariant)
+                    .lineLimit(1)
+            }
+            ScrollView {
+                Text(engine.streamedText.isEmpty ? "Encoding live NV12 frame..." : (engine.isRunning ? engine.streamedText + " ▍" : engine.streamedText))
+                    .font(AppType.body)
+                    .foregroundColor(AppColors.onSurface)
+                    .lineSpacing(3)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxHeight: 160)
         }
-        .frame(maxHeight: 160)
         .padding(AppSpacing.s16)
-        .background(AppColors.surface.opacity(0.92))
+        .background {
+            if reduceTransparency {
+                AppColors.surface
+            } else {
+                AppColors.surface.opacity(0.84).background(.ultraThinMaterial)
+            }
+        }
         .clipShape(RoundedRectangle(cornerRadius: AppRadius.card, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: AppRadius.card, style: .continuous)
@@ -180,7 +215,7 @@ struct CameraHUDView: View {
                 .foregroundColor(AppColors.onSurface)
                 .padding(.horizontal, AppSpacing.s12)
                 .frame(minHeight: 48)
-                .background(AppColors.surface.opacity(0.92))
+                .background(AppColors.surface.opacity(0.94))
                 .clipShape(RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
@@ -196,11 +231,14 @@ struct CameraHUDView: View {
                 Button("Capture") {
                     guard let pb = camera.snapshotPixelBuffer() else { return }
                     let q = promptText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let ask = q.isEmpty ? "Describe the current frame concisely." : q
+                    lastPrompt = ask
+                    promptText = ""
                     Task {
                         _ = await engine.runInference(
                             image: nil,
                             pixelBuffer: pb,
-                            prompt: q.isEmpty ? "Describe the current frame concisely." : q,
+                            prompt: ask,
                             jsonSchema: nil,
                             maxTokens: 96
                         )
