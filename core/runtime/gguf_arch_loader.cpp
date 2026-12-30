@@ -488,6 +488,70 @@ prt_status_t EngineImpl::bind_qwen4_moe_layers() {
             if (!lw.w_gate || !lw.w_up || !lw.w_down) return PRT_ERR_CORRUPT_GGUF;
         }
     }
+
+    // Optional Qwen4 native blk.40 MTP (Multi-Token Prediction, nextn_predict_layers >= 1)
+    hp_.has_mtp = false;
+    mtp_weights_ = Qwen4MtpWeights{};
+    const uint32_t n_nextn = static_cast<uint32_t>(gguf_.get_u64(a + "nextn_predict_layers", 0));
+    if (n_nextn >= 1u) {
+        char mpfx[32];
+        std::snprintf(mpfx, sizeof(mpfx), "blk.%u.", hp_.n_layers);
+        const std::string mp(mpfx);
+        auto& mw = mtp_weights_;
+        mw.enorm        = gguf_.find_tensor(mp + "nextn.enorm.weight");
+        mw.hnorm        = gguf_.find_tensor(mp + "nextn.hnorm.weight");
+        mw.eh_proj      = gguf_.find_tensor(mp + "nextn.eh_proj.weight");
+        mw.hc_head_norm = gguf_.find_tensor(mp + "nextn.hc_head_norm.weight");
+        mw.hc_head_down = gguf_.find_tensor(mp + "nextn.hc_head_down.weight");
+        mw.hc_head_up   = gguf_.find_tensor(mp + "nextn.hc_head_up.weight");
+
+        auto& ml = mw.layer;
+        ml.hc_attn_norm        = gguf_.find_tensor(mp + "hc_attn_norm.weight");
+        ml.hc_attn_up          = gguf_.find_tensor(mp + "hc_attn_up.weight");
+        ml.hc_attn_down_inject = gguf_.find_tensor(mp + "hc_attn_down_inject.weight");
+        ml.hc_attn_down        = gguf_.find_tensor(mp + "hc_attn_down.weight");
+        ml.hc_attn_inject      = gguf_.find_tensor(mp + "hc_attn_inject.weight");
+        ml.hc_ffn_norm         = gguf_.find_tensor(mp + "hc_ffn_norm.weight");
+        ml.hc_ffn_up           = gguf_.find_tensor(mp + "hc_ffn_up.weight");
+        ml.hc_ffn_down_inject  = gguf_.find_tensor(mp + "hc_ffn_down_inject.weight");
+        ml.hc_ffn_down         = gguf_.find_tensor(mp + "hc_ffn_down.weight");
+        ml.hc_ffn_inject       = gguf_.find_tensor(mp + "hc_ffn_inject.weight");
+        ml.wq                  = gguf_.find_tensor(mp + "attn_q.weight");
+        ml.wk                  = gguf_.find_tensor(mp + "attn_k.weight");
+        ml.wv                  = gguf_.find_tensor(mp + "attn_v.weight");
+        ml.wo                  = gguf_.find_tensor(mp + "attn_output.weight");
+        ml.q_norm              = gguf_.find_tensor(mp + "attn_q_norm.weight");
+        ml.k_norm              = gguf_.find_tensor(mp + "attn_k_norm.weight");
+        ml.index_q_proj        = gguf_.find_tensor(mp + "indexer.q_proj.weight");
+        ml.index_k_proj        = gguf_.find_tensor(mp + "indexer.k_proj.weight");
+        ml.index_q_norm        = gguf_.find_tensor(mp + "indexer.q_norm.weight");
+        ml.index_k_norm        = gguf_.find_tensor(mp + "indexer.k_norm.weight");
+        ml.ffn_gate_inp        = gguf_.find_tensor(mp + "ffn_gate_inp.weight");
+        ml.ffn_gate_exps       = gguf_.find_tensor(mp + "ffn_gate_exps.weight");
+        ml.ffn_up_exps         = gguf_.find_tensor(mp + "ffn_up_exps.weight");
+        ml.ffn_gate_up_exps    = gguf_.find_tensor(mp + "ffn_gate_up_exps.weight");
+        ml.ffn_down_exps       = gguf_.find_tensor(mp + "ffn_down_exps.weight");
+        ml.ffn_gate_inp_shexp  = gguf_.find_tensor(mp + "ffn_gate_inp_shexp.weight");
+        ml.ffn_gate_shexp      = gguf_.find_tensor(mp + "ffn_gate_shexp.weight");
+        ml.ffn_up_shexp        = gguf_.find_tensor(mp + "ffn_up_shexp.weight");
+        ml.ffn_down_shexp      = gguf_.find_tensor(mp + "ffn_down_shexp.weight");
+        ml.w_gate              = gguf_.find_tensor(mp + "ffn_gate.weight");
+        ml.w_up                = gguf_.find_tensor(mp + "ffn_up.weight");
+        ml.w_down              = gguf_.find_tensor(mp + "ffn_down.weight");
+
+        const bool ok_hc  = ml.hc_attn_norm && ml.hc_attn_up && (ml.hc_attn_down_inject || (ml.hc_attn_down && ml.hc_attn_inject)) &&
+                            ml.hc_ffn_norm  && ml.hc_ffn_up  && (ml.hc_ffn_down_inject  || (ml.hc_ffn_down  && ml.hc_ffn_inject));
+        const bool ok_att = ml.wq && ml.wk && ml.wv && ml.wo && ml.q_norm && ml.k_norm;
+        const bool ok_ffn = hp_.is_moe
+            ? (ml.ffn_gate_inp && (ml.ffn_gate_up_exps || (ml.ffn_gate_exps && ml.ffn_up_exps)) && ml.ffn_down_exps)
+            : (ml.w_gate && ml.w_up && ml.w_down);
+        if (mw.enorm && mw.hnorm && mw.eh_proj && mw.hc_head_norm && mw.hc_head_down && mw.hc_head_up &&
+            ok_hc && ok_att && ok_ffn) {
+            hp_.has_mtp       = true;
+            hp_.mtp_layer_idx = hp_.n_layers;
+            hp_.mtp_kv_slot   = hp_.n_attn_layers;
+        }
+    }
     return PRT_OK;
 }
 

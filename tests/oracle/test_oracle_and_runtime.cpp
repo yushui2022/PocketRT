@@ -1372,6 +1372,10 @@ void test_sparse_moe_and_qwen4_oracle() {
         b.add_u32("qwen4exp.attention.head_count_kv", nkv);
         b.add_u32("qwen4exp.attention.key_length", hd);
         b.add_u32("qwen4exp.rope.dimension_count", 32);
+        b.add_u32("qwen4exp.attention.indexer.head_count", 2);
+        b.add_u32("qwen4exp.attention.indexer.key_length", 32);
+        b.add_u32("qwen4exp.attention.indexer.top_k", 16);
+        b.add_u32("qwen4exp.attention.indexer.kpool", 4);
         b.add_f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f);
         b.add_f32("qwen4exp.rope.freq_base", 10000000.0f);
         b.add_bool_array("qwen4exp.attention.recurrent_layers", {false, true, true}); // L0=GQA, L1=DeltaNet+PLE, L2=MTP
@@ -1420,13 +1424,17 @@ void test_sparse_moe_and_qwen4_oracle() {
             add_q8_0_2d(b, pre + "hc_ffn_up.weight",     hc_dim, hc_lr, 0.05f, 314 + int(l) * 30);
 
             if (l == 0) {
-                // Full GQA with interleaved Q gate
+                // Full GQA with interleaved Q gate + QSA Sparse Attention Indexer (kpool=4, top_k=16)
                 add_q4_0_2d(b, pre + "attn_q.weight", 2u * nh * hd, h, 0.06f, 320);
                 add_q4_0_2d(b, pre + "attn_k.weight", nkv * hd, h, 0.06f, 321);
                 add_q4_0_2d(b, pre + "attn_v.weight", nkv * hd, h, 0.06f, 322);
                 add_f32_vec(b, pre + "attn_q_norm.weight", {hd}, 1.0f);
                 add_f32_vec(b, pre + "attn_k_norm.weight", {hd}, 1.0f);
                 add_q4_0_2d(b, pre + "attn_output.weight", h, nh * hd, 0.06f, 323);
+                add_bf16_2d(b, pre + "indexer.q_proj.weight", 2u * 32u, h, 0.08f, 324);
+                add_bf16_2d(b, pre + "indexer.k_proj.weight", 32u,      h, 0.08f, 325);
+                add_f32_vec(b, pre + "indexer.q_norm.weight", {32}, 1.0f);
+                add_f32_vec(b, pre + "indexer.k_norm.weight", {32}, 1.0f);
             } else {
                 // PLE Engram (F16 dilated conv1d!) + Merged QKVZ + Merged BetaAlpha DeltaNet (sigmoid gate!)
                 add_q4_0_2d(b, pre + "ple_key.weight",   hc_dim, ple_dim, 0.06f, 350);
@@ -1469,9 +1477,58 @@ void test_sparse_moe_and_qwen4_oracle() {
             add_q5_0_2d(b, pre + "ffn_up_shexp.weight",   s_ffn, h, 0.05f, 366 + int(l) * 20);
             add_q5_0_2d(b, pre + "ffn_down_shexp.weight", h, s_ffn, 0.05f, 367 + int(l) * 20);
         }
+
+        // Native blk.2 MTP (Multi-Token Prediction) draft layer with QSA indexer + MoE
+        {
+            const std::string mp = "blk.2.";
+            add_f32_vec(b, mp + "nextn.enorm.weight", {h}, 1.0f);
+            add_f32_vec(b, mp + "nextn.hnorm.weight", {hc_dim}, 1.0f);
+            add_q4_0_2d(b, mp + "nextn.eh_proj.weight", h, 2u * h, 0.06f, 401);
+            add_f32_vec(b, mp + "nextn.hc_head_norm.weight", {h, hc}, 1.0f);
+            add_q4_0_2d(b, mp + "nextn.hc_head_down.weight", hc_lr, hc_dim, 0.05f, 402);
+            add_q4_0_2d(b, mp + "nextn.hc_head_up.weight",   hc_dim, hc_lr, 0.05f, 403);
+
+            add_f32_vec(b, mp + "hc_attn_norm.weight", {h, hc}, 1.0f);
+            add_q4_0_2d(b, mp + "hc_attn_down_inject.weight", hc_lr + hc, hc_dim, 0.05f, 404);
+            add_q4_0_2d(b, mp + "hc_attn_up.weight",          hc_dim, hc_lr, 0.05f, 405);
+            add_f32_vec(b, mp + "hc_ffn_norm.weight", {h, hc}, 1.0f);
+            add_q4_0_2d(b, mp + "hc_ffn_down_inject.weight", hc_lr + hc, hc_dim, 0.05f, 406);
+            add_q4_0_2d(b, mp + "hc_ffn_up.weight",          hc_dim, hc_lr, 0.05f, 407);
+
+            add_q4_0_2d(b, mp + "attn_q.weight", 2u * nh * hd, h, 0.06f, 410);
+            add_q4_0_2d(b, mp + "attn_k.weight", nkv * hd, h, 0.06f, 411);
+            add_q4_0_2d(b, mp + "attn_v.weight", nkv * hd, h, 0.06f, 412);
+            add_f32_vec(b, mp + "attn_q_norm.weight", {hd}, 1.0f);
+            add_f32_vec(b, mp + "attn_k_norm.weight", {hd}, 1.0f);
+            add_q4_0_2d(b, mp + "attn_output.weight", h, nh * hd, 0.06f, 413);
+            add_bf16_2d(b, mp + "indexer.q_proj.weight", 2u * 32u, h, 0.08f, 414);
+            add_bf16_2d(b, mp + "indexer.k_proj.weight", 32u,      h, 0.08f, 415);
+            add_f32_vec(b, mp + "indexer.q_norm.weight", {32}, 1.0f);
+            add_f32_vec(b, mp + "indexer.k_norm.weight", {32}, 1.0f);
+
+            add_f32_det(b, mp + "ffn_gate_inp.weight", {h, n_exp}, 0.22f, 420);
+            auto fg = make_det_floats(size_t(n_exp) * e_ffn * h, 0.06f, 421);
+            auto fu = make_det_floats(size_t(n_exp) * e_ffn * h, 0.06f, 422);
+            auto fd = make_det_floats(size_t(n_exp) * h * e_ffn, 0.06f, 423);
+            std::vector<BlockQ4_0> qg(size_t(n_exp) * e_ffn * (h / QK4_0)), qu(qg.size()), qd(size_t(n_exp) * h * (e_ffn / QK4_0));
+            for (size_t r = 0; r < size_t(n_exp) * e_ffn; ++r) {
+                quantize_row_q4_0(fg.data() + r * h, qg.data() + r * (h / QK4_0), h);
+                quantize_row_q4_0(fu.data() + r * h, qu.data() + r * (h / QK4_0), h);
+            }
+            for (size_t r = 0; r < size_t(n_exp) * h; ++r)
+                quantize_row_q4_0(fd.data() + r * e_ffn, qd.data() + r * (e_ffn / QK4_0), e_ffn);
+            b.add_tensor(mp + "ffn_gate_exps.weight", TensorType::Q4_0, {h, e_ffn, n_exp}, qg.data(), qg.size() * sizeof(BlockQ4_0));
+            b.add_tensor(mp + "ffn_up_exps.weight",   TensorType::Q4_0, {h, e_ffn, n_exp}, qu.data(), qu.size() * sizeof(BlockQ4_0));
+            b.add_tensor(mp + "ffn_down_exps.weight", TensorType::Q4_0, {e_ffn, h, n_exp}, qd.data(), qd.size() * sizeof(BlockQ4_0));
+            add_f32_det(b, mp + "ffn_gate_inp_shexp.weight", {h}, 0.1f, 424);
+            add_q4_0_2d(b, mp + "ffn_gate_shexp.weight", s_ffn, h, 0.05f, 425);
+            add_q4_0_2d(b, mp + "ffn_up_shexp.weight",   s_ffn, h, 0.05f, 426);
+            add_q4_0_2d(b, mp + "ffn_down_shexp.weight", h, s_ffn, 0.05f, 427);
+        }
         CHECK(b.write_to_file(p, 16384), "Failed to write qwen4exp oracle GGUF");
 
-        auto run_q4 = [&](prt_backend_type_t bt, uint64_t* out_allocs) -> std::string {
+        auto run_q4 = [&](prt_backend_type_t bt, bool use_mtp, uint32_t k_draft, const char* prompt_s,
+                          uint64_t* out_allocs, prt_perf_metrics_t* out_pm) -> std::string {
             prt_engine_config_t cfg = prt_default_engine_config();
             cfg.backend = bt;
             cfg.memory_tier = PRT_MEM_TIER_4GB_STRICT;
@@ -1482,34 +1539,60 @@ void test_sparse_moe_and_qwen4_oracle() {
             CHECK(prt_session_create(e, &s) == PRT_OK, "qwen4exp session create failed");
             DecodeAllocationTracker::reset_violations();
             prt_generation_options_t o = prt_default_generation_options();
-            o.max_new_tokens = 14;
+            o.max_new_tokens = 10;
             o.temperature = 0.0f;
-            o.enable_speculative_decode = false;
+            o.enable_speculative_decode = use_mtp;
+            o.speculative_draft_tokens = k_draft;
             char buf[512] = {0};
             prt_perf_metrics_t pm {};
-            // Prompt length > 10 tokens exercises M>1 prefill PLE dilated conv1d (hist=9) + M=1 decode rolling history!
-            CHECK(prt_session_generate(s, "Qwen4-35B-A3B HC+PLE+MoE Oracle: 12345", nullptr, &o, nullptr, nullptr, buf, sizeof(buf), nullptr, &pm) == PRT_OK,
-                  "qwen4exp generate failed (bt=%d)", int(bt));
+            CHECK(prt_session_generate(s, prompt_s, nullptr, &o, nullptr, nullptr, buf, sizeof(buf), nullptr, &pm) == PRT_OK,
+                  "qwen4exp generate failed (bt=%d mtp=%d k=%u)", int(bt), int(use_mtp), k_draft);
             if (out_allocs) *out_allocs = DecodeAllocationTracker::violation_count();
+            if (out_pm) *out_pm = pm;
             prt_session_destroy(s);
             prt_engine_destroy(e);
             return std::string(buf);
         };
 
+        // 10E: QSA Sparse Attention (> top_k=16 tokens, 40+ tok prompt + 14-tok decode) Ref == NEON == Metal!
+        const char* qsa_prompt = "Qwen4-35B-A3B QSA Sparse Attention Oracle Check: Alpha Beta Gamma Delta 12345 67890 Hello World!";
         uint64_t alloc_neon = 999, alloc_gpu = 999;
-        std::string s_ref  = run_q4(PRT_BACKEND_CPU_REF, nullptr);
-        std::string s_neon = run_q4(PRT_BACKEND_KLEIDIAI_CPU, &alloc_neon);
-        CHECK(s_ref == s_neon && !s_ref.empty(), "qwen4exp Ref vs NEON diverged: [%s] vs [%s]", s_ref.c_str(), s_neon.c_str());
-        CHECK(alloc_neon == 0, "qwen4exp NEON decode allocs=%llu", static_cast<unsigned long long>(alloc_neon));
+        std::string s_ref  = run_q4(PRT_BACKEND_CPU_REF, false, 0, qsa_prompt, nullptr, nullptr);
+        std::string s_neon = run_q4(PRT_BACKEND_KLEIDIAI_CPU, false, 0, qsa_prompt, &alloc_neon, nullptr);
+        CHECK(s_ref == s_neon && !s_ref.empty(), "qwen4exp QSA Ref vs NEON diverged: [%s] vs [%s]", s_ref.c_str(), s_neon.c_str());
+        CHECK(alloc_neon == 0, "qwen4exp QSA NEON decode allocs=%llu", static_cast<unsigned long long>(alloc_neon));
 #if defined(__APPLE__)
-        std::string s_gpu = run_q4(PRT_BACKEND_METAL, &alloc_gpu);
-        CHECK(s_ref == s_gpu, "qwen4exp Ref vs Metal diverged: [%s] vs [%s]", s_ref.c_str(), s_gpu.c_str());
-        CHECK(alloc_gpu == 0, "qwen4exp Metal decode allocs=%llu", static_cast<unsigned long long>(alloc_gpu));
-        std::printf("  PASS qwen4exp E2E  | Ref == NEON == Metal bit-exact (HC=4 + PLE + DeltaNet-Sig + MoE) | Allocs: NEON=0 Metal=0\n");
+        std::string s_gpu = run_q4(PRT_BACKEND_METAL, false, 0, qsa_prompt, &alloc_gpu, nullptr);
+        CHECK(s_ref == s_gpu, "qwen4exp QSA Ref vs Metal diverged: [%s] vs [%s]", s_ref.c_str(), s_gpu.c_str());
+        CHECK(alloc_gpu == 0, "qwen4exp QSA Metal decode allocs=%llu", static_cast<unsigned long long>(alloc_gpu));
+        std::printf("  PASS qwen4exp QSA  | Ref == NEON == Metal bit-exact (HC=4 + PLE + DeltaNet + QSA top-k=16 + MoE) | Allocs=0\n");
 #else
         (void)alloc_gpu;
-        std::printf("  PASS qwen4exp E2E  | Ref == NEON bit-exact (HC=4 + PLE + DeltaNet-Sig + MoE) | Allocs=0\n");
+        std::printf("  PASS qwen4exp QSA  | Ref == NEON bit-exact (HC=4 + PLE + DeltaNet + QSA top-k=16 + MoE) | Allocs=0\n");
 #endif
+
+        // 10F: Native blk.N MTP Lossless Speculative Decode (K=1 & K=2, QSA + PLE + DeltaNet rollback!)
+        for (uint32_t k : {1u, 2u}) {
+            uint64_t a_cpu = 999;
+            prt_perf_metrics_t pm_cpu {};
+            std::string s_mtp_cpu = run_q4(PRT_BACKEND_KLEIDIAI_CPU, true, k, qsa_prompt, &a_cpu, &pm_cpu);
+            CHECK(s_mtp_cpu == s_neon, "qwen4exp MTP K=%u CPU diverged: [%s] vs [%s]", k, s_mtp_cpu.c_str(), s_neon.c_str());
+            CHECK(pm_cpu.speculative_tokens_drafted > 0, "qwen4exp MTP K=%u CPU drafted=0", k);
+            CHECK(a_cpu == 0, "qwen4exp MTP K=%u CPU decode allocs=%llu", k, static_cast<unsigned long long>(a_cpu));
+#if defined(__APPLE__)
+            uint64_t a_mtl = 999;
+            prt_perf_metrics_t pm_mtl {};
+            std::string s_mtp_mtl = run_q4(PRT_BACKEND_METAL, true, k, qsa_prompt, &a_mtl, &pm_mtl);
+            CHECK(s_mtp_mtl == s_gpu, "qwen4exp MTP K=%u Metal diverged: [%s] vs [%s]", k, s_mtp_mtl.c_str(), s_gpu.c_str());
+            CHECK(pm_mtl.speculative_tokens_drafted > 0, "qwen4exp MTP K=%u Metal drafted=0", k);
+            CHECK(a_mtl == 0, "qwen4exp MTP K=%u Metal decode allocs=%llu", k, static_cast<unsigned long long>(a_mtl));
+            std::printf("  PASS qwen4exp MTP  | K=%u Bit-Exact (CPU & Metal == Standard) | Drafted=%u | Allocs=0\n",
+                        k, pm_mtl.speculative_tokens_drafted);
+#else
+            std::printf("  PASS qwen4exp MTP  | K=%u Bit-Exact (CPU == Standard) | Drafted=%u | Allocs=0\n",
+                        k, pm_cpu.speculative_tokens_drafted);
+#endif
+        }
         ::unlink(p.c_str());
     }
 

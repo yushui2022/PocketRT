@@ -113,6 +113,10 @@ struct ModelHyperparams {
     uint32_t indexer_head_size = 0;
     uint32_t indexer_top_k = 0;
     uint32_t indexer_kpool = 0;
+    // Qwen4 native blk.40 MTP (Multi-Token Prediction) speculative draft block
+    bool has_mtp = false;
+    uint32_t mtp_layer_idx = 0;
+    uint32_t mtp_kv_slot = 0;
     std::vector<uint8_t> is_recurrent;   // per layer: 1 = DeltaNet/ShortConv, 0 = full GQA attention
     std::vector<uint32_t> layer_slot;    // per layer: index into recurrent state or KV cache
     uint32_t n_rec_layers = 0;
@@ -225,6 +229,16 @@ struct LLMLayerWeights {
     const TensorView* sc_conv = nullptr;        // shortconv.conv.weight [l_cache, n_embd] F32
     const TensorView* sc_in_proj = nullptr;     // shortconv.in_proj.weight [n_embd, 3*n_embd]
     const TensorView* sc_out_proj = nullptr;    // shortconv.out_proj.weight [n_embd, n_embd]
+};
+
+struct Qwen4MtpWeights {
+    const TensorView* enorm = nullptr;         // blk.40.nextn.enorm.weight [n_embd] F32
+    const TensorView* hnorm = nullptr;         // blk.40.nextn.hnorm.weight [hc * n_embd] F32
+    const TensorView* eh_proj = nullptr;       // blk.40.nextn.eh_proj.weight [2*n_embd, n_embd]
+    const TensorView* hc_head_norm = nullptr;  // blk.40.nextn.hc_head_norm.weight [hc * n_embd] F32
+    const TensorView* hc_head_down = nullptr;  // blk.40.nextn.hc_head_down.weight [hc * n_embd, hc_lr]
+    const TensorView* hc_head_up = nullptr;    // blk.40.nextn.hc_head_up.weight [hc_lr, hc * n_embd]
+    LLMLayerWeights layer {};
 };
 
 struct VisionLayerWeights {
@@ -344,7 +358,25 @@ public:
         float* out_rec_step_snapshots = nullptr,
         uint32_t* out_argmax_token = nullptr,
         bool* out_argmax_computed = nullptr,
-        const uint32_t* batch_token_ids = nullptr
+        const uint32_t* batch_token_ids = nullptr,
+        float* out_h_nextn = nullptr,
+        bool out_argmax_all_m = false,
+        float* rec_step0_snap_buf = nullptr,
+        float* ple_step0_snap_buf = nullptr
+    );
+
+    // Run Qwen4 native blk.40 MTP (Multi-Token Prediction) 1-layer draft / KV catch-up pass.
+    prt_status_t forward_qwen4_mtp(
+        const float* tok_embeds,
+        const float* h_in,
+        uint32_t batch_m,
+        uint32_t start_pos,
+        QuantizedKVCache& kv_cache,
+        StaticArena& arena,
+        float* out_h_nextn,
+        bool compute_last_argmax,
+        uint32_t* out_argmax_token,
+        float* out_last_logits = nullptr
     );
 
 private:
@@ -371,7 +403,10 @@ private:
         const uint32_t* active_logit_rows = nullptr,
         uint32_t num_active_logit_rows = 0,
         bool compute_all_logits = false,
-        const uint32_t* batch_token_ids = nullptr
+        const uint32_t* batch_token_ids = nullptr,
+        float* out_h_nextn = nullptr,
+        float* rec_step0_snap_buf = nullptr,
+        float* ple_step0_snap_buf = nullptr
     );
     void run_moe_ffn(
         const LLMLayerWeights& lw,
@@ -473,6 +508,7 @@ private:
     std::vector<float> ple_conv1d_f32_; // pre-decoded F32 copy of 32 KB F16 ple_conv1d.weight
     bool flash_streaming_moe_ = false;  // enable madvise WILLNEED/DONTNEED expert paging on tight RAM
     std::vector<LLMLayerWeights> llm_layers_;
+    Qwen4MtpWeights mtp_weights_{};
 
     // Bound Vision tensors (either embedded in gguf_ or external mmproj_gguf_)
     const TensorView* vis_patch_w_ = nullptr;
@@ -553,8 +589,12 @@ private:
     StaticArena arena_;
     JumpAheadJsonDecoder json_fsm_;
     PromptLookupDraftProvider draft_provider_;
-    float* rec_verify_save_mmap_ = nullptr; // demand-paged anonymous mmap for qwen35 DeltaNet rollback
+    float* rec_verify_save_mmap_ = nullptr; // demand-paged anonymous mmap for qwen35/qwen4 DeltaNet rollback
     size_t rec_verify_save_bytes_ = 0;
+    float* ple_verify_save_mmap_ = nullptr; // step-0 PLE conv snapshot for Qwen4 MTP O(1) rollback
+    size_t ple_verify_save_bytes_ = 0;
+    std::vector<float> mtp_pending_h_;      // [hc * hidden_dim] carryover hidden state for Qwen4 blk.40 MTP
+    bool mtp_kv_synced_ = false;
     uint32_t prefill_chunk_limit_ = 128;
     bool has_pending_unfed_token_ = false;
     uint32_t pending_unfed_token_ = 0;
