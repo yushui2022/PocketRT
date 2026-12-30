@@ -11,7 +11,7 @@
 <p>
   <a href="../LICENSE"><img src="https://img.shields.io/badge/开源协议-MIT-16a34a?style=flat-square" alt="MIT"></a>
   <a href="BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/iOS_arm64_增量-+416_KB-b04322?style=flat-square" alt="iOS 增量"></a>
-  <a href="BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/Android_AAR-299.5_KB-0d9488?style=flat-square" alt="Android AAR"></a>
+  <a href="BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/Android_AAR-358.8_KB-0d9488?style=flat-square" alt="Android AAR"></a>
   <img src="https://img.shields.io/badge/平台-iOS_16%2B_%7C_Android_8%2B_%7C_macOS_%7C_Linux-475569?style=flat-square" alt="支持平台">
 </p>
 
@@ -33,7 +33,7 @@
 
 **PocketRT** 是一个独立编写（非 `llama.cpp` fork）、纯 MIT 协议的 C++20 跨平台推理运行时与原生 SDK（`Swift Package` + `Android AAR`），专门用于在生产级 iOS / Android App 内直接嵌入 **0.5B–2B 视觉语言与工具调用模型**（`Qwen3-VL`、`MiniCPM-V 4.7`、`LiquidAI LFM2.5-VL`、`SmolVLM2`、`Qwen2.5/3`），并在 **4GB 内存老机型（如 iPhone 13）** 上稳定运行。
 
-全部能力收口在单一稳定 C ABI（[`core/include/pocket_rt.h`](../core/include/pocket_rt.h)）之后，融合了 **极小二进制净增量（iOS `+416 KB` / Android AAR `299.5 KB`）**、**全模型并发 Apple Metal 统一计算图**（`MAP_SHARED` 零脏页 `mmap` + 代数融合 `RMSNorm+Linear` + 2048×8 融合 LM-Head+Argmax）、**零阻塞异步 16 核 ANE 视觉卸载**、以及 **Jump-Ahead 强约束 JSON 提取**，运行时 100% 零网络请求。
+全部能力收口在单一稳定 C ABI（[`core/include/pocket_rt.h`](../core/include/pocket_rt.h)）之后，融合了 **极小二进制净增量（iOS `+416 KB` / Android AAR `358.8 KB` / Android 完整 Showcase APK `924.7 KB`）**、**全模型并发 Apple Metal & Adreno/Mali Vulkan 统一计算图**、**运行时 `ARMv8.6/v9 8×8 BFMMLA`（`365 GFLOPS`）+ 4 行 `SDOT`**、**零阻塞异步 16 核 ANE 视觉卸载**、以及 **Jump-Ahead 强约束 JSON 提取**，运行时 100% 零网络请求。
 
 ---
 
@@ -76,13 +76,13 @@
 - **适合选 PocketRT 的场景**：把 0.5B–2B 视觉或 JSON 提取能力直接嵌入对包体与内存敏感的商业 App——iOS 二进制小 `28.9×`（`+416 KB`），`MAP_SHARED` 零脏页 Metal 让多模态脏内存低 `3×–8×`（4GB iPhone 13 能全 GPU 稳跑 2B VLM 而 `llama.cpp` 直接 `SIGKILL`），Apple Silicon Metal LLM 解码在 iPhone 13 与 M5 Max 上全线领先 `1.12×–1.50×`，强约束 JSON 提取快 `3.9×–8.4×`，异步 16 核 ANE 冷加载仅 `105–219 ms`，支持 16K–32K 按需分页长上下文且 decode 严格 0 堆分配。
 - **适合选 `llama.cpp` 的场景**：桌面级超快 Metal GPU 视觉编码（M5 Max 上 `9–27 ms` vs PocketRT ANE `45–97 ms` / 单算子 Metal ViT `104–213 ms`）、超长 `M > 200` 图像 token 序列 Prefill（`LFM2.5-VL`/`Qwen3-VL-2B`），或需要覆盖 100+ 模型架构与服务端并发。
 
-> Apple M5 Max 同场对比、四家族 VLM 完整数据、32K 长文本大海捞针、投机解码（`1.19×–1.71×`）以及安卓真机双 GPU 实测（**红米 K70 Adreno 740** + **RK3568 Mali-G52**，14 枚 `spirv-val` 校验 Vulkan 1.1 着色器，16KB ELF 页对齐）详见 [BENCHMARK_REPORT.md](BENCHMARK_REPORT.md)。本地可用 [`scripts/bench_vs_llamacpp.sh`](../scripts/bench_vs_llamacpp.sh) 一键复现。
+> Apple M5 Max 同场对比、四家族 VLM 完整数据、32K 长文本大海捞针、投机解码（`1.19×–1.71×`）以及安卓真机 4 大家族模型实测（**红米 K70 `SM8550` / Adreno 740**：`8×8 BFMMLA` 视觉提速 `35×–42×`、`LFM2.5-VL` `98.8 tok/s`、`MiniCPM-V-4.7` 小票 JSON `56–61 eff tok/s`、脏内存 `32–148 MB`、24 枚 `spirv-val` 校验 Vulkan 1.1 着色器、9/9 Oracle 全绿 + **RK3568 Mali-G52**）详见 [BENCHMARK_REPORT.md](BENCHMARK_REPORT.md)。本地可用 [`scripts/bench_vs_llamacpp.sh`](../scripts/bench_vs_llamacpp.sh) 一键复现。
 
 ---
 
 ## 核心能力
 
-- **芯片原厂异构底座**：Apple Metal、Accelerate AMX、CoreML 16 核 ANE、运行时 `FEAT_DotProd` / `AT_HWCAP` 零 `SIGILL` 的 Arm64 `SDOT` 微内核、14 枚内嵌 Vulkan 1.1+ SPIR-V 着色器（`dlopen` 动态加载，无 `libvulkan.so` 硬依赖），以及可选高通 QNN Hexagon HTP 插件。
+- **芯片原厂异构底座**：Apple Metal、Accelerate AMX、CoreML 16 核 ANE、运行时 `FEAT_DotProd` / `AT_HWCAP` 4 行 Arm64 `SDOT` 与 `AT_HWCAP2` `ARMv8.6/v9 8×8 BFMMLA`（`365 GFLOPS`）、24 枚内嵌 Vulkan 1.1+ SPIR-V 着色器（`dlopen` 动态加载，无 `libvulkan.so` 硬依赖，覆盖 Dense / `LFM2.5` / `Qwen3-VL` `Q4_K`/`Q6_K`/`Q4_0 KV`/`3D IMRoPE`），以及可选高通 QNN Hexagon HTP 插件。
 - **强约束结构化 JSON 与工具调用**：Jump-Ahead 压缩状态机跳过确定性 JSON 语法字面量，并配合稀疏 LM Head（`matvec_rows`）仅计算合法候选词行，100% 输出合法 `Swift Codable` / `Kotlin Serializable` 结构。
 - **4GB 移动端生产级稳健性**：匿名 `mmap` 按需分页 KV（16K–32K）+ `MADV_FREE_REUSABLE`/`MADV_DONTNEED` 主动还页、`Q4_0`/`Q8_0` KV 量化、真增量多轮对话（`continue_conversation`）、Attention-Sink 滑动窗口、`cancel()` 原子中断与超大图片安全降采样。
 - **纯净零网络运行时**：官方校验模型直链与国内镜像统一维护在 [MODELS.md](MODELS.md)，SDK 内部零外网请求。
@@ -107,8 +107,8 @@
 # 5. 将支持的 mmproj 导出并编译为 Apple 16 核 ANE Bundle (.mlmodelc)：
 python3 tools/export_coreml_ane.py --mmproj mmproj.gguf --out Vision_ANE.mlpackage --quant lut8 --compile
 
-# 6. 编译 Android arm64-v8a AAR（299.5 KB，16KB 页对齐）并跑真机 ADB 验证：
-./scripts/build_android_aar.sh && ./scripts/run_on_android.sh --models-dir /path/to/ggufs
+# 6. 编译 Android arm64-v8a AAR（358.8 KB，16KB 页对齐）+ 925 KB 原生 Showcase APK 并跑真机 ADB 验证：
+./scripts/build_android_aar.sh && ./scripts/build_android_showcase_apk.sh && ./scripts/run_on_android.sh --models-dir /path/to/ggufs
 ```
 
 更多信息见 [MODELS.md](MODELS.md)（官方模型清单）、[BENCHMARK_REPORT.md](BENCHMARK_REPORT.md)（完整报告）、[../plan.md](../plan.md)（架构设计）与 [../CONTRIBUTING.md](../CONTRIBUTING.md)（协作规范）。

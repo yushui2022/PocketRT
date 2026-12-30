@@ -332,16 +332,22 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
     }
 
     // Whole-model single-command-buffer fused GPU execution:
-    // - Apple Metal: supports ALL 4 architectures (Dense Causal, Qwen3-VL 3D IMRoPE + DeepStack,
-    //   LFM2 ShortConv, Qwen3.5 Gated DeltaNet) + Q8_0/Q4_0 zero-copy demand-paged KV + Sparse FSM LM Head!
-    // - Android Vulkan: standard dense causal Transformer backbones with Q8_0 KV cache.
+    // - Apple Metal: ALL 4 architectures (Dense, Qwen3-VL IMRoPE+DeepStack, LFM2 ShortConv, Qwen3.5 DeltaNet)
+    // - Android Vulkan: Dense, Qwen3-VL (Q4_K/Q6_K + Q4_0 KV + 3D IMRoPE + DeepStack), & LFM2 ShortConv Hybrid!
+    //   In PRT_BACKEND_AUTO on modern Android SoCs with Arm64 DotProd/BFMMLA and no VK_EXT_external_memory_host,
+    //   keep Vulkan for fused 1.24ms GPU image preprocessing while executing LLM/VLM on zero-copy mmap KleidiAI-NEON
+    //   (2-3x faster decode/prefill & 4-11x lower Dirty RAM!). Explicit PRT_BACKEND_VULKAN always enables GPU Graph.
+    prt_capabilities_t hw_caps {};
+    prt_probe_capabilities(&hw_caps);
     const bool enable_metal_graph = (backend_->type() == PRT_BACKEND_METAL &&
                                      output_norm_ && output_weight_ && !llm_layers_.empty());
-    const bool enable_vulkan_graph = (!hp_.hybrid_qwen35 && !hp_.hybrid_lfm2 && !hp_.use_imrope &&
-                                      hp_.n_deepstack_layers == 0 &&
-                                      resolved_kv_quant_ == PRT_KV_QUANT_Q8_0 &&
+    const bool prefer_vk_graph = (cfg.backend == PRT_BACKEND_VULKAN) ||
+                                 backend_->supports_zero_copy_weights() ||
+                                 !hw_caps.has_arm_dotprod;
+    const bool enable_vulkan_graph = (!hp_.hybrid_qwen35 &&
                                       cfg.sliding_window_sink_tokens == 0 &&
                                       backend_->type() == PRT_BACKEND_VULKAN &&
+                                      prefer_vk_graph &&
                                       output_norm_ && output_weight_ && !llm_layers_.empty());
     if (enable_metal_graph || enable_vulkan_graph) {
         std::vector<LlmLayerGraphDesc> gl(hp_.n_layers);
@@ -398,6 +404,8 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
         gd.logit_scale        = hp_.logit_scale;
         gd.hybrid_qwen35      = hp_.hybrid_qwen35;
         gd.hybrid_lfm2        = hp_.hybrid_lfm2;
+        gd.kv_is_q4           = (resolved_kv_quant_ == PRT_KV_QUANT_Q4_0);
+        gd.n_deepstack_layers = hp_.n_deepstack_layers;
         gd.ssm_conv_kernel    = hp_.ssm_conv_kernel;
         gd.ssm_head_k_dim     = hp_.ssm_head_k_dim;
         gd.ssm_n_k_heads      = hp_.ssm_n_k_heads;
@@ -413,7 +421,9 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
             : 64u;
         const uint64_t gpu_budget = (mem_policy_.tier == PRT_MEM_TIER_4GB_STRICT)
             ? (175ULL * 1024ULL * 1024ULL)
-            : (mem_policy_.max_dirty_ram_bytes / 2ULL);
+            : (mem_policy_.tier == PRT_MEM_TIER_8GB_PRO
+                ? std::min<uint64_t>(1400ULL * 1024ULL * 1024ULL, query_total_physical_ram_bytes() / 6ULL)
+                : (mem_policy_.max_dirty_ram_bytes / 2ULL));
         backend_->prepare_llm_graph(gd, resolved_max_context_tokens_, graph_batch, gpu_budget);
     }
 

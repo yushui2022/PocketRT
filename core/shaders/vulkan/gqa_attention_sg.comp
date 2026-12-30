@@ -1,0 +1,142 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Subgroup-Accelerated Causal GQA Attention reading Q8_0 OR Q4_0 KV Cache directly with online softmax.
+// On 64-lane Adreno waves, executes ZERO workgroup barriers across the entire KV loop!
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer KCacheBuf { uint k_words[]; };
+layout(std430, binding = 1) readonly buffer VCacheBuf { uint v_words[]; };
+layout(std430, binding = 2) readonly buffer QBuf      { float q_data[]; };
+layout(std430, binding = 3) writeonly buffer OutBuf   { float out_data[]; };
+
+layout(push_constant) uniform AttnPush {
+    uint batch_m;
+    uint start_pos;
+    uint n_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    uint blocks_per_head;
+    float scale;
+    uint kv_is_q4;
+} pc;
+
+shared float s_sg[8];
+
+float read_f16_k(uint byte_off) {
+    uint w = k_words[byte_off >> 2];
+    uint h = ((byte_off & 2u) == 0u) ? (w & 0xFFFFu) : (w >> 16);
+    return unpackHalf2x16(h).x;
+}
+float read_f16_v(uint byte_off) {
+    uint w = v_words[byte_off >> 2];
+    uint h = ((byte_off & 2u) == 0u) ? (w & 0xFFFFu) : (w >> 16);
+    return unpackHalf2x16(h).x;
+}
+int read_i8_k(uint byte_off) {
+    uint w = k_words[byte_off >> 2];
+    return bitfieldExtract(int(w), int((byte_off & 3u) * 8u), 8);
+}
+int read_i8_v(uint byte_off) {
+    uint w = v_words[byte_off >> 2];
+    return bitfieldExtract(int(w), int((byte_off & 3u) * 8u), 8);
+}
+uint read_u8_k(uint byte_off) {
+    uint w = k_words[byte_off >> 2];
+    return (w >> ((byte_off & 3u) * 8u)) & 0xFFu;
+}
+uint read_u8_v(uint byte_off) {
+    uint w = v_words[byte_off >> 2];
+    return (w >> ((byte_off & 3u) * 8u)) & 0xFFu;
+}
+
+float dequant_k(uint row_byte, uint d) {
+    if (pc.kv_is_q4 != 0u) {
+        uint boff = row_byte + (d >> 5) * 18u;
+        float sc = read_f16_k(boff);
+        uint j = d & 31u;
+        uint b = read_u8_k(boff + 2u + (j & 15u));
+        int q = int((j < 16u) ? (b & 0xFu) : (b >> 4)) - 8;
+        return float(q) * sc;
+    } else {
+        uint boff = row_byte + (d >> 5) * 34u;
+        return float(read_i8_k(boff + 2u + (d & 31u))) * read_f16_k(boff);
+    }
+}
+
+float dequant_v(uint row_byte, uint d) {
+    if (pc.kv_is_q4 != 0u) {
+        uint boff = row_byte + (d >> 5) * 18u;
+        float sc = read_f16_v(boff);
+        uint j = d & 31u;
+        uint b = read_u8_v(boff + 2u + (j & 15u));
+        int q = int((j < 16u) ? (b & 0xFu) : (b >> 4)) - 8;
+        return float(q) * sc;
+    } else {
+        uint boff = row_byte + (d >> 5) * 34u;
+        return float(read_i8_v(boff + 2u + (d & 31u))) * read_f16_v(boff);
+    }
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint h = gl_WorkGroupID.x;
+    uint m = gl_WorkGroupID.y;
+    if (h >= pc.n_heads || m >= pc.batch_m) return;
+
+    uint group_ratio = pc.n_heads / pc.n_kv_heads;
+    uint kvh = h / group_ratio;
+    uint causal_len = pc.start_pos + m + 1u;
+    uint q_base = (m * pc.n_heads + h) * pc.head_dim;
+    uint blk_bytes = (pc.kv_is_q4 != 0u) ? 18u : 34u;
+    uint kv_head_bytes = pc.blocks_per_head * blk_bytes;
+    uint kv_pos_stride = pc.n_kv_heads * kv_head_bytes;
+
+    // Supports head_dim <= 256 (4 regs/thread on local_size=64)
+    float q_reg[4];
+    float o_reg[4];
+    for (int k = 0; k < 4; ++k) {
+        uint d = tid + uint(k) * 64u;
+        q_reg[k] = (d < pc.head_dim) ? q_data[q_base + d] : 0.0;
+        o_reg[k] = 0.0;
+    }
+
+    float m_prev = -1e30;
+    float l_acc = 0.0;
+
+    for (uint t = 0u; t < causal_len; ++t) {
+        uint row_byte = t * kv_pos_stride + kvh * kv_head_bytes;
+        float dot_p = 0.0;
+        for (int k = 0; k < 4; ++k) {
+            uint d = tid + uint(k) * 64u;
+            if (d < pc.head_dim) dot_p = fma(q_reg[k], dequant_k(row_byte, d), dot_p);
+        }
+        float sg_s = subgroupAdd(dot_p);
+        float total = sg_s;
+        uint num_sg = 64u / gl_SubgroupSize;
+        if (num_sg > 1u) {
+            if (subgroupElect()) s_sg[tid / gl_SubgroupSize] = sg_s;
+            barrier();
+            total = 0.0;
+            for (uint s = 0u; s < num_sg; ++s) total += s_sg[s];
+        }
+        float score = total * pc.scale;
+        float m_new = max(m_prev, score);
+        float corr = (t == 0u) ? 0.0 : exp(m_prev - m_new);
+        float p = exp(score - m_new);
+        l_acc = l_acc * corr + p;
+        m_prev = m_new;
+
+        for (int k = 0; k < 4; ++k) {
+            uint d = tid + uint(k) * 64u;
+            if (d < pc.head_dim) o_reg[k] = o_reg[k] * corr + p * dequant_v(row_byte, d);
+        }
+    }
+
+    float inv_l = (l_acc > 0.0) ? (1.0 / l_acc) : 0.0;
+    for (int k = 0; k < 4; ++k) {
+        uint d = tid + uint(k) * 64u;
+        if (d < pc.head_dim) out_data[q_base + d] = o_reg[k] * inv_l;
+    }
+}

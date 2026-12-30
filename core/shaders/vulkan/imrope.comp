@@ -1,0 +1,54 @@
+#version 450
+
+// 3D/4D Interleaved M-RoPE (Qwen3-VL & Qwen3.5 / MiniCPM-V 4.7)
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 2) readonly buffer Pos4dBuf { int pos4d[]; };
+layout(std430, binding = 3) buffer QkBuf             { float qk_data[]; };
+
+layout(push_constant) uniform ImRopePush {
+    uint batch_m;
+    uint num_heads;
+    uint head_dim;
+    uint rope_dims;
+    float rope_theta;
+    uint has_pos4d;
+    uint rope_base;
+    int sec0;
+    int sec1;
+    int sec2;
+    int sec3;
+} pc;
+
+void main() {
+    uint rdims = (pc.rope_dims > 0u) ? pc.rope_dims : pc.head_dim;
+    uint half_rot = rdims >> 1;
+    uint total = pc.batch_m * pc.num_heads * half_rot;
+    uint gid = gl_GlobalInvocationID.x;
+    if (gid >= total) return;
+
+    uint i = gid % half_rot;
+    uint tmp = gid / half_rot;
+    uint h = tmp % pc.num_heads;
+    uint m = tmp / pc.num_heads;
+
+    float p = float(pc.rope_base + m);
+    if (pc.has_pos4d != 0u) {
+        int sect_dims = max(1, pc.sec0 + pc.sec1 + pc.sec2 + pc.sec3);
+        int sector = int(i) % sect_dims;
+        uint pbase = m * 4u;
+        if (sector % 3 == 1 && sector < 3 * pc.sec1)      p = float(pos4d[pbase + 1u]);
+        else if (sector % 3 == 2 && sector < 3 * pc.sec2) p = float(pos4d[pbase + 2u]);
+        else if (sector % 3 == 0 && sector < 3 * pc.sec0) p = float(pos4d[pbase + 0u]);
+        else                                              p = float(pos4d[pbase + 3u]);
+    }
+
+    float freq = pow(pc.rope_theta, -2.0 * float(i) / float(rdims));
+    float ang = p * freq;
+    float c = cos(ang), s = sin(ang);
+    uint base = (m * pc.num_heads + h) * pc.head_dim;
+    float x0 = qk_data[base + i];
+    float x1 = qk_data[base + i + half_rot];
+    qk_data[base + i]            = x0 * c - x1 * s;
+    qk_data[base + i + half_rot] = x0 * s + x1 * c;
+}
