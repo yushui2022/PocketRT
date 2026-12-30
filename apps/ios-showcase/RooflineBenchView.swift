@@ -227,6 +227,7 @@ private struct CompareImportSheet: View {
                 }
             }
         }
+        .preferredColorScheme(.light)
     }
 }
 
@@ -274,7 +275,7 @@ struct RooflineBenchView: View {
                                     .foregroundColor(importedRef != nil ? AppColors.primary : AppColors.onSurface)
                                     .padding(.horizontal, AppSpacing.s12)
                                     .frame(height: 32)
-                                    .background(importedRef != nil ? AppColors.primaryContainer : Color.clear)
+                                    .background(importedRef != nil ? AppColors.primaryContainer : AppColors.surface)
                                     .clipShape(RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous))
                                     .overlay(
                                         RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous)
@@ -289,7 +290,7 @@ struct RooflineBenchView: View {
                         }
                     }
 
-                    // Mode Switcher (3 flat 8pt segments inside 12pt bar — zero capsules)
+                    // Mode Switcher (recessed Light track + pure white 8pt active segment — zero capsules)
                     HStack(spacing: AppSpacing.s4) {
                         ForEach(BenchmarkMode.allCases, id: \.self) { m in
                             Button {
@@ -303,7 +304,7 @@ struct RooflineBenchView: View {
                                     .foregroundColor(mode == m ? AppColors.onSurface : AppColors.onSurfaceVariant)
                                     .frame(maxWidth: .infinity)
                                     .frame(height: 36)
-                                    .background(mode == m ? AppColors.surfaceHigh : Color.clear)
+                                    .background(mode == m ? AppColors.surface : Color.clear)
                                     .clipShape(RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous))
                                     .overlay(
                                         RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous)
@@ -313,7 +314,7 @@ struct RooflineBenchView: View {
                         }
                     }
                     .padding(AppSpacing.s4)
-                    .background(AppColors.surface)
+                    .background(AppColors.surfaceHigh)
                     .clipShape(RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
@@ -348,6 +349,7 @@ struct RooflineBenchView: View {
                                     .foregroundColor(AppColors.onSurface)
                                     .padding(.horizontal, AppSpacing.s16)
                                     .frame(minHeight: 48)
+                                    .background(AppColors.surface)
                                     .clipShape(RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous))
                                     .overlay(
                                         RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
@@ -966,7 +968,7 @@ struct RooflineBenchView: View {
         switch s {
         case "Serious", "Critical": return AppColors.errorContainer
         case "Fair":                return AppColors.warningContainer
-        default:                    return AppColors.surface
+        default:                    return AppColors.surfaceHigh
         }
     }
 

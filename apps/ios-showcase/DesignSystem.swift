@@ -10,22 +10,22 @@ import SwiftUI
 /// - Flat surface hierarchy with 1pt hairline outline + minimalist vector sparkline & memory breakdown
 
 enum AppColors {
-    static let bg               = Color(red: 0.055, green: 0.067, blue: 0.086) // #0E1116
-    static let surface          = Color(red: 0.086, green: 0.106, blue: 0.133) // #161B22
-    static let surfaceHigh      = Color(red: 0.122, green: 0.149, blue: 0.188) // #1F2630
-    static let outline          = Color.white.opacity(0.08)
-    static let outlineStrong    = Color.white.opacity(0.14)
-    static let onSurface        = Color(red: 0.941, green: 0.953, blue: 0.973) // #F0F3F8
-    static let onSurfaceVariant = Color(red: 0.608, green: 0.639, blue: 0.690) // #9BA3B0
-    static let primary          = Color(red: 0.231, green: 0.510, blue: 0.965) // #3B82F6
+    static let bg               = Color(red: 0.965, green: 0.969, blue: 0.976) // #F6F7F9
+    static let surface          = Color.white                                   // #FFFFFF
+    static let surfaceHigh      = Color(red: 0.933, green: 0.945, blue: 0.961) // #EEF1F5
+    static let outline          = Color(red: 0.059, green: 0.090, blue: 0.165).opacity(0.08)
+    static let outlineStrong    = Color(red: 0.059, green: 0.090, blue: 0.165).opacity(0.14)
+    static let onSurface        = Color(red: 0.059, green: 0.090, blue: 0.165) // #0F172A
+    static let onSurfaceVariant = Color(red: 0.278, green: 0.333, blue: 0.412) // #475569
+    static let primary          = Color(red: 0.145, green: 0.388, blue: 0.922) // #2563EB
     static let onPrimary        = Color.white
-    static let primaryContainer = Color(red: 0.102, green: 0.165, blue: 0.259) // #1A2A42
-    static let success          = Color(red: 0.133, green: 0.773, blue: 0.369) // #22C55E
-    static let successContainer = Color(red: 0.071, green: 0.157, blue: 0.114) // #12281D
-    static let warning          = Color(red: 0.961, green: 0.620, blue: 0.043) // #F59E0B
-    static let warningContainer = Color(red: 0.169, green: 0.129, blue: 0.071) // #2B2112
-    static let error            = Color(red: 0.937, green: 0.267, blue: 0.267) // #EF4444
-    static let errorContainer   = Color(red: 0.196, green: 0.094, blue: 0.106) // #32181B
+    static let primaryContainer = Color(red: 0.937, green: 0.965, blue: 1.000) // #EFF6FF
+    static let success          = Color(red: 0.082, green: 0.502, blue: 0.239) // #15803D
+    static let successContainer = Color(red: 0.925, green: 0.992, blue: 0.961) // #ECFDF5
+    static let warning          = Color(red: 0.706, green: 0.325, blue: 0.035) // #B45309
+    static let warningContainer = Color(red: 1.000, green: 0.984, blue: 0.922) // #FFFBEB
+    static let error            = Color(red: 0.725, green: 0.110, blue: 0.110) // #B91C1C
+    static let errorContainer   = Color(red: 0.996, green: 0.949, blue: 0.949) // #FEF2F2
     static let chartSecondary   = Color(red: 0.392, green: 0.455, blue: 0.545) // #64748B
 }
 
@@ -126,7 +126,7 @@ struct AppButtonStyle: ButtonStyle {
         switch variant {
         case .filled:   return AppColors.primary
         case .tonal:    return AppColors.surfaceHigh
-        case .outlined: return Color.clear
+        case .outlined: return AppColors.surface
         case .text:     return Color.clear
         }
     }
@@ -184,7 +184,7 @@ struct AppOptionRow<T: Hashable>: View {
                             .foregroundColor(isSel ? AppColors.onSurface : AppColors.onSurfaceVariant)
                             .padding(.horizontal, AppSpacing.s12)
                             .frame(height: 32)
-                            .background(isSel ? AppColors.surfaceHigh : Color.clear)
+                            .background(isSel ? AppColors.surface : Color.clear)
                             .clipShape(RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous))
                             .overlay(
                                 RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous)
@@ -194,7 +194,7 @@ struct AppOptionRow<T: Hashable>: View {
                 }
             }
             .padding(AppSpacing.s4)
-            .background(AppColors.bg)
+            .background(AppColors.surfaceHigh)
             .clipShape(RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous)
