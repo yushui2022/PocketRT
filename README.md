@@ -10,6 +10,7 @@
 
 <p>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-16a34a?style=flat-square" alt="MIT License"></a>
+  <a href="https://github.com/yushui2022/PocketRT/releases/latest"><img src="https://img.shields.io/badge/Releases-v0.1.0_(APK_%7C_IPA_%7C_SDK)-2563eb?style=flat-square" alt="Releases"></a>
   <a href="docs/BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/iOS_arm64_Delta-+416_KB-b04322?style=flat-square" alt="iOS Binary Delta"></a>
   <a href="docs/BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/Android_AAR-358.8_KB-0d9488?style=flat-square" alt="Android AAR Size"></a>
   <img src="https://img.shields.io/badge/Targets-iOS_16%2B_%7C_Android_8%2B_%7C_macOS_%7C_Linux-475569?style=flat-square" alt="Platforms">
@@ -20,11 +21,10 @@
 </p>
 
 <p>
+  <a href="https://github.com/yushui2022/PocketRT/releases/latest"><strong>Download APK / IPA / SDKs</strong></a> ·
   <a href="#head-to-head-vs-llamacpp-4gb-iphone-13">Benchmarks vs llama.cpp</a> ·
   <a href="#3-line-quickstart">Quickstart</a> ·
   <a href="docs/MODELS.md">Models</a> ·
-  <a href="apps/ios-showcase/">iOS Showcase</a> ·
-  <a href="apps/android-showcase/">Android Showcase (925 KB APK)</a> ·
   <a href="docs/BENCHMARK_REPORT.md">Full Report</a>
 </p>
 
@@ -136,8 +136,9 @@ PocketEngine(
 # 3. Build universal Apple .xcframework (3.19 MB) & audit iOS arm64 binary delta:
 ./scripts/build_xcframework.sh && ./scripts/audit_binary_size.sh
 
-# 4. Build & install the 842 KB SwiftUI Showcase App (Offline JSON OCR, Camera HUD, Roofline) on a USB iPhone:
+# 4. Build & install the SwiftUI Showcase App on USB iPhone (or build unsigned 381 KB IPA for Releases):
 ./scripts/run_showcase_ios.sh <DEVICE_UDID>
+./scripts/build_ios_showcase_ipa.sh
 
 # 5. Export any supported mmproj to Apple 16-Core ANE (.mlmodelc):
 python3 tools/export_coreml_ane.py --mmproj mmproj.gguf --out Vision_ANE.mlpackage --quant lut8 --compile
