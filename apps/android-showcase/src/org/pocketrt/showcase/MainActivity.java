@@ -11,6 +11,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.provider.OpenableColumns;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -18,17 +19,15 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowInsets;
-import android.widget.ArrayAdapter;
 import android.widget.Button;
-import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
-import android.widget.Spinner;
 import android.widget.TextView;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 import org.pocketrt.PocketNative;
 import org.pocketrt.showcase.DesignSystem.AppColors;
@@ -36,6 +35,7 @@ import org.pocketrt.showcase.DesignSystem.AppRadius;
 import org.pocketrt.showcase.DesignSystem.AppSpacing;
 import org.pocketrt.showcase.DesignSystem.AppType;
 import org.pocketrt.showcase.DesignSystem.ButtonVariant;
+import org.pocketrt.showcase.DesignSystem.SparklineView;
 
 import java.io.File;
 import java.io.FileOutputStream;
@@ -50,13 +50,14 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * PocketRT Android Client — Enterprise Minimalist UI.
+ * PocketRT Android Client — Enterprise Minimalist UI & On-Device Performance Profiler.
  *
- * Strictly follows DesignSystem tokens:
- *  - Zero raw hex colors in UI code; brand primary <= 10% screen area
- *  - Strict 4dp spacing grid (4/8/12/16/24/32) & non-capsule radii (8/12/16dp)
- *  - Tabular numerals ("tnum") across all performance & memory counters
- *  - Zero hardcoded demo receipts or preset prompts; full Empty/Running/Result/Error states
+ * Strictly obeys DesignSystem tokens:
+ *  - Semantic tokens only; zero raw hex colors; brand primary <= 10% screen area
+ *  - Strict 4dp spacing grid (4/8/12/16/24/32); zero capsules/pills (8/12/16/24dp radii)
+ *  - Tabular numerals ("tnum") across all latency, throughput, and memory counters
+ *  - Minimalist Vico-spec per-token decode sparkline, TTFT/P50/P95/P99 latency, thermal soak,
+ *    KV/Speculative A/B matrix, memory breakdown + live Trim KV, and baseline diff history
  */
 public final class MainActivity extends Activity {
 
@@ -70,9 +71,6 @@ public final class MainActivity extends Activity {
             "\"value\":{\"type\":\"number\"}" +
             "}}";
 
-    private static final String BENCH_PROMPT =
-            "Summarize how memory bandwidth bounds autoregressive transformer token generation in three concise technical sentences.";
-
     private static final class ModelEntry {
         final String label;
         final String modelPath;
@@ -85,8 +83,33 @@ public final class MainActivity extends Activity {
             this.mmprojPath = mmprojPath;
             this.hasVision = (mmprojPath != null && !mmprojPath.isEmpty());
         }
+    }
 
-        @Override public String toString() { return label; }
+    private static final class KernelRun {
+        String gpu = "Vulkan";
+        double neonMs, neonBw, vkMs, vkBw, nv12Ms, dirtyMb;
+        double peakBw() { return Math.max(neonBw, vkBw); }
+    }
+
+    private static final class ModelProfileRun {
+        int id;
+        String modelLabel;
+        String backendName;
+        String kvLabel;
+        boolean specOn;
+        int promptTier;   // 0=32t, 1=256t, 2=1024t
+        int maxTokens;
+        int passes;       // 1 or 3
+        double retentionPct; // pass3 / pass1 * 100 when passes==3
+        String thermal;
+        double ttftMs, prefillMs, decodeMs;
+        int promptTok, genTok, steps, specDrafted, specAccepted;
+        double effTps, stepTps, bwGbps;
+        double p50Ms, p95Ms, p99Ms;
+        int kvUsed, kvMax;
+        double kvMb, arenaMb, dirtyMb, budgetMb, mmapMb;
+        long allocs;
+        double[] tpsSeries = new double[0];
     }
 
     private final Handler ui = new Handler(Looper.getMainLooper());
@@ -97,24 +120,43 @@ public final class MainActivity extends Activity {
     private volatile long sessionHandle = 0L;
     private ModelEntry loadedModel = null;
     private int loadedBackend = -1;
+    private int loadedKvQuant = -1;
 
     private final List<ModelEntry> models = new ArrayList<>();
+    private int selectedModelIdx = 0;
+    private int selectedBackendIdx = 0; // 0=Auto, 1=Vulkan, 2=NEON
     private Bitmap selectedBitmap = null;
-    private int activeTab = 0;       // 0 = Performance, 1 = Chat, 2 = Extract
-    private int benchMode = 0;       // 0 = Kernel Roofline, 1 = Model Throughput
 
-    // Top bar & model controls
+    // Navigation & Profiler State
+    private int activeTab = 0;   // 0=Performance, 1=Chat, 2=Extract
+    private int benchMode = 0;   // 0=Kernel Roofline, 1=Model Profiler
+    private int profPromptTier = 0; // 0=32t, 1=256t, 2=1024t
+    private int profMaxTokensIdx = 1; // 0=32, 1=64, 2=128
+    private int profPassesIdx = 0;    // 0=1x, 1=Soak 3x
+    private int profKvQuant = 0;      // 0=Auto, 1=Q8_0, 2=Q4_0
+    private boolean profSpecOn = true;
+
+    private KernelRun lastKernelRun = null;
+    private KernelRun baselineKernelRun = null;
+    private final List<ModelProfileRun> modelHistory = new ArrayList<>();
+    private int baselineModelRunIdx = -1;
+    private int nextRunSeq = 1;
+
+    // Chat toggle states
+    private boolean chatSkipThink = true;
+    private boolean chatAttachImg = false;
+
+    // Top bar views
     private TextView tvMemTag;
+    private TextView tvThermalTag;
     private TextView tvDeviceSpec;
     private TextView tvStatus;
-    private Spinner spModels;
-    private ArrayAdapter<ModelEntry> modelAdapter;
-    private Spinner spBackend;
+    private Button btnPickModel;
+    private Button btnPickBackend;
     private Button btnLoad;
     private Button btnImportGguf;
 
-    // Bottom navigation (flat underline — zero capsule indicators)
-    private final LinearLayout[] navItems = new LinearLayout[3];
+    // Bottom nav views
     private final View[] navIndicators = new View[3];
     private final TextView[] navLabels = new TextView[3];
     private final View[] tabPanels = new View[3];
@@ -122,18 +164,19 @@ public final class MainActivity extends Activity {
     // Tab 0: Performance Profiler views
     private Button btnModeKernel;
     private Button btnModeModel;
+    private LinearLayout llConfigSection;
     private Button btnRunBench;
     private Button btnExportBench;
     private LinearLayout llBenchHero;
     private LinearLayout llBenchMetrics;
-    private String lastKernelReport = "";
-    private String lastModelReport = "";
-    private Runnable renderKernelCached = null;
-    private Runnable renderModelCached = null;
+    private LinearLayout llMemSection;
+    private LinearLayout llMemCard;
+    private LinearLayout llHistorySection;
+    private LinearLayout llHistoryCard;
 
-    // Tab 1: Local Chat views
-    private CheckBox cbAttachImg;
-    private CheckBox cbSkipThink;
+    // Tab 1: Chat views
+    private Button btnToggleThink;
+    private Button btnToggleImg;
     private EditText etPrompt;
     private LinearLayout llChatEmpty;
     private TextView tvChatLog;
@@ -142,7 +185,7 @@ public final class MainActivity extends Activity {
     private Button btnSend;
     private Button btnStopChat;
 
-    // Tab 2: Structured JSON Extraction views
+    // Tab 2: Extract views
     private ImageView ivPreview;
     private TextView tvImageStatus;
     private EditText etExtractInput;
@@ -166,6 +209,7 @@ public final class MainActivity extends Activity {
         discoverModels();
         setContentView(buildRootView());
         probeHardwareAsync();
+        refreshThermalTag();
         selectTab(0);
         selectBenchMode(0);
     }
@@ -174,6 +218,7 @@ public final class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         if (engineHandle != 0L) PocketNative.nativeSetForeground(engineHandle, true);
+        refreshThermalTag();
     }
 
     @Override
@@ -193,12 +238,46 @@ public final class MainActivity extends Activity {
 
     private int dp(int v) { return DesignSystem.dp(this, v); }
 
+    private String queryThermalLabel() {
+        if (Build.VERSION.SDK_INT >= 29) {
+            try {
+                PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+                if (pm != null) {
+                    int st = pm.getCurrentThermalStatus();
+                    if (st <= PowerManager.THERMAL_STATUS_NONE) return "Nominal";
+                    if (st <= PowerManager.THERMAL_STATUS_LIGHT) return "Fair";
+                    if (st <= PowerManager.THERMAL_STATUS_MODERATE) return "Moderate";
+                    if (st <= PowerManager.THERMAL_STATUS_SEVERE) return "Serious";
+                    return "Critical";
+                }
+            } catch (Throwable ignored) {}
+        }
+        return "Nominal";
+    }
+
+    private void refreshThermalTag() {
+        if (tvThermalTag == null) return;
+        String th = queryThermalLabel();
+        tvThermalTag.setText(th);
+        int fg = AppColors.ON_SURFACE_VARIANT;
+        int bg = AppColors.SURFACE;
+        if ("Serious".equals(th) || "Critical".equals(th)) {
+            fg = AppColors.ERROR;
+            bg = AppColors.ERROR_CONTAINER;
+        } else if ("Moderate".equals(th)) {
+            fg = AppColors.WARNING;
+            bg = AppColors.WARNING_CONTAINER;
+        }
+        tvThermalTag.setTextColor(fg);
+        tvThermalTag.setBackground(DesignSystem.box(this, bg, AppColors.OUTLINE, AppRadius.TAG));
+    }
+
     private View buildRootView() {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(AppColors.BG);
 
-        // ── 1. Top App Bar (Edge-to-Edge WindowInsets + 16dp gutter + 1dp bottom hairline) ──
+        // ── 1. Top App Bar (Edge-to-Edge WindowInsets + Enterprise Modal Pickers) ──
         LinearLayout topBar = new LinearLayout(this);
         topBar.setOrientation(LinearLayout.VERTICAL);
         topBar.setBackgroundColor(AppColors.BG);
@@ -217,6 +296,7 @@ public final class MainActivity extends Activity {
 
         TextView tvBrand = DesignSystem.text(this, "PocketRT", AppType.TITLE, AppType.W_SEMIBOLD, AppColors.ON_SURFACE, false);
         TextView tvVerTag = DesignSystem.tag(this, "v" + PocketNative.nativeVersion(), AppColors.ON_SURFACE_VARIANT, AppColors.SURFACE);
+        tvThermalTag = DesignSystem.tag(this, "Nominal", AppColors.ON_SURFACE_VARIANT, AppColors.SURFACE);
         tvMemTag = DesignSystem.tag(this, "0.0 MB", AppColors.ON_SURFACE_VARIANT, AppColors.SURFACE);
 
         LinearLayout left = new LinearLayout(this);
@@ -228,60 +308,23 @@ public final class MainActivity extends Activity {
         left.addView(tvVerTag, lpVer);
 
         titleRow.addView(left, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        LinearLayout.LayoutParams lpTh = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lpTh.setMargins(0, 0, dp(AppSpacing.S8), 0);
+        titleRow.addView(tvThermalTag, lpTh);
         titleRow.addView(tvMemTag);
         topBar.addView(titleRow);
 
-        // Model & backend row (12dp radius controls, NO filled button in header)
+        // Model & Backend enterprise picker row (NO stock Spinner, NO filled primary button in header)
         LinearLayout modelRow = new LinearLayout(this);
         modelRow.setOrientation(LinearLayout.HORIZONTAL);
         modelRow.setGravity(Gravity.CENTER_VERTICAL);
         modelRow.setPadding(0, dp(AppSpacing.S12), 0, 0);
 
-        spModels = new Spinner(this);
-        spModels.setBackground(DesignSystem.box(this, AppColors.SURFACE, AppColors.OUTLINE_STRONG, AppRadius.CONTROL));
-        spModels.setPadding(dp(AppSpacing.S8), dp(AppSpacing.S4), dp(AppSpacing.S8), dp(AppSpacing.S4));
-        modelAdapter = new ArrayAdapter<ModelEntry>(this, android.R.layout.simple_spinner_item, models) {
-            @Override public View getView(int pos, View cv, ViewGroup p) {
-                TextView t = (TextView) super.getView(pos, cv, p);
-                t.setTextColor(AppColors.ON_SURFACE);
-                t.setTextSize(TypedValue.COMPLEX_UNIT_SP, AppType.LABEL);
-                t.setTypeface(DesignSystem.font(AppType.W_MEDIUM));
-                t.setSingleLine(true);
-                return t;
-            }
-            @Override public View getDropDownView(int pos, View cv, ViewGroup p) {
-                TextView t = (TextView) super.getDropDownView(pos, cv, p);
-                t.setBackgroundColor(AppColors.SURFACE_HIGH);
-                t.setTextColor(AppColors.ON_SURFACE);
-                t.setTextSize(TypedValue.COMPLEX_UNIT_SP, AppType.LABEL);
-                t.setPadding(dp(AppSpacing.S16), dp(AppSpacing.S12), dp(AppSpacing.S16), dp(AppSpacing.S12));
-                return t;
-            }
-        };
-        spModels.setAdapter(modelAdapter);
+        btnPickModel = DesignSystem.selectorTrigger(this, currentModelTitle());
+        btnPickModel.setOnClickListener(v -> openModelPicker());
 
-        spBackend = new Spinner(this);
-        spBackend.setBackground(DesignSystem.box(this, AppColors.SURFACE, AppColors.OUTLINE_STRONG, AppRadius.CONTROL));
-        spBackend.setPadding(dp(AppSpacing.S8), dp(AppSpacing.S4), dp(AppSpacing.S8), dp(AppSpacing.S4));
-        final String[] backends = {"Auto", "Vulkan", "NEON"};
-        ArrayAdapter<String> beAdapter = new ArrayAdapter<String>(this, android.R.layout.simple_spinner_item, backends) {
-            @Override public View getView(int pos, View cv, ViewGroup p) {
-                TextView t = (TextView) super.getView(pos, cv, p);
-                t.setTextColor(AppColors.ON_SURFACE_VARIANT);
-                t.setTextSize(TypedValue.COMPLEX_UNIT_SP, AppType.LABEL);
-                t.setTypeface(DesignSystem.font(AppType.W_MEDIUM));
-                return t;
-            }
-            @Override public View getDropDownView(int pos, View cv, ViewGroup p) {
-                TextView t = (TextView) super.getDropDownView(pos, cv, p);
-                t.setBackgroundColor(AppColors.SURFACE_HIGH);
-                t.setTextColor(AppColors.ON_SURFACE);
-                t.setTextSize(TypedValue.COMPLEX_UNIT_SP, AppType.LABEL);
-                t.setPadding(dp(AppSpacing.S16), dp(AppSpacing.S12), dp(AppSpacing.S16), dp(AppSpacing.S12));
-                return t;
-            }
-        };
-        spBackend.setAdapter(beAdapter);
+        btnPickBackend = DesignSystem.selectorTrigger(this, backendOptionName(selectedBackendIdx));
+        btnPickBackend.setOnClickListener(v -> openBackendPicker());
 
         btnLoad = DesignSystem.button(this, "Load", ButtonVariant.TONAL);
         btnLoad.setOnClickListener(v -> loadSelectedModelAsync(null));
@@ -289,15 +332,15 @@ public final class MainActivity extends Activity {
         btnImportGguf = DesignSystem.button(this, "Import", ButtonVariant.OUTLINED);
         btnImportGguf.setOnClickListener(v -> launchGgufPicker());
 
-        LinearLayout.LayoutParams lpMod = new LinearLayout.LayoutParams(0, dp(40), 1.5f);
+        LinearLayout.LayoutParams lpMod = new LinearLayout.LayoutParams(0, dp(40), 1.55f);
         lpMod.setMargins(0, 0, dp(AppSpacing.S8), 0);
-        LinearLayout.LayoutParams lpBe = new LinearLayout.LayoutParams(0, dp(40), 0.75f);
+        LinearLayout.LayoutParams lpBe = new LinearLayout.LayoutParams(0, dp(40), 0.78f);
         lpBe.setMargins(0, 0, dp(AppSpacing.S8), 0);
         LinearLayout.LayoutParams lpLd = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40));
         lpLd.setMargins(0, 0, dp(AppSpacing.S8), 0);
 
-        modelRow.addView(spModels, lpMod);
-        modelRow.addView(spBackend, lpBe);
+        modelRow.addView(btnPickModel, lpMod);
+        modelRow.addView(btnPickBackend, lpBe);
         modelRow.addView(btnLoad, lpLd);
         modelRow.addView(btnImportGguf, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40)));
         topBar.addView(modelRow);
@@ -322,7 +365,7 @@ public final class MainActivity extends Activity {
         }
         root.addView(content, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        // ── 3. Bottom Navigation Bar (Edge-to-Edge bottom inset + 2dp indicator — ZERO capsules) ──
+        // ── 3. Bottom Navigation Bar (Flat surface + 2dp indicator — ZERO capsule indicators) ──
         root.addView(DesignSystem.divider(this));
         LinearLayout navBar = new LinearLayout(this);
         navBar.setOrientation(LinearLayout.HORIZONTAL);
@@ -353,7 +396,6 @@ public final class MainActivity extends Activity {
             lbl.setPadding(0, dp(AppSpacing.S12), 0, dp(AppSpacing.S16));
             item.addView(lbl);
 
-            navItems[i] = item;
             navIndicators[i] = bar;
             navLabels[i] = lbl;
             navBar.addView(item, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
@@ -363,23 +405,56 @@ public final class MainActivity extends Activity {
         return root;
     }
 
+    private String currentModelTitle() {
+        if (models.isEmpty()) return "No model";
+        if (selectedModelIdx < 0 || selectedModelIdx >= models.size()) selectedModelIdx = 0;
+        return models.get(selectedModelIdx).label;
+    }
+
+    private String backendOptionName(int idx) {
+        if (idx == 1) return "Vulkan";
+        if (idx == 2) return "NEON";
+        return "Auto";
+    }
+
+    private void openModelPicker() {
+        if (models.isEmpty()) {
+            launchGgufPicker();
+            return;
+        }
+        List<String> names = new ArrayList<>();
+        for (ModelEntry m : models) names.add(m.label);
+        DesignSystem.showPickerDialog(this, "Select Local Model", names, selectedModelIdx, idx -> {
+            selectedModelIdx = idx;
+            btnPickModel.setText(currentModelTitle() + "  ▾");
+            if (benchMode == 1 && modelHistory.isEmpty()) renderBenchView();
+        });
+    }
+
+    private void openBackendPicker() {
+        List<String> opts = Arrays.asList("Auto (Hybrid)", "Vulkan GPU", "Arm64 NEON");
+        DesignSystem.showPickerDialog(this, "Compute Backend", opts, selectedBackendIdx, idx -> {
+            selectedBackendIdx = idx;
+            btnPickBackend.setText(backendOptionName(idx) + "  ▾");
+        });
+    }
+
     // =========================================================================
-    // TAB 0: PERFORMANCE PROFILER (Clean Enterprise Module — Zero Demo Fluff)
+    // TAB 0: PRO ON-DEVICE PERFORMANCE PROFILER
     // =========================================================================
     private View buildPerformanceTab() {
         ScrollView sv = new ScrollView(this);
         sv.setFillViewport(true);
         LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL);
-        col.setPadding(dp(AppSpacing.S16), dp(AppSpacing.S16), dp(AppSpacing.S16), dp(AppSpacing.S24));
+        col.setPadding(dp(AppSpacing.S16), dp(AppSpacing.S16), dp(AppSpacing.S16), dp(AppSpacing.S32));
 
-        // Page Header
         col.addView(DesignSystem.text(this, "Performance", AppType.HEADLINE, AppType.W_SEMIBOLD, AppColors.ON_SURFACE, false));
-        tvDeviceSpec = DesignSystem.text(this, "Probing hardware capabilities...", AppType.CAPTION, AppType.W_REGULAR, AppColors.ON_SURFACE_VARIANT, true);
+        tvDeviceSpec = DesignSystem.text(this, "Probing silicon capabilities...", AppType.CAPTION, AppType.W_REGULAR, AppColors.ON_SURFACE_VARIANT, true);
         tvDeviceSpec.setPadding(0, dp(AppSpacing.S4), 0, dp(AppSpacing.S16));
         col.addView(tvDeviceSpec);
 
-        // Mode Switcher (flat 8dp square-rounded container — ZERO capsules)
+        // Mode Switcher (flat 8dp segments inside 12dp bar — zero capsules)
         LinearLayout seg = new LinearLayout(this);
         seg.setOrientation(LinearLayout.HORIZONTAL);
         seg.setBackground(DesignSystem.box(this, AppColors.SURFACE, AppColors.OUTLINE, AppRadius.CONTROL));
@@ -387,7 +462,7 @@ public final class MainActivity extends Activity {
 
         btnModeKernel = makeSegmentButton("Kernel Roofline");
         btnModeKernel.setOnClickListener(v -> selectBenchMode(0));
-        btnModeModel = makeSegmentButton("Model Throughput");
+        btnModeModel = makeSegmentButton("Model Profiler");
         btnModeModel.setOnClickListener(v -> selectBenchMode(1));
 
         seg.addView(btnModeKernel, new LinearLayout.LayoutParams(0, dp(36), 1f));
@@ -396,13 +471,13 @@ public final class MainActivity extends Activity {
         lpSeg.setMargins(0, 0, 0, dp(AppSpacing.S16));
         col.addView(seg, lpSeg);
 
-        // Primary Hero Summary Card (16dp flat card, 1dp outline)
+        // Hero KPI + Minimalist Sparkline Card
         llBenchHero = DesignSystem.card(this);
         LinearLayout.LayoutParams lpHero = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lpHero.setMargins(0, 0, 0, dp(AppSpacing.S12));
         col.addView(llBenchHero, lpHero);
 
-        // Action Row: strictly ONE FILLED primary CTA (48dp) + ONE OUTLINED secondary (48dp aligned)
+        // Primary Action Row: strictly ONE FILLED CTA (48dp) + secondary OUTLINED Export
         LinearLayout actionRow = new LinearLayout(this);
         actionRow.setOrientation(LinearLayout.HORIZONTAL);
         btnRunBench = DesignSystem.button(this, "Run Benchmark", ButtonVariant.FILLED);
@@ -421,13 +496,60 @@ public final class MainActivity extends Activity {
         lpAct.setMargins(0, 0, 0, dp(AppSpacing.S24));
         col.addView(actionRow, lpAct);
 
-        // Detailed Metrics Table Card (16dp horizontal, 4dp vertical so 12dp row padding aligns cleanly to 16dp)
+        // Profiling Matrix Configuration Card (shown in Model Profiler mode)
+        llConfigSection = new LinearLayout(this);
+        llConfigSection.setOrientation(LinearLayout.VERTICAL);
+        llConfigSection.addView(DesignSystem.sectionHeader(this, "Benchmark Matrix"));
+        LinearLayout cfgCard = DesignSystem.card(this);
+        cfgCard.setPadding(dp(AppSpacing.S16), dp(AppSpacing.S8), dp(AppSpacing.S16), dp(AppSpacing.S8));
+        cfgCard.addView(DesignSystem.optionRow(this, "Prompt", new String[]{"32t", "256t", "1024t"}, profPromptTier, i -> profPromptTier = i));
+        cfgCard.addView(DesignSystem.divider(this));
+        cfgCard.addView(DesignSystem.optionRow(this, "Output", new String[]{"32", "64", "128"}, profMaxTokensIdx, i -> profMaxTokensIdx = i));
+        cfgCard.addView(DesignSystem.divider(this));
+        cfgCard.addView(DesignSystem.optionRow(this, "Passes", new String[]{"1×", "Soak 3×"}, profPassesIdx, i -> profPassesIdx = i));
+        cfgCard.addView(DesignSystem.divider(this));
+        cfgCard.addView(DesignSystem.optionRow(this, "KV Quant", new String[]{"Auto", "Q8", "Q4"}, profKvQuant, i -> profKvQuant = i));
+        cfgCard.addView(DesignSystem.divider(this));
+        cfgCard.addView(DesignSystem.optionRow(this, "Speculative", new String[]{"On", "Off"}, profSpecOn ? 0 : 1, i -> profSpecOn = (i == 0)));
+        llConfigSection.addView(cfgCard);
+        LinearLayout.LayoutParams lpCfg = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lpCfg.setMargins(0, 0, 0, dp(AppSpacing.S24));
+        col.addView(llConfigSection, lpCfg);
+
+        // Detailed Telemetry Table
         col.addView(DesignSystem.sectionHeader(this, "Measured Telemetry"));
         llBenchMetrics = DesignSystem.card(this);
         llBenchMetrics.setPadding(dp(AppSpacing.S16), dp(AppSpacing.S4), dp(AppSpacing.S16), dp(AppSpacing.S4));
-        col.addView(llBenchMetrics, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams lpMet = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lpMet.setMargins(0, 0, 0, dp(AppSpacing.S24));
+        col.addView(llBenchMetrics, lpMet);
 
-        renderBenchEmptyState();
+        // Memory Breakdown + Live Trim KV Section (Model Profiler)
+        llMemSection = new LinearLayout(this);
+        llMemSection.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout memHdr = new LinearLayout(this);
+        memHdr.setOrientation(LinearLayout.HORIZONTAL);
+        memHdr.setGravity(Gravity.CENTER_VERTICAL);
+        memHdr.addView(DesignSystem.sectionHeader(this, "Memory Breakdown"),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        Button btnTrimKv = DesignSystem.button(this, "Trim KV", ButtonVariant.TEXT);
+        btnTrimKv.setOnClickListener(v -> trimUnusedKvAsync());
+        memHdr.addView(btnTrimKv);
+        llMemSection.addView(memHdr);
+        llMemCard = DesignSystem.card(this);
+        llMemSection.addView(llMemCard);
+        LinearLayout.LayoutParams lpMem = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lpMem.setMargins(0, 0, 0, dp(AppSpacing.S24));
+        col.addView(llMemSection, lpMem);
+
+        // Run History + A/B Baseline Comparison Section
+        llHistorySection = new LinearLayout(this);
+        llHistorySection.setOrientation(LinearLayout.VERTICAL);
+        llHistorySection.addView(DesignSystem.sectionHeader(this, "Recent Runs · Tap to Pin Baseline"));
+        llHistoryCard = DesignSystem.card(this);
+        llHistoryCard.setPadding(dp(AppSpacing.S16), dp(AppSpacing.S4), dp(AppSpacing.S16), dp(AppSpacing.S4));
+        llHistorySection.addView(llHistoryCard);
+        col.addView(llHistorySection);
 
         sv.addView(col);
         return sv;
@@ -460,68 +582,265 @@ public final class MainActivity extends Activity {
                 !isKernel ? AppColors.OUTLINE_STRONG : 0, AppRadius.TAG));
         btnModeModel.setTextColor(!isKernel ? AppColors.ON_SURFACE : AppColors.ON_SURFACE_VARIANT);
 
-        if (isKernel && renderKernelCached != null) {
-            renderKernelCached.run();
-        } else if (!isKernel && renderModelCached != null) {
-            renderModelCached.run();
-        } else {
-            renderBenchEmptyState();
-        }
-        String activeRep = isKernel ? lastKernelReport : lastModelReport;
-        boolean hasRep = !activeRep.isEmpty();
-        btnExportBench.setEnabled(hasRep);
-        btnExportBench.setAlpha(hasRep ? 1.0f : 0.38f);
+        llConfigSection.setVisibility(isKernel ? View.GONE : View.VISIBLE);
+        renderBenchView();
     }
 
-    private void renderBenchEmptyState() {
+    private void renderBenchView() {
         llBenchHero.removeAllViews();
         llBenchMetrics.removeAllViews();
 
         if (benchMode == 0) {
-            llBenchHero.addView(DesignSystem.emptyState(
-                    this,
-                    "Kernel Roofline",
-                    "Measures Q4_0 [4096×2048] NEON SDOT, Vulkan GPU bandwidth, and 1080p NV12 shader latency.",
-                    null));
-            llBenchMetrics.addView(DesignSystem.metricRow(this, "Arm64 SDOT GEMV (Q4_0)", "—", AppColors.ON_SURFACE_VARIANT, 0f, false, true));
-            llBenchMetrics.addView(DesignSystem.metricRow(this, "Vulkan GPU GEMV (Q4_0)", "—", AppColors.ON_SURFACE_VARIANT, 0f, false, true));
-            llBenchMetrics.addView(DesignSystem.metricRow(this, "1080p NV12 Preprocess", "—", AppColors.ON_SURFACE_VARIANT, 0f, false, true));
-            llBenchMetrics.addView(DesignSystem.metricRow(this, "Process Dirty RAM", "—", AppColors.ON_SURFACE_VARIANT, 0f, false, false));
-        } else {
-            Button importAction = models.isEmpty() ? DesignSystem.button(this, "Import .gguf Model", ButtonVariant.OUTLINED) : null;
-            if (importAction != null) importAction.setOnClickListener(v -> launchGgufPicker());
-            llBenchHero.addView(DesignSystem.emptyState(
-                    this,
-                    "Model Throughput",
-                    models.isEmpty()
-                            ? "Import a local GGUF model to benchmark prefill, decode speed, and dirty memory."
-                            : "Benchmarks real prefill and decode throughput on the selected GGUF model.",
-                    importAction));
-            llBenchMetrics.addView(DesignSystem.metricRow(this, "Decode Throughput", "—", AppColors.ON_SURFACE_VARIANT, 0f, false, true));
-            llBenchMetrics.addView(DesignSystem.metricRow(this, "Prefill Latency", "—", AppColors.ON_SURFACE_VARIANT, 0f, false, true));
-            llBenchMetrics.addView(DesignSystem.metricRow(this, "Process Dirty RAM", "—", AppColors.ON_SURFACE_VARIANT, 0f, false, true));
-            llBenchMetrics.addView(DesignSystem.metricRow(this, "Decode Heap Allocs", "—", AppColors.ON_SURFACE_VARIANT, 0f, false, false));
+            llMemSection.setVisibility(View.GONE);
+            llHistorySection.setVisibility(View.GONE);
+            if (lastKernelRun == null) {
+                llBenchHero.addView(DesignSystem.emptyState(
+                        this, "Kernel Roofline",
+                        "Measures Q4_0 [4096×2048] NEON SDOT, Vulkan GPU bandwidth, and 1080p NV12 shader latency.",
+                        null));
+                llBenchMetrics.addView(DesignSystem.metricRow(this, "Arm64 SDOT GEMV", "—", AppColors.ON_SURFACE_VARIANT, 0f, false, true));
+                llBenchMetrics.addView(DesignSystem.metricRow(this, "Vulkan GPU GEMV", "—", AppColors.ON_SURFACE_VARIANT, 0f, false, true));
+                llBenchMetrics.addView(DesignSystem.metricRow(this, "1080p NV12 Preprocess", "—", AppColors.ON_SURFACE_VARIANT, 0f, false, true));
+                llBenchMetrics.addView(DesignSystem.metricRow(this, "Process Dirty RAM", "—", AppColors.ON_SURFACE_VARIANT, 0f, false, false));
+                setExportEnabled(false);
+                return;
+            }
+            KernelRun r = lastKernelRun;
+            double scaleMax = Math.max(40.0, r.peakBw() * 1.15);
+
+            LinearLayout topLine = new LinearLayout(this);
+            topLine.setOrientation(LinearLayout.HORIZONTAL);
+            topLine.setGravity(Gravity.CENTER_VERTICAL);
+            topLine.addView(DesignSystem.text(this, "Peak Memory Bandwidth", AppType.LABEL, AppType.W_MEDIUM, AppColors.ON_SURFACE_VARIANT, false),
+                    new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            if (baselineKernelRun != null && baselineKernelRun != r && baselineKernelRun.peakBw() > 0) {
+                double pct = ((r.peakBw() - baselineKernelRun.peakBw()) / baselineKernelRun.peakBw()) * 100.0;
+                topLine.addView(makeDeltaTag(pct));
+            }
+            llBenchHero.addView(topLine);
+
+            TextView heroVal = DesignSystem.text(this, String.format(Locale.US, "%.2f GB/s", r.peakBw()),
+                    AppType.DISPLAY, AppType.W_SEMIBOLD, AppColors.PRIMARY, true);
+            heroVal.setPadding(0, dp(AppSpacing.S4), 0, dp(AppSpacing.S4));
+            llBenchHero.addView(heroVal);
+            llBenchHero.addView(DesignSystem.text(this,
+                    String.format(Locale.US, "%s · Q4_0 [4096×2048] · 0 decode allocs", r.gpu),
+                    AppType.CAPTION, AppType.W_REGULAR, AppColors.ON_SURFACE_VARIANT, true));
+
+            llBenchMetrics.addView(DesignSystem.metricRow(this, "Arm64 SDOT GEMV",
+                    String.format(Locale.US, "%.2f GB/s · %.3f ms", r.neonBw, r.neonMs),
+                    AppColors.ON_SURFACE, (float) (r.neonBw / scaleMax), true, true));
+            llBenchMetrics.addView(DesignSystem.metricRow(this, "Vulkan GPU GEMV",
+                    String.format(Locale.US, "%.2f GB/s · %.3f ms", r.vkBw, r.vkMs),
+                    AppColors.ON_SURFACE, (float) (r.vkBw / scaleMax), true, true));
+            llBenchMetrics.addView(DesignSystem.metricRow(this, "1080p NV12 Preprocess",
+                    String.format(Locale.US, "%.2f ms", r.nv12Ms),
+                    AppColors.ON_SURFACE, (float) Math.min(1.0, 2.0 / Math.max(0.5, r.nv12Ms)), true, true));
+            llBenchMetrics.addView(DesignSystem.metricRow(this, "Process Dirty RAM",
+                    String.format(Locale.US, "%.1f / 350.0 MB", r.dirtyMb),
+                    r.dirtyMb < 350.0 ? AppColors.SUCCESS : AppColors.ERROR,
+                    (float) (r.dirtyMb / 350.0), true, true));
+            llBenchMetrics.addView(DesignSystem.metricRow(this, "Decode Heap Allocs", "0",
+                    AppColors.SUCCESS, 0f, false, false));
+            setExportEnabled(true);
+            return;
         }
+
+        // Model Profiler Mode
+        if (modelHistory.isEmpty()) {
+            llMemSection.setVisibility(View.GONE);
+            llHistorySection.setVisibility(View.GONE);
+            Button importAct = models.isEmpty() ? DesignSystem.button(this, "Import .gguf Model", ButtonVariant.OUTLINED) : null;
+            if (importAct != null) importAct.setOnClickListener(v -> launchGgufPicker());
+            llBenchHero.addView(DesignSystem.emptyState(
+                    this, "Model Profiler",
+                    models.isEmpty()
+                            ? "Import a local GGUF model to measure TTFT, P50/P95 ITL, per-token sparkline, and memory."
+                            : "Configure the matrix below and run a real on-device inference profile.",
+                    importAct));
+            llBenchMetrics.addView(DesignSystem.metricRow(this, "Decode Throughput", "—", AppColors.ON_SURFACE_VARIANT, 0f, false, true));
+            llBenchMetrics.addView(DesignSystem.metricRow(this, "TTFT (First Token)", "—", AppColors.ON_SURFACE_VARIANT, 0f, false, true));
+            llBenchMetrics.addView(DesignSystem.metricRow(this, "ITL P50 / P95 / P99", "—", AppColors.ON_SURFACE_VARIANT, 0f, false, true));
+            llBenchMetrics.addView(DesignSystem.metricRow(this, "Process Dirty RAM", "—", AppColors.ON_SURFACE_VARIANT, 0f, false, false));
+            setExportEnabled(false);
+            return;
+        }
+
+        ModelProfileRun cur = modelHistory.get(0);
+        ModelProfileRun base = (baselineModelRunIdx >= 0 && baselineModelRunIdx < modelHistory.size())
+                ? modelHistory.get(baselineModelRunIdx) : null;
+
+        // Hero KPI + A/B Delta + Per-Token Decode Sparkline
+        LinearLayout topLine = new LinearLayout(this);
+        topLine.setOrientation(LinearLayout.HORIZONTAL);
+        topLine.setGravity(Gravity.CENTER_VERTICAL);
+        topLine.addView(DesignSystem.text(this, "Decode Throughput", AppType.LABEL, AppType.W_MEDIUM, AppColors.ON_SURFACE_VARIANT, false),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        if (base != null && base.id != cur.id && base.effTps > 0) {
+            double deltaPct = ((cur.effTps - base.effTps) / base.effTps) * 100.0;
+            topLine.addView(makeDeltaTag(deltaPct));
+        }
+        llBenchHero.addView(topLine);
+
+        TextView heroVal = DesignSystem.text(this, String.format(Locale.US, "%.1f tok/s", cur.effTps),
+                AppType.DISPLAY, AppType.W_SEMIBOLD, AppColors.PRIMARY, true);
+        heroVal.setPadding(0, dp(AppSpacing.S4), 0, dp(AppSpacing.S4));
+        llBenchHero.addView(heroVal);
+
+        String sub = String.format(Locale.US, "%s · %s · %s KV · %s",
+                cur.modelLabel, cur.backendName, cur.kvLabel, cur.thermal);
+        if (cur.passes > 1) {
+            sub += String.format(Locale.US, " · Soak %.0f%% retained", cur.retentionPct);
+        }
+        llBenchHero.addView(DesignSystem.text(this, sub, AppType.CAPTION, AppType.W_REGULAR, AppColors.ON_SURFACE_VARIANT, true));
+
+        if (cur.tpsSeries.length >= 2) {
+            SparklineView spark = new SparklineView(this);
+            spark.setSeries(cur.tpsSeries);
+            LinearLayout.LayoutParams lpSp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(128));
+            lpSp.setMargins(0, dp(AppSpacing.S12), 0, 0);
+            llBenchHero.addView(spark, lpSp);
+        }
+
+        // Detailed Telemetry Table
+        double jitter = Math.max(0.0, cur.p95Ms - cur.p50Ms);
+        double prefillTps = cur.prefillMs > 0 ? (cur.promptTok / (cur.prefillMs / 1000.0)) : 0.0;
+        String specStr = !cur.specOn ? "Off"
+                : (cur.specDrafted > 0
+                ? String.format(Locale.US, "%d/%d (%.0f%%)", cur.specAccepted, cur.specDrafted,
+                (100.0 * cur.specAccepted) / cur.specDrafted)
+                : "0 drafted");
+
+        llBenchMetrics.addView(DesignSystem.metricRow(this, "TTFT (First Token)",
+                String.format(Locale.US, "%.0f ms", cur.ttftMs), AppColors.ON_SURFACE, 0f, false, true));
+        llBenchMetrics.addView(DesignSystem.metricRow(this, "ITL P50 / P95 / P99",
+                String.format(Locale.US, "%.1f / %.1f / %.1f ms", cur.p50Ms, cur.p95Ms, cur.p99Ms),
+                AppColors.ON_SURFACE, 0f, false, true));
+        llBenchMetrics.addView(DesignSystem.metricRow(this, "Latency Jitter (P95-P50)",
+                String.format(Locale.US, "%.1f ms", jitter),
+                jitter <= Math.max(5.0, cur.p50Ms * 0.25) ? AppColors.SUCCESS : AppColors.WARNING,
+                0f, false, true));
+        llBenchMetrics.addView(DesignSystem.metricRow(this, "Prefill Throughput",
+                String.format(Locale.US, "%.1f tok/s (%dt)", prefillTps, cur.promptTok),
+                AppColors.ON_SURFACE, (float) Math.min(1.0, prefillTps / 400.0), true, true));
+        llBenchMetrics.addView(DesignSystem.metricRow(this, "Speculative Accept",
+                specStr, AppColors.ON_SURFACE, 0f, false, true));
+        if (cur.passes > 1) {
+            llBenchMetrics.addView(DesignSystem.metricRow(this, "Soak Retention (3×)",
+                    String.format(Locale.US, "%.1f%%", cur.retentionPct),
+                    cur.retentionPct >= 90.0 ? AppColors.SUCCESS : AppColors.WARNING,
+                    (float) Math.min(1.0, cur.retentionPct / 100.0), true, true));
+        }
+        llBenchMetrics.addView(DesignSystem.metricRow(this, "KV Cache Usage",
+                String.format(Locale.US, "%d / %d tok (%s)", cur.kvUsed, cur.kvMax, cur.kvLabel),
+                AppColors.ON_SURFACE, 0f, false, true));
+        llBenchMetrics.addView(DesignSystem.metricRow(this, "Decode Heap Allocs",
+                String.valueOf(cur.allocs),
+                cur.allocs == 0 ? AppColors.SUCCESS : AppColors.ERROR, 0f, false, false));
+
+        // Memory Breakdown Card
+        llMemSection.setVisibility(View.VISIBLE);
+        llMemCard.removeAllViews();
+        llMemCard.addView(DesignSystem.memoryBreakdownBar(this, cur.kvMb, cur.arenaMb, cur.dirtyMb, cur.budgetMb));
+        llMemCard.addView(DesignSystem.divider(this));
+        llMemCard.addView(DesignSystem.metricRow(this, "Process Dirty RAM",
+                String.format(Locale.US, "%.1f MB", cur.dirtyMb),
+                cur.dirtyMb < cur.budgetMb ? AppColors.SUCCESS : AppColors.ERROR, 0f, false, true));
+        llMemCard.addView(DesignSystem.metricRow(this, "Mapped Clean Weights",
+                String.format(Locale.US, "%.1f MB", cur.mmapMb), AppColors.ON_SURFACE, 0f, false, false));
+
+        // Recent Runs & A/B Baseline History
+        llHistorySection.setVisibility(View.VISIBLE);
+        llHistoryCard.removeAllViews();
+        for (int i = 0; i < modelHistory.size(); ++i) {
+            final int idx = i;
+            ModelProfileRun r = modelHistory.get(i);
+            boolean isBase = (i == baselineModelRunIdx);
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setMinimumHeight(dp(56));
+            row.setPadding(0, dp(AppSpacing.S12), 0, dp(AppSpacing.S12));
+
+            LinearLayout lcol = new LinearLayout(this);
+            lcol.setOrientation(LinearLayout.VERTICAL);
+            LinearLayout titleLine = new LinearLayout(this);
+            titleLine.setOrientation(LinearLayout.HORIZONTAL);
+            titleLine.setGravity(Gravity.CENTER_VERTICAL);
+            titleLine.addView(DesignSystem.text(this,
+                    String.format(Locale.US, "#%d · %s", r.id, r.modelLabel),
+                    AppType.LABEL, AppType.W_MEDIUM, AppColors.ON_SURFACE, true));
+            if (isBase) {
+                TextView bt = DesignSystem.tag(this, "Baseline", AppColors.PRIMARY, AppColors.PRIMARY_CONTAINER);
+                LinearLayout.LayoutParams lpBt = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                lpBt.setMargins(dp(AppSpacing.S8), 0, 0, 0);
+                titleLine.addView(bt, lpBt);
+            }
+            lcol.addView(titleLine);
+            lcol.addView(DesignSystem.text(this,
+                    String.format(Locale.US, "%s · %s KV · Spec %s · %dt", r.backendName, r.kvLabel, r.specOn ? "On" : "Off", r.promptTok),
+                    AppType.CAPTION, AppType.W_REGULAR, AppColors.ON_SURFACE_VARIANT, true));
+
+            TextView rVal = DesignSystem.text(this,
+                    String.format(Locale.US, "%.1f t/s · %.0f MB", r.effTps, r.dirtyMb),
+                    AppType.LABEL, AppType.W_SEMIBOLD, AppColors.ON_SURFACE, true);
+
+            row.addView(lcol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            row.addView(rVal);
+            row.setOnClickListener(v -> {
+                baselineModelRunIdx = idx;
+                renderBenchView();
+            });
+            llHistoryCard.addView(row);
+            if (i < modelHistory.size() - 1) llHistoryCard.addView(DesignSystem.divider(this));
+        }
+
+        setExportEnabled(true);
+    }
+
+    private TextView makeDeltaTag(double pct) {
+        boolean pos = pct >= 0.0;
+        int fg = pos ? AppColors.SUCCESS : AppColors.WARNING;
+        int bg = pos ? AppColors.SUCCESS_CONTAINER : AppColors.WARNING_CONTAINER;
+        return DesignSystem.tag(this, String.format(Locale.US, "%s%.1f%% vs base", pos ? "+" : "", pct), fg, bg);
+    }
+
+    private void setExportEnabled(boolean en) {
+        btnExportBench.setEnabled(en);
+        btnExportBench.setAlpha(en ? 1.0f : 0.38f);
     }
 
     private void renderBenchError(String message) {
         llBenchHero.removeAllViews();
-        TextView tvTitle = DesignSystem.text(this, "Benchmark Failed", AppType.TITLE, AppType.W_SEMIBOLD, AppColors.ERROR, false);
+        llBenchHero.addView(DesignSystem.text(this, "Benchmark Failed", AppType.TITLE, AppType.W_SEMIBOLD, AppColors.ERROR, false));
         TextView tvMsg = DesignSystem.text(this, message, AppType.BODY, AppType.W_REGULAR, AppColors.ON_SURFACE_VARIANT, false);
         tvMsg.setPadding(0, dp(AppSpacing.S8), 0, 0);
-        llBenchHero.addView(tvTitle);
         llBenchHero.addView(tvMsg);
+    }
+
+    private String buildPromptForTier(int tier) {
+        String base = "Explain how memory bandwidth, quantization block layouts, and KV cache paging govern autoregressive decoding latency on mobile SoCs.";
+        if (tier == 0) return base;
+        StringBuilder sb = new StringBuilder();
+        sb.append("Technical telemetry excerpt for throughput profiling:\n");
+        int reps = (tier == 1) ? 14 : 62;
+        for (int i = 1; i <= reps; ++i) {
+            sb.append(String.format(Locale.US, "Segment %02d: quantized weights stay read-only mmap clean while KV pages commit on demand.\n", i));
+        }
+        sb.append("Summarize the primary memory bottleneck in three concise sentences.");
+        return sb.toString();
     }
 
     private void runBenchmarkAsync() {
         if (!busy.compareAndSet(false, true)) return;
         setButtonsRunning(true);
         btnRunBench.setText("Running...");
+        refreshThermalTag();
 
         if (benchMode == 0) {
             runKernelRooflineAsync();
         } else {
-            runModelThroughputAsync();
+            runModelProfilerAsync();
         }
     }
 
@@ -530,60 +849,22 @@ public final class MainActivity extends Activity {
             try {
                 String raw = PocketNative.nativeRunHardwareBenchJson();
                 JSONObject j = new JSONObject(raw);
-                String gpu = j.optString("gpu", "Vulkan");
-                double neonMs = j.optDouble("neon_ms", 0);
-                double neonBw = j.optDouble("neon_gbps", 0);
-                double vkMs = j.optDouble("vk_ms", 0);
-                double vkBw = j.optDouble("vk_gbps", 0);
-                double nv12Ms = j.optDouble("nv12_ms", 0);
-                double dirtyMb = j.optDouble("dirty_mb", 0);
+                KernelRun kr = new KernelRun();
+                kr.gpu = j.optString("gpu", "Vulkan");
+                kr.neonMs = j.optDouble("neon_ms", 0);
+                kr.neonBw = j.optDouble("neon_gbps", 0);
+                kr.vkMs = j.optDouble("vk_ms", 0);
+                kr.vkBw = j.optDouble("vk_gbps", 0);
+                kr.nv12Ms = j.optDouble("nv12_ms", 0);
+                kr.dirtyMb = j.optDouble("dirty_mb", 0);
 
-                double peakBw = Math.max(neonBw, vkBw);
-                double scaleMax = Math.max(40.0, peakBw * 1.15);
-
-                lastKernelReport = String.format(Locale.US,
-                        "PocketRT v%s Kernel Roofline\nDevice: %s %s (Android %s)\nGPU: %s\n"
-                                + "Arm64 SDOT GEMV (Q4_0): %.2f GB/s (%.3f ms)\n"
-                                + "Vulkan GPU GEMV (Q4_0): %.2f GB/s (%.3f ms)\n"
-                                + "1080p NV12 Preprocess: %.2f ms\n"
-                                + "Process Dirty RAM: %.1f MB\nDecode Heap Allocs: 0",
-                        PocketNative.nativeVersion(), Build.MANUFACTURER, Build.MODEL, Build.VERSION.RELEASE,
-                        gpu, neonBw, neonMs, vkBw, vkMs, nv12Ms, dirtyMb);
-
-                Runnable renderFn = () -> {
-                    llBenchHero.removeAllViews();
-                    llBenchHero.addView(DesignSystem.text(this, "Peak Memory Bandwidth", AppType.LABEL, AppType.W_MEDIUM, AppColors.ON_SURFACE_VARIANT, false));
-                    TextView heroVal = DesignSystem.text(this, String.format(Locale.US, "%.2f GB/s", peakBw),
-                            AppType.DISPLAY, AppType.W_SEMIBOLD, AppColors.PRIMARY, true);
-                    heroVal.setPadding(0, dp(AppSpacing.S4), 0, dp(AppSpacing.S4));
-                    llBenchHero.addView(heroVal);
-                    llBenchHero.addView(DesignSystem.text(this,
-                            String.format(Locale.US, "%s · Q4_0 [4096×2048] · 0 decode allocs", gpu),
-                            AppType.CAPTION, AppType.W_REGULAR, AppColors.ON_SURFACE_VARIANT, true));
-
-                    llBenchMetrics.removeAllViews();
-                    llBenchMetrics.addView(DesignSystem.metricRow(this, "Arm64 SDOT GEMV",
-                            String.format(Locale.US, "%.2f GB/s · %.3f ms", neonBw, neonMs),
-                            AppColors.ON_SURFACE, (float) (neonBw / scaleMax), true, true));
-                    llBenchMetrics.addView(DesignSystem.metricRow(this, "Vulkan GPU GEMV",
-                            String.format(Locale.US, "%.2f GB/s · %.3f ms", vkBw, vkMs),
-                            AppColors.ON_SURFACE, (float) (vkBw / scaleMax), true, true));
-                    llBenchMetrics.addView(DesignSystem.metricRow(this, "1080p NV12 Preprocess",
-                            String.format(Locale.US, "%.2f ms", nv12Ms),
-                            AppColors.ON_SURFACE, (float) Math.min(1.0, 2.0 / Math.max(0.5, nv12Ms)), true, true));
-                    llBenchMetrics.addView(DesignSystem.metricRow(this, "Process Dirty RAM",
-                            String.format(Locale.US, "%.1f / 350.0 MB", dirtyMb),
-                            dirtyMb < 350.0 ? AppColors.SUCCESS : AppColors.ERROR,
-                            (float) (dirtyMb / 350.0), true, true));
-                    llBenchMetrics.addView(DesignSystem.metricRow(this, "Decode Heap Allocs", "0",
-                            AppColors.SUCCESS, 0f, false, false));
-
-                    tvMemTag.setText(String.format(Locale.US, "%.1f MB", dirtyMb));
-                    btnExportBench.setEnabled(true);
-                    btnExportBench.setAlpha(1.0f);
-                };
-                renderKernelCached = renderFn;
-                ui.post(() -> { if (benchMode == 0) renderFn.run(); });
+                ui.post(() -> {
+                    if (lastKernelRun != null) baselineKernelRun = lastKernelRun;
+                    lastKernelRun = kr;
+                    tvMemTag.setText(String.format(Locale.US, "%.1f MB", kr.dirtyMb));
+                    renderBenchView();
+                    DesignSystem.animateReveal(this, llBenchHero);
+                });
             } catch (Throwable t) {
                 ui.post(() -> renderBenchError(t.getMessage() != null ? t.getMessage() : "Kernel benchmark failed"));
             } finally {
@@ -596,94 +877,111 @@ public final class MainActivity extends Activity {
         });
     }
 
-    private void runModelThroughputAsync() {
+    private void runModelProfilerAsync() {
         if (models.isEmpty()) {
             busy.set(false);
             btnRunBench.setText("Run Benchmark");
             setButtonsRunning(false);
-            renderBenchEmptyState();
+            renderBenchView();
             return;
         }
-        ModelEntry entry = models.get(spModels.getSelectedItemPosition());
-        int be = selectedBackendCode();
+        final ModelEntry entry = models.get(selectedModelIdx);
+        final int be = selectedBackendCode();
+        final int kvQ = profKvQuant;
+        final int tier = profPromptTier;
+        final int maxToks = (profMaxTokensIdx == 0) ? 32 : ((profMaxTokensIdx == 1) ? 64 : 128);
+        final int passes = (profPassesIdx == 1) ? 3 : 1;
+        final boolean specOn = profSpecOn;
+        final String prompt = "<|im_start|>user\n" + buildPromptForTier(tier) + "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+
         worker.execute(() -> {
             try {
-                if (!ensureEngineLoadedLocked(entry, be)) {
+                if (!ensureEngineLoadedLocked(entry, be, kvQ)) {
                     ui.post(() -> renderBenchError("Failed to load " + entry.label));
                     return;
                 }
-                PocketNative.nativeResetSession(sessionHandle, false);
-                PocketNative.nativeClearCancelSession(sessionHandle);
-                double[] m = new double[13];
-                String prompt = "<|im_start|>user\n" + BENCH_PROMPT + "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
-                String out = PocketNative.nativeGenerateBitmap(engineHandle, sessionHandle, null, prompt, 64, 0.0f, false, m);
-                if (out == null) {
-                    ui.post(() -> renderBenchError("Inference returned null"));
-                    return;
+                double firstPassTps = 0.0;
+                JSONObject lastJson = null;
+                List<Double> combinedSeries = new ArrayList<>();
+
+                for (int p = 0; p < passes; ++p) {
+                    final int passNum = p + 1;
+                    if (passes > 1) {
+                        ui.post(() -> btnRunBench.setText("Soak " + passNum + "/" + passes + "..."));
+                    }
+                    PocketNative.nativeResetSession(sessionHandle, false);
+                    PocketNative.nativeClearCancelSession(sessionHandle);
+                    String raw = PocketNative.nativeProfileModelJson(engineHandle, sessionHandle, prompt, maxToks, specOn);
+                    if (raw == null) {
+                        ui.post(() -> renderBenchError("Profiler returned null on pass " + passNum));
+                        return;
+                    }
+                    lastJson = new JSONObject(raw);
+                    if (p == 0) firstPassTps = lastJson.optDouble("eff_tps", 0);
+                    JSONArray arr = lastJson.optJSONArray("tps_series");
+                    if (arr != null) {
+                        for (int k = 0; k < arr.length(); ++k) combinedSeries.add(arr.optDouble(k, 0));
+                    }
                 }
-                long[] ms = PocketNative.nativeGetMemoryStats(engineHandle);
-                int ctxCur = PocketNative.nativeCurrentContextTokens(sessionHandle);
-                int ctxMax = PocketNative.nativeMaxContextTokens(sessionHandle);
-                double mmapMb = ms[0] / 1048576.0;
-                double dirtyMb = ms[1] / 1048576.0;
-                long allocs = ms[3];
-                double preMs = m[2];
-                double decMs = m[3];
-                int genTok = (int) m[4];
-                double tps = m[6];
+                if (lastJson == null) return;
 
-                lastModelReport = String.format(Locale.US,
-                        "PocketRT v%s Model Throughput\nDevice: %s %s (Android %s)\nModel: %s (%s)\n"
-                                + "Decode Speed: %.1f tok/s (%d tok in %.0f ms)\n"
-                                + "Prefill Latency: %.0f ms\nKV Context: %d / %d tok\n"
-                                + "Mapped Weights: %.1f MB\nProcess Dirty RAM: %.1f MB\nDecode Heap Allocs: %d",
-                        PocketNative.nativeVersion(), Build.MANUFACTURER, Build.MODEL, Build.VERSION.RELEASE,
-                        entry.label, backendLabel(PocketNative.nativeActiveBackend(engineHandle)),
-                        tps, genTok, decMs, preMs, ctxCur, ctxMax, mmapMb, dirtyMb, allocs);
+                ModelProfileRun run = new ModelProfileRun();
+                run.id = nextRunSeq++;
+                run.modelLabel = entry.label;
+                run.backendName = backendLabel(PocketNative.nativeActiveBackend(engineHandle));
+                int resolvedKv = lastJson.optInt("kv_quant", 1);
+                run.kvLabel = (resolvedKv == 2) ? "Q4_0" : "Q8_0";
+                run.specOn = specOn;
+                run.promptTier = tier;
+                run.maxTokens = maxToks;
+                run.passes = passes;
+                run.thermal = queryThermalLabel();
+                run.ttftMs = lastJson.optDouble("ttft_ms", 0);
+                run.prefillMs = lastJson.optDouble("prefill_ms", 0);
+                run.decodeMs = lastJson.optDouble("decode_ms", 0);
+                run.promptTok = lastJson.optInt("prompt_tok", 0);
+                run.genTok = lastJson.optInt("gen_tok", 0);
+                run.steps = lastJson.optInt("steps", 0);
+                run.effTps = lastJson.optDouble("eff_tps", 0);
+                run.stepTps = lastJson.optDouble("step_tps", 0);
+                run.bwGbps = lastJson.optDouble("bw_gbps", 0);
+                run.specDrafted = lastJson.optInt("spec_drafted", 0);
+                run.specAccepted = lastJson.optInt("spec_accepted", 0);
+                run.p50Ms = lastJson.optDouble("itl_p50_ms", 0);
+                run.p95Ms = lastJson.optDouble("itl_p95_ms", 0);
+                run.p99Ms = lastJson.optDouble("itl_p99_ms", 0);
+                run.kvUsed = lastJson.optInt("kv_used", 0);
+                run.kvMax = lastJson.optInt("kv_max", 0);
+                run.kvMb = lastJson.optDouble("kv_mb", 0);
+                run.arenaMb = lastJson.optDouble("arena_mb", 0);
+                run.dirtyMb = lastJson.optDouble("dirty_mb", 0);
+                run.budgetMb = Math.max(1.0, lastJson.optDouble("budget_mb", 350.0));
+                run.mmapMb = lastJson.optDouble("mmap_mb", 0);
+                run.allocs = lastJson.optLong("allocs", 0);
+                run.retentionPct = (passes > 1 && firstPassTps > 0) ? (run.effTps / firstPassTps) * 100.0 : 100.0;
 
-                Runnable renderFn = () -> {
-                    llBenchHero.removeAllViews();
-                    llBenchHero.addView(DesignSystem.text(this, "Decode Throughput", AppType.LABEL, AppType.W_MEDIUM, AppColors.ON_SURFACE_VARIANT, false));
-                    TextView heroVal = DesignSystem.text(this, String.format(Locale.US, "%.1f tok/s", tps),
-                            AppType.DISPLAY, AppType.W_SEMIBOLD, AppColors.PRIMARY, true);
-                    heroVal.setPadding(0, dp(AppSpacing.S4), 0, dp(AppSpacing.S4));
-                    llBenchHero.addView(heroVal);
-                    llBenchHero.addView(DesignSystem.text(this,
-                            String.format(Locale.US, "%s · %d tokens generated", entry.label, genTok),
-                            AppType.CAPTION, AppType.W_REGULAR, AppColors.ON_SURFACE_VARIANT, true));
+                int n = combinedSeries.size();
+                int stride = Math.max(1, n / 72);
+                List<Double> sampled = new ArrayList<>();
+                for (int i = 0; i < n; i += stride) sampled.add(combinedSeries.get(i));
+                run.tpsSeries = new double[sampled.size()];
+                for (int i = 0; i < sampled.size(); ++i) run.tpsSeries[i] = sampled.get(i);
 
-                    llBenchMetrics.removeAllViews();
-                    llBenchMetrics.addView(DesignSystem.metricRow(this, "Decode Throughput",
-                            String.format(Locale.US, "%.1f tok/s", tps),
-                            AppColors.ON_SURFACE, (float) Math.min(1.0, tps / 120.0), true, true));
-                    llBenchMetrics.addView(DesignSystem.metricRow(this, "Prefill Latency",
-                            String.format(Locale.US, "%.0f ms", preMs),
-                            AppColors.ON_SURFACE, 0f, false, true));
-                    llBenchMetrics.addView(DesignSystem.metricRow(this, "Decode Latency",
-                            String.format(Locale.US, "%.0f ms (%d tok)", decMs, genTok),
-                            AppColors.ON_SURFACE, 0f, false, true));
-                    llBenchMetrics.addView(DesignSystem.metricRow(this, "KV Cache Usage",
-                            String.format(Locale.US, "%d / %d tok", ctxCur, ctxMax),
-                            AppColors.ON_SURFACE, 0f, false, true));
-                    llBenchMetrics.addView(DesignSystem.metricRow(this, "Mapped Clean Weights",
-                            String.format(Locale.US, "%.1f MB", mmapMb),
-                            AppColors.ON_SURFACE, 0f, false, true));
-                    llBenchMetrics.addView(DesignSystem.metricRow(this, "Process Dirty RAM",
-                            String.format(Locale.US, "%.1f MB", dirtyMb),
-                            dirtyMb < 350.0 ? AppColors.SUCCESS : AppColors.WARNING,
-                            (float) Math.min(1.0, dirtyMb / 350.0), true, true));
-                    llBenchMetrics.addView(DesignSystem.metricRow(this, "Decode Heap Allocs",
-                            String.valueOf(allocs),
-                            allocs == 0 ? AppColors.SUCCESS : AppColors.ERROR, 0f, false, false));
-
-                    tvMemTag.setText(String.format(Locale.US, "%.1f MB", dirtyMb));
-                    btnExportBench.setEnabled(true);
-                    btnExportBench.setAlpha(1.0f);
-                };
-                renderModelCached = renderFn;
-                ui.post(() -> { if (benchMode == 1) renderFn.run(); });
+                ui.post(() -> {
+                    modelHistory.add(0, run);
+                    if (modelHistory.size() > 6) modelHistory.remove(modelHistory.size() - 1);
+                    if (modelHistory.size() >= 2 && baselineModelRunIdx < 0) {
+                        baselineModelRunIdx = 1;
+                    } else if (baselineModelRunIdx >= 0) {
+                        baselineModelRunIdx = Math.min(modelHistory.size() - 1, baselineModelRunIdx + 1);
+                    }
+                    tvMemTag.setText(String.format(Locale.US, "%.1f MB", run.dirtyMb));
+                    refreshThermalTag();
+                    renderBenchView();
+                    DesignSystem.animateReveal(this, llBenchHero);
+                });
             } catch (Throwable t) {
-                ui.post(() -> renderBenchError(t.getMessage() != null ? t.getMessage() : "Model benchmark failed"));
+                ui.post(() -> renderBenchError(t.getMessage() != null ? t.getMessage() : "Model profile failed"));
             } finally {
                 busy.set(false);
                 ui.post(() -> {
@@ -694,18 +992,70 @@ public final class MainActivity extends Activity {
         });
     }
 
+    private void trimUnusedKvAsync() {
+        if (sessionHandle == 0L || engineHandle == 0L || busy.get()) return;
+        worker.execute(() -> {
+            PocketNative.nativeTrimUnusedKv(sessionHandle);
+            long[] ms = PocketNative.nativeGetMemoryStats(engineHandle);
+            double dirtyMb = ms[1] / 1048576.0;
+            ui.post(() -> {
+                tvMemTag.setText(String.format(Locale.US, "%.1f MB", dirtyMb));
+                tvStatus.setText(String.format(Locale.US, "Trimmed unused KV pages · Dirty %.1f MB", dirtyMb));
+                if (!modelHistory.isEmpty()) {
+                    modelHistory.get(0).dirtyMb = dirtyMb;
+                    renderBenchView();
+                }
+            });
+        });
+    }
+
     private void shareBenchReport() {
-        String rep = (benchMode == 0) ? lastKernelReport : lastModelReport;
-        if (rep.isEmpty()) return;
+        String report;
+        if (benchMode == 0 && lastKernelRun != null) {
+            KernelRun r = lastKernelRun;
+            report = String.format(Locale.US,
+                    "### PocketRT v%s Kernel Roofline\n"
+                            + "- Device: %s %s (Android %s · %s)\n"
+                            + "- GPU: %s\n"
+                            + "- Arm64 SDOT GEMV (Q4_0): **%.2f GB/s** (%.3f ms)\n"
+                            + "- Vulkan GPU GEMV (Q4_0): **%.2f GB/s** (%.3f ms)\n"
+                            + "- 1080p NV12 Preprocess: **%.2f ms**\n"
+                            + "- Process Dirty RAM: **%.1f MB** · Decode Allocs: **0**\n\n"
+                            + "```json\n{\"version\":\"%s\",\"mode\":\"kernel_roofline\",\"device\":\"%s %s\",\"gpu\":\"%s\","
+                            + "\"neon_gbps\":%.2f,\"vulkan_gbps\":%.2f,\"nv12_ms\":%.2f,\"dirty_mb\":%.1f,\"decode_allocs\":0}\n```",
+                    PocketNative.nativeVersion(), Build.MANUFACTURER, Build.MODEL, Build.VERSION.RELEASE, queryThermalLabel(),
+                    r.gpu, r.neonBw, r.neonMs, r.vkBw, r.vkMs, r.nv12Ms, r.dirtyMb,
+                    PocketNative.nativeVersion(), Build.MANUFACTURER, Build.MODEL, r.gpu, r.neonBw, r.vkBw, r.nv12Ms, r.dirtyMb);
+        } else if (!modelHistory.isEmpty()) {
+            ModelProfileRun r = modelHistory.get(0);
+            report = String.format(Locale.US,
+                    "### PocketRT v%s Model Profile\n"
+                            + "- Device: %s %s (Android %s · Thermal: %s)\n"
+                            + "- Model: **%s** (%s · %s KV · Spec %s)\n"
+                            + "- Decode: **%.1f tok/s** (%d tok in %.0f ms) · TTFT: **%.0f ms**\n"
+                            + "- ITL P50/P95/P99: **%.1f / %.1f / %.1f ms**\n"
+                            + "- Memory: **%.1f MB Dirty** (KV %.1f MB · Arena %.1f MB · mmap %.1f MB) · Allocs: **%d**\n\n"
+                            + "```json\n{\"version\":\"%s\",\"model\":\"%s\",\"backend\":\"%s\",\"kv\":\"%s\",\"spec\":%s,"
+                            + "\"decode_tps\":%.2f,\"ttft_ms\":%.1f,\"itl_p50_ms\":%.2f,\"itl_p95_ms\":%.2f,\"itl_p99_ms\":%.2f,"
+                            + "\"dirty_mb\":%.1f,\"mmap_mb\":%.1f,\"decode_allocs\":%d}\n```",
+                    PocketNative.nativeVersion(), Build.MANUFACTURER, Build.MODEL, Build.VERSION.RELEASE, r.thermal,
+                    r.modelLabel, r.backendName, r.kvLabel, r.specOn ? "On" : "Off",
+                    r.effTps, r.genTok, r.decodeMs, r.ttftMs, r.p50Ms, r.p95Ms, r.p99Ms,
+                    r.dirtyMb, r.kvMb, r.arenaMb, r.mmapMb, r.allocs,
+                    PocketNative.nativeVersion(), r.modelLabel, r.backendName, r.kvLabel, r.specOn ? "true" : "false",
+                    r.effTps, r.ttftMs, r.p50Ms, r.p95Ms, r.p99Ms, r.dirtyMb, r.mmapMb, r.allocs);
+        } else {
+            return;
+        }
         Intent sh = new Intent(Intent.ACTION_SEND);
         sh.setType("text/plain");
-        sh.putExtra(Intent.EXTRA_SUBJECT, "PocketRT v" + PocketNative.nativeVersion() + " Benchmark Report");
-        sh.putExtra(Intent.EXTRA_TEXT, rep);
-        startActivity(Intent.createChooser(sh, "Export Benchmark Report"));
+        sh.putExtra(Intent.EXTRA_SUBJECT, "PocketRT v" + PocketNative.nativeVersion() + " Performance Report");
+        sh.putExtra(Intent.EXTRA_TEXT, report);
+        startActivity(Intent.createChooser(sh, "Export Performance Report"));
     }
 
     // =========================================================================
-    // TAB 1: LOCAL CHAT (Zero Preset Demo Chips, Clean Empty State)
+    // TAB 1: LOCAL CHAT (Sleek 8dp Toggle Controls — Zero Stock CheckBox)
     // =========================================================================
     private View buildChatTab() {
         LinearLayout col = new LinearLayout(this);
@@ -737,17 +1087,17 @@ public final class MainActivity extends Activity {
         optRow.setOrientation(LinearLayout.HORIZONTAL);
         optRow.setGravity(Gravity.CENTER_VERTICAL);
 
-        cbSkipThink = new CheckBox(this);
-        cbSkipThink.setText("Skip <think>");
-        cbSkipThink.setTextColor(AppColors.ON_SURFACE_VARIANT);
-        cbSkipThink.setTextSize(TypedValue.COMPLEX_UNIT_SP, AppType.LABEL);
-        cbSkipThink.setChecked(true);
+        btnToggleThink = makeToggleChip("Skip <think>", chatSkipThink);
+        btnToggleThink.setOnClickListener(v -> {
+            chatSkipThink = !chatSkipThink;
+            styleToggleChip(btnToggleThink, chatSkipThink);
+        });
 
-        cbAttachImg = new CheckBox(this);
-        cbAttachImg.setText("Attach Image");
-        cbAttachImg.setTextColor(AppColors.ON_SURFACE_VARIANT);
-        cbAttachImg.setTextSize(TypedValue.COMPLEX_UNIT_SP, AppType.LABEL);
-        cbAttachImg.setChecked(false);
+        btnToggleImg = makeToggleChip("Attach Image", chatAttachImg);
+        btnToggleImg.setOnClickListener(v -> {
+            chatAttachImg = !chatAttachImg;
+            styleToggleChip(btnToggleImg, chatAttachImg);
+        });
 
         Button btnReset = DesignSystem.button(this, "Reset KV", ButtonVariant.TEXT);
         btnReset.setOnClickListener(v -> worker.execute(() -> {
@@ -760,8 +1110,11 @@ public final class MainActivity extends Activity {
             });
         }));
 
-        optRow.addView(cbSkipThink, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        optRow.addView(cbAttachImg, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        LinearLayout.LayoutParams lpT1 = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(36));
+        lpT1.setMargins(0, 0, dp(AppSpacing.S8), 0);
+        optRow.addView(btnToggleThink, lpT1);
+        optRow.addView(btnToggleImg, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(36)));
+        optRow.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
         optRow.addView(btnReset);
         col.addView(optRow);
 
@@ -799,6 +1152,29 @@ public final class MainActivity extends Activity {
         return col;
     }
 
+    private Button makeToggleChip(String title, boolean active) {
+        Button b = new Button(this);
+        b.setText(title);
+        b.setAllCaps(false);
+        b.setSingleLine(true);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, AppType.CAPTION);
+        b.setTypeface(DesignSystem.font(AppType.W_MEDIUM));
+        b.setMinHeight(0);
+        b.setMinimumHeight(dp(36));
+        b.setStateListAnimator(null);
+        b.setPadding(dp(AppSpacing.S12), 0, dp(AppSpacing.S12), 0);
+        styleToggleChip(b, active);
+        DesignSystem.attachPressFeedback(b);
+        return b;
+    }
+
+    private void styleToggleChip(Button b, boolean active) {
+        b.setBackground(DesignSystem.box(this,
+                active ? AppColors.PRIMARY_CONTAINER : AppColors.SURFACE,
+                active ? AppColors.PRIMARY : AppColors.OUTLINE_STRONG, AppRadius.TAG));
+        b.setTextColor(active ? AppColors.PRIMARY : AppColors.ON_SURFACE_VARIANT);
+    }
+
     // =========================================================================
     // TAB 2: STRUCTURED JSON EXTRACTION (Zero Bundled Demo Receipt)
     // =========================================================================
@@ -813,7 +1189,6 @@ public final class MainActivity extends Activity {
         sub.setPadding(0, dp(AppSpacing.S4), 0, dp(AppSpacing.S16));
         col.addView(sub);
 
-        // Input Card (optional image + text input)
         LinearLayout inputCard = DesignSystem.card(this);
         LinearLayout imgRow = new LinearLayout(this);
         imgRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -823,7 +1198,7 @@ public final class MainActivity extends Activity {
         ivPreview.setScaleType(ImageView.ScaleType.CENTER_CROP);
         ivPreview.setBackground(DesignSystem.box(this, AppColors.SURFACE_HIGH, AppColors.OUTLINE, AppRadius.CONTROL));
         ivPreview.setVisibility(View.GONE);
-        LinearLayout.LayoutParams lpImg = new LinearLayout.LayoutParams(dp(64), dp(64));
+        LinearLayout.LayoutParams lpImg = new LinearLayout.LayoutParams(dp(56), dp(56));
         lpImg.setMargins(0, 0, dp(AppSpacing.S12), 0);
         imgRow.addView(ivPreview, lpImg);
 
@@ -879,7 +1254,6 @@ public final class MainActivity extends Activity {
         lpCard.setMargins(0, 0, 0, dp(AppSpacing.S12));
         col.addView(inputCard, lpCard);
 
-        // Single primary FILLED action
         LinearLayout actions = new LinearLayout(this);
         actions.setOrientation(LinearLayout.HORIZONTAL);
         btnExtract = DesignSystem.button(this, "Extract JSON", ButtonVariant.FILLED);
@@ -896,7 +1270,6 @@ public final class MainActivity extends Activity {
         lpAc.setMargins(0, 0, 0, dp(AppSpacing.S16));
         col.addView(actions, lpAc);
 
-        // Output card
         LinearLayout outCard = DesignSystem.card(this);
         tvExtractMetrics = DesignSystem.text(this, "Awaiting extraction run", AppType.CAPTION, AppType.W_REGULAR, AppColors.ON_SURFACE_VARIANT, true);
         outCard.addView(tvExtractMetrics);
@@ -912,7 +1285,7 @@ public final class MainActivity extends Activity {
     }
 
     // =========================================================================
-    // NAVIGATION, DISCOVERY & ENGINE OPERATIONS
+    // NAVIGATION, DISCOVERY & ENGINE LIFECYCLE
     // =========================================================================
     private void selectTab(int idx) {
         activeTab = idx;
@@ -958,6 +1331,7 @@ public final class MainActivity extends Activity {
             }
             if (!models.isEmpty()) break;
         }
+        if (selectedModelIdx >= models.size()) selectedModelIdx = 0;
     }
 
     private String matchMmproj(String modelName, List<File> mmprojs) {
@@ -988,9 +1362,8 @@ public final class MainActivity extends Activity {
     }
 
     private int selectedBackendCode() {
-        int pos = spBackend.getSelectedItemPosition();
-        if (pos == 1) return 4;
-        if (pos == 2) return 2;
+        if (selectedBackendIdx == 1) return 4;
+        if (selectedBackendIdx == 2) return 2;
         return 0;
     }
 
@@ -1028,14 +1401,17 @@ public final class MainActivity extends Activity {
         if (engineHandle != 0L) { PocketNative.nativeDestroyEngine(engineHandle); engineHandle = 0L; }
         loadedModel = null;
         loadedBackend = -1;
+        loadedKvQuant = -1;
     }
 
-    private boolean ensureEngineLoadedLocked(ModelEntry target, int reqBackend) {
-        if (engineHandle != 0L && loadedModel == target && loadedBackend == reqBackend) return true;
+    private boolean ensureEngineLoadedLocked(ModelEntry target, int reqBackend, int kvQuant) {
+        if (engineHandle != 0L && loadedModel == target && loadedBackend == reqBackend && loadedKvQuant == kvQuant) {
+            return true;
+        }
         destroyEngineLocked();
         ui.post(() -> tvStatus.setText("Loading " + target.label + "..."));
         long t0 = System.nanoTime();
-        long eng = PocketNative.nativeCreateEngine(target.modelPath, target.mmprojPath, reqBackend, 0, 2048, null);
+        long eng = PocketNative.nativeCreateEngineEx(target.modelPath, target.mmprojPath, reqBackend, 0, 2048, kvQuant, null);
         if (eng == 0L) {
             ui.post(() -> tvStatus.setText("Failed to load " + target.label));
             return false;
@@ -1050,6 +1426,7 @@ public final class MainActivity extends Activity {
         sessionHandle = sess;
         loadedModel = target;
         loadedBackend = reqBackend;
+        loadedKvQuant = kvQuant;
         double loadMs = (System.nanoTime() - t0) / 1e6;
         int activeBe = PocketNative.nativeActiveBackend(eng);
         int maxCtx = PocketNative.nativeMaxContextTokens(sess);
@@ -1070,11 +1447,12 @@ public final class MainActivity extends Activity {
             return;
         }
         if (!busy.compareAndSet(false, true)) return;
-        ModelEntry entry = models.get(spModels.getSelectedItemPosition());
+        ModelEntry entry = models.get(selectedModelIdx);
         int be = selectedBackendCode();
+        int kvQ = profKvQuant;
         setButtonsRunning(true);
         worker.execute(() -> {
-            boolean ok = ensureEngineLoadedLocked(entry, be);
+            boolean ok = ensureEngineLoadedLocked(entry, be, kvQ);
             busy.set(false);
             ui.post(() -> {
                 setButtonsRunning(false);
@@ -1092,10 +1470,11 @@ public final class MainActivity extends Activity {
         if (userPrompt.isEmpty()) return;
         if (!busy.compareAndSet(false, true)) return;
 
-        ModelEntry entry = models.get(spModels.getSelectedItemPosition());
+        ModelEntry entry = models.get(selectedModelIdx);
         int be = selectedBackendCode();
-        boolean withImg = cbAttachImg.isChecked() && entry.hasVision && selectedBitmap != null;
-        boolean skipThink = cbSkipThink.isChecked();
+        int kvQ = profKvQuant;
+        boolean withImg = chatAttachImg && entry.hasVision && selectedBitmap != null;
+        boolean skipThink = chatSkipThink;
         Bitmap bmp = withImg ? selectedBitmap : null;
 
         setButtonsRunning(true);
@@ -1109,7 +1488,7 @@ public final class MainActivity extends Activity {
 
         worker.execute(() -> {
             try {
-                if (!ensureEngineLoadedLocked(entry, be)) return;
+                if (!ensureEngineLoadedLocked(entry, be, kvQ)) return;
                 PocketNative.nativeResetSession(sessionHandle, false);
                 PocketNative.nativeClearCancelSession(sessionHandle);
                 double[] m = new double[13];
@@ -1157,8 +1536,9 @@ public final class MainActivity extends Activity {
         if (inst.isEmpty()) inst = "Extract the requested fields as JSON.";
         if (!busy.compareAndSet(false, true)) return;
 
-        ModelEntry entry = models.get(spModels.getSelectedItemPosition());
+        ModelEntry entry = models.get(selectedModelIdx);
         int be = selectedBackendCode();
+        int kvQ = profKvQuant;
         Bitmap bmp = entry.hasVision ? selectedBitmap : null;
         final String finalInst = inst;
         final String finalSchema = schema;
@@ -1169,7 +1549,7 @@ public final class MainActivity extends Activity {
 
         worker.execute(() -> {
             try {
-                if (!ensureEngineLoadedLocked(entry, be)) return;
+                if (!ensureEngineLoadedLocked(entry, be, kvQ)) return;
                 PocketNative.nativeResetSession(sessionHandle, false);
                 PocketNative.nativeClearCancelSession(sessionHandle);
                 double[] m = new double[13];
@@ -1216,6 +1596,8 @@ public final class MainActivity extends Activity {
         float a = running ? 0.38f : 1.0f;
         btnLoad.setEnabled(!running); btnLoad.setAlpha(a);
         btnImportGguf.setEnabled(!running); btnImportGguf.setAlpha(a);
+        btnPickModel.setEnabled(!running); btnPickModel.setAlpha(a);
+        btnPickBackend.setEnabled(!running); btnPickBackend.setAlpha(a);
         btnRunBench.setEnabled(!running); btnRunBench.setAlpha(a);
         btnSend.setEnabled(!running); btnSend.setAlpha(a);
         btnExtract.setEnabled(!running); btnExtract.setAlpha(a);
@@ -1266,9 +1648,9 @@ public final class MainActivity extends Activity {
                 final double mb = total / (1024.0 * 1024.0);
                 ui.post(() -> {
                     discoverModels();
-                    modelAdapter.notifyDataSetChanged();
+                    btnPickModel.setText(currentModelTitle() + "  ▾");
                     tvStatus.setText(String.format(Locale.US, "Imported %s (%.1f MB)", name, mb));
-                    if (benchMode == 1 && renderModelCached == null) renderBenchEmptyState();
+                    if (benchMode == 1 && modelHistory.isEmpty()) renderBenchView();
                 });
             } catch (Throwable t) {
                 ui.post(() -> tvStatus.setText("Import failed: " + t.getMessage()));

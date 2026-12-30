@@ -5,12 +5,13 @@ import UniformTypeIdentifiers
 struct PocketRTShowcaseApp: App {
     @StateObject private var engine = EngineManager()
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @State private var showModelsSheet = false
 
     var body: some Scene {
         WindowGroup {
             VStack(spacing: 0) {
-                // Clean flat top bar: 16pt gutter, 8pt non-capsule tags, 12pt model control
+                // Single restrained glass header bar (1/3 glass budget, respects Reduce Transparency)
                 HStack(spacing: AppSpacing.s8) {
                     Text("PocketRT")
                         .font(AppType.title)
@@ -47,7 +48,13 @@ struct PocketRTShowcaseApp: App {
                 }
                 .padding(.horizontal, AppSpacing.s16)
                 .padding(.vertical, AppSpacing.s12)
-                .background(AppColors.bg)
+                .background {
+                    if reduceTransparency {
+                        AppColors.bg
+                    } else {
+                        AppColors.bg.opacity(0.65).background(.ultraThinMaterial)
+                    }
+                }
 
                 AppDivider()
 

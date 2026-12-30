@@ -21,11 +21,22 @@ struct RunTelemetry: Equatable {
     var visionEncodeMs: Double = 0
     var prefillMs: Double = 0
     var decodeMs: Double = 0
+    var ttftMs: Double = 0
+    var promptTokens: UInt32 = 0
     var generatedTokens: UInt32 = 0
     var jumpAheadTokens: UInt32 = 0
     var forwardSteps: UInt32 = 0
     var effectiveTokPerSec: Double = 0
     var singleStepTokPerSec: Double = 0
+    var effectiveBandwidthGbps: Double = 0
+    var specDrafted: UInt32 = 0
+    var specAccepted: UInt32 = 0
+    var itlP50Ms: Double = 0
+    var itlP95Ms: Double = 0
+    var itlP99Ms: Double = 0
+    var tokenTpsSeries: [Double] = []
+    var kvCacheMB: Double = 0
+    var arenaPeakMB: Double = 0
     var dirtyRamMB: Double = 0
     var decodeAllocs: UInt64 = 0
     var usedANE: Bool = false
@@ -39,6 +50,7 @@ final class EngineManager: ObservableObject {
     @Published var useANE: Bool = true
     @Published var useJumpAhead: Bool = true
     @Published var skipThinking: Bool = true
+    @Published var enableSpeculative: Bool = true
     @Published var kvQuantMode: UInt32 = 0 // 0=AUTO, 1=Q8_0, 2=Q4_0
     @Published var isLoadingModel: Bool = false
     @Published var isRunning: Bool = false
@@ -119,6 +131,28 @@ final class EngineManager: ObservableObject {
         if let s = native.sessionPtr {
             prt_session_cancel(s)
             statusLine = "Cancelling..."
+        }
+    }
+
+    func trimUnusedKV() {
+        let holder = native
+        worker.async { [weak self] in
+            if let s = holder.sessionPtr {
+                prt_session_trim_unused_kv(s)
+            }
+            Task { @MainActor [weak self] in
+                self?.refreshMemory()
+            }
+        }
+    }
+
+    var thermalStateLabel: String {
+        switch ProcessInfo.processInfo.thermalState {
+        case .nominal:  return "Nominal"
+        case .fair:     return "Fair"
+        case .serious:  return "Serious"
+        case .critical: return "Critical"
+        @unknown default: return "Unknown"
         }
     }
 
@@ -279,7 +313,8 @@ final class EngineManager: ObservableObject {
         pixelBuffer: CVPixelBuffer? = nil,
         prompt: String,
         jsonSchema: String? = nil,
-        maxTokens: UInt32 = 96
+        maxTokens: UInt32 = 96,
+        streamToUI: Bool = true
     ) async -> (text: String, telemetry: RunTelemetry) {
         guard let model = selectedModel else {
             statusLine = "No GGUF model found in Documents/"
@@ -291,6 +326,7 @@ final class EngineManager: ObservableObject {
         streamedText = ""
         let jumpAhead = useJumpAhead
         let skipThink = skipThinking
+        let useSpec = enableSpeculative
         let modelIdLow = model.id.lowercased()
         let isThinkingFamily = modelIdLow.contains("qwen3") || modelIdLow.contains("qwen4") ||
                                modelIdLow.contains("minicpm") || (!model.isMultimodal && !modelIdLow.contains("lfm2") && !modelIdLow.contains("smolvlm"))
@@ -328,14 +364,24 @@ final class EngineManager: ObservableObject {
 
         final class StreamBox: @unchecked Sendable {
             weak var mgr: EngineManager?
+            let streamToUI: Bool
             var acc = ""
-            init(_ m: EngineManager) { self.mgr = m }
+            var startSec: Double = 0
+            var prevSec: Double = 0
+            var ttftMs: Double = 0
+            var hasFirst: Bool = false
+            var itlMs: [Double] = []
+            init(_ m: EngineManager, _ streamUI: Bool, _ cap: Int) {
+                self.mgr = m
+                self.streamToUI = streamUI
+                self.itlMs.reserveCapacity(cap)
+            }
         }
         final class PixelBufBox: @unchecked Sendable {
             let buf: CVPixelBuffer?
             init(_ b: CVPixelBuffer?) { self.buf = b }
         }
-        let box = StreamBox(self)
+        let box = StreamBox(self, streamToUI, Int(maxTokens) + 16)
         let pbBox = PixelBufBox(pixelBuffer)
         let rgbaCopy = rgbaData
         let wCopy = imgW, hCopy = imgH
@@ -353,19 +399,33 @@ final class EngineManager: ObservableObject {
                 opts.max_new_tokens = maxTokens
                 opts.temperature = 0.0
                 opts.enable_jump_ahead_fsm = jumpAhead
+                opts.enable_speculative_decode = useSpec && (jsonSchema == nil)
 
                 var outBuf = [CChar](repeating: 0, count: 32768)
                 var outLen: Int = 0
                 var cMet = prt_perf_metrics_t()
 
+                box.startSec = CFAbsoluteTimeGetCurrent()
+                box.prevSec = box.startSec
+
                 let cb: prt_token_callback_fn = { tokPtr, _, _, ud in
                     guard let tokPtr, let ud else { return true }
-                    let piece = String(cString: tokPtr)
+                    let now = CFAbsoluteTimeGetCurrent()
                     let b = Unmanaged<StreamBox>.fromOpaque(ud).takeUnretainedValue()
-                    b.acc += piece
-                    let snapshot = b.acc
-                    Task { @MainActor in
-                        b.mgr?.streamedText = snapshot
+                    if !b.hasFirst {
+                        b.hasFirst = true
+                        b.ttftMs = (now - b.startSec) * 1000.0
+                    } else {
+                        b.itlMs.append(max(0.05, (now - b.prevSec) * 1000.0))
+                    }
+                    b.prevSec = now
+                    if b.streamToUI {
+                        let piece = String(cString: tokPtr)
+                        b.acc += piece
+                        let snapshot = b.acc
+                        Task { @MainActor in
+                            b.mgr?.streamedText = snapshot
+                        }
                     }
                     return true
                 }
@@ -419,11 +479,34 @@ final class EngineManager: ObservableObject {
                 tel.visionEncodeMs = cMet.vision_encode_ms
                 tel.prefillMs = cMet.prefill_ms
                 tel.decodeMs = cMet.decode_ms
+                tel.ttftMs = box.ttftMs > 0 ? box.ttftMs : cMet.prefill_ms
+                tel.promptTokens = cMet.prompt_tokens
                 tel.generatedTokens = cMet.generated_tokens_total
                 tel.jumpAheadTokens = cMet.jump_ahead_tokens_fast
                 tel.forwardSteps = cMet.model_forward_steps
                 tel.effectiveTokPerSec = cMet.effective_tokens_per_sec
                 tel.singleStepTokPerSec = cMet.single_step_tokens_per_sec
+                tel.effectiveBandwidthGbps = cMet.effective_bandwidth_gbps
+                tel.specDrafted = cMet.speculative_tokens_drafted
+                tel.specAccepted = cMet.speculative_tokens_accepted
+                if !box.itlMs.isEmpty {
+                    let sorted = box.itlMs.sorted()
+                    let pct: (Double) -> Double = { q in
+                        sorted[min(sorted.count - 1, Int(q * Double(sorted.count - 1)))]
+                    }
+                    tel.itlP50Ms = pct(0.50)
+                    tel.itlP95Ms = pct(0.95)
+                    tel.itlP99Ms = pct(0.99)
+                    let step = max(1, box.itlMs.count / 64)
+                    tel.tokenTpsSeries = stride(from: 0, to: box.itlMs.count, by: step).map {
+                        min(5000.0, 1000.0 / max(0.1, box.itlMs[$0]))
+                    }
+                } else if cMet.generated_tokens_total > 0 && cMet.decode_ms > 0 {
+                    let avg = cMet.decode_ms / Double(cMet.generated_tokens_total)
+                    tel.itlP50Ms = avg; tel.itlP95Ms = avg; tel.itlP99Ms = avg
+                }
+                tel.kvCacheMB = Double(memSt.kv_cache_allocated_bytes) / (1024.0 * 1024.0)
+                tel.arenaPeakMB = Double(memSt.arena_peak_used_bytes) / (1024.0 * 1024.0)
                 tel.dirtyRamMB = Double(memSt.os_phys_footprint_bytes) / (1024.0 * 1024.0)
                 tel.decodeAllocs = memSt.decode_heap_alloc_count
                 tel.usedANE = usedANE
