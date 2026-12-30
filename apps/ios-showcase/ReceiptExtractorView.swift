@@ -57,10 +57,13 @@ struct ReceiptExtractorView: View {
                     VStack(spacing: 8) {
                         HStack {
                             Toggle("16-Core ANE", isOn: $engine.useANE)
-                            Toggle("Jump-Ahead FSM", isOn: $engine.useJumpAhead)
+                            Toggle("Jump-Ahead", isOn: $engine.useJumpAhead)
                         }
                         .font(.system(size: 12, weight: .semibold, design: .monospaced))
                         .tint(.mint)
+                        Toggle("Skip <think> Reasoning Tags", isOn: $engine.skipThinking)
+                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                            .tint(.cyan)
 
                         Picker("KV Quant", selection: $engine.kvQuantMode) {
                             Text("KV Auto").tag(UInt32(0))
@@ -144,7 +147,7 @@ struct ReceiptExtractorView: View {
                             Divider().background(Color.white.opacity(0.15))
 
                             LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
-                                metricBox(telemetry.usedANE ? "ANE Vision" : "CPU Vision", String(format: "%.1f ms", telemetry.visionEncodeMs), .cyan)
+                                metricBox(telemetry.usedANE ? "ANE Vision" : "Metal Vision", String(format: "%.1f ms", telemetry.visionEncodeMs), .cyan)
                                 metricBox("Eff Speed", String(format: "%.1f t/s", telemetry.effectiveTokPerSec), .mint)
                                 metricBox("Dirty (phys)", String(format: "%.1f MB", telemetry.dirtyRamMB), .yellow)
                                 metricBox("Prefill", String(format: "%.0f ms", telemetry.prefillMs), .white)

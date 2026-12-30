@@ -9,7 +9,7 @@ set -euo pipefail
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_ROOT="${ROOT_DIR}/build-apple"
 BUNDLE_ID="${POCKETRT_BUNDLE_ID:-org.pocketrt.showcase}"
-VERSION="${POCKETRT_VERSION:-0.1.0}"
+VERSION="${POCKETRT_VERSION:-0.2.0}"
 IPA_OUT="${OUT_ROOT}/PocketRTShowcase-v${VERSION}-ios-arm64-unsigned.ipa"
 
 if [[ ! -f "${OUT_ROOT}/ios-arm64/libpocketrt.a" ]]; then

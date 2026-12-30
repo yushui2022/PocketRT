@@ -32,7 +32,10 @@ import android.widget.TextView;
 import org.json.JSONObject;
 import org.pocketrt.PocketNative;
 
+import android.database.Cursor;
+import android.provider.OpenableColumns;
 import java.io.File;
+import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -50,6 +53,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class MainActivity extends Activity {
 
     private static final int REQ_PICK_IMAGE = 1001;
+    private static final int REQ_PICK_GGUF  = 1002;
 
     private static final int BG_ROOT      = Color.parseColor("#0B0F14");
     private static final int BG_CARD      = Color.parseColor("#141B23");
@@ -104,8 +108,10 @@ public final class MainActivity extends Activity {
     private TextView tvMemBadge;
     private TextView tvStatus;
     private Spinner spModels;
+    private ArrayAdapter<ModelEntry> modelAdapter;
     private Spinner spBackend;
     private Button btnLoad;
+    private Button btnImportGguf;
     private Button[] tabButtons = new Button[3];
     private View[] tabPanels = new View[3];
 
@@ -119,6 +125,7 @@ public final class MainActivity extends Activity {
 
     // Tab 2: Local VLM / Chat views
     private CheckBox cbAttachImg;
+    private CheckBox cbSkipThink;
     private EditText etPrompt;
     private TextView tvChatLog;
     private ScrollView svChat;
@@ -128,8 +135,10 @@ public final class MainActivity extends Activity {
 
     // Tab 3: Roofline Bench views
     private Button btnRunBench;
+    private Button btnShareBench;
     private TextView tvBenchSummary;
     private LinearLayout llBenchBars;
+    private String lastBenchShareText = "";
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -251,7 +260,7 @@ public final class MainActivity extends Activity {
         spModels = new Spinner(this);
         spModels.setBackground(roundedBox(BG_CARD_ALT, BORDER_CLR, 8));
         spModels.setPadding(dp(6), dp(4), dp(6), dp(4));
-        ArrayAdapter<ModelEntry> modelAdapter = new ArrayAdapter<ModelEntry>(
+        modelAdapter = new ArrayAdapter<ModelEntry>(
                 this, android.R.layout.simple_spinner_item, models) {
             @Override public View getView(int pos, View cv, ViewGroup p) {
                 TextView t = (TextView) super.getView(pos, cv, p);
@@ -290,13 +299,24 @@ public final class MainActivity extends Activity {
         btnLoad = makePillButton("Load", ACCENT_AMBER, Color.WHITE);
         btnLoad.setOnClickListener(v -> loadSelectedModelAsync(null));
 
-        LinearLayout.LayoutParams lpMod = new LinearLayout.LayoutParams(0, dp(38), 1.55f);
-        lpMod.setMargins(0, 0, dp(6), 0);
-        LinearLayout.LayoutParams lpBe = new LinearLayout.LayoutParams(0, dp(38), 0.85f);
-        lpBe.setMargins(0, 0, dp(6), 0);
+        btnImportGguf = makePillButton("+GGUF", BG_CARD_ALT, ACCENT_CYAN);
+        btnImportGguf.setOnClickListener(v -> {
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.setType("*/*");
+            startActivityForResult(intent, REQ_PICK_GGUF);
+        });
+
+        LinearLayout.LayoutParams lpMod = new LinearLayout.LayoutParams(0, dp(38), 1.45f);
+        lpMod.setMargins(0, 0, dp(5), 0);
+        LinearLayout.LayoutParams lpBe = new LinearLayout.LayoutParams(0, dp(38), 0.78f);
+        lpBe.setMargins(0, 0, dp(5), 0);
+        LinearLayout.LayoutParams lpLd = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(38));
+        lpLd.setMargins(0, 0, dp(5), 0);
         pickerRow.addView(spModels, lpMod);
         pickerRow.addView(spBackend, lpBe);
-        pickerRow.addView(btnLoad);
+        pickerRow.addView(btnLoad, lpLd);
+        pickerRow.addView(btnImportGguf, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(38)));
         header.addView(pickerRow);
 
         tvStatus = makeLabel(models.isEmpty()
@@ -475,10 +495,15 @@ public final class MainActivity extends Activity {
         optRow.setOrientation(LinearLayout.HORIZONTAL);
         optRow.setGravity(Gravity.CENTER_VERTICAL);
         cbAttachImg = new CheckBox(this);
-        cbAttachImg.setText("Attach Receipt Image");
+        cbAttachImg.setText("Image");
         cbAttachImg.setTextColor(TEXT_PRIMARY);
-        cbAttachImg.setTextSize(12.5f);
+        cbAttachImg.setTextSize(12f);
         cbAttachImg.setChecked(true);
+        cbSkipThink = new CheckBox(this);
+        cbSkipThink.setText("Skip <think>");
+        cbSkipThink.setTextColor(ACCENT_CYAN);
+        cbSkipThink.setTextSize(12f);
+        cbSkipThink.setChecked(true);
         Button btnReset = makePillButton("Reset KV", BG_CARD_ALT, TEXT_MUTED);
         btnReset.setOnClickListener(v -> {
             worker.execute(() -> {
@@ -489,7 +514,8 @@ public final class MainActivity extends Activity {
                 });
             });
         });
-        optRow.addView(cbAttachImg, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        optRow.addView(cbAttachImg, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.8f));
+        optRow.addView(cbSkipThink, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.1f));
         optRow.addView(btnReset);
         col.addView(optRow);
 
@@ -541,9 +567,25 @@ public final class MainActivity extends Activity {
         desc.setPadding(0, dp(4), 0, dp(12));
         topCard.addView(desc);
 
+        LinearLayout benchBtns = new LinearLayout(this);
+        benchBtns.setOrientation(LinearLayout.HORIZONTAL);
         btnRunBench = makePillButton("Run Live Silicon Roofline", ACCENT_CYAN, Color.parseColor("#041724"));
         btnRunBench.setOnClickListener(v -> runRooflineAsync());
-        topCard.addView(btnRunBench, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(42)));
+        btnShareBench = makePillButton("Share Card", BG_CARD_ALT, ACCENT_GREEN);
+        btnShareBench.setEnabled(false);
+        btnShareBench.setOnClickListener(v -> {
+            if (lastBenchShareText.isEmpty()) return;
+            Intent sh = new Intent(Intent.ACTION_SEND);
+            sh.setType("text/plain");
+            sh.putExtra(Intent.EXTRA_SUBJECT, "PocketRT v" + PocketNative.nativeVersion() + " Hardware Scorecard");
+            sh.putExtra(Intent.EXTRA_TEXT, lastBenchShareText);
+            startActivity(Intent.createChooser(sh, "Share PocketRT Scorecard"));
+        });
+        LinearLayout.LayoutParams lpRb = new LinearLayout.LayoutParams(0, dp(42), 1f);
+        lpRb.setMargins(0, 0, dp(8), 0);
+        benchBtns.addView(btnRunBench, lpRb);
+        benchBtns.addView(btnShareBench, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(42)));
+        topCard.addView(benchBtns, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         tvBenchSummary = makeLabel("Tap above to measure live hardware throughput on this device.", 12f, ACCENT_GREEN, true, true);
         tvBenchSummary.setPadding(0, dp(12), 0, 0);
@@ -615,6 +657,7 @@ public final class MainActivity extends Activity {
         for (File m : mmprojs) {
             String ml = m.getName().toLowerCase(Locale.US);
             if (low.contains("lfm2") && ml.contains("lfm2")) return m.getAbsolutePath();
+            if (low.contains("smolvlm") && ml.contains("smolvlm")) return m.getAbsolutePath();
             if (low.contains("qwen3") && ml.contains("qwen3")) return m.getAbsolutePath();
             if (low.contains("minicpm") && (ml.contains("minicpm") || ml.equals("mmproj-model-f16.gguf"))) {
                 return m.getAbsolutePath();
@@ -628,7 +671,10 @@ public final class MainActivity extends Activity {
         String base = file.replace(".gguf", "");
         if (low.contains("minicpm-v-4_7") || low.contains("minicpm-v-4.7")) base = "MiniCPM-V-4.7-1B";
         else if (low.contains("lfm2.5-vl-450m")) base = "LFM2.5-VL-450M";
+        else if (low.contains("smolvlm2")) base = "SmolVLM2-500M";
         else if (low.contains("qwen3vl-2b")) base = "Qwen3-VL-2B";
+        else if (low.contains("qwen4-35b")) base = "Qwen4-35B-A3B";
+        else if (low.contains("qwen3.5-35b")) base = "Qwen3.5-35B-A3B";
         else if (low.contains("qwen2.5-0.5b")) base = "Qwen2.5-0.5B";
         return hasVision ? (base + " [VLM]") : (base + " [LLM]");
     }
@@ -792,6 +838,7 @@ public final class MainActivity extends Activity {
         ModelEntry entry = models.get(spModels.getSelectedItemPosition());
         int be = selectedBackendCode();
         boolean withImg = cbAttachImg.isChecked() && entry.hasVision && currentBitmap != null;
+        boolean skipThink = cbSkipThink.isChecked();
         Bitmap bmp = withImg ? currentBitmap : null;
         setButtonsRunning(true);
         tvChatLog.append("\n[You" + (withImg ? " + Receipt" : "") + "] " + userPrompt + "\n");
@@ -803,9 +850,10 @@ public final class MainActivity extends Activity {
                 PocketNative.nativeResetSession(sessionHandle, false);
                 PocketNative.nativeClearCancelSession(sessionHandle);
                 double[] m = new double[13];
+                String thinkSuf = skipThink ? "<think>\n\n</think>\n\n" : "";
                 String formatted = withImg
                         ? userPrompt
-                        : "<|im_start|>user\n" + userPrompt + "<|im_end|>\n<|im_start|>assistant\n";
+                        : "<|im_start|>user\n" + userPrompt + "<|im_end|>\n<|im_start|>assistant\n" + thinkSuf;
                 String reply = PocketNative.nativeGenerateBitmap(
                         engineHandle, sessionHandle, bmp, formatted, 96, 0.0f, false, m);
                 long[] ms = PocketNative.nativeGetMemoryStats(engineHandle);
@@ -845,9 +893,14 @@ public final class MainActivity extends Activity {
                 double nv12Ms = j.optDouble("nv12_ms", 0);
                 double dirtyMb = j.optDouble("dirty_mb", 0);
                 ui.post(() -> {
-                    tvBenchSummary.setText(String.format(Locale.US,
+                    String summary = String.format(Locale.US,
                             "GPU: %s\nNEON SDOT: %.2f GB/s (%.3f ms) · Vulkan GPU: %.2f GB/s (%.3f ms)\n1080p NV12 Fused Vision Shader: %.2f ms (%.0f FPS) · Dirty: %.1f MB",
-                            gpu, neonBw, neonMs, vkBw, vkMs, nv12Ms, nv12Ms > 0 ? 1000.0 / nv12Ms : 0, dirtyMb));
+                            gpu, neonBw, neonMs, vkBw, vkMs, nv12Ms, nv12Ms > 0 ? 1000.0 / nv12Ms : 0, dirtyMb);
+                    tvBenchSummary.setText(summary);
+                    lastBenchShareText = "PocketRT v" + PocketNative.nativeVersion() + " Android Silicon Roofline\n"
+                            + "Device: " + Build.MANUFACTURER + " " + Build.MODEL + " (Android " + Build.VERSION.RELEASE + ")\n"
+                            + summary + "\nDecode Heap Allocs: 0\nhttps://github.com/yushui2022/PocketRT";
+                    btnShareBench.setEnabled(true);
                     renderRooflineBars(neonBw, vkBw, nv12Ms, dirtyMb);
                     tvMemBadge.setText(String.format(Locale.US, "%.1f MB Dirty · 0 allocs", dirtyMb));
                 });
@@ -906,11 +959,70 @@ public final class MainActivity extends Activity {
 
     private void setButtonsRunning(boolean running) {
         btnLoad.setEnabled(!running);
+        btnImportGguf.setEnabled(!running);
         btnExtract.setEnabled(!running);
         btnSend.setEnabled(!running);
         btnRunBench.setEnabled(!running);
         btnCancelJson.setEnabled(running);
         btnCancelChat.setEnabled(running);
+    }
+
+    private String queryDisplayName(Uri uri) {
+        String name = "imported_model.gguf";
+        try (Cursor c = getContentResolver().query(uri, null, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                int idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                if (idx >= 0) {
+                    String n = c.getString(idx);
+                    if (n != null && !n.trim().isEmpty()) name = n.trim();
+                }
+            }
+        } catch (Throwable ignored) {}
+        return name;
+    }
+
+    private void importGgufFromUriAsync(Uri uri) {
+        if (!busy.compareAndSet(false, true)) return;
+        setButtonsRunning(true);
+        String name = queryDisplayName(uri);
+        if (!name.toLowerCase(Locale.US).endsWith(".gguf")) {
+            busy.set(false);
+            setButtonsRunning(false);
+            tvStatus.setText("Skipped: select a .gguf model or mmproj file (got " + name + ")");
+            return;
+        }
+        tvStatus.setText("Importing " + name + " into app models/...");
+        worker.execute(() -> {
+            try {
+                File ext = getExternalFilesDir(null);
+                File dir = new File(ext != null ? ext : getFilesDir(), "models");
+                if (!dir.exists()) dir.mkdirs();
+                File dst = new File(dir, name);
+                long total = 0;
+                try (InputStream is = getContentResolver().openInputStream(uri);
+                     FileOutputStream os = new FileOutputStream(dst)) {
+                    if (is == null) throw new IllegalStateException("Cannot open input stream");
+                    byte[] buf = new byte[256 * 1024];
+                    int r;
+                    while ((r = is.read(buf)) > 0) {
+                        os.write(buf, 0, r);
+                        total += r;
+                    }
+                }
+                final double mb = total / (1024.0 * 1024.0);
+                ui.post(() -> {
+                    discoverModels();
+                    modelAdapter.notifyDataSetChanged();
+                    tvStatus.setText(String.format(Locale.US, "Imported %s (%.1f MB) · %d model(s) ready",
+                            name, mb, models.size()));
+                });
+            } catch (Throwable t) {
+                ui.post(() -> tvStatus.setText("Import failed: " + t.getMessage()));
+            } finally {
+                busy.set(false);
+                ui.post(() -> setButtonsRunning(false));
+            }
+        });
     }
 
     private String formatJsonPretty(String raw) {
@@ -939,6 +1051,8 @@ public final class MainActivity extends Activity {
             } catch (Throwable t) {
                 tvReceiptInfo.setText("Failed to decode image: " + t.getMessage());
             }
+        } else if (requestCode == REQ_PICK_GGUF && resultCode == RESULT_OK && data != null && data.getData() != null) {
+            importGgufFromUriAsync(data.getData());
         }
     }
 }

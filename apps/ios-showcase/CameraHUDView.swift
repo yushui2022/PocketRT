@@ -194,6 +194,16 @@ struct CameraHUDView: View {
                     presetChip("Describe Scene", "Describe what you see concisely.", false)
                     presetChip("Read Text", "Read all visible text and numbers accurately.", false)
                     presetChip("Receipt JSON", "Extract merchant, date, total and currency.", true)
+                    Button {
+                        engine.skipThinking.toggle()
+                    } label: {
+                        Text(engine.skipThinking ? "Fast (No <think>)" : "<think> ON")
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            .padding(.horizontal, 10).padding(.vertical, 6)
+                            .background(engine.skipThinking ? Color.cyan.opacity(0.25) : Color.orange.opacity(0.3))
+                            .foregroundColor(engine.skipThinking ? .cyan : .orange)
+                            .clipShape(Capsule())
+                    }
                 }
             }
             HStack(spacing: 10) {
