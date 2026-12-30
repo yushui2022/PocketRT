@@ -1221,28 +1221,47 @@ void EngineImpl::run_moe_ffn(
         const float inv_w = hp_.expert_weights_scale / std::max(w_sum, 6.103515625e-5f);
         for (uint32_t k = 0; k < top_k; ++k) sel_w[k] *= inv_w;
 
-        // 4. Execute selected routed experts (with lookahead Flash-Streaming prefetch)
-        if (top_k > 0) prefetch_expert(sel_ids[0]);
-        for (uint32_t k = 0; k < top_k; ++k) {
-            if (k + 1u < top_k) prefetch_expert(sel_ids[k + 1u]);
-            const uint32_t eid = sel_ids[k];
-            if (lw.ffn_gate_up_exps) {
-                const auto* wgu = static_cast<const uint8_t*>(lw.ffn_gate_up_exps->data) + size_t(eid) * gu_exp_stride;
-                backend_->matvec(lw.ffn_gate_up_exps->type, wgu, xm, gate_tmp, 2u * e_ffn, h, arena);
-            } else {
-                const auto* wg = static_cast<const uint8_t*>(lw.ffn_gate_exps->data) + size_t(eid) * gate_exp_stride;
-                const auto* wu = static_cast<const uint8_t*>(lw.ffn_up_exps->data)   + size_t(eid) * up_exp_stride;
-                if (lw.ffn_gate_exps->type == lw.ffn_up_exps->type) {
-                    backend_->matvec_pair(lw.ffn_gate_exps->type, wg, wu, xm, gate_tmp, up_tmp, e_ffn, e_ffn, h, arena);
+        // 4. Execute selected routed experts (parallel upfront Flash-Streaming prefetch + batched multi-expert CPU MoE!)
+        for (uint32_t k = 0; k < top_k; ++k) prefetch_expert(sel_ids[k]);
+        ComputeBackend::MoeRoutedDesc md {};
+        md.gate_type          = lw.ffn_gate_exps    ? lw.ffn_gate_exps->type    : TensorType::F32;
+        md.gate_data          = lw.ffn_gate_exps    ? lw.ffn_gate_exps->data    : nullptr;
+        md.gate_exp_stride    = gate_exp_stride;
+        md.up_type            = lw.ffn_up_exps      ? lw.ffn_up_exps->type      : TensorType::F32;
+        md.up_data            = lw.ffn_up_exps      ? lw.ffn_up_exps->data      : nullptr;
+        md.up_exp_stride      = up_exp_stride;
+        md.gate_up_type       = lw.ffn_gate_up_exps ? lw.ffn_gate_up_exps->type : TensorType::F32;
+        md.gate_up_data       = lw.ffn_gate_up_exps ? lw.ffn_gate_up_exps->data : nullptr;
+        md.gate_up_exp_stride = gu_exp_stride;
+        md.down_type          = lw.ffn_down_exps->type;
+        md.down_data          = lw.ffn_down_exps->data;
+        md.down_exp_stride    = down_exp_stride;
+        md.top_k              = top_k;
+        md.expert_ids         = sel_ids;
+        md.expert_weights     = sel_w;
+        md.e_ffn              = e_ffn;
+        md.hidden_dim         = h;
+        if (!backend_->matvec_moe_routed(md, xm, om, arena)) {
+            for (uint32_t k = 0; k < top_k; ++k) {
+                const uint32_t eid = sel_ids[k];
+                if (lw.ffn_gate_up_exps) {
+                    const auto* wgu = static_cast<const uint8_t*>(lw.ffn_gate_up_exps->data) + size_t(eid) * gu_exp_stride;
+                    backend_->matvec(lw.ffn_gate_up_exps->type, wgu, xm, gate_tmp, 2u * e_ffn, h, arena);
                 } else {
-                    backend_->matvec(lw.ffn_gate_exps->type, wg, xm, gate_tmp, e_ffn, h, arena);
-                    backend_->matvec(lw.ffn_up_exps->type,   wu, xm, up_tmp,   e_ffn, h, arena);
+                    const auto* wg = static_cast<const uint8_t*>(lw.ffn_gate_exps->data) + size_t(eid) * gate_exp_stride;
+                    const auto* wu = static_cast<const uint8_t*>(lw.ffn_up_exps->data)   + size_t(eid) * up_exp_stride;
+                    if (lw.ffn_gate_exps->type == lw.ffn_up_exps->type) {
+                        backend_->matvec_pair(lw.ffn_gate_exps->type, wg, wu, xm, gate_tmp, up_tmp, e_ffn, e_ffn, h, arena);
+                    } else {
+                        backend_->matvec(lw.ffn_gate_exps->type, wg, xm, gate_tmp, e_ffn, h, arena);
+                        backend_->matvec(lw.ffn_up_exps->type,   wu, xm, up_tmp,   e_ffn, h, arena);
+                    }
                 }
+                backend_->swiglu(gate_tmp, lw.ffn_gate_up_exps ? (gate_tmp + e_ffn) : up_tmp, act_tmp, e_ffn);
+                const auto* wd = static_cast<const uint8_t*>(lw.ffn_down_exps->data) + size_t(eid) * down_exp_stride;
+                backend_->matvec(lw.ffn_down_exps->type, wd, act_tmp, exp_out, h, e_ffn, arena);
+                vec_add_scaled_inplace(om, exp_out, sel_w[k], h);
             }
-            backend_->swiglu(gate_tmp, lw.ffn_gate_up_exps ? (gate_tmp + e_ffn) : up_tmp, act_tmp, e_ffn);
-            const auto* wd = static_cast<const uint8_t*>(lw.ffn_down_exps->data) + size_t(eid) * down_exp_stride;
-            backend_->matvec(lw.ffn_down_exps->type, wd, act_tmp, exp_out, h, e_ffn, arena);
-            vec_add_scaled_inplace(om, exp_out, sel_w[k], h);
         }
 
         // 5. Gated Shared Expert (Qwen3.5-MoE & Qwen4)

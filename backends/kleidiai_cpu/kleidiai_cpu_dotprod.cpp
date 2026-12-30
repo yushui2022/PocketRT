@@ -736,6 +736,179 @@ void dot_q4_k_q8_0_4m_dp(
     vst1q_f32(out, tot);
 }
 
+float dot_q2_k_q8_0_1r_dp(const BlockQ2_K* __restrict w, const BlockQ8_0* __restrict x, const float* __restrict xd, uint32_t nb256) noexcept {
+    float total = 0.0f;
+    const uint8x16_t m3 = vdupq_n_u8(0x03);
+    for (uint32_t b = 0; b < nb256; ++b) {
+        const BlockQ2_K& blk = w[b];
+        const BlockQ8_0* xb  = x + static_cast<size_t>(b) * 8;
+        const float* xdb     = xd + static_cast<size_t>(b) * 8;
+        float sum_d = 0.0f, sum_m = 0.0f;
+        for (int half = 0; half < 2; ++half) {
+            const uint8x16_t q0_all = vld1q_u8(blk.qs + half * 32);
+            const uint8x16_t q1_all = vld1q_u8(blk.qs + half * 32 + 16);
+            uint8x16_t r0 = q0_all, r1 = q1_all;
+            for (int j = 0; j < 4; ++j) {
+                const int xidx = half * 4 + j;
+                const int s0 = half * 8 + j * 2;
+                const int8x16_t xv0 = vld1q_s8(xb[xidx].qs);
+                const int8x16_t xv1 = vld1q_s8(xb[xidx].qs + 16);
+                const int8x16_t wq0 = vreinterpretq_s8_u8(vandq_u8(r0, m3));
+                const int8x16_t wq1 = vreinterpretq_s8_u8(vandq_u8(r1, m3));
+                const int32_t dp0 = vaddvq_s32(vdotq_s32(vdupq_n_s32(0), wq0, xv0));
+                const int32_t dp1 = vaddvq_s32(vdotq_s32(vdupq_n_s32(0), wq1, xv1));
+                const int32_t sx0 = static_cast<int32_t>(vaddlvq_s8(xv0));
+                const int32_t sx1 = static_cast<int32_t>(vaddlvq_s8(xv1));
+                const uint8_t sc0 = blk.scales[s0], sc1 = blk.scales[s0 + 1];
+                const float dx = xdb[xidx];
+                sum_d += dx * static_cast<float>(static_cast<int32_t>(sc0 & 0x0F) * dp0 + static_cast<int32_t>(sc1 & 0x0F) * dp1);
+                sum_m += dx * static_cast<float>(static_cast<int32_t>(sc0 >> 4)   * sx0 + static_cast<int32_t>(sc1 >> 4)   * sx1);
+                r0 = vshrq_n_u8(r0, 2);
+                r1 = vshrq_n_u8(r1, 2);
+            }
+        }
+        total += fp16_to_fp32(blk.d) * sum_d - fp16_to_fp32(blk.dmin) * sum_m;
+    }
+    return total;
+}
+
+void dot_q2_k_q8_0_2r_dp(
+    const BlockQ2_K* __restrict w0, const BlockQ2_K* __restrict w1,
+    const BlockQ8_0* __restrict x, const float* __restrict xd,
+    uint32_t nb256, float& out0, float& out1
+) noexcept {
+    float tot0 = 0.0f, tot1 = 0.0f;
+    const uint8x16_t m3 = vdupq_n_u8(0x03);
+    for (uint32_t b = 0; b < nb256; ++b) {
+        const BlockQ2_K& b0 = w0[b];
+        const BlockQ2_K& b1 = w1[b];
+        const BlockQ8_0* xb = x + static_cast<size_t>(b) * 8;
+        const float* xdb    = xd + static_cast<size_t>(b) * 8;
+        float sd0 = 0.0f, sm0 = 0.0f, sd1 = 0.0f, sm1 = 0.0f;
+        for (int half = 0; half < 2; ++half) {
+            uint8x16_t a0 = vld1q_u8(b0.qs + half * 32), a1 = vld1q_u8(b0.qs + half * 32 + 16);
+            uint8x16_t c0 = vld1q_u8(b1.qs + half * 32), c1 = vld1q_u8(b1.qs + half * 32 + 16);
+            for (int j = 0; j < 4; ++j) {
+                const int xidx = half * 4 + j;
+                const int s0 = half * 8 + j * 2;
+                const int8x16_t xv0 = vld1q_s8(xb[xidx].qs);
+                const int8x16_t xv1 = vld1q_s8(xb[xidx].qs + 16);
+                const int32_t sx0 = static_cast<int32_t>(vaddlvq_s8(xv0));
+                const int32_t sx1 = static_cast<int32_t>(vaddlvq_s8(xv1));
+                const float dx = xdb[xidx];
+
+                const int32_t dpa0 = vaddvq_s32(vdotq_s32(vdupq_n_s32(0), vreinterpretq_s8_u8(vandq_u8(a0, m3)), xv0));
+                const int32_t dpa1 = vaddvq_s32(vdotq_s32(vdupq_n_s32(0), vreinterpretq_s8_u8(vandq_u8(a1, m3)), xv1));
+                const uint8_t sca0 = b0.scales[s0], sca1 = b0.scales[s0 + 1];
+                sd0 += dx * static_cast<float>(static_cast<int32_t>(sca0 & 0x0F) * dpa0 + static_cast<int32_t>(sca1 & 0x0F) * dpa1);
+                sm0 += dx * static_cast<float>(static_cast<int32_t>(sca0 >> 4)   * sx0  + static_cast<int32_t>(sca1 >> 4)   * sx1);
+
+                const int32_t dpc0 = vaddvq_s32(vdotq_s32(vdupq_n_s32(0), vreinterpretq_s8_u8(vandq_u8(c0, m3)), xv0));
+                const int32_t dpc1 = vaddvq_s32(vdotq_s32(vdupq_n_s32(0), vreinterpretq_s8_u8(vandq_u8(c1, m3)), xv1));
+                const uint8_t scc0 = b1.scales[s0], scc1 = b1.scales[s0 + 1];
+                sd1 += dx * static_cast<float>(static_cast<int32_t>(scc0 & 0x0F) * dpc0 + static_cast<int32_t>(scc1 & 0x0F) * dpc1);
+                sm1 += dx * static_cast<float>(static_cast<int32_t>(scc0 >> 4)   * sx0  + static_cast<int32_t>(scc1 >> 4)   * sx1);
+
+                a0 = vshrq_n_u8(a0, 2); a1 = vshrq_n_u8(a1, 2);
+                c0 = vshrq_n_u8(c0, 2); c1 = vshrq_n_u8(c1, 2);
+            }
+        }
+        tot0 += fp16_to_fp32(b0.d) * sd0 - fp16_to_fp32(b0.dmin) * sm0;
+        tot1 += fp16_to_fp32(b1.d) * sd1 - fp16_to_fp32(b1.dmin) * sm1;
+    }
+    out0 = tot0; out1 = tot1;
+}
+
+float dot_q3_k_q8_0_1r_dp(const BlockQ3_K* __restrict w, const BlockQ8_0* __restrict x, const float* __restrict xd, uint32_t nb256) noexcept {
+    float total = 0.0f;
+    const uint8x16_t m3 = vdupq_n_u8(0x03);
+    const uint8x16_t k4 = vdupq_n_u8(4);
+    for (uint32_t b = 0; b < nb256; ++b) {
+        const BlockQ3_K& blk = w[b];
+        const BlockQ8_0* xb  = x + static_cast<size_t>(b) * 8;
+        const float* xdb     = xd + static_cast<size_t>(b) * 8;
+        int8_t sc[16];
+        unpack_q3_k_scales(blk.scales, sc);
+        const uint8x16_t hm0 = vld1q_u8(blk.hmask);
+        const uint8x16_t hm1 = vld1q_u8(blk.hmask + 16);
+        float acc = 0.0f;
+        uint8_t bit = 1;
+        for (int half = 0; half < 2; ++half) {
+            uint8x16_t r0 = vld1q_u8(blk.qs + half * 32);
+            uint8x16_t r1 = vld1q_u8(blk.qs + half * 32 + 16);
+            for (int j = 0; j < 4; ++j) {
+                const int xidx = half * 4 + j;
+                const int s0 = half * 8 + j * 2;
+                const uint8x16_t vm = vdupq_n_u8(bit);
+                const int8x16_t q0 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(r0, m3)), vreinterpretq_s8_u8(vbicq_u8(k4, vtstq_u8(hm0, vm))));
+                const int8x16_t q1 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(r1, m3)), vreinterpretq_s8_u8(vbicq_u8(k4, vtstq_u8(hm1, vm))));
+                const int32_t dp0 = vaddvq_s32(vdotq_s32(vdupq_n_s32(0), q0, vld1q_s8(xb[xidx].qs)));
+                const int32_t dp1 = vaddvq_s32(vdotq_s32(vdupq_n_s32(0), q1, vld1q_s8(xb[xidx].qs + 16)));
+                acc += xdb[xidx] * static_cast<float>(static_cast<int32_t>(sc[s0]) * dp0 + static_cast<int32_t>(sc[s0 + 1]) * dp1);
+                r0 = vshrq_n_u8(r0, 2);
+                r1 = vshrq_n_u8(r1, 2);
+                bit = static_cast<uint8_t>(bit << 1);
+            }
+        }
+        total += fp16_to_fp32(blk.d) * acc;
+    }
+    return total;
+}
+
+void dot_q3_k_q8_0_2r_dp(
+    const BlockQ3_K* __restrict w0, const BlockQ3_K* __restrict w1,
+    const BlockQ8_0* __restrict x, const float* __restrict xd,
+    uint32_t nb256, float& out0, float& out1
+) noexcept {
+    float tot0 = 0.0f, tot1 = 0.0f;
+    const uint8x16_t m3 = vdupq_n_u8(0x03);
+    const uint8x16_t k4 = vdupq_n_u8(4);
+    for (uint32_t b = 0; b < nb256; ++b) {
+        const BlockQ3_K& b0 = w0[b];
+        const BlockQ3_K& b1 = w1[b];
+        const BlockQ8_0* xb = x + static_cast<size_t>(b) * 8;
+        const float* xdb    = xd + static_cast<size_t>(b) * 8;
+        int8_t sc0[16], sc1[16];
+        unpack_q3_k_scales(b0.scales, sc0);
+        unpack_q3_k_scales(b1.scales, sc1);
+        const uint8x16_t hma0 = vld1q_u8(b0.hmask), hma1 = vld1q_u8(b0.hmask + 16);
+        const uint8x16_t hmc0 = vld1q_u8(b1.hmask), hmc1 = vld1q_u8(b1.hmask + 16);
+        float acc0 = 0.0f, acc1 = 0.0f;
+        uint8_t bit = 1;
+        for (int half = 0; half < 2; ++half) {
+            uint8x16_t a0 = vld1q_u8(b0.qs + half * 32), a1 = vld1q_u8(b0.qs + half * 32 + 16);
+            uint8x16_t c0 = vld1q_u8(b1.qs + half * 32), c1 = vld1q_u8(b1.qs + half * 32 + 16);
+            for (int j = 0; j < 4; ++j) {
+                const int xidx = half * 4 + j;
+                const int s0 = half * 8 + j * 2;
+                const uint8x16_t vm = vdupq_n_u8(bit);
+                const int8x16_t xv0 = vld1q_s8(xb[xidx].qs);
+                const int8x16_t xv1 = vld1q_s8(xb[xidx].qs + 16);
+                const float dx = xdb[xidx];
+
+                const int8x16_t qa0 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(a0, m3)), vreinterpretq_s8_u8(vbicq_u8(k4, vtstq_u8(hma0, vm))));
+                const int8x16_t qa1 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(a1, m3)), vreinterpretq_s8_u8(vbicq_u8(k4, vtstq_u8(hma1, vm))));
+                const int32_t dpa0 = vaddvq_s32(vdotq_s32(vdupq_n_s32(0), qa0, xv0));
+                const int32_t dpa1 = vaddvq_s32(vdotq_s32(vdupq_n_s32(0), qa1, xv1));
+                acc0 += dx * static_cast<float>(static_cast<int32_t>(sc0[s0]) * dpa0 + static_cast<int32_t>(sc0[s0 + 1]) * dpa1);
+
+                const int8x16_t qc0 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(c0, m3)), vreinterpretq_s8_u8(vbicq_u8(k4, vtstq_u8(hmc0, vm))));
+                const int8x16_t qc1 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(c1, m3)), vreinterpretq_s8_u8(vbicq_u8(k4, vtstq_u8(hmc1, vm))));
+                const int32_t dpc0 = vaddvq_s32(vdotq_s32(vdupq_n_s32(0), qc0, xv0));
+                const int32_t dpc1 = vaddvq_s32(vdotq_s32(vdupq_n_s32(0), qc1, xv1));
+                acc1 += dx * static_cast<float>(static_cast<int32_t>(sc1[s0]) * dpc0 + static_cast<int32_t>(sc1[s0 + 1]) * dpc1);
+
+                a0 = vshrq_n_u8(a0, 2); a1 = vshrq_n_u8(a1, 2);
+                c0 = vshrq_n_u8(c0, 2); c1 = vshrq_n_u8(c1, 2);
+                bit = static_cast<uint8_t>(bit << 1);
+            }
+        }
+        tot0 += fp16_to_fp32(b0.d) * acc0;
+        tot1 += fp16_to_fp32(b1.d) * acc1;
+    }
+    out0 = tot0; out1 = tot1;
+}
+
 #elif defined(__aarch64__) || defined(_M_ARM64)
 // Link-safe unreachable stubs when this TU is compiled without +dotprod (e.g. generic arm64 SwiftPM).
 // Guarded at runtime by has_runtime_arm_dotprod() returning false whenever __ARM_FEATURE_DOTPROD is absent.
@@ -760,6 +933,11 @@ float dot_q6_k_q8_0_1r_dp(const BlockQ6_K*, const BlockQ8_0*, const float*, uint
 void  dot_q6_k_q8_0_2r_dp(const BlockQ6_K*, const BlockQ6_K*, const BlockQ8_0*, const float*, uint32_t, float& o0, float& o1) noexcept { o0 = o1 = 0.0f; }
 void  dot_q6_k_q8_0_4r_dp(const BlockQ6_K*, const BlockQ6_K*, const BlockQ6_K*, const BlockQ6_K*, const BlockQ8_0*, const float*, uint32_t, float& o0, float& o1, float& o2, float& o3) noexcept { o0 = o1 = o2 = o3 = 0.0f; }
 void  dot_q6_k_q8_0_4m_dp(const BlockQ6_K*, const BlockQ8_0*, const BlockQ8_0*, const BlockQ8_0*, const BlockQ8_0*, const float*, const float*, const float*, const float*, uint32_t, float o[4]) noexcept { o[0] = o[1] = o[2] = o[3] = 0.0f; }
+
+float dot_q2_k_q8_0_1r_dp(const BlockQ2_K*, const BlockQ8_0*, const float*, uint32_t) noexcept { return 0.0f; }
+void  dot_q2_k_q8_0_2r_dp(const BlockQ2_K*, const BlockQ2_K*, const BlockQ8_0*, const float*, uint32_t, float& o0, float& o1) noexcept { o0 = o1 = 0.0f; }
+float dot_q3_k_q8_0_1r_dp(const BlockQ3_K*, const BlockQ8_0*, const float*, uint32_t) noexcept { return 0.0f; }
+void  dot_q3_k_q8_0_2r_dp(const BlockQ3_K*, const BlockQ3_K*, const BlockQ8_0*, const float*, uint32_t, float& o0, float& o1) noexcept { o0 = o1 = 0.0f; }
 
 #endif // __aarch64__ && __ARM_FEATURE_DOTPROD
 

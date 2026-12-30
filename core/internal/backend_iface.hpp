@@ -225,6 +225,39 @@ public:
         }
     }
 
+    // Batched multi-expert M = 1 Sparse MoE FFN (fuses all top_k experts' gate/up+SwiGLU and down+accumulate
+    // into 2 thread-pool dispatches with single input activation quantization, eliminating 14 barriers/layer!).
+    // Returns true if executed natively, false to fall back to per-expert loop.
+    struct MoeRoutedDesc {
+        TensorType gate_type = TensorType::F32;
+        const void* gate_data = nullptr;
+        size_t gate_exp_stride = 0;
+        TensorType up_type = TensorType::F32;
+        const void* up_data = nullptr;
+        size_t up_exp_stride = 0;
+        TensorType gate_up_type = TensorType::F32;
+        const void* gate_up_data = nullptr;
+        size_t gate_up_exp_stride = 0;
+        TensorType down_type = TensorType::F32;
+        const void* down_data = nullptr;
+        size_t down_exp_stride = 0;
+        uint32_t top_k = 0;
+        const uint32_t* expert_ids = nullptr;
+        const float* expert_weights = nullptr;
+        uint32_t e_ffn = 0;
+        uint32_t hidden_dim = 0;
+    };
+
+    virtual bool matvec_moe_routed(
+        const MoeRoutedDesc& desc,
+        const float* x,
+        float* y_out,
+        StaticArena& scratch
+    ) {
+        (void)desc; (void)x; (void)y_out; (void)scratch;
+        return false;
+    }
+
     // M >= 1 batched matrix multiply (Prefill, ViT, & Jump-Ahead Micro-Prefill):
     // Y[batch_m, out_dim] = X[batch_m, in_dim] * W^T[in_dim, out_dim]
     virtual void matmul(
