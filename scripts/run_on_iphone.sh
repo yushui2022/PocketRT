@@ -32,7 +32,7 @@ echo "==> [1/4] Compiling PocketRTDeviceBench (arm64-apple-ios16.4)..."
 xcrun clang++ -target arm64-apple-ios16.4 -isysroot "${IOS_SDK}" \
     -std=c++20 -O3 -fobjc-arc -Wl,-dead_strip \
     -I"${ROOT_DIR}/core" -I"${ROOT_DIR}/core/include" -I"${ROOT_DIR}/core/internal" \
-    -framework UIKit -framework CoreGraphics -framework Foundation -framework Metal -framework CoreVideo -framework CoreML -framework Accelerate \
+    -framework UIKit -framework CoreGraphics -framework Foundation -framework Metal -framework CoreVideo -framework CoreML -framework Accelerate -lz \
     "${ROOT_DIR}/apps/ios-device-bench/ios_device_bench.mm" \
     "${OUT_ROOT}/ios-arm64/libpocketrt.a" \
     -o "${APP_DIR}/PocketRTDeviceBench"

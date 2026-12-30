@@ -323,6 +323,74 @@ void apply_qwen3vl_vision_rope_2d(
 }
 
 
+static GraphTensorRef make_vit_ref(const TensorView* tv) noexcept {
+    return tv ? GraphTensorRef{tv->type, tv->data} : GraphTensorRef{};
+}
+
+static bool try_run_vit_gpu_graph(
+    ComputeBackend& backend,
+    const std::vector<VisionLayerWeights>& layers,
+    uint32_t l_begin,
+    uint32_t l_end,
+    uint32_t n_tok,
+    uint32_t vh,
+    uint32_t vff,
+    uint32_t nh,
+    float eps,
+    float* x_inout,
+    const TensorView* post_ln_w = nullptr,
+    const TensorView* post_ln_b = nullptr,
+    bool use_rope_2d = false,
+    uint32_t pos_w = 0,
+    uint32_t pos_h = 0,
+    uint32_t spatial_merge = 2,
+    uint32_t n_ds = 0,
+    uint32_t llm_h = 0,
+    float* out_deepstack = nullptr
+) {
+    if (l_end <= l_begin || l_end > layers.size() || !x_inout) return false;
+    const uint32_t cnt = l_end - l_begin;
+    std::vector<VitLayerGraphDesc> vld(cnt);
+    for (uint32_t i = 0; i < cnt; ++i) {
+        const auto& vw = layers[l_begin + i];
+        auto& d = vld[i];
+        d.ln1_w = make_vit_ref(vw.ln1_w); d.ln1_b = make_vit_ref(vw.ln1_b);
+        d.wq    = make_vit_ref(vw.wq);    d.qb    = make_vit_ref(vw.qb);
+        d.wk    = make_vit_ref(vw.wk);    d.kb    = make_vit_ref(vw.kb);
+        d.wv    = make_vit_ref(vw.wv);    d.vb    = make_vit_ref(vw.vb);
+        d.wqkv  = make_vit_ref(vw.wqkv);  d.qkvb  = make_vit_ref(vw.qkvb);
+        d.wo    = make_vit_ref(vw.wo);    d.ob    = make_vit_ref(vw.ob);
+        d.ln2_w = make_vit_ref(vw.ln2_w); d.ln2_b = make_vit_ref(vw.ln2_b);
+        d.fc1_w = make_vit_ref(vw.fc1_w); d.fc1_b = make_vit_ref(vw.fc1_b);
+        d.fc2_w = make_vit_ref(vw.fc2_w); d.fc2_b = make_vit_ref(vw.fc2_b);
+        if (vw.has_deepstack()) {
+            d.ds_norm_w  = make_vit_ref(vw.ds_norm_w); d.ds_norm_b = make_vit_ref(vw.ds_norm_b);
+            d.ds_fc1_w   = make_vit_ref(vw.ds_fc1_w);  d.ds_fc1_b  = make_vit_ref(vw.ds_fc1_b);
+            d.ds_fc2_w   = make_vit_ref(vw.ds_fc2_w);  d.ds_fc2_b  = make_vit_ref(vw.ds_fc2_b);
+            d.ds_fc1_dim = static_cast<uint32_t>(vw.ds_fc1_w->dims[1]);
+        }
+    }
+    VitBlockGraphParams vp {};
+    vp.layers             = vld.data();
+    vp.n_layers           = cnt;
+    vp.n_tok              = n_tok;
+    vp.hidden_dim         = vh;
+    vp.ffn_dim            = vff;
+    vp.n_heads            = nh;
+    vp.ln_eps             = eps;
+    vp.use_rope_2d        = use_rope_2d;
+    vp.pos_w              = pos_w;
+    vp.pos_h              = pos_h;
+    vp.spatial_merge      = spatial_merge;
+    vp.post_ln_w          = make_vit_ref(post_ln_w);
+    vp.post_ln_b          = make_vit_ref(post_ln_b);
+    vp.x_inout            = x_inout;
+    vp.n_deepstack_layers = n_ds;
+    vp.llm_hidden_dim     = llm_h;
+    vp.out_deepstack      = out_deepstack;
+    return backend.forward_vit_block_graph(vp);
+}
+
 } // namespace
 
 void EngineImpl::encode_single_slice_vit(
@@ -391,48 +459,50 @@ void EngineImpl::encode_single_slice_vit(
         vec_add_scaled_inplace(x, pos, 1.0f, n);
     }
 
-    // 2. ViT Bidirectional Encoder Layers
-    float* norm_buf = arena.alloc_array<float>(static_cast<size_t>(n_patches) * vh);
-    float* q_buf    = arena.alloc_array<float>(static_cast<size_t>(n_patches) * vh);
-    float* k_buf    = arena.alloc_array<float>(static_cast<size_t>(n_patches) * vh);
-    float* v_buf    = arena.alloc_array<float>(static_cast<size_t>(n_patches) * vh);
-    float* attn_tmp = arena.alloc_array<float>(static_cast<size_t>(n_patches) * vh);
-    float* proj_tmp = arena.alloc_array<float>(static_cast<size_t>(n_patches) * vh);
-    float* ffn_buf  = arena.alloc_array<float>(static_cast<size_t>(n_patches) * hp_.vis_ffn_dim);
-    float* scores   = arena.alloc_array<float>(n_patches);
+    // 2. ViT Bidirectional Encoder Layers (whole-graph single-CmdBuf GPU fast-path -> CPU fallback)
+    if (!try_run_vit_gpu_graph(*backend_, vis_layers_, 0, hp_.vis_n_layers, n_patches, vh, hp_.vis_ffn_dim,
+                               std::max(1u, hp_.vis_n_heads), hp_.vis_ln_eps, x)) {
+        float* norm_buf = arena.alloc_array<float>(static_cast<size_t>(n_patches) * vh);
+        float* q_buf    = arena.alloc_array<float>(static_cast<size_t>(n_patches) * vh);
+        float* k_buf    = arena.alloc_array<float>(static_cast<size_t>(n_patches) * vh);
+        float* v_buf    = arena.alloc_array<float>(static_cast<size_t>(n_patches) * vh);
+        float* attn_tmp = arena.alloc_array<float>(static_cast<size_t>(n_patches) * vh);
+        float* proj_tmp = arena.alloc_array<float>(static_cast<size_t>(n_patches) * vh);
+        float* ffn_buf  = arena.alloc_array<float>(static_cast<size_t>(n_patches) * hp_.vis_ffn_dim);
 
-    const uint32_t nh = std::max(1u, hp_.vis_n_heads);
-    const uint32_t hd = vh / nh;
-    const float attn_scale = 1.0f / std::sqrt(static_cast<float>(hd));
+        const uint32_t nh = std::max(1u, hp_.vis_n_heads);
+        const uint32_t hd = vh / nh;
+        const float attn_scale = 1.0f / std::sqrt(static_cast<float>(hd));
 
-    for (uint32_t l = 0; l < hp_.vis_n_layers; ++l) {
-        const auto& vw = vis_layers_[l];
-        backend_->layernorm(
-            x,
-            static_cast<const float*>(vw.ln1_w->data),
-            vw.ln1_b ? static_cast<const float*>(vw.ln1_b->data) : nullptr,
-            norm_buf, n_patches, vh, hp_.vis_ln_eps
-        );
+        for (uint32_t l = 0; l < hp_.vis_n_layers; ++l) {
+            const auto& vw = vis_layers_[l];
+            backend_->layernorm(
+                x,
+                static_cast<const float*>(vw.ln1_w->data),
+                vw.ln1_b ? static_cast<const float*>(vw.ln1_b->data) : nullptr,
+                norm_buf, n_patches, vh, hp_.vis_ln_eps
+            );
 
-        backend_->matmul(vw.wq->type, vw.wq->data, norm_buf, q_buf, n_patches, vh, vh, arena);
-        backend_->matmul(vw.wk->type, vw.wk->data, norm_buf, k_buf, n_patches, vh, vh, arena);
-        backend_->matmul(vw.wv->type, vw.wv->data, norm_buf, v_buf, n_patches, vh, vh, arena);
+            backend_->matmul(vw.wq->type, vw.wq->data, norm_buf, q_buf, n_patches, vh, vh, arena);
+            backend_->matmul(vw.wk->type, vw.wk->data, norm_buf, k_buf, n_patches, vh, vh, arena);
+            backend_->matmul(vw.wv->type, vw.wv->data, norm_buf, v_buf, n_patches, vh, vh, arena);
 
-        backend_->vit_bidirectional_attn(q_buf, k_buf, v_buf, attn_tmp, n_patches, nh, hd, attn_scale, arena);
+            backend_->vit_bidirectional_attn(q_buf, k_buf, v_buf, attn_tmp, n_patches, nh, hd, attn_scale, arena);
 
-        backend_->matmul(vw.wo->type, vw.wo->data, attn_tmp, proj_tmp, n_patches, vh, vh, arena);
-        vec_add_scaled_inplace(x, proj_tmp, 1.0f, static_cast<size_t>(n_patches) * vh);
+            backend_->matmul(vw.wo->type, vw.wo->data, attn_tmp, proj_tmp, n_patches, vh, vh, arena);
+            vec_add_scaled_inplace(x, proj_tmp, 1.0f, static_cast<size_t>(n_patches) * vh);
 
-        backend_->layernorm(
-            x,
-            static_cast<const float*>(vw.ln2_w->data),
-            vw.ln2_b ? static_cast<const float*>(vw.ln2_b->data) : nullptr,
-            norm_buf, n_patches, vh, hp_.vis_ln_eps
-        );
-        backend_->matmul(vw.fc1_w->type, vw.fc1_w->data, norm_buf, ffn_buf, n_patches, hp_.vis_ffn_dim, vh, arena);
-        backend_->gelu_inplace(ffn_buf, n_patches * hp_.vis_ffn_dim);
-        backend_->matmul(vw.fc2_w->type, vw.fc2_w->data, ffn_buf, proj_tmp, n_patches, vh, hp_.vis_ffn_dim, arena);
-        vec_add_scaled_inplace(x, proj_tmp, 1.0f, static_cast<size_t>(n_patches) * vh);
+            backend_->layernorm(
+                x,
+                static_cast<const float*>(vw.ln2_w->data),
+                vw.ln2_b ? static_cast<const float*>(vw.ln2_b->data) : nullptr,
+                norm_buf, n_patches, vh, hp_.vis_ln_eps
+            );
+            backend_->matmul(vw.fc1_w->type, vw.fc1_w->data, norm_buf, ffn_buf, n_patches, hp_.vis_ffn_dim, vh, arena);
+            backend_->gelu_inplace(ffn_buf, n_patches * hp_.vis_ffn_dim);
+            backend_->matmul(vw.fc2_w->type, vw.fc2_w->data, ffn_buf, proj_tmp, n_patches, vh, hp_.vis_ffn_dim, arena);
+            vec_add_scaled_inplace(x, proj_tmp, 1.0f, static_cast<size_t>(n_patches) * vh);
+        }
     }
 
     // 3. Spatial Merge Multimodal Projector: merges (merge x merge) patches -> [n_vis_toks, llm_hidden_dim]
@@ -550,8 +620,11 @@ prt_status_t EngineImpl::encode_minicpmv47_tile(
         }
     }
 
-    // Scoped ViT layer runner (overlaps QKV+Scores and FFN scopes so peak arena stays ~35 MB for 1024 patches!)
+    // Scoped ViT layer runner (whole-graph single-CmdBuf GPU fast-path -> CPU AMX/GCD fallback)
     auto run_vit_layers = [&](uint32_t n_tok, uint32_t l_begin, uint32_t l_end) -> prt_status_t {
+        if (try_run_vit_gpu_graph(*backend_, vis_layers_, l_begin, l_end, n_tok, vh, vff, nh, eps, x)) {
+            return PRT_OK;
+        }
         StaticArena::Scope l_scope(arena);
         float* norm = arena.alloc_array<float>(static_cast<size_t>(n_tok) * vh);
         float* proj = arena.alloc_array<float>(static_cast<size_t>(n_tok) * vh);
@@ -1081,56 +1154,58 @@ prt_status_t EngineImpl::encode_image_siglip_projector(
         }
     }
 
-    // Scoped ViT encoder blocks
-    {
-        StaticArena::Scope l_scope(vision_arena);
-        float* norm = vision_arena.alloc_array<float>(static_cast<size_t>(n_pos) * vh);
-        float* proj = vision_arena.alloc_array<float>(static_cast<size_t>(n_pos) * vh);
-        if (!norm || !proj) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+    // Scoped ViT encoder blocks + post_ln (whole-graph single-CmdBuf GPU fast-path -> CPU AMX/GCD fallback)
+    if (!try_run_vit_gpu_graph(*backend_, vis_layers_, 0, hp_.vis_n_layers, n_pos, vh, vff, nh, eps, x,
+                               vis_post_ln_w_, vis_post_ln_b_)) {
+        {
+            StaticArena::Scope l_scope(vision_arena);
+            float* norm = vision_arena.alloc_array<float>(static_cast<size_t>(n_pos) * vh);
+            float* proj = vision_arena.alloc_array<float>(static_cast<size_t>(n_pos) * vh);
+            if (!norm || !proj) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
 
-        for (uint32_t l = 0; l < hp_.vis_n_layers; ++l) {
-            const auto& vw = vis_layers_[l];
-            {
-                StaticArena::Scope a_scope(vision_arena);
-                float* q = vision_arena.alloc_array<float>(static_cast<size_t>(n_pos) * vh);
-                float* k = vision_arena.alloc_array<float>(static_cast<size_t>(n_pos) * vh);
-                float* v = vision_arena.alloc_array<float>(static_cast<size_t>(n_pos) * vh);
-                if (!q || !k || !v) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
-                backend_->layernorm(x, static_cast<const float*>(vw.ln1_w->data),
-                                    vw.ln1_b ? static_cast<const float*>(vw.ln1_b->data) : nullptr,
-                                    norm, n_pos, vh, eps);
-                backend_->matmul(vw.wq->type, vw.wq->data, norm, q, n_pos, vh, vh, vision_arena);
-                add_bias_rows_inplace(q, n_pos, vh, vw.qb);
-                backend_->matmul(vw.wk->type, vw.wk->data, norm, k, n_pos, vh, vh, vision_arena);
-                add_bias_rows_inplace(k, n_pos, vh, vw.kb);
-                backend_->matmul(vw.wv->type, vw.wv->data, norm, v, n_pos, vh, vh, vision_arena);
-                add_bias_rows_inplace(v, n_pos, vh, vw.vb);
-                backend_->vit_bidirectional_attn(q, k, v, norm, n_pos, nh, hd, attn_scale, vision_arena);
-                backend_->matmul(vw.wo->type, vw.wo->data, norm, proj, n_pos, vh, vh, vision_arena);
-                add_bias_rows_inplace(proj, n_pos, vh, vw.ob);
-                vec_add_scaled_inplace(x, proj, 1.0f, static_cast<size_t>(n_pos) * vh);
-            }
-            {
-                StaticArena::Scope f_scope(vision_arena);
-                float* ffn = vision_arena.alloc_array<float>(static_cast<size_t>(n_pos) * vff);
-                if (!ffn) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
-                backend_->layernorm(x, static_cast<const float*>(vw.ln2_w->data),
-                                    vw.ln2_b ? static_cast<const float*>(vw.ln2_b->data) : nullptr,
-                                    norm, n_pos, vh, eps);
-                backend_->matmul(vw.fc1_w->type, vw.fc1_w->data, norm, ffn, n_pos, vff, vh, vision_arena);
-                add_bias_rows_inplace(ffn, n_pos, vff, vw.fc1_b);
-                backend_->gelu_inplace(ffn, n_pos * vff);
-                backend_->matmul(vw.fc2_w->type, vw.fc2_w->data, ffn, proj, n_pos, vh, vff, vision_arena);
-                add_bias_rows_inplace(proj, n_pos, vh, vw.fc2_b);
-                vec_add_scaled_inplace(x, proj, 1.0f, static_cast<size_t>(n_pos) * vh);
+            for (uint32_t l = 0; l < hp_.vis_n_layers; ++l) {
+                const auto& vw = vis_layers_[l];
+                {
+                    StaticArena::Scope a_scope(vision_arena);
+                    float* q = vision_arena.alloc_array<float>(static_cast<size_t>(n_pos) * vh);
+                    float* k = vision_arena.alloc_array<float>(static_cast<size_t>(n_pos) * vh);
+                    float* v = vision_arena.alloc_array<float>(static_cast<size_t>(n_pos) * vh);
+                    if (!q || !k || !v) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+                    backend_->layernorm(x, static_cast<const float*>(vw.ln1_w->data),
+                                        vw.ln1_b ? static_cast<const float*>(vw.ln1_b->data) : nullptr,
+                                        norm, n_pos, vh, eps);
+                    backend_->matmul(vw.wq->type, vw.wq->data, norm, q, n_pos, vh, vh, vision_arena);
+                    add_bias_rows_inplace(q, n_pos, vh, vw.qb);
+                    backend_->matmul(vw.wk->type, vw.wk->data, norm, k, n_pos, vh, vh, vision_arena);
+                    add_bias_rows_inplace(k, n_pos, vh, vw.kb);
+                    backend_->matmul(vw.wv->type, vw.wv->data, norm, v, n_pos, vh, vh, vision_arena);
+                    add_bias_rows_inplace(v, n_pos, vh, vw.vb);
+                    backend_->vit_bidirectional_attn(q, k, v, norm, n_pos, nh, hd, attn_scale, vision_arena);
+                    backend_->matmul(vw.wo->type, vw.wo->data, norm, proj, n_pos, vh, vh, vision_arena);
+                    add_bias_rows_inplace(proj, n_pos, vh, vw.ob);
+                    vec_add_scaled_inplace(x, proj, 1.0f, static_cast<size_t>(n_pos) * vh);
+                }
+                {
+                    StaticArena::Scope f_scope(vision_arena);
+                    float* ffn = vision_arena.alloc_array<float>(static_cast<size_t>(n_pos) * vff);
+                    if (!ffn) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+                    backend_->layernorm(x, static_cast<const float*>(vw.ln2_w->data),
+                                        vw.ln2_b ? static_cast<const float*>(vw.ln2_b->data) : nullptr,
+                                        norm, n_pos, vh, eps);
+                    backend_->matmul(vw.fc1_w->type, vw.fc1_w->data, norm, ffn, n_pos, vff, vh, vision_arena);
+                    add_bias_rows_inplace(ffn, n_pos, vff, vw.fc1_b);
+                    backend_->gelu_inplace(ffn, n_pos * vff);
+                    backend_->matmul(vw.fc2_w->type, vw.fc2_w->data, ffn, proj, n_pos, vh, vff, vision_arena);
+                    add_bias_rows_inplace(proj, n_pos, vh, vw.fc2_b);
+                    vec_add_scaled_inplace(x, proj, 1.0f, static_cast<size_t>(n_pos) * vh);
+                }
             }
         }
-    }
-
-    if (vis_post_ln_w_) {
-        backend_->layernorm(x, static_cast<const float*>(vis_post_ln_w_->data),
-                            vis_post_ln_b_ ? static_cast<const float*>(vis_post_ln_b_->data) : nullptr,
-                            x, n_pos, vh, eps);
+        if (vis_post_ln_w_) {
+            backend_->layernorm(x, static_cast<const float*>(vis_post_ln_w_->data),
+                                vis_post_ln_b_ ? static_cast<const float*>(vis_post_ln_b_->data) : nullptr,
+                                x, n_pos, vh, eps);
+        }
     }
 
     // Spatial PixelShuffle / PixelUnshuffle + Projector MLP
@@ -1316,89 +1391,95 @@ prt_status_t EngineImpl::encode_image_qwen3vl(
         }
     }
 
-    // 2. 24-Layer Qwen3-VL ViT with fused QKV + 2D Vision RoPE + intermediate DeepStack mergers
-    {
-        StaticArena::Scope l_scope(vision_arena);
-        float* norm = vision_arena.alloc_array<float>(static_cast<size_t>(n_pos) * vh);
-        float* proj = vision_arena.alloc_array<float>(static_cast<size_t>(n_pos) * vh);
-        if (!norm || !proj) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+    // 2. 24-Layer Qwen3-VL ViT with fused QKV + 2D Vision RoPE + intermediate DeepStack mergers + post_ln
+    //    (whole-graph single-CmdBuf GPU fast-path -> CPU AMX/GCD fallback)
+    if (!try_run_vit_gpu_graph(*backend_, vis_layers_, 0, hp_.vis_n_layers, n_pos, vh, vff, nh, eps, x,
+                               vis_post_ln_w_, vis_post_ln_b_,
+                               /*use_rope_2d=*/true, pos_w, pos_h, merge,
+                               n_ds, hp_.hidden_dim,
+                               n_ds > 0 ? canvas.deepstack_embeds.data() : nullptr)) {
+        {
+            StaticArena::Scope l_scope(vision_arena);
+            float* norm = vision_arena.alloc_array<float>(static_cast<size_t>(n_pos) * vh);
+            float* proj = vision_arena.alloc_array<float>(static_cast<size_t>(n_pos) * vh);
+            if (!norm || !proj) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
 
-        uint32_t ds_idx = 0;
-        for (uint32_t l = 0; l < hp_.vis_n_layers; ++l) {
-            const auto& vw = vis_layers_[l];
-            {
-                StaticArena::Scope a_scope(vision_arena);
-                float* qkv = vision_arena.alloc_array<float>(static_cast<size_t>(n_pos) * 3 * vh);
-                float* q   = vision_arena.alloc_array<float>(static_cast<size_t>(n_pos) * vh);
-                float* k   = vision_arena.alloc_array<float>(static_cast<size_t>(n_pos) * vh);
-                float* v   = vision_arena.alloc_array<float>(static_cast<size_t>(n_pos) * vh);
-                if (!qkv || !q || !k || !v) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+            uint32_t ds_idx = 0;
+            for (uint32_t l = 0; l < hp_.vis_n_layers; ++l) {
+                const auto& vw = vis_layers_[l];
+                {
+                    StaticArena::Scope a_scope(vision_arena);
+                    float* qkv = vision_arena.alloc_array<float>(static_cast<size_t>(n_pos) * 3 * vh);
+                    float* q   = vision_arena.alloc_array<float>(static_cast<size_t>(n_pos) * vh);
+                    float* k   = vision_arena.alloc_array<float>(static_cast<size_t>(n_pos) * vh);
+                    float* v   = vision_arena.alloc_array<float>(static_cast<size_t>(n_pos) * vh);
+                    if (!qkv || !q || !k || !v) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
 
-                backend_->layernorm(x, static_cast<const float*>(vw.ln1_w->data),
-                                    vw.ln1_b ? static_cast<const float*>(vw.ln1_b->data) : nullptr,
-                                    norm, n_pos, vh, eps);
-                backend_->matmul(vw.wqkv->type, vw.wqkv->data, norm, qkv, n_pos, 3 * vh, vh, vision_arena);
-                add_bias_rows_inplace(qkv, n_pos, 3 * vh, vw.qkvb);
-                for (uint32_t t = 0; t < n_pos; ++t) {
-                    const float* row = qkv + static_cast<size_t>(t) * 3 * vh;
-                    std::memcpy(q + static_cast<size_t>(t) * vh, row + 0 * vh, vh * sizeof(float));
-                    std::memcpy(k + static_cast<size_t>(t) * vh, row + 1 * vh, vh * sizeof(float));
-                    std::memcpy(v + static_cast<size_t>(t) * vh, row + 2 * vh, vh * sizeof(float));
+                    backend_->layernorm(x, static_cast<const float*>(vw.ln1_w->data),
+                                        vw.ln1_b ? static_cast<const float*>(vw.ln1_b->data) : nullptr,
+                                        norm, n_pos, vh, eps);
+                    backend_->matmul(vw.wqkv->type, vw.wqkv->data, norm, qkv, n_pos, 3 * vh, vh, vision_arena);
+                    add_bias_rows_inplace(qkv, n_pos, 3 * vh, vw.qkvb);
+                    for (uint32_t t = 0; t < n_pos; ++t) {
+                        const float* row = qkv + static_cast<size_t>(t) * 3 * vh;
+                        std::memcpy(q + static_cast<size_t>(t) * vh, row + 0 * vh, vh * sizeof(float));
+                        std::memcpy(k + static_cast<size_t>(t) * vh, row + 1 * vh, vh * sizeof(float));
+                        std::memcpy(v + static_cast<size_t>(t) * vh, row + 2 * vh, vh * sizeof(float));
+                    }
+                    apply_qwen3vl_vision_rope_2d(q, pos_w, pos_h, merge, nh, hd);
+                    apply_qwen3vl_vision_rope_2d(k, pos_w, pos_h, merge, nh, hd);
+
+                    backend_->vit_bidirectional_attn(q, k, v, norm, n_pos, nh, hd, attn_scale, vision_arena);
+                    backend_->matmul(vw.wo->type, vw.wo->data, norm, proj, n_pos, vh, vh, vision_arena);
+                    add_bias_rows_inplace(proj, n_pos, vh, vw.ob);
+                    vec_add_scaled_inplace(x, proj, 1.0f, static_cast<size_t>(n_pos) * vh);
                 }
-                apply_qwen3vl_vision_rope_2d(q, pos_w, pos_h, merge, nh, hd);
-                apply_qwen3vl_vision_rope_2d(k, pos_w, pos_h, merge, nh, hd);
-
-                backend_->vit_bidirectional_attn(q, k, v, norm, n_pos, nh, hd, attn_scale, vision_arena);
-                backend_->matmul(vw.wo->type, vw.wo->data, norm, proj, n_pos, vh, vh, vision_arena);
-                add_bias_rows_inplace(proj, n_pos, vh, vw.ob);
-                vec_add_scaled_inplace(x, proj, 1.0f, static_cast<size_t>(n_pos) * vh);
-            }
-            {
-                StaticArena::Scope f_scope(vision_arena);
-                float* ffn = vision_arena.alloc_array<float>(static_cast<size_t>(n_pos) * vff);
-                if (!ffn) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
-                backend_->layernorm(x, static_cast<const float*>(vw.ln2_w->data),
-                                    vw.ln2_b ? static_cast<const float*>(vw.ln2_b->data) : nullptr,
-                                    norm, n_pos, vh, eps);
-                backend_->matmul(vw.fc1_w->type, vw.fc1_w->data, norm, ffn, n_pos, vff, vh, vision_arena);
-                add_bias_rows_inplace(ffn, n_pos, vff, vw.fc1_b);
-                backend_->gelu_inplace(ffn, n_pos * vff);
-                backend_->matmul(vw.fc2_w->type, vw.fc2_w->data, ffn, proj, n_pos, vh, vff, vision_arena);
-                add_bias_rows_inplace(proj, n_pos, vh, vw.fc2_b);
-                vec_add_scaled_inplace(x, proj, 1.0f, static_cast<size_t>(n_pos) * vh);
-            }
-            // Extract DeepStack feature if present at this layer (layers 5, 11, 17 for Qwen3-VL-2B)
-            if (vw.has_deepstack() && ds_idx < n_ds) {
-                StaticArena::Scope ds_scope(vision_arena);
-                const uint32_t m_dim = vh * merge * merge; // 4096
-                const uint32_t fc1_d = static_cast<uint32_t>(vw.ds_fc1_w->dims[1]);
-                float* ds_in  = vision_arena.alloc_array<float>(static_cast<size_t>(n_out) * m_dim);
-                float* ds_mid = vision_arena.alloc_array<float>(static_cast<size_t>(n_out) * fc1_d);
-                float* ds_out = vision_arena.alloc_array<float>(static_cast<size_t>(n_out) * hp_.hidden_dim);
-                if (!ds_in || !ds_mid || !ds_out) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
-                backend_->layernorm(x, static_cast<const float*>(vw.ds_norm_w->data),
-                                    vw.ds_norm_b ? static_cast<const float*>(vw.ds_norm_b->data) : nullptr,
-                                    ds_in, n_out, m_dim, eps);
-                backend_->matmul(vw.ds_fc1_w->type, vw.ds_fc1_w->data, ds_in, ds_mid, n_out, fc1_d, m_dim, vision_arena);
-                add_bias_rows_inplace(ds_mid, n_out, fc1_d, vw.ds_fc1_b);
-                backend_->gelu_inplace(ds_mid, n_out * fc1_d);
-                backend_->matmul(vw.ds_fc2_w->type, vw.ds_fc2_w->data, ds_mid, ds_out, n_out, hp_.hidden_dim, fc1_d, vision_arena);
-                add_bias_rows_inplace(ds_out, n_out, hp_.hidden_dim, vw.ds_fc2_b);
-                const size_t h = hp_.hidden_dim;
-                for (uint32_t t = 0; t < n_out; ++t) {
-                    std::memcpy(canvas.deepstack_embeds.data() + (static_cast<size_t>(t) * n_ds + ds_idx) * h,
-                                ds_out + static_cast<size_t>(t) * h, h * sizeof(float));
+                {
+                    StaticArena::Scope f_scope(vision_arena);
+                    float* ffn = vision_arena.alloc_array<float>(static_cast<size_t>(n_pos) * vff);
+                    if (!ffn) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+                    backend_->layernorm(x, static_cast<const float*>(vw.ln2_w->data),
+                                        vw.ln2_b ? static_cast<const float*>(vw.ln2_b->data) : nullptr,
+                                        norm, n_pos, vh, eps);
+                    backend_->matmul(vw.fc1_w->type, vw.fc1_w->data, norm, ffn, n_pos, vff, vh, vision_arena);
+                    add_bias_rows_inplace(ffn, n_pos, vff, vw.fc1_b);
+                    backend_->gelu_inplace(ffn, n_pos * vff);
+                    backend_->matmul(vw.fc2_w->type, vw.fc2_w->data, ffn, proj, n_pos, vh, vff, vision_arena);
+                    add_bias_rows_inplace(proj, n_pos, vh, vw.fc2_b);
+                    vec_add_scaled_inplace(x, proj, 1.0f, static_cast<size_t>(n_pos) * vh);
                 }
-                ++ds_idx;
+                // Extract DeepStack feature if present at this layer (layers 5, 11, 17 for Qwen3-VL-2B)
+                if (vw.has_deepstack() && ds_idx < n_ds) {
+                    StaticArena::Scope ds_scope(vision_arena);
+                    const uint32_t m_dim = vh * merge * merge; // 4096
+                    const uint32_t fc1_d = static_cast<uint32_t>(vw.ds_fc1_w->dims[1]);
+                    float* ds_in  = vision_arena.alloc_array<float>(static_cast<size_t>(n_out) * m_dim);
+                    float* ds_mid = vision_arena.alloc_array<float>(static_cast<size_t>(n_out) * fc1_d);
+                    float* ds_out = vision_arena.alloc_array<float>(static_cast<size_t>(n_out) * hp_.hidden_dim);
+                    if (!ds_in || !ds_mid || !ds_out) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+                    backend_->layernorm(x, static_cast<const float*>(vw.ds_norm_w->data),
+                                        vw.ds_norm_b ? static_cast<const float*>(vw.ds_norm_b->data) : nullptr,
+                                        ds_in, n_out, m_dim, eps);
+                    backend_->matmul(vw.ds_fc1_w->type, vw.ds_fc1_w->data, ds_in, ds_mid, n_out, fc1_d, m_dim, vision_arena);
+                    add_bias_rows_inplace(ds_mid, n_out, fc1_d, vw.ds_fc1_b);
+                    backend_->gelu_inplace(ds_mid, n_out * fc1_d);
+                    backend_->matmul(vw.ds_fc2_w->type, vw.ds_fc2_w->data, ds_mid, ds_out, n_out, hp_.hidden_dim, fc1_d, vision_arena);
+                    add_bias_rows_inplace(ds_out, n_out, hp_.hidden_dim, vw.ds_fc2_b);
+                    const size_t h = hp_.hidden_dim;
+                    for (uint32_t t = 0; t < n_out; ++t) {
+                        std::memcpy(canvas.deepstack_embeds.data() + (static_cast<size_t>(t) * n_ds + ds_idx) * h,
+                                    ds_out + static_cast<size_t>(t) * h, h * sizeof(float));
+                    }
+                    ++ds_idx;
+                }
             }
         }
-    }
-
-    // 3. Final post_ln (per patch) -> zero-copy 2x2 grouped mm.0 -> GELU -> mm.2
-    if (vis_post_ln_w_) {
-        backend_->layernorm(x, static_cast<const float*>(vis_post_ln_w_->data),
-                            vis_post_ln_b_ ? static_cast<const float*>(vis_post_ln_b_->data) : nullptr,
-                            x, n_pos, vh, eps);
+        // 3. Final post_ln (per patch)
+        if (vis_post_ln_w_) {
+            backend_->layernorm(x, static_cast<const float*>(vis_post_ln_w_->data),
+                                vis_post_ln_b_ ? static_cast<const float*>(vis_post_ln_b_->data) : nullptr,
+                                x, n_pos, vh, eps);
+        }
     }
     {
         StaticArena::Scope m_scope(vision_arena);
@@ -1514,6 +1595,5 @@ prt_status_t EngineImpl::encode_image(
 
     return PRT_OK;
 }
-
 
 } // namespace pocketrt

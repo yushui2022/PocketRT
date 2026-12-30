@@ -650,6 +650,77 @@ void test_jump_ahead_json_and_tool_calling() {
     CHECK(parsed_tool.find("tool") != nullptr && parsed_tool.find("arguments") != nullptr, "Malformed tool JSON: %s", tool_out);
     std::printf("  PASS Offline Tool Call: %s\n", tool_out);
 
+    // Regression check: clean numeric fractional zeros (blocks .500000, allows .50) & BPE closing tokens (", \n, \n})
+    {
+        const std::string tok_path = get_tmp_path("pocketrt_fsm_polish_tok.gguf");
+        GGUFBuilder tb;
+        tb.add_string("general.architecture", "llama");
+        tb.add_string("tokenizer.ggml.model", "spm");
+        std::vector<std::string> tv = {"<pad>", "<bos>", "<eos>"};
+        for (int c = 32; c < 127; ++c) tv.emplace_back(1, static_cast<char>(c));
+        const uint32_t id_fm     = static_cast<uint32_t>(tv.size()); tv.push_back("FamilyMart");
+        const uint32_t id_qcnl   = static_cast<uint32_t>(tv.size()); tv.push_back("\",\n");
+        const uint32_t id_425    = static_cast<uint32_t>(tv.size()); tv.push_back("42.5");
+        const uint32_t id_zero   = static_cast<uint32_t>(tv.size()); tv.push_back("0");
+        const uint32_t id_cnl    = static_cast<uint32_t>(tv.size()); tv.push_back(",\n");
+        const uint32_t id_three  = static_cast<uint32_t>(tv.size()); tv.push_back("3");
+        const uint32_t id_nlb    = static_cast<uint32_t>(tv.size()); tv.push_back("\n}");
+        tb.add_string_array("tokenizer.ggml.tokens", tv);
+        CHECK(tb.write_to_file(tok_path), "Failed to write polish vocab GGUF");
+
+        GGUFModelFile gf;
+        CHECK(gf.open_mmap(tok_path.c_str()) == PRT_OK, "Failed to mmap polish vocab GGUF");
+        Tokenizer tok;
+        CHECK(tok.load_from_gguf(gf), "Failed to load polish vocab");
+        JumpAheadJsonDecoder dec;
+        const char* pschema = R"({"type":"object","properties":{"merchant":{"type":"string"},"total":{"type":"number"},"count":{"type":"integer"}}})";
+        CHECK(dec.compile_json_schema(pschema, tok), "Failed to compile polish schema");
+        const uint32_t V = tok.vocab_size();
+
+        // 1) Merchant: Jump-ahead -> "FamilyMart" -> multi-char BPE closing token "\",\n"
+        (void)dec.pop_jump_ahead_tokens(true);
+        std::vector<float> lg(V, -10.0f);
+        uint32_t picked = 0;
+        lg[id_fm] = 10.0f;
+        CHECK(dec.select_next_value_token(lg.data(), V, 0.0f, 0, picked) && picked == id_fm, "Expected FamilyMart");
+        std::fill(lg.begin(), lg.end(), -10.0f);
+        lg[id_qcnl] = 10.0f;
+        CHECK(dec.select_next_value_token(lg.data(), V, 0.0f, 1, picked) && picked == id_qcnl, "Expected BPE closing \",\\n");
+
+        // 2) Total: Jump-ahead -> "42.5" -> "0" (.50 allowed) -> bias "0" highest vs ",\n" -> MUST reject .500 & pick ",\n"!
+        (void)dec.pop_jump_ahead_tokens(true);
+        std::fill(lg.begin(), lg.end(), -10.0f);
+        lg[id_425] = 10.0f;
+        CHECK(dec.select_next_value_token(lg.data(), V, 0.0f, 2, picked) && picked == id_425, "Expected 42.5");
+        std::fill(lg.begin(), lg.end(), -10.0f);
+        lg[id_zero] = 10.0f; lg[id_cnl] = 5.0f;
+        CHECK(dec.select_next_value_token(lg.data(), V, 0.0f, 3, picked) && picked == id_zero, "Expected .50 allowed");
+        std::fill(lg.begin(), lg.end(), -10.0f);
+        lg[id_zero] = 10.0f; lg[id_cnl] = 5.0f; // .500 MUST be blocked so ",\n" wins!
+        CHECK(dec.select_next_value_token(lg.data(), V, 0.0f, 4, picked) && picked == id_cnl, "Expected .500 blocked -> ,\\n");
+
+        // 3) Count: Jump-ahead -> "3" -> "\n}" -> finished!
+        (void)dec.pop_jump_ahead_tokens(true);
+        std::fill(lg.begin(), lg.end(), -10.0f);
+        lg[id_three] = 10.0f;
+        CHECK(dec.select_next_value_token(lg.data(), V, 0.0f, 5, picked) && picked == id_three, "Expected 3");
+        std::fill(lg.begin(), lg.end(), -10.0f);
+        lg[id_nlb] = 10.0f;
+        CHECK(dec.select_next_value_token(lg.data(), V, 0.0f, 6, picked) && picked == id_nlb, "Expected \\n}");
+        (void)dec.pop_jump_ahead_tokens(true);
+        CHECK(dec.is_finished(), "Polish JSON FSM did not finish: %s", dec.accumulated_json().c_str());
+        JsonNode pnode;
+        CHECK(parse_json_strict(dec.accumulated_json(), pnode),
+              "Polish JSON invalid: %s", dec.accumulated_json().c_str());
+        CHECK(pnode.get_str("merchant") == "FamilyMart" &&
+              pnode.find("total") && std::fabs(pnode.find("total")->num_val - 42.5) < 1e-6 &&
+              pnode.get_int("count") == 3 &&
+              dec.accumulated_json().find("42.500") == std::string::npos,
+              "Unexpected polished JSON: %s", dec.accumulated_json().c_str());
+        std::printf("  PASS FSM Polish    : clean 42.50 (.500 blocked) & BPE closing tokens valid\n");
+        ::unlink(tok_path.c_str());
+    }
+
     prt_session_destroy(sess);
     prt_engine_destroy(eng);
     ::unlink(gguf_path.c_str());

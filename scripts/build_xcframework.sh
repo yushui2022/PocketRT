@@ -88,7 +88,7 @@ build_slice() {
     # 1. Produce dynamic framework binary to extract external .dSYM, then strip!
     local dylib_out="${slice_dir}/libpocketrt.dylib"
     xcrun clang++ -target "${target_triple}" -isysroot "${sdk_path}" -dynamiclib \
-        -Wl,-dead_strip -install_name "@rpath/PocketRT.framework/PocketRT" \
+        -Wl,-dead_strip -install_name "@rpath/PocketRT.framework/PocketRT" -lz \
         -framework Foundation -framework Metal -framework CoreVideo -framework CoreML -framework Accelerate \
         "${objs[@]}" -o "${dylib_out}"
 

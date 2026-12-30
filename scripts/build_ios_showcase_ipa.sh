@@ -41,7 +41,7 @@ env -u SDKROOT xcrun swiftc -target arm64-apple-ios16.4 -sdk "${IOS_SDK}" -O \
     "${ROOT_DIR}/apps/ios-showcase/PocketRTShowcaseApp.swift" \
     "${OBJ_DIR}/PocketRTBenchBridge.o" \
     "${OUT_ROOT}/ios-arm64/libpocketrt.a" \
-    -lc++ -Xlinker -dead_strip \
+    -lc++ -lz -Xlinker -dead_strip \
     -framework SwiftUI -framework UIKit -framework Foundation -framework Combine \
     -framework AVFoundation -framework PhotosUI -framework UniformTypeIdentifiers \
     -framework CoreGraphics -framework CoreVideo -framework Metal -framework CoreML -framework Accelerate \

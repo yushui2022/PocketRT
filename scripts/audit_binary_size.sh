@@ -69,7 +69,7 @@ xcrun strip -x "${AUDIT_DIR}/BlankHostApp"
 
 xcrun clang++ -target arm64-apple-ios16.4 -isysroot "${IOS_SDK}" -Oz -fobjc-arc \
     -I"${ROOT_DIR}/core/include" \
-    -Wl,-dead_strip \
+    -Wl,-dead_strip -lz \
     -framework Foundation -framework Metal -framework CoreVideo -framework CoreML -framework Accelerate \
     "${AUDIT_DIR}/pocketrt_host.mm" "${OUT_ROOT}/ios-arm64/libpocketrt.a" \
     -o "${AUDIT_DIR}/PocketRTHostApp"
