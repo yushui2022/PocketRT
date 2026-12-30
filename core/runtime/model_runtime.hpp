@@ -82,6 +82,37 @@ struct ModelHyperparams {
     // Hybrid stack flags (Qwen3.5 Gated DeltaNet OR LiquidAI LFM2 ShortConv + GQA)
     bool hybrid_qwen35 = false;
     bool hybrid_lfm2 = false;
+    bool is_moe = false;
+    bool is_qwen4 = false;               // Qwen4-35B-A3B (`qwen4exp`: HC + PLE Engram + DeltaNet/QSA + MoE)
+    uint32_t n_experts = 0;
+    uint32_t n_experts_used = 0;
+    uint32_t expert_ffn_dim = 0;
+    uint32_t shared_ffn_dim = 0;
+    float expert_weights_scale = 1.0f;
+
+    // Qwen4 Hyper-Connections (hc parallel residual streams)
+    uint32_t hc_mult = 1;
+    uint32_t hc_low_rank = 0;
+
+    // Qwen4 PLE (Per-Layer N-gram Hash Embeddings / Engram)
+    bool has_ple = false;
+    uint32_t ple_layer = 0;
+    uint32_t ple_ngram_size = 0;
+    uint32_t ple_heads_per_ngram = 0;
+    uint32_t ple_n_heads = 0;
+    uint32_t ple_head_dim = 0;
+    uint32_t ple_conv_kernel = 0;
+    int32_t ple_eos_token_id = 0;
+    int32_t ple_image_token_id = 0;
+    uint64_t ple_multipliers[4] = {0, 0, 0, 0};
+    uint32_t ple_head_offsets[32] = {};
+    uint32_t ple_head_vocab_sizes[32] = {};
+
+    // Qwen4 QSA sparse attention indexer metadata
+    uint32_t indexer_n_head = 0;
+    uint32_t indexer_head_size = 0;
+    uint32_t indexer_top_k = 0;
+    uint32_t indexer_kpool = 0;
     std::vector<uint8_t> is_recurrent;   // per layer: 1 = DeltaNet/ShortConv, 0 = full GQA attention
     std::vector<uint32_t> layer_slot;    // per layer: index into recurrent state or KV cache
     uint32_t n_rec_layers = 0;
@@ -139,17 +170,56 @@ struct LLMLayerWeights {
     const TensorView* w_up = nullptr;
     const TensorView* w_down = nullptr;
 
-    // Qwen3.5 hybrid extras
+    // Qwen3.5 / Qwen4 hybrid extras (supports both separate and merged linear-attn projections)
     const TensorView* post_attn_norm = nullptr; // pre-FFN RMSNorm ("post_attention_norm")
     const TensorView* ssm_qkv = nullptr;        // attn_qkv  [n_embd -> 2*key_dim + value_dim]
     const TensorView* ssm_z = nullptr;          // attn_gate [n_embd -> value_dim]
+    const TensorView* ssm_qkv_gate = nullptr;   // merged attn_qkv_gate [n_embd -> 2*key_dim + 2*value_dim]
     const TensorView* ssm_alpha = nullptr;      // [n_embd -> n_v_heads]
     const TensorView* ssm_beta = nullptr;       // [n_embd -> n_v_heads]
+    const TensorView* ssm_beta_alpha = nullptr; // merged ssm_beta_alpha [n_embd -> 2*n_v_heads]
     const TensorView* ssm_a = nullptr;          // [n_v_heads] = -exp(A_log)
     const TensorView* ssm_dt_bias = nullptr;    // [n_v_heads]
     const TensorView* ssm_conv1d = nullptr;     // [conv_channels x conv_kernel] F32
     const TensorView* ssm_norm = nullptr;       // [head_v_dim] gated RMSNorm weight
     const TensorView* ssm_out = nullptr;        // [value_dim -> n_embd]
+
+    // Sparse MoE + Gated Shared Expert (Qwen3.5-35B-A3B / Qwen4-35B-A3B)
+    const TensorView* ffn_gate_inp = nullptr;       // [n_embd, n_experts]
+    const TensorView* ffn_gate_exps = nullptr;      // [n_embd, expert_ffn, n_experts]
+    const TensorView* ffn_up_exps = nullptr;        // [n_embd, expert_ffn, n_experts]
+    const TensorView* ffn_gate_up_exps = nullptr;   // optional merged [n_embd, 2*expert_ffn, n_experts]
+    const TensorView* ffn_down_exps = nullptr;      // [expert_ffn, n_embd, n_experts]
+    const TensorView* ffn_gate_inp_shexp = nullptr; // [n_embd]
+    const TensorView* ffn_gate_shexp = nullptr;     // [n_embd, shared_ffn]
+    const TensorView* ffn_up_shexp = nullptr;       // [n_embd, shared_ffn]
+    const TensorView* ffn_down_shexp = nullptr;     // [shared_ffn, n_embd]
+
+    // Qwen4 Hyper-Connections (pre-attn & pre-FFN mixers)
+    const TensorView* hc_attn_norm = nullptr;        // [hc * n_embd] F32
+    const TensorView* hc_attn_down = nullptr;        // [hc * n_embd, hc_lr]
+    const TensorView* hc_attn_up = nullptr;          // [hc_lr, hc * n_embd]
+    const TensorView* hc_attn_inject = nullptr;      // [hc * n_embd, hc]
+    const TensorView* hc_attn_down_inject = nullptr; // merged [hc * n_embd, hc_lr + hc]
+    const TensorView* hc_ffn_norm = nullptr;         // [hc * n_embd] F32
+    const TensorView* hc_ffn_down = nullptr;         // [hc * n_embd, hc_lr]
+    const TensorView* hc_ffn_up = nullptr;           // [hc_lr, hc * n_embd]
+    const TensorView* hc_ffn_inject = nullptr;       // [hc * n_embd, hc]
+    const TensorView* hc_ffn_down_inject = nullptr;  // merged [hc * n_embd, hc_lr + hc]
+
+    // Qwen4 PLE (layer 1 Engram mixer)
+    const TensorView* ple_key = nullptr;             // [ple_dim, hc * n_embd]
+    const TensorView* ple_value = nullptr;           // [ple_dim, n_embd]
+    const TensorView* ple_norm_key = nullptr;        // [hc * n_embd] F32
+    const TensorView* ple_norm_query = nullptr;      // [hc * n_embd] F32
+    const TensorView* ple_norm_conv = nullptr;       // [hc * n_embd] F32
+    const TensorView* ple_conv1d = nullptr;          // [ple_kern, hc * n_embd] F16/F32
+
+    // Qwen4 QSA Indexer (full attention layers)
+    const TensorView* index_q_proj = nullptr;        // [n_embd, idx_n_head * idx_dim]
+    const TensorView* index_k_proj = nullptr;        // [n_embd, idx_dim]
+    const TensorView* index_q_norm = nullptr;        // [idx_dim] F32
+    const TensorView* index_k_norm = nullptr;        // [idx_dim] F32
 
     // LiquidAI LFM2 ShortConv extras
     const TensorView* sc_conv = nullptr;        // shortconv.conv.weight [l_cache, n_embd] F32
@@ -273,7 +343,8 @@ public:
         bool compute_all_logits = false,
         float* out_rec_step_snapshots = nullptr,
         uint32_t* out_argmax_token = nullptr,
-        bool* out_argmax_computed = nullptr
+        bool* out_argmax_computed = nullptr,
+        const uint32_t* batch_token_ids = nullptr
     );
 
 private:
@@ -289,6 +360,32 @@ private:
         uint32_t num_active_logit_rows = 0,
         bool compute_all_logits = false
     );
+    prt_status_t forward_qwen4_moe(
+        const float* input_embeds,
+        uint32_t batch_m,
+        uint32_t start_pos,
+        QuantizedKVCache& kv_cache,
+        StaticArena& arena,
+        float* out_last_logits,
+        const int32_t* pos_4d = nullptr,
+        const uint32_t* active_logit_rows = nullptr,
+        uint32_t num_active_logit_rows = 0,
+        bool compute_all_logits = false,
+        const uint32_t* batch_token_ids = nullptr
+    );
+    void run_moe_ffn(
+        const LLMLayerWeights& lw,
+        const float* x_in,
+        float* out_ffn,
+        uint32_t batch_m,
+        StaticArena& arena
+    );
+    void gather_ple_embeddings(
+        const uint32_t* batch_token_ids,
+        uint32_t batch_m,
+        QuantizedKVCache& kv_cache,
+        float* out_ple_emb
+    ) const noexcept;
     prt_status_t forward_lfm2_hybrid(
         const float* input_embeds,
         uint32_t batch_m,
@@ -301,7 +398,8 @@ private:
         bool compute_all_logits = false,
         float* out_rec_step_snapshots = nullptr
     );
-    prt_status_t bind_qwen35_hybrid_layers();
+    prt_status_t bind_qwen35_hybrid_layers(const std::string& arch_prefix, bool is_moe);
+    prt_status_t bind_qwen4_moe_layers();
     prt_status_t bind_lfm2_hybrid_layers();
     prt_status_t bind_external_mmproj();
     prt_status_t parse_hyperparams_and_bind_weights();
@@ -367,6 +465,13 @@ private:
     const TensorView* tok_embd_ = nullptr;
     const TensorView* output_norm_ = nullptr;
     const TensorView* output_weight_ = nullptr;
+    const TensorView* hc_head_norm_ = nullptr;
+    const TensorView* hc_head_down_ = nullptr;
+    const TensorView* hc_head_up_ = nullptr;
+    const TensorView* per_layer_tok_embd_ = nullptr;
+    float per_layer_tok_embd_scale_ = 1.0f;
+    std::vector<float> ple_conv1d_f32_; // pre-decoded F32 copy of 32 KB F16 ple_conv1d.weight
+    bool flash_streaming_moe_ = false;  // enable madvise WILLNEED/DONTNEED expert paging on tight RAM
     std::vector<LLMLayerWeights> llm_layers_;
 
     // Bound Vision tensors (either embedded in gguf_ or external mmproj_gguf_)

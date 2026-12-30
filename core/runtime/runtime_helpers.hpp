@@ -40,8 +40,17 @@ inline void read_tensor_row_to_f32(const TensorView& tv, uint32_t row_idx, uint3
         case TensorType::Q4_0:
             dequantize_row_q4_0(reinterpret_cast<const BlockQ4_0*>(row_ptr), dst, row_elems);
             break;
+        case TensorType::Q4_1:
+            dequantize_row_q4_1(reinterpret_cast<const BlockQ4_1*>(row_ptr), dst, row_elems);
+            break;
+        case TensorType::Q5_0:
+            dequantize_row_q5_0(reinterpret_cast<const BlockQ5_0*>(row_ptr), dst, row_elems);
+            break;
         case TensorType::Q4_K:
             dequantize_row_q4_K(reinterpret_cast<const BlockQ4_K*>(row_ptr), dst, row_elems);
+            break;
+        case TensorType::Q5_K:
+            dequantize_row_q5_K(reinterpret_cast<const BlockQ5_K*>(row_ptr), dst, row_elems);
             break;
         case TensorType::Q6_K:
             dequantize_row_q6_K(reinterpret_cast<const BlockQ6_K*>(row_ptr), dst, row_elems);

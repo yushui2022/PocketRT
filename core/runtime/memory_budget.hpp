@@ -109,6 +109,10 @@ public:
         pinned_len_ = cur_len_;
         pinned_rope_pos_ = rope_pos_;
         if (rec_mmap_ && rec_floats_ > 0) rec_snapshot_.assign(rec_mmap_, rec_mmap_ + rec_floats_);
+        if (ple_mmap_ && ple_floats_ > 0) {
+            ple_conv_snapshot_.assign(ple_mmap_, ple_mmap_ + ple_floats_);
+            for (int i = 0; i < 4; ++i) ple_prev_snapshot_[i] = ple_prev_tokens_[i];
+        }
     }
 
     // Advise the OS kernel to reclaim untouched/cleared KV tail pages beyond `cur_len_`
@@ -133,6 +137,16 @@ public:
     // Hybrid linear-attention (Gated DeltaNet / LFM2 ShortConv) recurrent state: per recurrent layer
     // [conv_len x conv_channels] conv history followed by [ssm_elems] delta-rule state.
     bool init_recurrent(uint32_t num_rec_layers, uint32_t conv_len, uint32_t conv_channels, size_t ssm_elems);
+    // Optional Qwen4 PLE (Per-Layer N-gram Engram) dilated causal conv history + predecessor token IDs.
+    bool init_ple(uint32_t ple_hist_len, uint32_t ple_hc_dim, uint32_t ple_ngram_size);
+    float* ple_conv_state() noexcept { return ple_mmap_; }
+    size_t ple_conv_floats() const noexcept { return ple_floats_; }
+    size_t ple_conv_mmap_bytes() const noexcept { return ple_mmap_bytes_; }
+    int32_t* ple_prev_tokens() noexcept { return ple_prev_tokens_; }
+    const int32_t* ple_prev_tokens() const noexcept { return ple_prev_tokens_; }
+    uint32_t ple_n_prev() const noexcept { return ple_n_prev_; }
+    uint32_t ple_hist_len() const noexcept { return ple_hist_len_; }
+    uint32_t ple_hc_dim() const noexcept { return ple_hc_dim_; }
     uint32_t num_recurrent_layers() const noexcept { return num_rec_layers_; }
     float* conv_state(uint32_t rec_idx) noexcept {
         return rec_mmap_ + static_cast<size_t>(rec_idx) * rec_stride_;
@@ -214,6 +228,7 @@ public:
 private:
     void release_mmap() noexcept;
     void release_rec_mmap() noexcept;
+    void release_ple_mmap() noexcept;
 
     uint32_t num_layers_ = 0;
     uint32_t max_seq_len_ = 0;
@@ -243,6 +258,16 @@ private:
     size_t rec_mmap_bytes_ = 0;
     float* rec_mmap_ = nullptr;
     std::vector<float> rec_snapshot_;
+
+    uint32_t ple_hist_len_ = 0;
+    uint32_t ple_hc_dim_ = 0;
+    uint32_t ple_n_prev_ = 0;
+    int32_t ple_prev_tokens_[4] = {-1, -1, -1, -1};
+    int32_t ple_prev_snapshot_[4] = {-1, -1, -1, -1};
+    size_t ple_floats_ = 0;
+    size_t ple_mmap_bytes_ = 0;
+    float* ple_mmap_ = nullptr;
+    std::vector<float> ple_conv_snapshot_;
 };
 
 } // namespace pocketrt

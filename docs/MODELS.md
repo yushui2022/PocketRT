@@ -29,6 +29,15 @@ All four VLM families below are verified end-to-end on a physical **4GB iPhone 1
 
 ---
 
+## 2B. Verified Large Sparse MoE Models (`35B-A3B` · Apple Silicon / High-RAM Devices)
+
+| Model Architecture | Official / Community GGUF Repo | Filename | Disk Size (`mmap`) | Verified Hardware & Speed | Dirty RAM (`phys_footprint`) | Notes |
+| :--- | :--- | :--- | :---: | :--- | :---: | :--- |
+| **`Qwen4-35B-A3B`**<br>(`qwen4exp`: 40L Hybrid DeltaNet-Sigmoid + GQA, HC=4, PLE Engram, 256E/top-8 + Shared Expert) | [`bartowski/Qwen4-35B-A3B-GGUF`](https://huggingface.co/bartowski/Qwen4-35B-A3B-GGUF) | `Qwen4-35B-A3B-Q4_0.gguf` | `32.17 GB` (`29.95 GiB`) | **Apple M5 Max Metal**: `837.6 tok/s` prefill · **`111.3 tok/s`** decode · **`184.5 eff tok/s`** JSON<br>**Arm64 KleidiAI-NEON CPU**: `29.9–41.1 tok/s` | **`346.6–352.1 MB`** *(Metal)*<br>**`187.5 MB`** *(CPU)* | Zero-copy `MAP_SHARED` Metal (`350 ms` load), `0` decode allocs, supports `Q4_0`/`Q4_1`/`Q5_0`/`Q8_0`/`Q6_K`/`BF16`/`F16` |
+| **`Qwen3.5-35B-A3B`**<br>(`qwen35moe`: 40L Hybrid DeltaNet-SiLU + GQA, 256E/top-8 + Shared Expert) | [`unsloth/Qwen3.5-35B-A3B-GGUF`](https://huggingface.co/unsloth/Qwen3.5-35B-A3B-GGUF) | `Qwen3.5-35B-A3B-Q4_K_M.gguf` | `22.02 GB` | Verified via Suite 10 bit-exact Oracle (`Ref == NEON == Metal`, `Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`, `0` decode allocs) | — | Flash-Streaming MoE (`madvise(MADV_WILLNEED)`) automatically enabled when `mmap > 65%` RAM |
+
+---
+
 ## 3. One-Line Download Commands (Global HuggingFace & China Mirror)
 
 Set `HF_ENDPOINT=https://hf-mirror.com` before running `huggingface-cli` if downloading from mainland China:

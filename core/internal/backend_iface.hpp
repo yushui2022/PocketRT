@@ -35,17 +35,48 @@ struct LlmLayerGraphDesc {
     GraphTensorRef w_up;
     GraphTensorRef w_down;
 
-    // Optional Qwen3.5 Gated DeltaNet hybrid tensors
+    // Optional Qwen3.5 / Qwen4 Gated DeltaNet hybrid tensors (separate or merged)
     GraphTensorRef post_attn_norm;
     GraphTensorRef ssm_qkv;
     GraphTensorRef ssm_z;
+    GraphTensorRef ssm_qkv_gate;
     GraphTensorRef ssm_alpha;
     GraphTensorRef ssm_beta;
+    GraphTensorRef ssm_beta_alpha;
     GraphTensorRef ssm_a;
     GraphTensorRef ssm_dt_bias;
     GraphTensorRef ssm_conv1d;
     GraphTensorRef ssm_norm;
     GraphTensorRef ssm_out;
+
+    // Optional Sparse MoE + Gated Shared Expert (Qwen3.5-MoE / Qwen4-35B-A3B)
+    GraphTensorRef ffn_gate_inp;
+    GraphTensorRef ffn_gate_exps;
+    GraphTensorRef ffn_up_exps;
+    GraphTensorRef ffn_gate_up_exps;
+    GraphTensorRef ffn_down_exps;
+    GraphTensorRef ffn_gate_inp_shexp;
+    GraphTensorRef ffn_gate_shexp;
+    GraphTensorRef ffn_up_shexp;
+    GraphTensorRef ffn_down_shexp;
+
+    // Optional Qwen4 Hyper-Connections & PLE Engram tensors
+    GraphTensorRef hc_attn_norm;
+    GraphTensorRef hc_attn_down;
+    GraphTensorRef hc_attn_up;
+    GraphTensorRef hc_attn_inject;
+    GraphTensorRef hc_attn_down_inject;
+    GraphTensorRef hc_ffn_norm;
+    GraphTensorRef hc_ffn_down;
+    GraphTensorRef hc_ffn_up;
+    GraphTensorRef hc_ffn_inject;
+    GraphTensorRef hc_ffn_down_inject;
+    GraphTensorRef ple_key;
+    GraphTensorRef ple_value;
+    GraphTensorRef ple_norm_key;
+    GraphTensorRef ple_norm_query;
+    GraphTensorRef ple_norm_conv;
+    GraphTensorRef ple_conv1d;
 
     // Optional LiquidAI LFM2 ShortConv hybrid tensors
     GraphTensorRef sc_conv;
@@ -71,6 +102,8 @@ struct LlmModelGraphDesc {
     float logit_scale = 1.0f;
     bool hybrid_qwen35 = false;
     bool hybrid_lfm2 = false;
+    bool is_moe = false;
+    bool is_qwen4 = false;
     bool kv_is_q4 = false;
     uint32_t n_deepstack_layers = 0;
     uint32_t ssm_conv_kernel = 4;
@@ -78,14 +111,30 @@ struct LlmModelGraphDesc {
     uint32_t ssm_n_k_heads = 16;
     uint32_t ssm_n_v_heads = 16;
     uint32_t ssm_head_v_dim = 128;
+    uint32_t n_experts = 0;
+    uint32_t n_experts_used = 0;
+    uint32_t expert_ffn_dim = 0;
+    uint32_t shared_ffn_dim = 0;
+    float expert_weights_scale = 1.0f;
+    uint32_t hc_mult = 1;
+    uint32_t hc_low_rank = 0;
+    bool has_ple = false;
+    uint32_t ple_layer = 0;
+    uint32_t ple_ngram_size = 0;
+    uint32_t ple_conv_kernel = 0;
+    uint32_t ple_dim = 0;
     const LlmLayerGraphDesc* layers = nullptr;
     GraphTensorRef output_norm;
     GraphTensorRef output_weight;
+    GraphTensorRef hc_head_norm;
+    GraphTensorRef hc_head_down;
+    GraphTensorRef hc_head_up;
 };
 
 struct LlmGraphRunParams {
     QuantizedKVCache* kv_cache = nullptr;
     const float* input_embeds = nullptr;
+    const float* ple_emb = nullptr;
     uint32_t batch_m = 0;
     uint32_t start_pos = 0;
     uint32_t rope_base = 0;

@@ -78,7 +78,7 @@ build_slice() {
     for mm_src in "${APPLE_MM_SRCS[@]}"; do
         local obj="${obj_dir}/$(basename "${mm_src}").o"
         xcrun clang++ -target "${target_triple}" -isysroot "${sdk_path}" \
-            -std=c++20 -O3 -g -fobjc-arc -ffunction-sections -fdata-sections -fvisibility=hidden \
+            -std=c++20 -Oz -g -fobjc-arc -ffunction-sections -fdata-sections -fvisibility=hidden \
             -DPOCKETRT_SLIM=1 \
             -I"${ROOT_DIR}/core" -I"${ROOT_DIR}/core/include" -I"${ROOT_DIR}/core/internal" \
             -c "${mm_src}" -o "${obj}"

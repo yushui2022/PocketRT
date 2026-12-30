@@ -26,6 +26,7 @@ using namespace metal;
 constant uint W_TYPE    [[function_constant(0)]];
 constant uint ATTN_HD   [[function_constant(1)]];
 constant bool RMS_FUSED [[function_constant(2)]];
+constant uint W_TYPE_B  [[function_constant(3)]];
 
 struct MvParams {
     ulong w_off;
@@ -543,6 +544,348 @@ kernel void prt_float_mv(
     }
 }
 
+inline ulong type_rstride_wt(uint in_dim, uint wt) {
+    if      (wt == 2u)  return ulong(in_dim >> 5) * 18ul;
+    else if (wt == 3u)  return ulong(in_dim >> 5) * 20ul;
+    else if (wt == 6u)  return ulong(in_dim >> 5) * 22ul;
+    else if (wt == 8u)  return ulong(in_dim >> 5) * 34ul;
+    else if (wt == 12u) return ulong(in_dim >> 8) * 144ul;
+    else if (wt == 13u) return ulong(in_dim >> 8) * 176ul;
+    else if (wt == 14u) return ulong(in_dim >> 8) * 210ul;
+    else if (wt == 1u || wt == 30u) return ulong(in_dim) * 2ul;
+    return ulong(in_dim) * 4ul;
+}
+
+kernel void prt_q4_1_mv2(
+    device const uchar* w_raw [[buffer(0)]],
+    device const float* x     [[buffer(1)]],
+    device float* y           [[buffer(2)]],
+    constant MvParams& p      [[buffer(3)]],
+    uint3 tgid                [[threadgroup_position_in_grid]],
+    uint tiisg                [[thread_index_in_simdgroup]]
+) {
+    const uint row0 = tgid.x * 2u;
+    const uint m    = tgid.y;
+    if (row0 >= p.out_dim || m >= p.batch_m) return;
+    const uint nb = p.in_dim >> 5;
+    const ulong rstride = ulong(nb) * 20ul;
+    const bool has1 = (row0 + 1u) < p.out_dim;
+    device const uchar* base0 = w_raw + p.w_off + ulong(row0) * rstride;
+    device const uchar* base1 = has1 ? (base0 + rstride) : base0;
+    device const float* xm = x + ulong(m) * ulong(p.in_dim);
+    device const float* rw = RMS_FUSED ? reinterpret_cast<device const float*>(w_raw + p.rms_off) : nullptr;
+
+    const uint bl = tiisg >> 2;
+    const uint sl = tiisg & 3u;
+    const uint xs = sl * 4u;
+    const ulong qs = 4ul + ulong(sl) * 4ul;
+
+    float acc0 = 0.0f, acc1 = 0.0f, ss = 0.0f;
+    for (uint b = bl; b < nb; b += 8u) {
+        const uint off_l = (b << 5) + xs;
+        float4 xl = *reinterpret_cast<device const packed_float4*>(xm + off_l);
+        float4 xh = *reinterpret_cast<device const packed_float4*>(xm + off_l + 16u);
+        if (RMS_FUSED) {
+            ss += dot(xl, xl) + dot(xh, xh);
+            xl *= *reinterpret_cast<device const packed_float4*>(rw + off_l);
+            xh *= *reinterpret_cast<device const packed_float4*>(rw + off_l + 16u);
+        }
+        const float4 xhs = xh * (1.0f / 16.0f);
+        const float  sx  = (xl.x + xl.y) + (xl.z + xl.w) + (xh.x + xh.y) + (xh.z + xh.w);
+        const ulong boff = ulong(b) * 20ul;
+
+        device const uchar* rp0 = base0 + boff;
+        const float  d0 = float(*reinterpret_cast<device const half*>(rp0));
+        const float  m0 = float(*reinterpret_cast<device const half*>(rp0 + 2ul));
+        const uchar4 q0 = *reinterpret_cast<device const packed_uchar4*>(rp0 + qs);
+        acc0 = fma(d0, dot(float4(q0 & 0x0Fu), xl) + dot(float4(q0 & 0xF0u), xhs), fma(m0, sx, acc0));
+
+        device const uchar* rp1 = base1 + boff;
+        const float  d1 = float(*reinterpret_cast<device const half*>(rp1));
+        const float  m1 = float(*reinterpret_cast<device const half*>(rp1 + 2ul));
+        const uchar4 q1 = *reinterpret_cast<device const packed_uchar4*>(rp1 + qs);
+        acc1 = fma(d1, dot(float4(q1 & 0x0Fu), xl) + dot(float4(q1 & 0xF0u), xhs), fma(m1, sx, acc1));
+    }
+    const float inv = RMS_FUSED ? rsqrt(simd_sum(ss) / float(p.in_dim) + p.rms_eps) : 1.0f;
+    const float t0 = simd_sum(acc0) * inv;
+    const float t1 = simd_sum(acc1) * inv;
+    if (tiisg == 0) {
+        store_mv_out(y, w_raw, p, m, row0, t0);
+        if (has1) store_mv_out(y, w_raw, p, m, row0 + 1u, t1);
+    }
+}
+
+kernel void prt_q5_0_mv2(
+    device const uchar* w_raw [[buffer(0)]],
+    device const float* x     [[buffer(1)]],
+    device float* y           [[buffer(2)]],
+    constant MvParams& p      [[buffer(3)]],
+    uint3 tgid                [[threadgroup_position_in_grid]],
+    uint tiisg                [[thread_index_in_simdgroup]]
+) {
+    const uint row0 = tgid.x * 2u;
+    const uint m    = tgid.y;
+    if (row0 >= p.out_dim || m >= p.batch_m) return;
+    const uint nb = p.in_dim >> 5;
+    const ulong rstride = ulong(nb) * 22ul;
+    const bool has1 = (row0 + 1u) < p.out_dim;
+    device const uchar* base0 = w_raw + p.w_off + ulong(row0) * rstride;
+    device const uchar* base1 = has1 ? (base0 + rstride) : base0;
+    device const float* xm = x + ulong(m) * ulong(p.in_dim);
+    device const float* rw = RMS_FUSED ? reinterpret_cast<device const float*>(w_raw + p.rms_off) : nullptr;
+
+    const uint bl = tiisg >> 2;
+    const uint sl = tiisg & 3u;
+    const uint xs = sl * 4u;
+    const ulong qs = 6ul + ulong(sl) * 4ul;
+
+    float acc0 = 0.0f, acc1 = 0.0f, ss = 0.0f;
+    for (uint b = bl; b < nb; b += 8u) {
+        const uint off_l = (b << 5) + xs;
+        float4 xl = *reinterpret_cast<device const packed_float4*>(xm + off_l);
+        float4 xh = *reinterpret_cast<device const packed_float4*>(xm + off_l + 16u);
+        if (RMS_FUSED) {
+            ss += dot(xl, xl) + dot(xh, xh);
+            xl *= *reinterpret_cast<device const packed_float4*>(rw + off_l);
+            xh *= *reinterpret_cast<device const packed_float4*>(rw + off_l + 16u);
+        }
+        const ulong boff = ulong(b) * 22ul;
+
+        device const uchar* rp0 = base0 + boff;
+        const float  d0 = float(*reinterpret_cast<device const half*>(rp0));
+        const uchar4 b0 = *reinterpret_cast<device const packed_uchar4*>(rp0 + 2ul);
+        const uint   h0 = uint(b0.x) | (uint(b0.y) << 8) | (uint(b0.z) << 16) | (uint(b0.w) << 24);
+        const uchar4 q0 = *reinterpret_cast<device const packed_uchar4*>(rp0 + qs);
+        const uint   hl0 = (h0 >> xs) & 0xFu, hh0 = (h0 >> (xs + 16u)) & 0xFu;
+        const float4 wl0 = float4(q0 & 0x0Fu) + float4((hl0 & 1u) ? 0.0f : -16.0f, (hl0 & 2u) ? 0.0f : -16.0f, (hl0 & 4u) ? 0.0f : -16.0f, (hl0 & 8u) ? 0.0f : -16.0f);
+        const float4 wh0 = float4(q0 >> 4)    + float4((hh0 & 1u) ? 0.0f : -16.0f, (hh0 & 2u) ? 0.0f : -16.0f, (hh0 & 4u) ? 0.0f : -16.0f, (hh0 & 8u) ? 0.0f : -16.0f);
+        acc0 = fma(d0, dot(wl0, xl) + dot(wh0, xh), acc0);
+
+        device const uchar* rp1 = base1 + boff;
+        const float  d1 = float(*reinterpret_cast<device const half*>(rp1));
+        const uchar4 b1 = *reinterpret_cast<device const packed_uchar4*>(rp1 + 2ul);
+        const uint   h1 = uint(b1.x) | (uint(b1.y) << 8) | (uint(b1.z) << 16) | (uint(b1.w) << 24);
+        const uchar4 q1 = *reinterpret_cast<device const packed_uchar4*>(rp1 + qs);
+        const uint   hl1 = (h1 >> xs) & 0xFu, hh1 = (h1 >> (xs + 16u)) & 0xFu;
+        const float4 wl1 = float4(q1 & 0x0Fu) + float4((hl1 & 1u) ? 0.0f : -16.0f, (hl1 & 2u) ? 0.0f : -16.0f, (hl1 & 4u) ? 0.0f : -16.0f, (hl1 & 8u) ? 0.0f : -16.0f);
+        const float4 wh1 = float4(q1 >> 4)    + float4((hh1 & 1u) ? 0.0f : -16.0f, (hh1 & 2u) ? 0.0f : -16.0f, (hh1 & 4u) ? 0.0f : -16.0f, (hh1 & 8u) ? 0.0f : -16.0f);
+        acc1 = fma(d1, dot(wl1, xl) + dot(wh1, xh), acc1);
+    }
+    const float inv = RMS_FUSED ? rsqrt(simd_sum(ss) / float(p.in_dim) + p.rms_eps) : 1.0f;
+    const float t0 = simd_sum(acc0) * inv;
+    const float t1 = simd_sum(acc1) * inv;
+    if (tiisg == 0) {
+        store_mv_out(y, w_raw, p, m, row0, t0);
+        if (has1) store_mv_out(y, w_raw, p, m, row0 + 1u, t1);
+    }
+}
+
+kernel void prt_q5_k_mv2(
+    device const uchar* w_raw [[buffer(0)]],
+    device const float* x     [[buffer(1)]],
+    device float* y           [[buffer(2)]],
+    constant MvParams& p      [[buffer(3)]],
+    uint3 tgid                [[threadgroup_position_in_grid]],
+    uint tiisg                [[thread_index_in_simdgroup]]
+) {
+    const uint row0 = tgid.x * 2u;
+    const uint m    = tgid.y;
+    if (row0 >= p.out_dim || m >= p.batch_m) return;
+    const uint nb = p.in_dim >> 8;
+    const ulong rstride = ulong(nb) * 176ul;
+    const bool has1 = (row0 + 1u) < p.out_dim;
+    device const uchar* base0 = w_raw + p.w_off + ulong(row0) * rstride;
+    device const uchar* base1 = has1 ? (base0 + rstride) : base0;
+    device const float* xm = x + ulong(m) * ulong(p.in_dim);
+    device const float* rw = RMS_FUSED ? reinterpret_cast<device const float*>(w_raw + p.rms_off) : nullptr;
+
+    const uint bl  = tiisg >> 3;
+    const uint s   = tiisg & 7u;
+    const uint grp = s >> 1;
+    const uint hi  = s & 1u;
+    const ulong q_off = 48ul + ulong(grp) * 32ul;
+
+    float acc0 = 0.0f, acc1 = 0.0f, ss = 0.0f;
+    for (uint b = bl; b < nb; b += 4u) {
+        const ulong boff = ulong(b) * 176ul;
+        device const uchar* blk0 = base0 + boff;
+        device const uchar* blk1 = base1 + boff;
+        const float d0  = float(*reinterpret_cast<device const half*>(blk0));
+        const float dm0 = float(*reinterpret_cast<device const half*>(blk0 + 2ul));
+        const float d1  = float(*reinterpret_cast<device const half*>(blk1));
+        const float dm1 = float(*reinterpret_cast<device const half*>(blk1 + 2ul));
+        const uchar sc0 = (s < 4u) ? (blk0[4u + s] & 63u) : uchar((blk0[8u + s] & 0x0Fu) | ((blk0[s] >> 6) << 4));
+        const uchar mn0 = (s < 4u) ? (blk0[8u + s] & 63u) : uchar((blk0[8u + s] >> 4)    | ((blk0[4u + s] >> 6) << 4));
+        const uchar sc1 = (s < 4u) ? (blk1[4u + s] & 63u) : uchar((blk1[8u + s] & 0x0Fu) | ((blk1[s] >> 6) << 4));
+        const uchar mn1 = (s < 4u) ? (blk1[8u + s] & 63u) : uchar((blk1[8u + s] >> 4)    | ((blk1[4u + s] >> 6) << 4));
+        const uint x_off = (b << 8) + (s << 5);
+        device const uchar* qp0 = blk0 + q_off;
+        device const uchar* qp1 = blk1 + q_off;
+        device const uchar* hp0 = blk0 + 16ul;
+        device const uchar* hp1 = blk1 + 16ul;
+        float dp0 = 0.0f, dp1 = 0.0f, sx = 0.0f;
+        for (uint k = 0; k < 8u; ++k) {
+            float4 v = *reinterpret_cast<device const packed_float4*>(xm + x_off + k * 4u);
+            if (RMS_FUSED) {
+                ss += dot(v, v);
+                v *= *reinterpret_cast<device const packed_float4*>(rw + x_off + k * 4u);
+            }
+            sx += (v.x + v.y) + (v.z + v.w);
+            const uchar4 ql0 = *reinterpret_cast<device const packed_uchar4*>(qp0 + k * 4u);
+            const uchar4 qh0 = *reinterpret_cast<device const packed_uchar4*>(hp0 + k * 4u);
+            const uchar4 q5_0 = (hi ? (ql0 >> 4) : (ql0 & 0x0Fu)) | (((qh0 >> s) & uchar(1u)) << 4);
+            dp0 += dot(float4(q5_0), v);
+            const uchar4 ql1 = *reinterpret_cast<device const packed_uchar4*>(qp1 + k * 4u);
+            const uchar4 qh1 = *reinterpret_cast<device const packed_uchar4*>(hp1 + k * 4u);
+            const uchar4 q5_1 = (hi ? (ql1 >> 4) : (ql1 & 0x0Fu)) | (((qh1 >> s) & uchar(1u)) << 4);
+            dp1 += dot(float4(q5_1), v);
+        }
+        acc0 = fma(d0 * float(sc0), dp0, fma(-dm0 * float(mn0), sx, acc0));
+        acc1 = fma(d1 * float(sc1), dp1, fma(-dm1 * float(mn1), sx, acc1));
+    }
+    const float inv = RMS_FUSED ? rsqrt(simd_sum(ss) / float(p.in_dim) + p.rms_eps) : 1.0f;
+    const float t0 = simd_sum(acc0) * inv;
+    const float t1 = simd_sum(acc1) * inv;
+    if (tiisg == 0) {
+        store_mv_out(y, w_raw, p, m, row0, t0);
+        if (has1) store_mv_out(y, w_raw, p, m, row0 + 1u, t1);
+    }
+}
+
+inline float dot_row_typed(device const uchar* rp, device const float* x, uint in_dim, uint wt, uint tiisg) {
+    float acc = 0.0f;
+    if (wt == 2u) {
+        const uint nb = in_dim >> 5, bl = tiisg >> 2, sl = tiisg & 3u, xs = sl * 4u;
+        const ulong qs = 2ul + ulong(sl) * 4ul;
+        for (uint b = bl; b < nb; b += 8u) {
+            device const float* xb = x + (b << 5) + xs;
+            const float4 xl  = *reinterpret_cast<device const packed_float4*>(xb);
+            const float4 xh  = *reinterpret_cast<device const packed_float4*>(xb + 16);
+            const float4 xhs = xh * (1.0f / 16.0f);
+            const float sx   = -8.0f * ((xl.x + xl.y) + (xl.z + xl.w) + (xh.x + xh.y) + (xh.z + xh.w));
+            device const uchar* blk = rp + ulong(b) * 18ul;
+            const float d = float(*reinterpret_cast<device const half*>(blk));
+            const uchar4 q = *reinterpret_cast<device const packed_uchar4*>(blk + qs);
+            acc = fma(d, dot(float4(q & 0x0Fu), xl) + dot(float4(q & 0xF0u), xhs) + sx, acc);
+        }
+    } else if (wt == 3u) {
+        const uint nb = in_dim >> 5, bl = tiisg >> 2, sl = tiisg & 3u, xs = sl * 4u;
+        const ulong qs = 4ul + ulong(sl) * 4ul;
+        for (uint b = bl; b < nb; b += 8u) {
+            device const float* xb = x + (b << 5) + xs;
+            const float4 xl  = *reinterpret_cast<device const packed_float4*>(xb);
+            const float4 xh  = *reinterpret_cast<device const packed_float4*>(xb + 16);
+            const float4 xhs = xh * (1.0f / 16.0f);
+            const float sx   = (xl.x + xl.y) + (xl.z + xl.w) + (xh.x + xh.y) + (xh.z + xh.w);
+            device const uchar* blk = rp + ulong(b) * 20ul;
+            const float d = float(*reinterpret_cast<device const half*>(blk));
+            const float m = float(*reinterpret_cast<device const half*>(blk + 2ul));
+            const uchar4 q = *reinterpret_cast<device const packed_uchar4*>(blk + qs);
+            acc = fma(d, dot(float4(q & 0x0Fu), xl) + dot(float4(q & 0xF0u), xhs), fma(m, sx, acc));
+        }
+    } else if (wt == 6u) {
+        const uint nb = in_dim >> 5, bl = tiisg >> 2, sl = tiisg & 3u, xs = sl * 4u;
+        const ulong qs = 6ul + ulong(sl) * 4ul;
+        for (uint b = bl; b < nb; b += 8u) {
+            device const float* xb = x + (b << 5) + xs;
+            const float4 xl = *reinterpret_cast<device const packed_float4*>(xb);
+            const float4 xh = *reinterpret_cast<device const packed_float4*>(xb + 16);
+            device const uchar* blk = rp + ulong(b) * 22ul;
+            const float d = float(*reinterpret_cast<device const half*>(blk));
+            const uchar4 hb = *reinterpret_cast<device const packed_uchar4*>(blk + 2ul);
+            const uint qh = uint(hb.x) | (uint(hb.y) << 8) | (uint(hb.z) << 16) | (uint(hb.w) << 24);
+            const uchar4 q = *reinterpret_cast<device const packed_uchar4*>(blk + qs);
+            const uint hl = (qh >> xs) & 0xFu, hh = (qh >> (xs + 16u)) & 0xFu;
+            const float4 wl = float4(q & 0x0Fu) + float4((hl & 1u) ? 0.0f : -16.0f, (hl & 2u) ? 0.0f : -16.0f, (hl & 4u) ? 0.0f : -16.0f, (hl & 8u) ? 0.0f : -16.0f);
+            const float4 wh = float4(q >> 4)    + float4((hh & 1u) ? 0.0f : -16.0f, (hh & 2u) ? 0.0f : -16.0f, (hh & 4u) ? 0.0f : -16.0f, (hh & 8u) ? 0.0f : -16.0f);
+            acc = fma(d, dot(wl, xl) + dot(wh, xh), acc);
+        }
+    } else if (wt == 8u) {
+        const uint nb = in_dim >> 5, bl = tiisg >> 2, sl = (tiisg & 3u) * 8u;
+        for (uint b = bl; b < nb; b += 8u) {
+            device const uchar* blk = rp + ulong(b) * 34ul;
+            const float d = float(*reinterpret_cast<device const half*>(blk));
+            device const float* xb = x + (b << 5) + sl;
+            acc = fma(d, dot(float4(*reinterpret_cast<device const packed_char4*>(blk + 2ul + sl)), *reinterpret_cast<device const packed_float4*>(xb))
+                       + dot(float4(*reinterpret_cast<device const packed_char4*>(blk + 6ul + sl)), *reinterpret_cast<device const packed_float4*>(xb + 4)), acc);
+        }
+    } else if (wt == 12u) {
+        const uint nb = in_dim >> 8, bl = tiisg >> 3, s = tiisg & 7u, grp = s >> 1, hi = s & 1u;
+        const float scl = hi ? (1.0f / 16.0f) : 1.0f;
+        const uchar mask = hi ? 0xF0u : 0x0Fu;
+        const ulong q_off = 16ul + ulong(grp) * 32ul;
+        for (uint b = bl; b < nb; b += 4u) {
+            device const uchar* blk = rp + ulong(b) * 144ul;
+            const float d = float(*reinterpret_cast<device const half*>(blk));
+            const float dm = float(*reinterpret_cast<device const half*>(blk + 2ul));
+            uchar sc = (s < 4u) ? (blk[4u + s] & 63u) : uchar((blk[8u + s] & 0x0Fu) | ((blk[s] >> 6) << 4));
+            uchar mn = (s < 4u) ? (blk[8u + s] & 63u) : uchar((blk[8u + s] >> 4)    | ((blk[4u + s] >> 6) << 4));
+            device const float* xb = x + (b << 8) + (s << 5);
+            device const uchar* qp = blk + q_off;
+            float dp = 0.0f, sx = 0.0f;
+            for (uint j = 0; j < 8u; ++j) {
+                const float4 v = *reinterpret_cast<device const packed_float4*>(xb + j * 4u);
+                sx += (v.x + v.y) + (v.z + v.w);
+                dp += dot(float4((*reinterpret_cast<device const packed_uchar4*>(qp + j * 4u)) & mask), v * scl);
+            }
+            acc = fma(d * float(sc), dp, fma(-dm * float(mn), sx, acc));
+        }
+    } else if (wt == 13u) {
+        const uint nb = in_dim >> 8, bl = tiisg >> 3, s = tiisg & 7u, grp = s >> 1, hi = s & 1u;
+        const ulong q_off = 48ul + ulong(grp) * 32ul;
+        for (uint b = bl; b < nb; b += 4u) {
+            device const uchar* blk = rp + ulong(b) * 176ul;
+            const float d = float(*reinterpret_cast<device const half*>(blk));
+            const float dm = float(*reinterpret_cast<device const half*>(blk + 2ul));
+            uchar sc = (s < 4u) ? (blk[4u + s] & 63u) : uchar((blk[8u + s] & 0x0Fu) | ((blk[s] >> 6) << 4));
+            uchar mn = (s < 4u) ? (blk[8u + s] & 63u) : uchar((blk[8u + s] >> 4)    | ((blk[4u + s] >> 6) << 4));
+            device const float* xb = x + (b << 8) + (s << 5);
+            device const uchar* qp = blk + q_off;
+            device const uchar* hp = blk + 16ul;
+            float dp = 0.0f, sx = 0.0f;
+            for (uint j = 0; j < 8u; ++j) {
+                const float4 v = *reinterpret_cast<device const packed_float4*>(xb + j * 4u);
+                sx += (v.x + v.y) + (v.z + v.w);
+                const uchar4 ql = *reinterpret_cast<device const packed_uchar4*>(qp + j * 4u);
+                const uchar4 qh = *reinterpret_cast<device const packed_uchar4*>(hp + j * 4u);
+                const uchar4 q5 = (hi ? (ql >> 4) : (ql & 0x0Fu)) | (((qh >> s) & uchar(1u)) << 4);
+                dp += dot(float4(q5), v);
+            }
+            acc = fma(d * float(sc), dp, fma(-dm * float(mn), sx, acc));
+        }
+    } else if (wt == 14u) {
+        const uint nb = in_dim >> 8, bl = tiisg >> 4, s = tiisg & 15u, hi = s >> 3, qd = (s >> 1) & 3u, l0 = (s & 1u) * 16u;
+        const ulong qlo = ulong(hi * 64u + ((qd & 1u) ? 32u : 0u) + l0);
+        const ulong qho = 128ul + ulong(hi * 32u + l0);
+        const uchar nsh = uchar((qd >= 2u) ? 4u : 0u), qsh = uchar(qd * 2u);
+        for (uint b = bl; b < nb; b += 2u) {
+            device const uchar* blk = rp + ulong(b) * 210ul;
+            const float d  = float(*reinterpret_cast<device const half*>(blk + 208ul));
+            const float sc = float(as_type<char>(blk[192u + s]));
+            device const float* xb = x + (b << 8) + hi * 128u + qd * 32u + l0;
+            float dp = 0.0f, sx = 0.0f;
+            for (uint j = 0; j < 4u; ++j) {
+                const float4 v = *reinterpret_cast<device const packed_float4*>(xb + j * 4u);
+                sx += (v.x + v.y) + (v.z + v.w);
+                const uchar4 ql = *reinterpret_cast<device const packed_uchar4*>(blk + qlo + j * 4u);
+                const uchar4 qh = *reinterpret_cast<device const packed_uchar4*>(blk + qho + j * 4u);
+                dp += dot(float4(((ql >> nsh) & uchar(0x0Fu)) | (((qh >> qsh) & uchar(3u)) << 4)), v);
+            }
+            acc = fma(d * sc, fma(-32.0f, sx, dp), acc);
+        }
+    } else if (wt == 1u) {
+        device const half* wr = reinterpret_cast<device const half*>(rp);
+        for (uint i = tiisg; i < in_dim; i += 32u) acc = fma(float(wr[i]), x[i], acc);
+    } else if (wt == 30u) {
+        device const ushort* wr = reinterpret_cast<device const ushort*>(rp);
+        for (uint i = tiisg; i < in_dim; i += 32u) acc = fma(as_type<float>(uint(wr[i]) << 16), x[i], acc);
+    } else {
+        device const float* wr = reinterpret_cast<device const float*>(rp);
+        for (uint i = tiisg; i < in_dim; i += 32u) acc = fma(wr[i], x[i], acc);
+    }
+    return simd_sum(acc);
+}
+
 // ============================================================================
 // 1B. FUSED LM-HEAD + PARALLEL ARGMAX (ZERO 1MB LOGIT DRAM WRITE OR READ!)
 //     Up to 2048 TGs x 256 threads (8 sg/TG) = 16,384 simdgroups -> 536 GB/s (98% DRAM roof)!
@@ -771,7 +1114,7 @@ kernel void prt_argmax_s2_256(
     }
 }
 
-// Sparse FSM LM-Head on GPU
+// Sparse FSM LM-Head on GPU (supports all 10 GGUF types!)
 kernel void prt_sparse_mv_rows(
     device const uchar* w_raw  [[buffer(0)]],
     device const float* x      [[buffer(1)]],
@@ -784,86 +1127,8 @@ kernel void prt_sparse_mv_rows(
     const uint k = tgid.x;
     if (k >= p.num_rows) return;
     const uint row = row_ids[k];
-    float acc = 0.0f;
-    if (W_TYPE == 2u) {
-        const uint nb = p.in_dim >> 5;
-        device const uchar* rp = w_raw + p.w_off + ulong(row) * ulong(nb) * 18ul;
-        const uint bl = tiisg >> 2, sl = tiisg & 3u, xs = sl * 4u;
-        const ulong qs = 2ul + ulong(sl) * 4ul;
-        for (uint b = bl; b < nb; b += 8u) {
-            device const float* xb = x + (b << 5) + xs;
-            const float4 xl  = *reinterpret_cast<device const packed_float4*>(xb);
-            const float4 xh  = *reinterpret_cast<device const packed_float4*>(xb + 16);
-            const float4 xhs = xh * (1.0f / 16.0f);
-            const float sx   = -8.0f * ((xl.x + xl.y) + (xl.z + xl.w) + (xh.x + xh.y) + (xh.z + xh.w));
-            device const uchar* blk = rp + ulong(b) * 18ul;
-            const float d = float(*reinterpret_cast<device const half*>(blk));
-            const uchar4 q = *reinterpret_cast<device const packed_uchar4*>(blk + qs);
-            acc = fma(d, dot(float4(q & 0x0Fu), xl) + dot(float4(q & 0xF0u), xhs) + sx, acc);
-        }
-    } else if (W_TYPE == 8u) {
-        const uint nb = p.in_dim >> 5;
-        device const uchar* rp = w_raw + p.w_off + ulong(row) * ulong(nb) * 34ul;
-        const uint bl = tiisg >> 2, sl = (tiisg & 3u) * 8u;
-        for (uint b = bl; b < nb; b += 8u) {
-            device const uchar* blk = rp + ulong(b) * 34ul;
-            const float d = float(*reinterpret_cast<device const half*>(blk));
-            device const float* xb = x + (b << 5) + sl;
-            const char4 q0 = *reinterpret_cast<device const packed_char4*>(blk + 2ul + sl);
-            const char4 q1 = *reinterpret_cast<device const packed_char4*>(blk + 6ul + sl);
-            acc = fma(d, dot(float4(q0), *reinterpret_cast<device const packed_float4*>(xb))
-                       + dot(float4(q1), *reinterpret_cast<device const packed_float4*>(xb + 4)), acc);
-        }
-    } else if (W_TYPE == 12u) {
-        const uint nb = p.in_dim >> 8;
-        device const uchar* rp = w_raw + p.w_off + ulong(row) * ulong(nb) * 144ul;
-        const uint bl = tiisg >> 3, s = tiisg & 7u, grp = s >> 1, hi = s & 1u;
-        const float scl = hi ? (1.0f / 16.0f) : 1.0f;
-        const uchar mask = hi ? 0xF0u : 0x0Fu;
-        const ulong q_off = 16ul + ulong(grp) * 32ul;
-        for (uint b = bl; b < nb; b += 4u) {
-            device const uchar* blk = rp + ulong(b) * 144ul;
-            const float d = float(*reinterpret_cast<device const half*>(blk));
-            const float dm = float(*reinterpret_cast<device const half*>(blk + 2ul));
-            uchar sc = (s < 4u) ? (blk[4u + s] & 63u) : uchar((blk[8u + s] & 0x0Fu) | ((blk[s] >> 6) << 4));
-            uchar mn = (s < 4u) ? (blk[8u + s] & 63u) : uchar((blk[8u + s] >> 4)    | ((blk[4u + s] >> 6) << 4));
-            device const float* xb = x + (b << 8) + (s << 5);
-            device const uchar* qp = blk + q_off;
-            float dp = 0.0f, sx = 0.0f;
-            for (uint j = 0; j < 8u; ++j) {
-                const float4 v = *reinterpret_cast<device const packed_float4*>(xb + j * 4u);
-                sx += (v.x + v.y) + (v.z + v.w);
-                dp += dot(float4((*reinterpret_cast<device const packed_uchar4*>(qp + j * 4u)) & mask), v * scl);
-            }
-            acc = fma(d * float(sc), dp, fma(-dm * float(mn), sx, acc));
-        }
-    } else if (W_TYPE == 14u) {
-        const uint nb = p.in_dim >> 8;
-        device const uchar* rp = w_raw + p.w_off + ulong(row) * ulong(nb) * 210ul;
-        const uint bl = tiisg >> 4, s = tiisg & 15u, hi = s >> 3, qd = (s >> 1) & 3u, l0 = (s & 1u) * 16u;
-        const ulong qlo = ulong(hi * 64u + ((qd & 1u) ? 32u : 0u) + l0);
-        const ulong qho = 128ul + ulong(hi * 32u + l0);
-        const uchar nsh = uchar((qd >= 2u) ? 4u : 0u), qsh = uchar(qd * 2u);
-        for (uint b = bl; b < nb; b += 2u) {
-            device const uchar* blk = rp + ulong(b) * 210ul;
-            const float d  = float(*reinterpret_cast<device const half*>(blk + 208ul));
-            const float sc = float(as_type<char>(blk[192u + s]));
-            device const float* xb = x + (b << 8) + hi * 128u + qd * 32u + l0;
-            float dp = 0.0f, sx = 0.0f;
-            for (uint j = 0; j < 4u; ++j) {
-                const float4 v = *reinterpret_cast<device const packed_float4*>(xb + j * 4u);
-                sx += (v.x + v.y) + (v.z + v.w);
-                const uchar4 ql = *reinterpret_cast<device const packed_uchar4*>(blk + qlo + j * 4u);
-                const uchar4 qh = *reinterpret_cast<device const packed_uchar4*>(blk + qho + j * 4u);
-                dp += dot(float4(((ql >> nsh) & uchar(0x0Fu)) | (((qh >> qsh) & uchar(3u)) << 4)), v);
-            }
-            acc = fma(d * sc, fma(-32.0f, sx, dp), acc);
-        }
-    } else {
-        device const float* wr = reinterpret_cast<device const float*>(w_raw + p.w_off) + ulong(row) * ulong(p.in_dim);
-        for (uint i = tiisg; i < p.in_dim; i += 32u) acc = fma(wr[i], x[i], acc);
-    }
-    const float tot = simd_sum(acc);
+    const ulong rs = type_rstride_wt(p.in_dim, W_TYPE);
+    const float tot = dot_row_typed(w_raw + p.w_off + ulong(row) * rs, x, p.in_dim, W_TYPE, tiisg);
     if (tiisg == 0) y_sparse[row] = tot * p.scale;
 }
 
@@ -887,6 +1152,25 @@ inline void dequant_row32_4lanes(
         const uchar4 q = *reinterpret_cast<device const packed_uchar4*>(blk + 2u + sl * 4u);
         *reinterpret_cast<threadgroup half4*>(dst32 + sl * 4u)       = fma(half4(q & 0x0Fu), d, m8d);
         *reinterpret_cast<threadgroup half4*>(dst32 + 16u + sl * 4u) = fma(half4(q >> 4),    d, m8d);
+    } else if (W_TYPE == 3u) {
+        device const uchar* blk = w_row + ulong(k0 >> 5) * 20ul;
+        const half d   = *reinterpret_cast<device const half*>(blk);
+        const half m   = *reinterpret_cast<device const half*>(blk + 2u);
+        const uchar4 q = *reinterpret_cast<device const packed_uchar4*>(blk + 4u + sl * 4u);
+        *reinterpret_cast<threadgroup half4*>(dst32 + sl * 4u)       = fma(half4(q & 0x0Fu), d, m);
+        *reinterpret_cast<threadgroup half4*>(dst32 + 16u + sl * 4u) = fma(half4(q >> 4),    d, m);
+    } else if (W_TYPE == 6u) {
+        device const uchar* blk = w_row + ulong(k0 >> 5) * 22ul;
+        const half d = *reinterpret_cast<device const half*>(blk);
+        const uchar4 hb = *reinterpret_cast<device const packed_uchar4*>(blk + 2u);
+        const uint qh = uint(hb.x) | (uint(hb.y) << 8) | (uint(hb.z) << 16) | (uint(hb.w) << 24);
+        const uint xs = sl * 4u;
+        const uchar4 q = *reinterpret_cast<device const packed_uchar4*>(blk + 6u + xs);
+        const uint hl = (qh >> xs) & 0xFu, hh = (qh >> (xs + 16u)) & 0xFu;
+        const half4 olo = half4((hl & 1u) ? 0.0h : -16.0h, (hl & 2u) ? 0.0h : -16.0h, (hl & 4u) ? 0.0h : -16.0h, (hl & 8u) ? 0.0h : -16.0h);
+        const half4 ohi = half4((hh & 1u) ? 0.0h : -16.0h, (hh & 2u) ? 0.0h : -16.0h, (hh & 4u) ? 0.0h : -16.0h, (hh & 8u) ? 0.0h : -16.0h);
+        *reinterpret_cast<threadgroup half4*>(dst32 + xs)       = (half4(q & 0x0Fu) + olo) * d;
+        *reinterpret_cast<threadgroup half4*>(dst32 + 16u + xs) = (half4(q >> 4)    + ohi) * d;
     } else if (W_TYPE == 8u) {
         device const uchar* blk = w_row + ulong(k0 >> 5) * 34ul;
         const half d = *reinterpret_cast<device const half*>(blk);
@@ -912,6 +1196,28 @@ inline void dequant_row32_4lanes(
         const uchar4 q1 = *reinterpret_cast<device const packed_uchar4*>(qp + 4u);
         *reinterpret_cast<threadgroup half4*>(dst32 + c0)      = fma(hi ? half4(q0 >> 4) : half4(q0 & 0x0Fu), ds, ms);
         *reinterpret_cast<threadgroup half4*>(dst32 + c0 + 4u) = fma(hi ? half4(q1 >> 4) : half4(q1 & 0x0Fu), ds, ms);
+    } else if (W_TYPE == 13u) {
+        device const uchar* blk = w_row + ulong(k0 >> 8) * 176ul;
+        const uint s   = (k0 >> 5) & 7u;
+        const uint grp = s >> 1;
+        const uint hi  = s & 1u;
+        const float d  = float(*reinterpret_cast<device const half*>(blk));
+        const float dm = float(*reinterpret_cast<device const half*>(blk + 2ul));
+        uchar scv = (s < 4u) ? (blk[4u + s] & 63u) : uchar((blk[8u + s] & 0x0Fu) | ((blk[s] >> 6) << 4));
+        uchar mnv = (s < 4u) ? (blk[8u + s] & 63u) : uchar((blk[8u + s] >> 4)    | ((blk[4u + s] >> 6) << 4));
+        const half ds = half(d * float(scv));
+        const half ms = half(-dm * float(mnv));
+        const uint c0 = sl * 8u;
+        device const uchar* qp = blk + 48ul + ulong(grp) * 32ul + c0;
+        device const uchar* hp = blk + 16ul + c0;
+        const uchar4 q0 = *reinterpret_cast<device const packed_uchar4*>(qp);
+        const uchar4 q1 = *reinterpret_cast<device const packed_uchar4*>(qp + 4u);
+        const uchar4 h0 = *reinterpret_cast<device const packed_uchar4*>(hp);
+        const uchar4 h1 = *reinterpret_cast<device const packed_uchar4*>(hp + 4u);
+        const uchar4 v0 = (hi ? (q0 >> 4) : (q0 & 0x0Fu)) | (((h0 >> s) & uchar(1u)) << 4);
+        const uchar4 v1 = (hi ? (q1 >> 4) : (q1 & 0x0Fu)) | (((h1 >> s) & uchar(1u)) << 4);
+        *reinterpret_cast<threadgroup half4*>(dst32 + c0)      = fma(half4(v0), ds, ms);
+        *reinterpret_cast<threadgroup half4*>(dst32 + c0 + 4u) = fma(half4(v1), ds, ms);
     } else if (W_TYPE == 14u) {
         device const uchar* blk = w_row + ulong(k0 >> 8) * 210ul;
         const uint sub      = (k0 >> 5) & 7u;
@@ -969,12 +1275,7 @@ inline void dequant_row32_4lanes(
 }
 
 inline ulong type_rstride(uint in_dim) {
-    if      (W_TYPE == 2u)  return ulong(in_dim >> 5) * 18ul;
-    else if (W_TYPE == 8u)  return ulong(in_dim >> 5) * 34ul;
-    else if (W_TYPE == 12u) return ulong(in_dim >> 8) * 144ul;
-    else if (W_TYPE == 14u) return ulong(in_dim >> 8) * 210ul;
-    else if (W_TYPE == 1u || W_TYPE == 30u) return ulong(in_dim) * 2ul;
-    return ulong(in_dim) * 4ul;
+    return type_rstride_wt(in_dim, W_TYPE);
 }
 
 // (A) 1-Simdgroup Coalesced Matrix-Core GEMM (BM=8, BN=32, BK=32, 32 threads, ZERO stack spill!)
@@ -1638,11 +1939,10 @@ kernel void prt_lfm2_shortconv(
     for (uint k = 0; k < d_conv; ++k) cs[ulong(k) * ulong(p.H) + ulong(c)] = s[k];
 }
 
-// FUSED Qwen3.5 / MiniCPM-V-4.7 Conv1D + SiLU + QK L2-Norm (Saves 18 dispatches & 18 barriers!)
-// Grid: (2*Hk + Hv, 1, 1), TG: (32, 1, 1) -> each simdgroup handles 1 Q head (Sk), 1 K head (Sk), or 1 V head (Sv)!
+// FUSED Qwen3.5 / MiniCPM-V-4.7 / Qwen4 Conv1D + SiLU + QK L2-Norm
 struct Q35ConvL2Params {
     ulong cw_off; ulong cs_off;
-    uint batch_m; uint conv_ch; uint Kc; uint Hk; uint Hv; uint Sk; uint Sv;
+    uint batch_m; uint conv_ch; uint Kc; uint Hk; uint Hv; uint Sk; uint Sv; uint src_stride;
     float eps;
 };
 kernel void prt_q35_conv_silu_l2norm(
@@ -1660,13 +1960,12 @@ kernel void prt_q35_conv_silu_l2norm(
     const uint c_base = is_qk
         ? ((tgid < p.Hk) ? (tgid * p.Sk) : (key_dim + (tgid - p.Hk) * p.Sk))
         : (2u * key_dim + (tgid - 2u * p.Hk) * p.Sv);
-    const uint n_vec = head_dim >> 5; // 4 for 128
+    const uint n_vec = head_dim >> 5;
     const uint d_conv = p.Kc - 1u;
 
     device const float* cw_all = reinterpret_cast<device const float*>(w_raw + p.cw_off);
     device float* cs_all = rec_mmap + p.cs_off;
 
-    // Hold conv state for this lane's `n_vec` channels in registers across ALL M steps!
     float st[8][6];
     for (uint v = 0; v < n_vec; ++v) {
         const uint c = c_base + v * 32u + tiisg;
@@ -1679,7 +1978,7 @@ kernel void prt_q35_conv_silu_l2norm(
         for (uint v = 0; v < n_vec; ++v) {
             const uint c = c_base + v * 32u + tiisg;
             device const float* cw = cw_all + ulong(c) * ulong(p.Kc);
-            const float xt = big[ulong(t) * ulong(p.conv_ch) + ulong(c)];
+            const float xt = big[ulong(t) * ulong(p.src_stride) + ulong(c)];
             float sum = xt * cw[d_conv];
             for (uint k = 0; k < d_conv; ++k) sum = fma(st[v][k], cw[k], sum);
             for (uint k = 0; k + 1u < d_conv; ++k) st[v][k] = st[v][k + 1u];
@@ -1700,10 +1999,10 @@ kernel void prt_q35_conv_silu_l2norm(
     }
 }
 
-// Multi-step Register-Resident DeltaNet (scalar fast-path for Sk==128 -> zero local-memory spill!)
+// Multi-step Register-Resident DeltaNet (supports separate & merged beta_alpha!)
 struct Q35DeltaFusedParams {
     ulong s_off; ulong dt_off; ulong a_off; ulong nw_off;
-    uint batch_m; uint conv_ch; uint Hk; uint Hv; uint Sk; uint Sv;
+    uint batch_m; uint conv_ch; uint Hk; uint Hv; uint Sk; uint Sv; uint ab_stride; uint alpha_col_off;
     float out_scale; float eps;
 };
 kernel void prt_q35_delta_net_multi(
@@ -1740,8 +2039,8 @@ kernel void prt_q35_delta_net_multi(
             device const float* kd = co + ulong(key_dim + hk * p.Sk);
             const float vd_j = co[2u * key_dim + hv * p.Sv + j];
 
-            const float bta   = 1.0f / (1.0f + exp(-beta[ulong(t) * ulong(p.Hv) + ulong(hv)]));
-            const float ab    = alpha[ulong(t) * ulong(p.Hv) + ulong(hv)] + dt_h;
+            const float bta   = 1.0f / (1.0f + exp(-beta[ulong(t) * ulong(p.ab_stride) + ulong(hv)]));
+            const float ab    = alpha[ulong(t) * ulong(p.ab_stride) + ulong(p.alpha_col_off + hv)] + dt_h;
             const float sp    = (ab > 20.0f) ? ab : log(1.0f + exp(ab));
             const float decay = exp(sp * a_h);
 
@@ -1768,8 +2067,8 @@ kernel void prt_q35_delta_net_multi(
         device const float* kd = co + ulong(key_dim + hk * p.Sk);
         const float vd_j = co[2u * key_dim + hv * p.Sv + j];
 
-        const float bta   = 1.0f / (1.0f + exp(-beta[ulong(t) * ulong(p.Hv) + ulong(hv)]));
-        const float ab    = alpha[ulong(t) * ulong(p.Hv) + ulong(hv)] + dt_h;
+        const float bta   = 1.0f / (1.0f + exp(-beta[ulong(t) * ulong(p.ab_stride) + ulong(hv)]));
+        const float ab    = alpha[ulong(t) * ulong(p.ab_stride) + ulong(p.alpha_col_off + hv)] + dt_h;
         const float sp    = (ab > 20.0f) ? ab : log(1.0f + exp(ab));
         const float decay = exp(sp * a_h);
 
@@ -1792,7 +2091,11 @@ kernel void prt_q35_delta_net_multi(
     for (uint c = 0; c < n_vec; ++c) s_row[c * 32u + tiisg] = s_reg[c];
 }
 
-struct Q35GatedNormParams { ulong nw_off; uint batch_m; uint Hv; uint Sv; float eps; };
+struct Q35GatedNormParams {
+    ulong nw_off;
+    uint batch_m; uint Hv; uint Sv; uint z_stride; uint z_col_off; uint use_sigmoid;
+    float eps;
+};
 kernel void prt_q35_gated_rmsnorm_silu(
     device float* inout       [[buffer(0)]],
     device const float* z     [[buffer(1)]],
@@ -1803,8 +2106,10 @@ kernel void prt_q35_gated_rmsnorm_silu(
 ) {
     const uint mh = tgid.x;
     if (mh >= p.batch_m * p.Hv) return;
+    const uint m  = mh / p.Hv;
+    const uint hv = mh % p.Hv;
     device float* xr = inout + ulong(mh) * ulong(p.Sv);
-    device const float* zr = z + ulong(mh) * ulong(p.Sv);
+    device const float* zr = z + ulong(m) * ulong(p.z_stride) + ulong(p.z_col_off) + ulong(hv) * ulong(p.Sv);
     device const float* wr = reinterpret_cast<device const float*>(w_raw + p.nw_off);
 
     float ss = 0.0f;
@@ -1812,8 +2117,475 @@ kernel void prt_q35_gated_rmsnorm_silu(
     const float inv = rsqrt(simd_sum(ss) / float(p.Sv) + p.eps);
     for (uint i = tiisg; i < p.Sv; i += 32u) {
         const float zv = zr[i];
-        xr[i] = (xr[i] * inv * wr[i]) * (zv / (1.0f + exp(-zv)));
+        const float gv = (p.use_sigmoid != 0u) ? (1.0f / (1.0f + exp(-zv))) : (zv / (1.0f + exp(-zv)));
+        xr[i] = (xr[i] * inv * wr[i]) * gv;
     }
+}
+
+// ============================================================================
+// 3B. SPARSE MoE + QWEN4 HYPER-CONNECTIONS & PLE ENGRAM KERNELS
+// ============================================================================
+
+struct MoeTopkParams { uint batch_m; uint n_exp; uint top_k; float weight_scale; };
+kernel void prt_moe_topk_softmax(
+    device const float* logits [[buffer(0)]],
+    device uint* topk_ids      [[buffer(1)]],
+    device float* topk_w       [[buffer(2)]],
+    constant MoeTopkParams& p  [[buffer(3)]],
+    uint tgid                  [[threadgroup_position_in_grid]],
+    uint tiisg                 [[thread_index_in_simdgroup]]
+) {
+    if (tgid >= p.batch_m) return;
+    device const float* rl = logits + ulong(tgid) * ulong(p.n_exp);
+    threadgroup float probs[512];
+
+    float lmax = -3.402823466e+38f;
+    for (uint e = tiisg; e < p.n_exp; e += 32u) lmax = max(lmax, rl[e]);
+    const float max_l = simd_max(lmax);
+
+    float lsum = 0.0f;
+    for (uint e = tiisg; e < p.n_exp; e += 32u) {
+        const float v = exp(rl[e] - max_l);
+        probs[e] = v;
+        lsum += v;
+    }
+    const float sum_e = simd_sum(lsum);
+    const float inv_s = (sum_e > 0.0f) ? (1.0f / sum_e) : 0.0f;
+    for (uint e = tiisg; e < p.n_exp; e += 32u) probs[e] *= inv_s;
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    float w_sum = 0.0f;
+    uint  sel_id[16];
+    float sel_wt[16];
+    for (uint k = 0; k < p.top_k; ++k) {
+        float bm = -2.0f;
+        uint  bi = 0xFFFFFFFFu;
+        for (uint e = tiisg; e < p.n_exp; e += 32u) {
+            const float v = probs[e];
+            if (v > bm || (v == bm && e < bi)) { bm = v; bi = e; }
+        }
+        const float gm = simd_max(bm);
+        const uint  gi = simd_min((bm == gm) ? bi : 0xFFFFFFFFu);
+        if (tiisg == 0) {
+            sel_id[k] = gi;
+            sel_wt[k] = gm;
+            probs[gi] = -2.0f;
+            w_sum += gm;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tiisg == 0) {
+        const float inv_w = p.weight_scale / max(w_sum, 6.103515625e-5f);
+        device uint*  oid = topk_ids + ulong(tgid) * ulong(p.top_k);
+        device float* owt = topk_w   + ulong(tgid) * ulong(p.top_k);
+        for (uint k = 0; k < p.top_k; ++k) {
+            oid[k] = sel_id[k];
+            owt[k] = sel_wt[k] * inv_w;
+        }
+    }
+}
+
+struct MoeGateUpParams {
+    ulong wg_off; ulong wu_off;
+    ulong wg_exp_stride; ulong wu_exp_stride;
+    ulong wg_row_stride; ulong wu_row_stride;
+    uint batch_m; uint top_k; uint e_ffn; uint h;
+};
+kernel void prt_moe_gate_up_swiglu(
+    device const uchar* w_raw   [[buffer(0)]],
+    device const float* x       [[buffer(1)]],
+    device const uint* topk_ids [[buffer(2)]],
+    device float* moe_act       [[buffer(3)]],
+    constant MoeGateUpParams& p [[buffer(4)]],
+    uint3 tgid                  [[threadgroup_position_in_grid]],
+    uint tiisg                  [[thread_index_in_simdgroup]]
+) {
+    const uint row0 = tgid.x * 2u, k = tgid.y, m = tgid.z;
+    if (row0 >= p.e_ffn || k >= p.top_k || m >= p.batch_m) return;
+    const bool has1 = (row0 + 1u) < p.e_ffn;
+    const uint eid = topk_ids[ulong(m) * ulong(p.top_k) + ulong(k)];
+    device const float* xm = x + ulong(m) * ulong(p.h);
+    device const uchar* rg0 = w_raw + p.wg_off + ulong(eid) * p.wg_exp_stride + ulong(row0) * p.wg_row_stride;
+    device const uchar* ru0 = w_raw + p.wu_off + ulong(eid) * p.wu_exp_stride + ulong(row0) * p.wu_row_stride;
+    device const uchar* rg1 = has1 ? (rg0 + p.wg_row_stride) : rg0;
+    device const uchar* ru1 = has1 ? (ru0 + p.wu_row_stride) : ru0;
+
+    float g0, u0, g1, u1;
+    if (W_TYPE == 2u && W_TYPE_B == 2u) {
+        const uint nb = p.h >> 5, bl = tiisg >> 2, sl = tiisg & 3u, xs = sl * 4u;
+        const ulong qs = 2ul + ulong(sl) * 4ul;
+        float ag0 = 0.0f, au0 = 0.0f, ag1 = 0.0f, au1 = 0.0f;
+        for (uint b = bl; b < nb; b += 8u) {
+            device const float* xb = xm + (b << 5) + xs;
+            const float4 xl  = *reinterpret_cast<device const packed_float4*>(xb);
+            const float4 xh  = *reinterpret_cast<device const packed_float4*>(xb + 16);
+            const float4 xhs = xh * (1.0f / 16.0f);
+            const float  sx  = -8.0f * ((xl.x + xl.y) + (xl.z + xl.w) + (xh.x + xh.y) + (xh.z + xh.w));
+            const ulong boff = ulong(b) * 18ul;
+
+            device const uchar* bg0 = rg0 + boff;
+            const uchar4 qg0 = *reinterpret_cast<device const packed_uchar4*>(bg0 + qs);
+            ag0 = fma(float(*reinterpret_cast<device const half*>(bg0)), dot(float4(qg0 & 0x0Fu), xl) + dot(float4(qg0 & 0xF0u), xhs) + sx, ag0);
+
+            device const uchar* bu0 = ru0 + boff;
+            const uchar4 qu0 = *reinterpret_cast<device const packed_uchar4*>(bu0 + qs);
+            au0 = fma(float(*reinterpret_cast<device const half*>(bu0)), dot(float4(qu0 & 0x0Fu), xl) + dot(float4(qu0 & 0xF0u), xhs) + sx, au0);
+
+            device const uchar* bg1 = rg1 + boff;
+            const uchar4 qg1 = *reinterpret_cast<device const packed_uchar4*>(bg1 + qs);
+            ag1 = fma(float(*reinterpret_cast<device const half*>(bg1)), dot(float4(qg1 & 0x0Fu), xl) + dot(float4(qg1 & 0xF0u), xhs) + sx, ag1);
+
+            device const uchar* bu1 = ru1 + boff;
+            const uchar4 qu1 = *reinterpret_cast<device const packed_uchar4*>(bu1 + qs);
+            au1 = fma(float(*reinterpret_cast<device const half*>(bu1)), dot(float4(qu1 & 0x0Fu), xl) + dot(float4(qu1 & 0xF0u), xhs) + sx, au1);
+        }
+        g0 = simd_sum(ag0); u0 = simd_sum(au0);
+        g1 = simd_sum(ag1); u1 = simd_sum(au1);
+    } else {
+        g0 = dot_row_typed(rg0, xm, p.h, W_TYPE, tiisg);
+        u0 = dot_row_typed(ru0, xm, p.h, W_TYPE_B, tiisg);
+        g1 = has1 ? dot_row_typed(rg1, xm, p.h, W_TYPE, tiisg) : 0.0f;
+        u1 = has1 ? dot_row_typed(ru1, xm, p.h, W_TYPE_B, tiisg) : 0.0f;
+    }
+    if (tiisg == 0) {
+        const ulong base_o = (ulong(m) * ulong(p.top_k) + ulong(k)) * ulong(p.e_ffn) + ulong(row0);
+        moe_act[base_o] = (g0 / (1.0f + exp(-g0))) * u0;
+        if (has1) moe_act[base_o + 1ul] = (g1 / (1.0f + exp(-g1))) * u1;
+    }
+}
+
+struct MoeDownParams {
+    ulong wd_off; ulong wd_exp_stride; ulong wd_row_stride;
+    uint batch_m; uint top_k; uint e_ffn; uint h;
+    uint has_shared; uint has_shared_gate; uint add_residual;
+    float res_scale;
+};
+kernel void prt_moe_down_accum(
+    device const uchar* w_raw   [[buffer(0)]],
+    device const float* moe_act [[buffer(1)]],
+    device const uint* topk_ids [[buffer(2)]],
+    device const float* topk_w  [[buffer(3)]],
+    device const float* sh_out  [[buffer(4)]],
+    device const float* sh_gate [[buffer(5)]],
+    device float* out           [[buffer(6)]],
+    constant MoeDownParams& p   [[buffer(7)]],
+    uint3 tgid                  [[threadgroup_position_in_grid]],
+    uint tiisg                  [[thread_index_in_simdgroup]]
+) {
+    const uint row0 = tgid.x * 2u, m = tgid.y;
+    if (row0 >= p.h || m >= p.batch_m) return;
+    const bool has1 = (row0 + 1u) < p.h;
+    float acc0 = 0.0f, acc1 = 0.0f;
+
+    if (W_TYPE == 2u || W_TYPE == 3u) {
+        const uint nb = p.e_ffn >> 5, bl = tiisg >> 2, sl = tiisg & 3u, xs = sl * 4u;
+        const ulong bsz = (W_TYPE == 2u) ? 18ul : 20ul;
+        const ulong qs  = (W_TYPE == 2u ? 2ul : 4ul) + ulong(sl) * 4ul;
+        for (uint k = 0; k < p.top_k; ++k) {
+            const uint  eid = topk_ids[ulong(m) * ulong(p.top_k) + ulong(k)];
+            const float wt  = topk_w[ulong(m) * ulong(p.top_k) + ulong(k)];
+            device const float* ak = moe_act + (ulong(m) * ulong(p.top_k) + ulong(k)) * ulong(p.e_ffn);
+            device const uchar* r0 = w_raw + p.wd_off + ulong(eid) * p.wd_exp_stride + ulong(row0) * p.wd_row_stride;
+            device const uchar* r1 = has1 ? (r0 + p.wd_row_stride) : r0;
+            float d0_loc = 0.0f, d1_loc = 0.0f;
+            for (uint b = bl; b < nb; b += 8u) {
+                device const float* xb = ak + (b << 5) + xs;
+                const float4 xl  = *reinterpret_cast<device const packed_float4*>(xb);
+                const float4 xh  = *reinterpret_cast<device const packed_float4*>(xb + 16);
+                const float4 xhs = xh * (1.0f / 16.0f);
+                const float  sx  = (xl.x + xl.y) + (xl.z + xl.w) + (xh.x + xh.y) + (xh.z + xh.w);
+                const ulong boff = ulong(b) * bsz;
+                device const uchar* b0 = r0 + boff;
+                const uchar4 q0 = *reinterpret_cast<device const packed_uchar4*>(b0 + qs);
+                const float s0 = float(*reinterpret_cast<device const half*>(b0));
+                device const uchar* b1 = r1 + boff;
+                const uchar4 q1 = *reinterpret_cast<device const packed_uchar4*>(b1 + qs);
+                const float s1 = float(*reinterpret_cast<device const half*>(b1));
+                if (W_TYPE == 2u) {
+                    const float m8 = -8.0f * sx;
+                    d0_loc = fma(s0, dot(float4(q0 & 0x0Fu), xl) + dot(float4(q0 & 0xF0u), xhs) + m8, d0_loc);
+                    d1_loc = fma(s1, dot(float4(q1 & 0x0Fu), xl) + dot(float4(q1 & 0xF0u), xhs) + m8, d1_loc);
+                } else {
+                    const float mm0 = float(*reinterpret_cast<device const half*>(b0 + 2ul));
+                    const float mm1 = float(*reinterpret_cast<device const half*>(b1 + 2ul));
+                    d0_loc = fma(s0, dot(float4(q0 & 0x0Fu), xl) + dot(float4(q0 & 0xF0u), xhs), fma(mm0, sx, d0_loc));
+                    d1_loc = fma(s1, dot(float4(q1 & 0x0Fu), xl) + dot(float4(q1 & 0xF0u), xhs), fma(mm1, sx, d1_loc));
+                }
+            }
+            acc0 = fma(wt, simd_sum(d0_loc), acc0);
+            acc1 = fma(wt, simd_sum(d1_loc), acc1);
+        }
+    } else {
+        for (uint k = 0; k < p.top_k; ++k) {
+            const uint  eid = topk_ids[ulong(m) * ulong(p.top_k) + ulong(k)];
+            const float wt  = topk_w[ulong(m) * ulong(p.top_k) + ulong(k)];
+            device const float* ak = moe_act + (ulong(m) * ulong(p.top_k) + ulong(k)) * ulong(p.e_ffn);
+            device const uchar* r0 = w_raw + p.wd_off + ulong(eid) * p.wd_exp_stride + ulong(row0) * p.wd_row_stride;
+            acc0 = fma(wt, dot_row_typed(r0, ak, p.e_ffn, W_TYPE, tiisg), acc0);
+            if (has1) acc1 = fma(wt, dot_row_typed(r0 + p.wd_row_stride, ak, p.e_ffn, W_TYPE, tiisg), acc1);
+        }
+    }
+    if (tiisg == 0) {
+        const ulong idx0 = ulong(m) * ulong(p.h) + ulong(row0);
+        const float sc = (p.has_shared != 0u)
+            ? ((p.has_shared_gate != 0u) ? (1.0f / (1.0f + exp(-sh_gate[m]))) : 1.0f) : 0.0f;
+        if (p.has_shared != 0u) {
+            acc0 = fma(sc, sh_out[idx0], acc0);
+            if (has1) acc1 = fma(sc, sh_out[idx0 + 1ul], acc1);
+        }
+        if (p.add_residual != 0u) {
+            out[idx0] = fma(acc0, p.res_scale, out[idx0]);
+            if (has1) out[idx0 + 1ul] = fma(acc1, p.res_scale, out[idx0 + 1ul]);
+        } else {
+            out[idx0] = acc0 * p.res_scale;
+            if (has1) out[idx0 + 1ul] = acc1 * p.res_scale;
+        }
+    }
+}
+
+struct HcInitParams { uint batch_m; uint hc; uint h; };
+kernel void prt_hc_init(
+    device const float* x  [[buffer(0)]],
+    device float* res_hc   [[buffer(1)]],
+    constant HcInitParams& p [[buffer(2)]],
+    uint gid               [[thread_position_in_grid]]
+) {
+    if (gid >= p.batch_m * p.hc * p.h) return;
+    const uint d = gid % p.h;
+    const uint m = gid / (p.hc * p.h);
+    res_hc[gid] = x[ulong(m) * ulong(p.h) + ulong(d)];
+}
+
+struct HcNormParams { ulong w_off; uint batch_m; uint hc; uint h; float eps; };
+kernel void prt_hc_norm(
+    device const float* x     [[buffer(0)]],
+    device const uchar* w_raw [[buffer(1)]],
+    device float* y           [[buffer(2)]],
+    constant HcNormParams& p  [[buffer(3)]],
+    uint3 tgid                [[threadgroup_position_in_grid]],
+    uint tid                  [[thread_index_in_threadgroup]],
+    uint tiisg                [[thread_index_in_simdgroup]],
+    uint sgitg                [[simdgroup_index_in_threadgroup]]
+) {
+    const uint s = tgid.x, m = tgid.y;
+    if (s >= p.hc || m >= p.batch_m) return;
+    const ulong off = (ulong(m) * ulong(p.hc) + ulong(s)) * ulong(p.h);
+    device const float* xr = x + off;
+    device float* yr       = y + off;
+    device const float* wr = reinterpret_cast<device const float*>(w_raw + p.w_off) + ulong(s) * ulong(p.h);
+
+    float ss = 0.0f;
+    for (uint i = tid; i < p.h; i += 128u) { float v = xr[i]; ss = fma(v, v, ss); }
+    ss = simd_sum(ss);
+    threadgroup float sbuf[4];
+    if (tiisg == 0) sbuf[sgitg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv = rsqrt(((sbuf[0] + sbuf[1]) + (sbuf[2] + sbuf[3])) / float(p.h) + p.eps);
+    for (uint i = tid; i < p.h; i += 128u) yr[i] = xr[i] * inv * wr[i];
+}
+
+struct HcSplitSiluParams { uint batch_m; uint hc_lr; uint hc; uint has_inj; };
+kernel void prt_hc_split_silu(
+    device const float* raw [[buffer(0)]],
+    device float* lo        [[buffer(1)]],
+    device float* inj       [[buffer(2)]],
+    constant HcSplitSiluParams& p [[buffer(3)]],
+    uint gid                [[thread_position_in_grid]]
+) {
+    const uint stride = p.hc_lr + (p.has_inj != 0u ? p.hc : 0u);
+    if (gid >= p.batch_m * stride) return;
+    const uint m = gid / stride;
+    const uint c = gid % stride;
+    const float v = raw[gid];
+    if (c < p.hc_lr) {
+        lo[ulong(m) * ulong(p.hc_lr) + ulong(c)] = v / (1.0f + exp(-v));
+    } else if (p.has_inj != 0u) {
+        inj[ulong(m) * ulong(p.hc) + ulong(c - p.hc_lr)] = v;
+    }
+}
+
+struct HcGateCollapseParams { uint batch_m; uint hc; uint h; float inv_hc; };
+kernel void prt_hc_gate_collapse(
+    device const float* hc_xn   [[buffer(0)]],
+    device const float* hc_gate [[buffer(1)]],
+    device float* out_mixed     [[buffer(2)]],
+    constant HcGateCollapseParams& p [[buffer(3)]],
+    uint gid                    [[thread_position_in_grid]]
+) {
+    if (gid >= p.batch_m * p.h) return;
+    const uint m = gid / p.h;
+    const uint d = gid % p.h;
+    float acc = 0.0f;
+    for (uint s = 0; s < p.hc; ++s) {
+        const ulong idx = (ulong(m) * ulong(p.hc) + ulong(s)) * ulong(p.h) + ulong(d);
+        acc += hc_xn[idx] / (1.0f + exp(-hc_gate[idx]));
+    }
+    out_mixed[gid] = acc * p.inv_hc;
+}
+
+struct HcCombineParams { uint batch_m; uint hc; uint h; uint inj_stride; uint inj_col_off; };
+kernel void prt_hc_combine(
+    device float* res_hc        [[buffer(0)]],
+    device const float* blk_out [[buffer(1)]],
+    device const float* inj     [[buffer(2)]],
+    constant HcCombineParams& p [[buffer(3)]],
+    uint gid                    [[thread_position_in_grid]]
+) {
+    if (gid >= p.batch_m * p.hc * p.h) return;
+    const uint d   = gid % p.h;
+    const uint tmp = gid / p.h;
+    const uint s   = tmp % p.hc;
+    const uint m   = tmp / p.hc;
+    const float w  = 2.0f / (1.0f + exp(-inj[ulong(m) * ulong(p.inj_stride) + ulong(p.inj_col_off + s)]));
+    res_hc[gid] = fma(w, blk_out[ulong(m) * ulong(p.h) + ulong(d)], res_hc[gid]);
+}
+
+// FUSED Qwen4 HC SiLU(hc_lo_raw) + W_up(Q4_0) + Sigmoid-Gate Collapse (saves 160 barriers + 5MB DRAM/tok!)
+struct HcUpCollapseParams {
+    ulong wu_off;
+    uint batch_m; uint hc; uint h; uint hc_lr; uint raw_stride;
+    float inv_hc;
+};
+kernel void prt_hc_silu_up_collapse_q4_0(
+    device const uchar* w_raw     [[buffer(0)]],
+    device const float* hc_lo_raw [[buffer(1)]],
+    device const float* hc_xn     [[buffer(2)]],
+    device float* out_mixed       [[buffer(3)]],
+    constant HcUpCollapseParams& p [[buffer(4)]],
+    uint3 tgid                    [[threadgroup_position_in_grid]],
+    uint tiisg                    [[thread_index_in_simdgroup]]
+) {
+    const uint d = tgid.x, m = tgid.y;
+    if (d >= p.h || m >= p.batch_m) return;
+    const uint nb = p.hc_lr >> 5;
+    const ulong rstride = ulong(nb) * 18ul;
+    const uint bl = tiisg >> 2, sl = tiisg & 3u, xs = sl * 4u;
+    const ulong qs = 2ul + ulong(sl) * 4ul;
+    device const float* xm = hc_lo_raw + ulong(m) * ulong(p.raw_stride);
+    device const uchar* wb = w_raw + p.wu_off;
+
+    if (nb == 8u) {
+        const uint off_l = (bl << 5) + xs;
+        float4 xl = *reinterpret_cast<device const packed_float4*>(xm + off_l);
+        float4 xh = *reinterpret_cast<device const packed_float4*>(xm + off_l + 16u);
+        xl = xl / (1.0f + exp(-xl));
+        xh = xh / (1.0f + exp(-xh));
+        const float4 xhs = xh * (1.0f / 16.0f);
+        const float  sx  = -8.0f * ((xl.x + xl.y) + (xl.z + xl.w) + (xh.x + xh.y) + (xh.z + xh.w));
+        const ulong boff = ulong(bl) * 18ul;
+        float mixed = 0.0f;
+        for (uint s = 0; s < p.hc; ++s) {
+            device const uchar* rp = wb + ulong(s * p.h + d) * rstride + boff;
+            const uchar4 q = *reinterpret_cast<device const packed_uchar4*>(rp + qs);
+            const float acc = float(*reinterpret_cast<device const half*>(rp)) *
+                              (dot(float4(q & 0x0Fu), xl) + dot(float4(q & 0xF0u), xhs) + sx);
+            const float g = simd_sum(acc);
+            if (tiisg == 0) {
+                mixed += hc_xn[(ulong(m) * ulong(p.hc) + ulong(s)) * ulong(p.h) + ulong(d)] / (1.0f + exp(-g));
+            }
+        }
+        if (tiisg == 0) out_mixed[ulong(m) * ulong(p.h) + ulong(d)] = mixed * p.inv_hc;
+        return;
+    }
+
+    float mixed = 0.0f;
+    for (uint s = 0; s < p.hc; ++s) {
+        device const uchar* base = wb + ulong(s * p.h + d) * rstride;
+        float acc = 0.0f;
+        for (uint b = bl; b < nb; b += 8u) {
+            const uint off_l = (b << 5) + xs;
+            float4 xl = *reinterpret_cast<device const packed_float4*>(xm + off_l);
+            float4 xh = *reinterpret_cast<device const packed_float4*>(xm + off_l + 16u);
+            xl = xl / (1.0f + exp(-xl));
+            xh = xh / (1.0f + exp(-xh));
+            const float4 xhs = xh * (1.0f / 16.0f);
+            const float  sx  = -8.0f * ((xl.x + xl.y) + (xl.z + xl.w) + (xh.x + xh.y) + (xh.z + xh.w));
+            device const uchar* rp = base + ulong(b) * 18ul;
+            const uchar4 q = *reinterpret_cast<device const packed_uchar4*>(rp + qs);
+            acc = fma(float(*reinterpret_cast<device const half*>(rp)),
+                      dot(float4(q & 0x0Fu), xl) + dot(float4(q & 0xF0u), xhs) + sx, acc);
+        }
+        const float g = simd_sum(acc);
+        if (tiisg == 0) {
+            mixed += hc_xn[(ulong(m) * ulong(p.hc) + ulong(s)) * ulong(p.h) + ulong(d)] / (1.0f + exp(-g));
+        }
+    }
+    if (tiisg == 0) out_mixed[ulong(m) * ulong(p.h) + ulong(d)] = mixed * p.inv_hc;
+}
+
+struct PleGateParams { uint batch_m; uint hc; uint h; float inv_sqrt_h; };
+kernel void prt_ple_gate(
+    device const float* ple_k [[buffer(0)]],
+    device const float* ple_q [[buffer(1)]],
+    device const float* ple_v [[buffer(2)]],
+    device float* ple_gv      [[buffer(3)]],
+    constant PleGateParams& p [[buffer(4)]],
+    uint3 tgid                [[threadgroup_position_in_grid]],
+    uint tid                  [[thread_index_in_threadgroup]],
+    uint tiisg                [[thread_index_in_simdgroup]],
+    uint sgitg                [[simdgroup_index_in_threadgroup]]
+) {
+    const uint s = tgid.x, m = tgid.y;
+    if (s >= p.hc || m >= p.batch_m) return;
+    const ulong off = (ulong(m) * ulong(p.hc) + ulong(s)) * ulong(p.h);
+    device const float* ks = ple_k + off;
+    device const float* qs = ple_q + off;
+    float dp = 0.0f;
+    for (uint i = tid; i < p.h; i += 128u) dp = fma(ks[i], qs[i], dp);
+    dp = simd_sum(dp);
+    threadgroup float sbuf[4];
+    if (tiisg == 0) sbuf[sgitg] = dp;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float sv  = ((sbuf[0] + sbuf[1]) + (sbuf[2] + sbuf[3])) * p.inv_sqrt_h;
+    const float mag = sqrt(max(fabs(sv), 1e-6f));
+    const float sgn = (sv > 0.0f) ? 1.0f : ((sv < 0.0f) ? -1.0f : 0.0f);
+    const float gate = 1.0f / (1.0f + exp(-(sgn * mag)));
+    device const float* vm = ple_v + ulong(m) * ulong(p.h);
+    device float* gvs = ple_gv + off;
+    for (uint i = tid; i < p.h; i += 128u) gvs[i] = vm[i] * gate;
+}
+
+struct PleConvParams {
+    ulong cw_off;
+    uint batch_m; uint hc_dim; uint kern; uint dil; uint hist; uint cw_is_f16;
+};
+kernel void prt_ple_dilated_conv_add(
+    device const float* ple_cn [[buffer(0)]],
+    device const float* ple_gv [[buffer(1)]],
+    device const uchar* w_raw  [[buffer(2)]],
+    device float* ple_state    [[buffer(3)]],
+    device float* res_hc       [[buffer(4)]],
+    constant PleConvParams& p  [[buffer(5)]],
+    uint c                     [[thread_position_in_grid]]
+) {
+    if (c >= p.hc_dim) return;
+    float wc[8];
+    if (p.cw_is_f16 != 0u) {
+        device const half* wh = reinterpret_cast<device const half*>(w_raw + p.cw_off) + ulong(c) * ulong(p.kern);
+        for (uint k = 0; k < p.kern; ++k) wc[k] = float(wh[k]);
+    } else {
+        device const float* wf = reinterpret_cast<device const float*>(w_raw + p.cw_off) + ulong(c) * ulong(p.kern);
+        for (uint k = 0; k < p.kern; ++k) wc[k] = wf[k];
+    }
+    float hs[16];
+    for (uint k = 0; k < p.hist; ++k) hs[k] = ple_state[ulong(k) * ulong(p.hc_dim) + ulong(c)];
+
+    for (uint t = 0; t < p.batch_m; ++t) {
+        const ulong idx = ulong(t) * ulong(p.hc_dim) + ulong(c);
+        const float nt = ple_cn[idx];
+        float acc = wc[p.kern - 1u] * nt;
+        for (uint k = 0; k + 1u < p.kern; ++k) {
+            const uint tap = p.hist - (p.kern - 1u - k) * p.dil;
+            acc = fma(wc[k], hs[tap], acc);
+        }
+        const float co = acc / (1.0f + exp(-acc));
+        res_hc[idx] += ple_gv[idx] + co;
+        if (p.hist > 0u) {
+            for (uint k = 0; k + 1u < p.hist; ++k) hs[k] = hs[k + 1u];
+            hs[p.hist - 1u] = nt;
+        }
+    }
+    for (uint k = 0; k < p.hist; ++k) ple_state[ulong(k) * ulong(p.hc_dim) + ulong(c)] = hs[k];
 }
 
 // ============================================================================
@@ -1920,17 +2692,39 @@ struct Lfm2ConvParamsHost {
 };
 struct Q35ConvL2ParamsHost {
     uint64_t cw_off, cs_off;
-    uint32_t batch_m, conv_ch, Kc, Hk, Hv, Sk, Sv;
+    uint32_t batch_m, conv_ch, Kc, Hk, Hv, Sk, Sv, src_stride;
     float eps;
 };
 struct Q35DeltaFusedParamsHost {
     uint64_t s_off, dt_off, a_off, nw_off;
-    uint32_t batch_m, conv_ch, Hk, Hv, Sk, Sv;
+    uint32_t batch_m, conv_ch, Hk, Hv, Sk, Sv, ab_stride, alpha_col_off;
     float out_scale, eps;
 };
-struct Q35GatedNormParamsHost { uint64_t nw_off; uint32_t batch_m, Hv, Sv; float eps; };
+struct Q35GatedNormParamsHost {
+    uint64_t nw_off;
+    uint32_t batch_m, Hv, Sv, z_stride, z_col_off, use_sigmoid;
+    float eps;
+};
+struct MoeTopkParamsHost { uint32_t batch_m, n_exp, top_k; float weight_scale; };
+struct MoeGateUpParamsHost {
+    uint64_t wg_off, wu_off, wg_exp_stride, wu_exp_stride, wg_row_stride, wu_row_stride;
+    uint32_t batch_m, top_k, e_ffn, h;
+};
+struct MoeDownParamsHost {
+    uint64_t wd_off, wd_exp_stride, wd_row_stride;
+    uint32_t batch_m, top_k, e_ffn, h, has_shared, has_shared_gate, add_residual;
+    float res_scale;
+};
+struct HcInitParamsHost { uint32_t batch_m, hc, h; };
+struct HcNormParamsHost { uint64_t w_off; uint32_t batch_m, hc, h; float eps; };
+struct HcSplitSiluParamsHost { uint32_t batch_m, hc_lr, hc, has_inj; };
+struct HcGateCollapseParamsHost { uint32_t batch_m, hc, h; float inv_hc; };
+struct HcCombineParamsHost { uint32_t batch_m, hc, h, inj_stride, inj_col_off; };
+struct HcUpCollapseParamsHost { uint64_t wu_off; uint32_t batch_m, hc, h, hc_lr, raw_stride; float inv_hc; };
+struct PleGateParamsHost { uint32_t batch_m, hc, h; float inv_sqrt_h; };
+struct PleConvParamsHost { uint64_t cw_off; uint32_t batch_m, hc_dim, kern, dil, hist, cw_is_f16; };
 
-static constexpr uint32_t kNumSpecTypes = 7u;
+static constexpr uint32_t kNumSpecTypes = 10u;
 static int tensor_type_to_slot(TensorType t) noexcept {
     switch (t) {
         case TensorType::F32:  return 0;
@@ -1940,11 +2734,14 @@ static int tensor_type_to_slot(TensorType t) noexcept {
         case TensorType::Q4_K: return 4;
         case TensorType::Q6_K: return 5;
         case TensorType::BF16: return 6;
+        case TensorType::Q4_1: return 7;
+        case TensorType::Q5_0: return 8;
+        case TensorType::Q5_K: return 9;
     }
     return -1;
 }
 static uint32_t slot_to_wt_code(int slot) noexcept {
-    static constexpr uint32_t kCodes[kNumSpecTypes] = { 0u, 1u, 2u, 8u, 12u, 14u, 30u };
+    static constexpr uint32_t kCodes[kNumSpecTypes] = { 0u, 1u, 2u, 8u, 12u, 14u, 30u, 3u, 6u, 13u };
     return (slot >= 0 && slot < int(kNumSpecTypes)) ? kCodes[slot] : 0u;
 }
 
@@ -2026,6 +2823,9 @@ public:
             const uintptr_t aligned_addr = raw_addr & ~(static_cast<uintptr_t>(page_sz - 1));
             const size_t prefix = static_cast<size_t>(raw_addr - aligned_addr);
             const size_t aligned_len = (byte_len + prefix + page_sz - 1) & ~(page_sz - 1);
+            if (aligned_len > static_cast<size_t>([device_ maxBufferLength])) {
+                return;
+            }
 
             for (auto& reg : mmap_regions_) {
                 if (reg.base == reinterpret_cast<const uint8_t*>(aligned_addr) && reg.len == aligned_len) return;
@@ -2050,7 +2850,10 @@ public:
         uint64_t /*max_gpu_budget_bytes*/
     ) override {
         (void)max_context_tokens;
-        if (!device_ || desc.n_layers == 0 || !desc.layers || !desc.output_norm.data || !desc.output_weight.data) {
+        const bool has_out_norm = desc.is_qwen4
+            ? (desc.hc_head_norm.data && desc.hc_head_down.data && desc.hc_head_up.data)
+            : (desc.output_norm.data != nullptr);
+        if (!device_ || desc.n_layers == 0 || !desc.layers || !has_out_norm || !desc.output_weight.data) {
             return false;
         }
         id<MTLBuffer> main_wbuf = nil;
@@ -2072,26 +2875,47 @@ public:
         };
 
         const uint32_t h   = desc.hidden_dim;
-        const uint32_t ffn = desc.ffn_dim;
+        const uint32_t ffn = std::max({desc.ffn_dim, desc.expert_ffn_dim, desc.shared_ffn_dim});
         const uint32_t hd  = desc.head_dim;
         const uint32_t nh  = desc.n_heads;
         const uint32_t nkv = desc.n_kv_heads;
         const uint32_t q_dim = nh * hd;
         const uint32_t kv_dim = nkv * hd;
+        const uint32_t hc = desc.is_qwen4 ? desc.hc_mult : 1u;
+        const uint32_t hc_dim = hc * h;
+        const uint32_t hc_lr = desc.hc_low_rank;
         if ((hd % 32u) != 0 || hd > 256u) return false;
-        if (!check_ref(desc.output_norm, true) || !check_linear(desc.output_weight, h, true)) return false;
+        if (!check_linear(desc.output_weight, h, true)) return false;
+        if (desc.is_qwen4) {
+            if (hc == 0 || hc > 8u || hc_lr == 0) return false;
+            if (!check_ref(desc.hc_head_norm, true) ||
+                !check_linear(desc.hc_head_down, hc_dim, true) ||
+                !check_linear(desc.hc_head_up, hc_lr, true)) return false;
+        } else {
+            if (!check_ref(desc.output_norm, true)) return false;
+        }
 
         const uint32_t conv_ch = desc.hybrid_lfm2
             ? h : (2u * desc.ssm_n_k_heads * desc.ssm_head_k_dim + desc.ssm_n_v_heads * desc.ssm_head_v_dim);
         const uint32_t value_dim = desc.ssm_n_v_heads * desc.ssm_head_v_dim;
-        if (desc.hybrid_qwen35 && ((desc.ssm_head_k_dim % 32u) != 0 || desc.ssm_head_k_dim > 256u ||
-                                   (desc.ssm_head_v_dim % 32u) != 0 || desc.ssm_head_v_dim > 256u ||
-                                   desc.ssm_conv_kernel > 7u)) {
+        if ((desc.hybrid_qwen35 || desc.is_qwen4) &&
+            ((desc.ssm_head_k_dim % 32u) != 0 || desc.ssm_head_k_dim > 256u ||
+             (desc.ssm_head_v_dim % 32u) != 0 || desc.ssm_head_v_dim > 256u ||
+             desc.ssm_conv_kernel > 7u)) {
             return false;
         }
         if (desc.hybrid_lfm2 && desc.ssm_conv_kernel > 5u) return false;
+        if (desc.is_moe && (desc.n_experts == 0 || desc.n_experts > 512u || desc.n_experts_used == 0 || desc.n_experts_used > 16u)) {
+            return false;
+        }
+        if (desc.has_ple) {
+            const uint32_t hist = (desc.ple_conv_kernel > 0 ? (desc.ple_conv_kernel - 1u) : 0u) * desc.ple_ngram_size;
+            if (desc.ple_conv_kernel == 0 || desc.ple_conv_kernel > 8u || hist > 16u) return false;
+        }
 
         bool used_types[kNumSpecTypes] = { false };
+        bool used_moe_gu[kNumSpecTypes][kNumSpecTypes] = { { false } };
+        bool used_moe_dn[kNumSpecTypes] = { false };
         auto mark_type = [&](const GraphTensorRef& r) {
             if (!r.data) return;
             int sl = tensor_type_to_slot(r.type);
@@ -2100,19 +2924,60 @@ public:
 
         std::vector<LlmLayerGraphDesc> layers_copy(desc.layers, desc.layers + desc.n_layers);
         mark_type(desc.output_weight);
+        if (desc.is_qwen4) { mark_type(desc.hc_head_down); mark_type(desc.hc_head_up); }
+        bool any_merged_qkvz = false;
         for (uint32_t l = 0; l < desc.n_layers; ++l) {
             const auto& lw = layers_copy[l];
-            if (!check_ref(lw.attn_norm, true)) return false;
-            if (desc.hybrid_qwen35) {
-                if (!check_ref(lw.post_attn_norm, true)) return false;
+            if (desc.is_qwen4) {
+                if (desc.has_ple && l == desc.ple_layer) {
+                    if (!check_linear(lw.ple_key, desc.ple_dim, true) ||
+                        !check_linear(lw.ple_value, desc.ple_dim, true) ||
+                        !check_ref(lw.ple_norm_key, true) || !check_ref(lw.ple_norm_query, true) ||
+                        !check_ref(lw.ple_norm_conv, true) || !check_ref(lw.ple_conv1d, true)) return false;
+                    mark_type(lw.ple_key); mark_type(lw.ple_value);
+                }
+                auto check_hc_pair = [&](const GraphTensorRef& hn, const GraphTensorRef& hd_w,
+                                         const GraphTensorRef& hu, const GraphTensorRef& hi,
+                                         const GraphTensorRef& hdi) -> bool {
+                    if (!check_ref(hn, true) || !check_linear(hu, hc_lr, true)) return false;
+                    if (hdi.data) {
+                        if (!check_linear(hdi, hc_dim, true)) return false;
+                        mark_type(hdi);
+                    } else {
+                        if (!check_linear(hd_w, hc_dim, true) || !check_linear(hi, hc_dim, true)) return false;
+                        mark_type(hd_w); mark_type(hi);
+                    }
+                    mark_type(hu);
+                    return true;
+                };
+                if (!check_hc_pair(lw.hc_attn_norm, lw.hc_attn_down, lw.hc_attn_up, lw.hc_attn_inject, lw.hc_attn_down_inject)) return false;
+                if (!check_hc_pair(lw.hc_ffn_norm,  lw.hc_ffn_down,  lw.hc_ffn_up,  lw.hc_ffn_inject,  lw.hc_ffn_down_inject))  return false;
+            } else {
+                if (!check_ref(lw.attn_norm, true)) return false;
+            }
+
+            if (desc.hybrid_qwen35 || desc.is_qwen4) {
+                if (!desc.is_qwen4 && !check_ref(lw.post_attn_norm, true)) return false;
                 if (lw.is_recurrent) {
-                    if (!check_linear(lw.ssm_qkv, h, true) || !check_linear(lw.ssm_z, h, true) ||
-                        !check_linear(lw.ssm_alpha, h, true) || !check_linear(lw.ssm_beta, h, true) ||
-                        !check_ref(lw.ssm_a, true) || !check_ref(lw.ssm_dt_bias, true) ||
+                    if (lw.ssm_qkv_gate.data) {
+                        if (!check_linear(lw.ssm_qkv_gate, h, true)) return false;
+                        mark_type(lw.ssm_qkv_gate);
+                        any_merged_qkvz = true;
+                    } else {
+                        if (!check_linear(lw.ssm_qkv, h, true) || !check_linear(lw.ssm_z, h, true)) return false;
+                        mark_type(lw.ssm_qkv); mark_type(lw.ssm_z);
+                    }
+                    if (lw.ssm_beta_alpha.data) {
+                        if (!check_linear(lw.ssm_beta_alpha, h, true)) return false;
+                        mark_type(lw.ssm_beta_alpha);
+                    } else {
+                        if (!check_linear(lw.ssm_alpha, h, true) || !check_linear(lw.ssm_beta, h, true)) return false;
+                        mark_type(lw.ssm_alpha); mark_type(lw.ssm_beta);
+                    }
+                    if (!check_ref(lw.ssm_a, true) || !check_ref(lw.ssm_dt_bias, true) ||
                         !check_ref(lw.ssm_conv1d, true) || !check_ref(lw.ssm_norm, true) ||
                         !check_linear(lw.ssm_out, value_dim, true)) return false;
-                    mark_type(lw.ssm_qkv); mark_type(lw.ssm_z); mark_type(lw.ssm_alpha);
-                    mark_type(lw.ssm_beta); mark_type(lw.ssm_out);
+                    mark_type(lw.ssm_out);
                 } else {
                     if (!check_linear(lw.wq, h, true) || !check_linear(lw.wk, h, true) || !check_linear(lw.wv, h, true) ||
                         !check_ref(lw.q_norm, true) || !check_ref(lw.k_norm, true) ||
@@ -2139,10 +3004,38 @@ public:
                     !check_linear(lw.wo, q_dim, true)) return false;
                 mark_type(lw.wq); mark_type(lw.wk); mark_type(lw.wv); mark_type(lw.wo);
             }
-            if (!check_linear(lw.w_gate, h, true) || !check_linear(lw.w_up, h, true) || !check_linear(lw.w_down, ffn, true)) {
-                return false;
+
+            if (desc.is_moe && lw.ffn_gate_inp.data) {
+                if (!check_linear(lw.ffn_gate_inp, h, true) ||
+                    !check_linear(lw.ffn_down_exps, desc.expert_ffn_dim, true)) return false;
+                mark_type(lw.ffn_gate_inp);
+                int sg = -1, su = -1;
+                if (lw.ffn_gate_up_exps.data) {
+                    if (!check_linear(lw.ffn_gate_up_exps, h, true)) return false;
+                    sg = su = tensor_type_to_slot(lw.ffn_gate_up_exps.type);
+                } else {
+                    if (!check_linear(lw.ffn_gate_exps, h, true) || !check_linear(lw.ffn_up_exps, h, true)) return false;
+                    sg = tensor_type_to_slot(lw.ffn_gate_exps.type);
+                    su = tensor_type_to_slot(lw.ffn_up_exps.type);
+                }
+                int sd = tensor_type_to_slot(lw.ffn_down_exps.type);
+                if (sg < 0 || su < 0 || sd < 0) return false;
+                used_moe_gu[sg][su] = true;
+                used_moe_dn[sd] = true;
+                if (lw.ffn_gate_shexp.data && lw.ffn_up_shexp.data && lw.ffn_down_shexp.data) {
+                    if (!check_linear(lw.ffn_gate_shexp, h, true) ||
+                        !check_linear(lw.ffn_up_shexp, h, true) ||
+                        !check_linear(lw.ffn_down_shexp, desc.shared_ffn_dim, true) ||
+                        !check_linear(lw.ffn_gate_inp_shexp, h, false)) return false;
+                    mark_type(lw.ffn_gate_shexp); mark_type(lw.ffn_up_shexp);
+                    mark_type(lw.ffn_down_shexp); mark_type(lw.ffn_gate_inp_shexp);
+                }
+            } else {
+                if (!check_linear(lw.w_gate, h, true) || !check_linear(lw.w_up, h, true) || !check_linear(lw.w_down, ffn, true)) {
+                    return false;
+                }
+                mark_type(lw.w_gate); mark_type(lw.w_up); mark_type(lw.w_down);
             }
-            mark_type(lw.w_gate); mark_type(lw.w_up); mark_type(lw.w_down);
         }
 
         // Pre-warm ONLY the specialized PSOs actually needed by this model (0 allocs during decode!)
@@ -2157,13 +3050,40 @@ public:
                 else if (sl == 3) { get_q8_0_mv_rms(); get_q8_0_gu_rms(); }
                 else if (sl == 4) { get_q4_k_mv_rms(); get_q4_k_gu_rms(); }
                 else if (sl == 5) { get_q6_k_mv_rms(); }
+                else if (sl == 7) { if (!get_q4_1_mv_pso(false) || !get_q4_1_mv_pso(true)) return false; }
+                else if (sl == 8) { if (!get_q5_0_mv_pso(false) || !get_q5_0_mv_pso(true)) return false; }
+                else if (sl == 9) { if (!get_q5_k_mv_pso(false) || !get_q5_k_mv_pso(true)) return false; }
                 else if (sl == 0 || sl == 1 || sl == 6) {
                     if (!get_float_mv_pso(sl, false) || !get_float_mv_pso(sl, true)) return false;
                 }
             }
+            if (desc.is_moe) {
+                if (!pso_moe_topk_) pso_moe_topk_ = make_pso(@"prt_moe_topk_softmax");
+                if (!pso_moe_topk_) return false;
+                for (int sg = 0; sg < int(kNumSpecTypes); ++sg) {
+                    for (int su = 0; su < int(kNumSpecTypes); ++su) {
+                        if (used_moe_gu[sg][su] && !get_moe_gu_pso(sg, su)) return false;
+                    }
+                    if (used_moe_dn[sg] && !get_moe_down_pso(sg)) return false;
+                }
+            }
+            if (desc.is_qwen4) {
+                if (!pso_hc_init_)          pso_hc_init_          = make_pso(@"prt_hc_init");
+                if (!pso_hc_norm_)          pso_hc_norm_          = make_pso(@"prt_hc_norm");
+                if (!pso_hc_split_silu_)    pso_hc_split_silu_    = make_pso(@"prt_hc_split_silu");
+                if (!pso_hc_gate_collapse_) pso_hc_gate_collapse_ = make_pso(@"prt_hc_gate_collapse");
+                if (!pso_hc_combine_)       pso_hc_combine_       = make_pso(@"prt_hc_combine");
+                if (!pso_hc_up_collapse_q4_) pso_hc_up_collapse_q4_ = make_pso(@"prt_hc_silu_up_collapse_q4_0");
+                if (!pso_hc_init_ || !pso_hc_norm_ || !pso_hc_split_silu_ || !pso_hc_gate_collapse_ || !pso_hc_combine_) return false;
+                if (desc.has_ple) {
+                    if (!pso_ple_gate_) pso_ple_gate_ = make_pso(@"prt_ple_gate");
+                    if (!pso_ple_conv_) pso_ple_conv_ = make_pso(@"prt_ple_dilated_conv_add");
+                    if (!pso_ple_gate_ || !pso_ple_conv_) return false;
+                }
+            }
             int out_sl = tensor_type_to_slot(desc.output_weight.type);
             if (out_sl >= 0) {
-                get_lm_argmax_pso(out_sl, true);
+                get_lm_argmax_pso(out_sl, !desc.is_qwen4);
                 get_sparse_pso(out_sl);
             }
         }
@@ -2177,10 +3097,12 @@ public:
             return r;
         };
 
-        const size_t big_w = desc.hybrid_qwen35
-            ? std::max<size_t>(conv_ch, 2ULL * q_dim)
+        const size_t qkv_w = any_merged_qkvz ? (size_t(conv_ch) + value_dim) : size_t(conv_ch);
+        size_t big_w = (desc.hybrid_qwen35 || desc.is_qwen4)
+            ? std::max<size_t>(qkv_w, 2ULL * q_dim)
             : (desc.hybrid_lfm2 ? std::max<size_t>(3ULL * h, q_dim) : q_dim);
-        const size_t mid_w = desc.hybrid_qwen35 ? std::max<size_t>(value_dim, q_dim) : q_dim;
+        if (desc.is_qwen4) big_w = std::max<size_t>(big_w, hc_dim);
+        const size_t mid_w = (desc.hybrid_qwen35 || desc.is_qwen4) ? std::max<size_t>(value_dim, q_dim) : q_dim;
 
         GraphScratchLayout lay {};
         lay.x        = reserve(size_t(max_m) * h * sizeof(float));
@@ -2193,17 +3115,36 @@ public:
         lay.gate     = reserve(size_t(max_m) * ffn * sizeof(float));
         lay.up       = reserve(size_t(max_m) * ffn * sizeof(float));
         lay.act      = reserve(size_t(max_m) * ffn * sizeof(float));
-        if (desc.hybrid_qwen35) {
+        if (desc.hybrid_qwen35 || desc.is_qwen4) {
             lay.conv_out = reserve(size_t(max_m) * conv_ch * sizeof(float));
             lay.alpha    = reserve(size_t(max_m) * desc.ssm_n_v_heads * sizeof(float));
-            lay.beta     = reserve(size_t(max_m) * desc.ssm_n_v_heads * sizeof(float));
+            lay.beta     = reserve(size_t(max_m) * 2ULL * desc.ssm_n_v_heads * sizeof(float));
+        }
+        if (desc.is_moe) {
+            lay.moe_logits  = reserve(size_t(max_m) * desc.n_experts * sizeof(float));
+            lay.moe_ids     = reserve(size_t(max_m) * desc.n_experts_used * sizeof(uint32_t));
+            lay.moe_w       = reserve(size_t(max_m) * desc.n_experts_used * sizeof(float));
+            lay.moe_act     = reserve(size_t(max_m) * desc.n_experts_used * desc.expert_ffn_dim * sizeof(float));
+            lay.moe_sh_out  = reserve(size_t(max_m) * h * sizeof(float));
+            lay.moe_sh_gate = reserve(size_t(max_m) * sizeof(float));
+        }
+        if (desc.is_qwen4) {
+            lay.res_hc    = reserve(size_t(max_m) * hc_dim * sizeof(float));
+            lay.hc_xn     = reserve(size_t(max_m) * hc_dim * sizeof(float));
+            lay.hc_gate   = reserve(size_t(max_m) * hc_dim * sizeof(float));
+            lay.hc_lo_raw = reserve(size_t(max_m) * (hc_lr + hc) * sizeof(float));
+            lay.hc_lo     = reserve(size_t(max_m) * hc_lr * sizeof(float));
+            lay.hc_inj    = reserve(size_t(max_m) * hc * sizeof(float));
+            if (desc.has_ple) {
+                lay.ple_emb = reserve(size_t(max_m) * desc.ple_dim * sizeof(float));
+            }
         }
         lay.pos4d    = reserve(desc.use_imrope ? (size_t(max_m) * 4ULL * sizeof(int32_t)) : 256ULL);
         lay.ds_buf   = reserve(desc.use_imrope ? (size_t(max_m) * 3ULL * h * sizeof(float)) : 256ULL);
         lay.row_ids  = reserve(size_t(desc.vocab_size) * sizeof(uint32_t));
         lay.logits   = reserve(4ULL * desc.vocab_size * sizeof(float));
-        lay.am_part  = reserve(2048ULL * 8ULL); // up to 2048 ArgmaxPair (16 KB)
-        lay.am_out   = reserve(256ULL);        // final uint32_t token ID
+        lay.am_part  = reserve(2048ULL * 8ULL);
+        lay.am_out   = reserve(256ULL);
         if (desc.hybrid_lfm2) {
             const uint32_t n_rec = [&]() { uint32_t c = 0; for (auto& lw : layers_copy) if (lw.is_recurrent) ++c; return c; }();
             const size_t snap_bytes = 4ULL * n_rec * (desc.ssm_conv_kernel > 0 ? desc.ssm_conv_kernel - 1u : 1u) * h * sizeof(float);
@@ -2241,9 +3182,14 @@ public:
         if (!kv_buf) return false;
 
         id<MTLBuffer> rec_buf = nil;
-        if (graph_desc_.hybrid_qwen35 || graph_desc_.hybrid_lfm2) {
+        if (graph_desc_.hybrid_qwen35 || graph_desc_.hybrid_lfm2 || graph_desc_.is_qwen4) {
             rec_buf = bind_nocopy_cached(rp.kv_cache->recurrent_data(), rp.kv_cache->recurrent_mmap_bytes());
             if (!rec_buf) return false;
+        }
+        id<MTLBuffer> ple_buf = nil;
+        if (graph_desc_.is_qwen4 && graph_desc_.has_ple && rp.ple_emb) {
+            ple_buf = bind_nocopy_cached(rp.kv_cache->ple_conv_state(), rp.kv_cache->ple_conv_mmap_bytes());
+            if (!ple_buf) return false;
         }
 
         const auto& gd = graph_desc_;
@@ -2256,6 +3202,9 @@ public:
         const uint32_t hd  = gd.head_dim;
         const uint32_t q_dim  = nh * hd;
         const uint32_t kv_dim = nkv * hd;
+        const uint32_t hc     = gd.is_qwen4 ? gd.hc_mult : 1u;
+        const uint32_t hc_dim = hc * h;
+        const uint32_t hc_lr  = gd.hc_low_rank;
         const uint32_t is_q4_kv = rp.kv_cache->is_q4_kv() ? 1u : 0u;
         const uint64_t kv_layer_stride = rp.kv_cache->raw_kv_layer_stride_bytes();
         const uint64_t kv_half_bytes   = rp.kv_cache->raw_kv_half_bytes();
@@ -2263,6 +3212,9 @@ public:
 
         auto* sb_bytes = static_cast<uint8_t*>([graph_scratch_ contents]);
         std::memcpy(sb_bytes + L.x, rp.input_embeds, size_t(M) * h * sizeof(float));
+        if (gd.is_qwen4 && gd.has_ple && rp.ple_emb) {
+            std::memcpy(sb_bytes + L.ple_emb, rp.ple_emb, size_t(M) * gd.ple_dim * sizeof(float));
+        }
         if (rp.pos_4d && gd.use_imrope) {
             std::memcpy(sb_bytes + L.pos4d, rp.pos_4d, size_t(M) * 4ULL * sizeof(int32_t));
         }
@@ -2280,9 +3232,10 @@ public:
         if (use_sparse) {
             std::memcpy(sb_bytes + L.row_ids, rp.active_logit_rows, size_t(rp.num_active_logit_rows) * sizeof(uint32_t));
         }
+        const int lm_rms_idx = gd.is_qwen4 ? 0 : 1;
         const bool do_gpu_argmax = (rp.out_argmax_token && rp.out_argmax_computed &&
                                     !rp.compute_all_logits && !use_sparse &&
-                                    out_slot >= 0 && pso_lm_argmax_rms_[out_slot] != nil);
+                                    out_slot >= 0 && pso_lm_argmax_[lm_rms_idx][out_slot] != nil);
         const bool need_logits = (rp.out_logits != nullptr) || do_gpu_argmax;
 
         id<MTLComputePipelineState> gqa_pso = get_gqa_pso(hd);
@@ -2300,6 +3253,7 @@ public:
             id<MTLResource> res_scratch = graph_scratch_;
             id<MTLResource> res_s_kv[2]  = { graph_scratch_, kv_buf };
             id<MTLResource> res_s_rec[2] = { graph_scratch_, rec_buf };
+            id<MTLResource> res_s_ple[2] = { graph_scratch_, ple_buf };
             auto barrier = [&]() {
                 [enc memoryBarrierWithResources:&res_scratch count:1];
             };
@@ -2308,6 +3262,9 @@ public:
             };
             auto barrier_rec = [&]() {
                 [enc memoryBarrierWithResources:res_s_rec count:2];
+            };
+            auto barrier_ple = [&]() {
+                [enc memoryBarrierWithResources:res_s_ple count:2];
             };
 
             auto enc_rmsnorm = [&](size_t x_off, const GraphTensorRef& w, size_t y_off, uint32_t rows, uint32_t dim) {
@@ -2351,8 +3308,11 @@ public:
                     id<MTLComputePipelineState> pso = nil;
                     const uint32_t rows_per_tg = 2u;
                     if      (w.type == TensorType::Q4_0) pso = pso_q4_0_mv_[ri];
+                    else if (w.type == TensorType::Q4_1) pso = pso_q4_1_mv_[ri];
+                    else if (w.type == TensorType::Q5_0) pso = pso_q5_0_mv_[ri];
                     else if (w.type == TensorType::Q8_0) pso = pso_q8_0_mv_[ri];
                     else if (w.type == TensorType::Q4_K) pso = pso_q4_k_mv_[ri];
+                    else if (w.type == TensorType::Q5_K) pso = pso_q5_k_mv_[ri];
                     else if (w.type == TensorType::Q6_K) pso = pso_q6_k_mv_[ri];
                     else                                 pso = pso_float_mv_[ri][slot];
                     [enc setComputePipelineState:pso];
@@ -2403,6 +3363,204 @@ public:
                     barrier();
                 }
                 enc_linear(lw.w_down, L.act, L.x, M, h, ffn, 1u, res_scale);
+                barrier();
+            };
+
+            auto enc_moe_ffn = [&](const LlmLayerGraphDesc& lw, size_t x_in_off, size_t out_off,
+                                   bool add_residual, float res_scale) {
+                const uint32_t n_exp = gd.n_experts;
+                const uint32_t top_k = gd.n_experts_used;
+                const uint32_t e_ffn = gd.expert_ffn_dim;
+                const uint32_t s_ffn = gd.shared_ffn_dim;
+                const bool has_sh = (lw.ffn_gate_shexp.data && lw.ffn_up_shexp.data && lw.ffn_down_shexp.data);
+                const bool has_sh_gate = has_sh && (lw.ffn_gate_inp_shexp.data != nullptr);
+
+                // Step 1: Router + Shared Expert (fused gate+up+swiglu when M<8!) CONCURRENTLY!
+                const bool fused_sh_gu = (has_sh && M < 8u && lw.ffn_gate_shexp.type == lw.ffn_up_shexp.type &&
+                    (lw.ffn_gate_shexp.type == TensorType::Q4_0 || lw.ffn_gate_shexp.type == TensorType::Q8_0 ||
+                     lw.ffn_gate_shexp.type == TensorType::Q4_K));
+                enc_linear(lw.ffn_gate_inp, x_in_off, L.moe_logits, M, n_exp, h, 0u, 1.0f);
+                if (has_sh) {
+                    if (has_sh_gate) enc_linear(lw.ffn_gate_inp_shexp, x_in_off, L.moe_sh_gate, M, 1u, h, 0u, 1.0f);
+                    if (fused_sh_gu) {
+                        GateUpParamsHost gp { woff(lw.ffn_gate_shexp), woff(lw.ffn_up_shexp), 0ULL, M, s_ffn, h, gd.rms_eps };
+                        id<MTLComputePipelineState> pso = (lw.ffn_gate_shexp.type == TensorType::Q4_0) ? pso_q4_0_gu_[0]
+                            : ((lw.ffn_gate_shexp.type == TensorType::Q8_0) ? pso_q8_0_gu_[0] : pso_q4_k_gu_[0]);
+                        [enc setComputePipelineState:pso];
+                        [enc setBuffer:graph_wbuf_    offset:0        atIndex:0];
+                        [enc setBuffer:graph_scratch_ offset:x_in_off atIndex:1];
+                        [enc setBuffer:graph_scratch_ offset:L.act    atIndex:2];
+                        [enc setBytes:&gp length:sizeof(gp) atIndex:3];
+                        [enc dispatchThreadgroups:MTLSizeMake(s_ffn, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    } else {
+                        enc_linear(lw.ffn_gate_shexp, x_in_off, L.gate, M, s_ffn, h, 0u, 1.0f);
+                        enc_linear(lw.ffn_up_shexp,   x_in_off, L.up,   M, s_ffn, h, 0u, 1.0f);
+                    }
+                }
+                barrier();
+
+                // Step 2: Top-K Softmax + Shared Expert (Down if fused_sh_gu, else SwiGLU) CONCURRENTLY!
+                MoeTopkParamsHost tp { M, n_exp, top_k, gd.expert_weights_scale };
+                [enc setComputePipelineState:pso_moe_topk_];
+                [enc setBuffer:graph_scratch_ offset:L.moe_logits atIndex:0];
+                [enc setBuffer:graph_scratch_ offset:L.moe_ids    atIndex:1];
+                [enc setBuffer:graph_scratch_ offset:L.moe_w      atIndex:2];
+                [enc setBytes:&tp length:sizeof(tp) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                if (has_sh) {
+                    if (fused_sh_gu) {
+                        enc_linear(lw.ffn_down_shexp, L.act, L.moe_sh_out, M, h, s_ffn, 0u, 1.0f);
+                    } else {
+                        uint32_t n_el = M * s_ffn;
+                        [enc setComputePipelineState:pso_swiglu_];
+                        [enc setBuffer:graph_scratch_ offset:L.gate atIndex:0];
+                        [enc setBuffer:graph_scratch_ offset:L.up   atIndex:1];
+                        [enc setBuffer:graph_scratch_ offset:L.act  atIndex:2];
+                        [enc setBytes:&n_el length:sizeof(n_el) atIndex:3];
+                        [enc dispatchThreadgroups:MTLSizeMake((n_el + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    }
+                }
+                barrier();
+
+                // Step 3: Routed Experts Gate+Up+SwiGLU (NR=2!) + Shared Expert Down (if not already done) CONCURRENTLY!
+                const bool merged_gu = (lw.ffn_gate_up_exps.data != nullptr);
+                const TensorType tg = merged_gu ? lw.ffn_gate_up_exps.type : lw.ffn_gate_exps.type;
+                const TensorType tu = merged_gu ? lw.ffn_gate_up_exps.type : lw.ffn_up_exps.type;
+                const uint64_t rsg = tensor_row_bytes(tg, h);
+                const uint64_t rsu = tensor_row_bytes(tu, h);
+                const uint64_t wg_off = merged_gu ? woff(lw.ffn_gate_up_exps) : woff(lw.ffn_gate_exps);
+                const uint64_t wu_off = merged_gu ? (woff(lw.ffn_gate_up_exps) + uint64_t(e_ffn) * rsg) : woff(lw.ffn_up_exps);
+                const uint64_t eg_str = uint64_t(merged_gu ? (2u * e_ffn) : e_ffn) * rsg;
+                const uint64_t eu_str = uint64_t(merged_gu ? (2u * e_ffn) : e_ffn) * rsu;
+                MoeGateUpParamsHost gup { wg_off, wu_off, eg_str, eu_str, rsg, rsu, M, top_k, e_ffn, h };
+                [enc setComputePipelineState:pso_moe_gu_[tensor_type_to_slot(tg)][tensor_type_to_slot(tu)]];
+                [enc setBuffer:graph_wbuf_    offset:0         atIndex:0];
+                [enc setBuffer:graph_scratch_ offset:x_in_off  atIndex:1];
+                [enc setBuffer:graph_scratch_ offset:L.moe_ids atIndex:2];
+                [enc setBuffer:graph_scratch_ offset:L.moe_act atIndex:3];
+                [enc setBytes:&gup length:sizeof(gup) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake((e_ffn + 1u) / 2u, top_k, M) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                if (has_sh && !fused_sh_gu) {
+                    enc_linear(lw.ffn_down_shexp, L.act, L.moe_sh_out, M, h, s_ffn, 0u, 1.0f);
+                }
+                barrier();
+
+                // Step 4: Routed Experts Down (NR=2!) + Fused Weighted Accum + Shared Expert Gate + Residual Add!
+                const uint64_t rsd = tensor_row_bytes(lw.ffn_down_exps.type, e_ffn);
+                MoeDownParamsHost mdp {
+                    woff(lw.ffn_down_exps), uint64_t(h) * rsd, rsd,
+                    M, top_k, e_ffn, h,
+                    has_sh ? 1u : 0u, has_sh_gate ? 1u : 0u, add_residual ? 1u : 0u, res_scale
+                };
+                [enc setComputePipelineState:pso_moe_down_[tensor_type_to_slot(lw.ffn_down_exps.type)]];
+                [enc setBuffer:graph_wbuf_    offset:0             atIndex:0];
+                [enc setBuffer:graph_scratch_ offset:L.moe_act     atIndex:1];
+                [enc setBuffer:graph_scratch_ offset:L.moe_ids     atIndex:2];
+                [enc setBuffer:graph_scratch_ offset:L.moe_w       atIndex:3];
+                [enc setBuffer:graph_scratch_ offset:L.moe_sh_out  atIndex:4];
+                [enc setBuffer:graph_scratch_ offset:L.moe_sh_gate atIndex:5];
+                [enc setBuffer:graph_scratch_ offset:out_off       atIndex:6];
+                [enc setBytes:&mdp length:sizeof(mdp) atIndex:7];
+                [enc dispatchThreadgroups:MTLSizeMake((h + 1u) / 2u, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                barrier();
+            };
+
+            auto enc_hc_norm = [&](size_t in_off, const GraphTensorRef& w, size_t out_off, uint32_t m_cnt) {
+                HcNormParamsHost np { woff(w), m_cnt, hc, h, gd.rms_eps };
+                [enc setComputePipelineState:pso_hc_norm_];
+                [enc setBuffer:graph_scratch_ offset:in_off  atIndex:0];
+                [enc setBuffer:graph_wbuf_    offset:0       atIndex:1];
+                [enc setBuffer:graph_scratch_ offset:out_off atIndex:2];
+                [enc setBytes:&np length:sizeof(np) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(hc, m_cnt, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            };
+
+            // Returns true if inject scalars are stored inline at L.hc_lo_raw[m*(hc_lr+hc) + hc_lr..+hc-1]
+            auto enc_hc_mix = [&](size_t in_hc_off, uint32_t m_cnt,
+                                  const GraphTensorRef& w_norm, const GraphTensorRef& w_down,
+                                  const GraphTensorRef& w_up, const GraphTensorRef& w_inj,
+                                  const GraphTensorRef& w_down_inj, size_t out_mixed_off, size_t out_inj_off) -> bool {
+                const float inv_hc = 1.0f / static_cast<float>(hc);
+                enc_hc_norm(in_hc_off, w_norm, L.hc_xn, m_cnt);
+                barrier();
+                const bool merged_di = (w_down_inj.data != nullptr);
+                if (merged_di) {
+                    enc_linear(w_down_inj, L.hc_xn, L.hc_lo_raw, m_cnt, hc_lr + hc, hc_dim, 0u, inv_hc);
+                    barrier();
+                    if (m_cnt < 8u && w_up.type == TensorType::Q4_0 && (hc_lr % 32u) == 0 && pso_hc_up_collapse_q4_ != nil) {
+                        HcUpCollapseParamsHost ucp { woff(w_up), m_cnt, hc, h, hc_lr, hc_lr + hc, inv_hc };
+                        [enc setComputePipelineState:pso_hc_up_collapse_q4_];
+                        [enc setBuffer:graph_wbuf_    offset:0             atIndex:0];
+                        [enc setBuffer:graph_scratch_ offset:L.hc_lo_raw   atIndex:1];
+                        [enc setBuffer:graph_scratch_ offset:L.hc_xn       atIndex:2];
+                        [enc setBuffer:graph_scratch_ offset:out_mixed_off atIndex:3];
+                        [enc setBytes:&ucp length:sizeof(ucp) atIndex:4];
+                        [enc dispatchThreadgroups:MTLSizeMake(h, m_cnt, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                        barrier();
+                        return true;
+                    }
+                    HcSplitSiluParamsHost sp { m_cnt, hc_lr, hc, out_inj_off ? 1u : 0u };
+                    const uint32_t tot = m_cnt * (hc_lr + (out_inj_off ? hc : 0u));
+                    [enc setComputePipelineState:pso_hc_split_silu_];
+                    [enc setBuffer:graph_scratch_ offset:L.hc_lo_raw  atIndex:0];
+                    [enc setBuffer:graph_scratch_ offset:L.hc_lo      atIndex:1];
+                    [enc setBuffer:graph_scratch_ offset:out_inj_off  atIndex:2];
+                    [enc setBytes:&sp length:sizeof(sp) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake((tot + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    barrier();
+                } else {
+                    enc_linear(w_down, L.hc_xn, L.hc_lo_raw, m_cnt, hc_lr, hc_dim, 0u, inv_hc);
+                    if (out_inj_off && w_inj.data) {
+                        enc_linear(w_inj, L.hc_xn, out_inj_off, m_cnt, hc, hc_dim, 0u, inv_hc);
+                    }
+                    barrier();
+                    if (m_cnt < 8u && w_up.type == TensorType::Q4_0 && (hc_lr % 32u) == 0 && pso_hc_up_collapse_q4_ != nil) {
+                        HcUpCollapseParamsHost ucp { woff(w_up), m_cnt, hc, h, hc_lr, hc_lr, inv_hc };
+                        [enc setComputePipelineState:pso_hc_up_collapse_q4_];
+                        [enc setBuffer:graph_wbuf_    offset:0             atIndex:0];
+                        [enc setBuffer:graph_scratch_ offset:L.hc_lo_raw   atIndex:1];
+                        [enc setBuffer:graph_scratch_ offset:L.hc_xn       atIndex:2];
+                        [enc setBuffer:graph_scratch_ offset:out_mixed_off atIndex:3];
+                        [enc setBytes:&ucp length:sizeof(ucp) atIndex:4];
+                        [enc dispatchThreadgroups:MTLSizeMake(h, m_cnt, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                        barrier();
+                        return false;
+                    }
+                    HcSplitSiluParamsHost sp { m_cnt, hc_lr, hc, 0u };
+                    const uint32_t tot = m_cnt * hc_lr;
+                    [enc setComputePipelineState:pso_hc_split_silu_];
+                    [enc setBuffer:graph_scratch_ offset:L.hc_lo_raw atIndex:0];
+                    [enc setBuffer:graph_scratch_ offset:L.hc_lo     atIndex:1];
+                    [enc setBuffer:graph_scratch_ offset:L.hc_inj    atIndex:2];
+                    [enc setBytes:&sp length:sizeof(sp) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake((tot + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    barrier();
+                }
+                enc_linear(w_up, L.hc_lo, L.hc_gate, m_cnt, hc_dim, hc_lr, 0u, 1.0f);
+                barrier();
+                HcGateCollapseParamsHost gcp { m_cnt, hc, h, inv_hc };
+                [enc setComputePipelineState:pso_hc_gate_collapse_];
+                [enc setBuffer:graph_scratch_ offset:L.hc_xn       atIndex:0];
+                [enc setBuffer:graph_scratch_ offset:L.hc_gate     atIndex:1];
+                [enc setBuffer:graph_scratch_ offset:out_mixed_off atIndex:2];
+                [enc setBytes:&gcp length:sizeof(gcp) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake((m_cnt * h + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                barrier();
+                return false;
+            };
+
+            auto enc_hc_combine = [&](size_t blk_out_off, uint32_t m_cnt, bool inj_inline_in_raw) {
+                HcCombineParamsHost cp {
+                    m_cnt, hc, h,
+                    inj_inline_in_raw ? (hc_lr + hc) : hc,
+                    inj_inline_in_raw ? hc_lr : 0u
+                };
+                [enc setComputePipelineState:pso_hc_combine_];
+                [enc setBuffer:graph_scratch_ offset:L.res_hc                                atIndex:0];
+                [enc setBuffer:graph_scratch_ offset:blk_out_off                           atIndex:1];
+                [enc setBuffer:graph_scratch_ offset:(inj_inline_in_raw ? L.hc_lo_raw : L.hc_inj) atIndex:2];
+                [enc setBytes:&cp length:sizeof(cp) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake((m_cnt * hc_dim + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 barrier();
             };
 
@@ -2471,7 +3629,175 @@ public:
             const size_t rec_stride = rp.kv_cache->recurrent_layer_stride();
             const size_t rec_conv_elems = rp.kv_cache->recurrent_conv_elems();
 
-            for (uint32_t l = 0; l < gd.n_layers; ++l) {
+            auto enc_deltanet_layer = [&](const LlmLayerGraphDesc& lw, size_t att_in, const GraphTensorRef& att_rms,
+                                          size_t out_dst, uint32_t out_mode, bool use_sigmoid_gate) {
+                const bool merged_qkvz = (lw.ssm_qkv_gate.data != nullptr);
+                const bool merged_ba   = (lw.ssm_beta_alpha.data != nullptr);
+                if (merged_qkvz) {
+                    enc_linear(lw.ssm_qkv_gate, att_in, L.big, M, conv_ch + value_dim, h, 0u, 1.0f, {}, att_rms);
+                } else {
+                    enc_linear(lw.ssm_qkv, att_in, L.big,  M, conv_ch,   h, 0u, 1.0f, {}, att_rms);
+                    enc_linear(lw.ssm_z,   att_in, L.mid1, M, value_dim, h, 0u, 1.0f, {}, att_rms);
+                }
+                if (merged_ba) {
+                    enc_linear(lw.ssm_beta_alpha, att_in, L.beta, M, 2u * gd.ssm_n_v_heads, h, 0u, 1.0f, {}, att_rms);
+                } else {
+                    enc_linear(lw.ssm_beta,  att_in, L.beta,  M, gd.ssm_n_v_heads, h, 0u, 1.0f, {}, att_rms);
+                    enc_linear(lw.ssm_alpha, att_in, L.alpha, M, gd.ssm_n_v_heads, h, 0u, 1.0f, {}, att_rms);
+                }
+                barrier();
+
+                const uint64_t cs_off = uint64_t(lw.slot) * rec_stride;
+                const uint64_t s_off  = cs_off + rec_conv_elems;
+                Q35ConvL2ParamsHost cl2 {
+                    woff(lw.ssm_conv1d), cs_off, M, conv_ch, gd.ssm_conv_kernel,
+                    gd.ssm_n_k_heads, gd.ssm_n_v_heads, gd.ssm_head_k_dim, gd.ssm_head_v_dim,
+                    merged_qkvz ? (conv_ch + value_dim) : conv_ch, gd.rms_eps
+                };
+                [enc setComputePipelineState:pso_q35_convl2_];
+                [enc setBuffer:graph_scratch_ offset:L.big      atIndex:0];
+                [enc setBuffer:graph_wbuf_    offset:0          atIndex:1];
+                [enc setBuffer:rec_buf        offset:0          atIndex:2];
+                [enc setBuffer:graph_scratch_ offset:L.conv_out atIndex:3];
+                [enc setBytes:&cl2 length:sizeof(cl2) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(2u * gd.ssm_n_k_heads + gd.ssm_n_v_heads, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                barrier_rec();
+
+                Q35DeltaFusedParamsHost dp {
+                    s_off, woff(lw.ssm_dt_bias), woff(lw.ssm_a), woff(lw.ssm_norm),
+                    M, conv_ch, gd.ssm_n_k_heads, gd.ssm_n_v_heads, gd.ssm_head_k_dim, gd.ssm_head_v_dim,
+                    merged_ba ? (2u * gd.ssm_n_v_heads) : gd.ssm_n_v_heads,
+                    merged_ba ? gd.ssm_n_v_heads : 0u,
+                    1.0f / std::sqrt(static_cast<float>(gd.ssm_head_v_dim)), gd.rms_eps
+                };
+                [enc setComputePipelineState:pso_q35_dmulti_];
+                [enc setBuffer:graph_scratch_ offset:L.conv_out                    atIndex:0];
+                [enc setBuffer:graph_scratch_ offset:(merged_ba ? L.beta : L.alpha) atIndex:1];
+                [enc setBuffer:graph_scratch_ offset:L.beta                        atIndex:2];
+                [enc setBuffer:graph_wbuf_    offset:0                             atIndex:3];
+                [enc setBuffer:rec_buf        offset:0                             atIndex:4];
+                [enc setBuffer:graph_scratch_ offset:L.mid2                        atIndex:5];
+                [enc setBytes:&dp length:sizeof(dp) atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake(gd.ssm_n_v_heads * gd.ssm_head_v_dim, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                barrier_rec();
+
+                Q35GatedNormParamsHost gnp {
+                    woff(lw.ssm_norm), M, gd.ssm_n_v_heads, gd.ssm_head_v_dim,
+                    merged_qkvz ? (conv_ch + value_dim) : value_dim,
+                    merged_qkvz ? conv_ch : 0u,
+                    use_sigmoid_gate ? 1u : 0u, gd.rms_eps
+                };
+                [enc setComputePipelineState:pso_q35_gnorm_];
+                [enc setBuffer:graph_scratch_ offset:L.mid2                        atIndex:0];
+                [enc setBuffer:graph_scratch_ offset:(merged_qkvz ? L.big : L.mid1) atIndex:1];
+                [enc setBuffer:graph_wbuf_    offset:0                             atIndex:2];
+                [enc setBytes:&gnp length:sizeof(gnp) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(M * gd.ssm_n_v_heads, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                barrier();
+
+                enc_linear(lw.ssm_out, L.mid2, out_dst, M, h, value_dim, out_mode, 1.0f);
+                barrier();
+            };
+
+            if (gd.is_qwen4) {
+                HcInitParamsHost hip { M, hc, h };
+                [enc setComputePipelineState:pso_hc_init_];
+                [enc setBuffer:graph_scratch_ offset:L.x      atIndex:0];
+                [enc setBuffer:graph_scratch_ offset:L.res_hc atIndex:1];
+                [enc setBytes:&hip length:sizeof(hip) atIndex:2];
+                [enc dispatchThreadgroups:MTLSizeMake((M * hc_dim + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                barrier();
+
+                for (uint32_t l = 0; l < gd.n_layers; ++l) {
+                    const auto& lw = graph_layers_[l];
+
+                    // Optional PLE Engram residual injection at layer 1
+                    if (gd.has_ple && l == gd.ple_layer && rp.ple_emb && ple_buf != nil) {
+                        enc_linear(lw.ple_key,   L.ple_emb, L.big, M, hc_dim, gd.ple_dim, 0u, 1.0f);
+                        enc_linear(lw.ple_value, L.ple_emb, L.x,   M, h,      gd.ple_dim, 0u, 1.0f);
+                        enc_hc_norm(L.res_hc, lw.ple_norm_query, L.hc_gate, M);
+                        barrier();
+                        enc_hc_norm(L.big, lw.ple_norm_key, L.hc_xn, M);
+                        barrier();
+                        PleGateParamsHost pgp { M, hc, h, 1.0f / std::sqrt(static_cast<float>(h)) };
+                        [enc setComputePipelineState:pso_ple_gate_];
+                        [enc setBuffer:graph_scratch_ offset:L.hc_xn   atIndex:0];
+                        [enc setBuffer:graph_scratch_ offset:L.hc_gate atIndex:1];
+                        [enc setBuffer:graph_scratch_ offset:L.x       atIndex:2];
+                        [enc setBuffer:graph_scratch_ offset:L.big     atIndex:3];
+                        [enc setBytes:&pgp length:sizeof(pgp) atIndex:4];
+                        [enc dispatchThreadgroups:MTLSizeMake(hc, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        barrier();
+                        enc_hc_norm(L.big, lw.ple_norm_conv, L.hc_xn, M);
+                        barrier();
+                        const uint32_t hist = (gd.ple_conv_kernel - 1u) * gd.ple_ngram_size;
+                        PleConvParamsHost pcp {
+                            woff(lw.ple_conv1d), M, hc_dim, gd.ple_conv_kernel, gd.ple_ngram_size, hist,
+                            (lw.ple_conv1d.type == TensorType::F16) ? 1u : 0u
+                        };
+                        [enc setComputePipelineState:pso_ple_conv_];
+                        [enc setBuffer:graph_scratch_ offset:L.hc_xn  atIndex:0];
+                        [enc setBuffer:graph_scratch_ offset:L.big    atIndex:1];
+                        [enc setBuffer:graph_wbuf_    offset:0        atIndex:2];
+                        [enc setBuffer:ple_buf        offset:0        atIndex:3];
+                        [enc setBuffer:graph_scratch_ offset:L.res_hc atIndex:4];
+                        [enc setBytes:&pcp length:sizeof(pcp) atIndex:5];
+                        [enc dispatchThreadgroups:MTLSizeMake((hc_dim + 127u) / 128u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        barrier_ple();
+                    }
+
+                    // Pre-attention HC mixer -> L.x [M, h] + inject
+                    const bool att_inj_raw = enc_hc_mix(L.res_hc, M, lw.hc_attn_norm, lw.hc_attn_down, lw.hc_attn_up,
+                                                        lw.hc_attn_inject, lw.hc_attn_down_inject, L.x, L.hc_inj);
+
+                    if (lw.is_recurrent) {
+                        enc_deltanet_layer(lw, L.x, GraphTensorRef{}, L.xn, 0u, /*use_sigmoid_gate=*/true);
+                    } else {
+                        enc_linear(lw.wq, L.x, L.big,  M, 2u * q_dim, h, 0u, 1.0f);
+                        enc_linear(lw.wk, L.x, L.kbuf, M, kv_dim,     h, 0u, 1.0f);
+                        enc_linear(lw.wv, L.x, L.vbuf, M, kv_dim,     h, 0u, 1.0f);
+                        barrier();
+                        enc_qk_rope_kv_and_gqa(lw.slot, L.big, L.mid2, L.kbuf, L.vbuf, L.mid1,
+                                               lw.q_norm, lw.k_norm, /*q_interleaved_gate=*/true);
+                        MulSigGateParamsHost msg { M, nh, hd };
+                        [enc setComputePipelineState:pso_mul_sig_ig_];
+                        [enc setBuffer:graph_scratch_ offset:L.mid1 atIndex:0];
+                        [enc setBuffer:graph_scratch_ offset:L.big  atIndex:1];
+                        [enc setBytes:&msg length:sizeof(msg) atIndex:2];
+                        [enc dispatchThreadgroups:MTLSizeMake((hd + 31u) / 32u, nh, M)
+                            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                        barrier();
+                        enc_linear(lw.wo, L.mid1, L.xn, M, h, q_dim, 0u, 1.0f);
+                        barrier();
+                    }
+                    enc_hc_combine(L.xn, M, att_inj_raw);
+
+                    // Pre-FFN HC mixer -> L.x [M, h] + inject
+                    const bool ffn_inj_raw = enc_hc_mix(L.res_hc, M, lw.hc_ffn_norm, lw.hc_ffn_down, lw.hc_ffn_up,
+                                                        lw.hc_ffn_inject, lw.hc_ffn_down_inject, L.x, L.hc_inj);
+                    if (gd.is_moe && lw.ffn_gate_inp.data) {
+                        enc_moe_ffn(lw, L.x, L.xn, /*add_residual=*/false, 1.0f);
+                    } else {
+                        enc_linear(lw.w_gate, L.x, L.gate, M, ffn, h, 0u, 1.0f);
+                        enc_linear(lw.w_up,   L.x, L.up,   M, ffn, h, 0u, 1.0f);
+                        barrier();
+                        uint32_t n_el = M * ffn;
+                        [enc setComputePipelineState:pso_swiglu_];
+                        [enc setBuffer:graph_scratch_ offset:L.gate atIndex:0];
+                        [enc setBuffer:graph_scratch_ offset:L.up   atIndex:1];
+                        [enc setBuffer:graph_scratch_ offset:L.act  atIndex:2];
+                        [enc setBytes:&n_el length:sizeof(n_el) atIndex:3];
+                        [enc dispatchThreadgroups:MTLSizeMake((n_el + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        barrier();
+                        enc_linear(lw.w_down, L.act, L.xn, M, h, ffn, 0u, 1.0f);
+                        barrier();
+                    }
+                    enc_hc_combine(L.xn, M, ffn_inj_raw);
+                }
+            } else for (uint32_t l = 0; l < gd.n_layers; ++l) {
                 const auto& lw = graph_layers_[l];
                 const size_t att_in = fuse_rms_decode ? L.x : L.xn;
                 const GraphTensorRef att_rms = fuse_rms_decode ? lw.attn_norm : GraphTensorRef{};
@@ -2482,60 +3808,7 @@ public:
 
                 if (gd.hybrid_qwen35) {
                     if (lw.is_recurrent) {
-                        // 1. ALL 4 projections run 100% CONCURRENTLY with algebraically fused RMSNorm!
-                        enc_linear(lw.ssm_qkv,   att_in, L.big,   M, conv_ch,          h, 0u, 1.0f, {}, att_rms);
-                        enc_linear(lw.ssm_z,     att_in, L.mid1,  M, value_dim,        h, 0u, 1.0f, {}, att_rms);
-                        enc_linear(lw.ssm_beta,  att_in, L.beta,  M, gd.ssm_n_v_heads, h, 0u, 1.0f, {}, att_rms);
-                        enc_linear(lw.ssm_alpha, att_in, L.alpha, M, gd.ssm_n_v_heads, h, 0u, 1.0f, {}, att_rms);
-                        barrier();
-
-                        // 2. FUSED Conv1D + SiLU + QK L2-Norm (1 dispatch instead of 2!)
-                        const uint64_t cs_off = uint64_t(lw.slot) * rec_stride;
-                        const uint64_t s_off  = cs_off + rec_conv_elems;
-                        Q35ConvL2ParamsHost cl2 {
-                            woff(lw.ssm_conv1d), cs_off, M, conv_ch, gd.ssm_conv_kernel,
-                            gd.ssm_n_k_heads, gd.ssm_n_v_heads, gd.ssm_head_k_dim, gd.ssm_head_v_dim, gd.rms_eps
-                        };
-                        [enc setComputePipelineState:pso_q35_convl2_];
-                        [enc setBuffer:graph_scratch_ offset:L.big      atIndex:0];
-                        [enc setBuffer:graph_wbuf_    offset:0          atIndex:1];
-                        [enc setBuffer:rec_buf        offset:0          atIndex:2];
-                        [enc setBuffer:graph_scratch_ offset:L.conv_out atIndex:3];
-                        [enc setBytes:&cl2 length:sizeof(cl2) atIndex:4];
-                        [enc dispatchThreadgroups:MTLSizeMake(2u * gd.ssm_n_k_heads + gd.ssm_n_v_heads, 1, 1)
-                            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-                        barrier_rec();
-
-                        // 3. Massively-parallel Register-Resident DeltaNet (Hv*Sv = 2048 simdgroups -> full GPU saturation!)
-                        Q35DeltaFusedParamsHost dp {
-                            s_off, woff(lw.ssm_dt_bias), woff(lw.ssm_a), woff(lw.ssm_norm),
-                            M, conv_ch, gd.ssm_n_k_heads, gd.ssm_n_v_heads, gd.ssm_head_k_dim, gd.ssm_head_v_dim,
-                            1.0f / std::sqrt(static_cast<float>(gd.ssm_head_v_dim)), gd.rms_eps
-                        };
-                        [enc setComputePipelineState:pso_q35_dmulti_];
-                        [enc setBuffer:graph_scratch_ offset:L.conv_out atIndex:0];
-                        [enc setBuffer:graph_scratch_ offset:L.alpha    atIndex:1];
-                        [enc setBuffer:graph_scratch_ offset:L.beta     atIndex:2];
-                        [enc setBuffer:graph_wbuf_    offset:0          atIndex:3];
-                        [enc setBuffer:rec_buf        offset:0          atIndex:4];
-                        [enc setBuffer:graph_scratch_ offset:L.mid2     atIndex:5];
-                        [enc setBytes:&dp length:sizeof(dp) atIndex:6];
-                        [enc dispatchThreadgroups:MTLSizeMake(gd.ssm_n_v_heads * gd.ssm_head_v_dim, 1, 1)
-                            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-                        barrier_rec();
-
-                        Q35GatedNormParamsHost gnp { woff(lw.ssm_norm), M, gd.ssm_n_v_heads, gd.ssm_head_v_dim, gd.rms_eps };
-                        [enc setComputePipelineState:pso_q35_gnorm_];
-                        [enc setBuffer:graph_scratch_ offset:L.mid2 atIndex:0];
-                        [enc setBuffer:graph_scratch_ offset:L.mid1 atIndex:1];
-                        [enc setBuffer:graph_wbuf_    offset:0      atIndex:2];
-                        [enc setBytes:&gnp length:sizeof(gnp) atIndex:3];
-                        [enc dispatchThreadgroups:MTLSizeMake(M * gd.ssm_n_v_heads, 1, 1)
-                            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-                        barrier();
-
-                        enc_linear(lw.ssm_out, L.mid2, L.x, M, h, value_dim, 1u, 1.0f);
-                        barrier();
+                        enc_deltanet_layer(lw, att_in, att_rms, L.x, 1u, /*use_sigmoid_gate=*/false);
                     } else {
                         enc_linear(lw.wq, att_in, L.big,  M, 2u * q_dim, h, 0u, 1.0f, {}, att_rms);
                         enc_linear(lw.wk, att_in, L.kbuf, M, kv_dim,     h, 0u, 1.0f, {}, att_rms);
@@ -2557,7 +3830,13 @@ public:
                         enc_linear(lw.wo, L.mid1, L.x, M, h, q_dim, 1u, 1.0f);
                         barrier();
                     }
-                    enc_ffn(lw, lw.post_attn_norm, 1.0f);
+                    if (gd.is_moe && lw.ffn_gate_inp.data) {
+                        enc_rmsnorm(L.x, lw.post_attn_norm, L.xn, M, h);
+                        barrier();
+                        enc_moe_ffn(lw, L.xn, L.x, /*add_residual=*/true, 1.0f);
+                    } else {
+                        enc_ffn(lw, lw.post_attn_norm, 1.0f);
+                    }
                 } else if (gd.hybrid_lfm2) {
                     if (lw.is_recurrent) {
                         enc_linear(lw.sc_in_proj, att_in, L.big, M, 3u * h, h, 0u, 1.0f, {}, att_rms);
@@ -2618,9 +3897,45 @@ public:
                 }
             }
 
-            // Output Norm + LM Head (FUSED Output-RMSNorm + LM-Head + Argmax -> 0 norm dispatch, 0 DRAM logit write!)
+            // Output Norm / Qwen4 HC Head Mixer + LM Head
             if (need_logits) {
-                if (rp.compute_all_logits && M > 1u) {
+                if (gd.is_qwen4) {
+                    if (rp.compute_all_logits && M > 1u) {
+                        enc_hc_mix(L.res_hc, M, gd.hc_head_norm, gd.hc_head_down, gd.hc_head_up, {}, {}, L.x, 0);
+                        enc_linear(gd.output_weight, L.x, L.logits, M, gd.vocab_size, h, 0u, gd.logit_scale);
+                    } else {
+                        const size_t last_hc_off = L.res_hc + size_t(M - 1u) * hc_dim * sizeof(float);
+                        enc_hc_mix(last_hc_off, 1u, gd.hc_head_norm, gd.hc_head_down, gd.hc_head_up, {}, {}, L.xn, 0);
+                        if (do_gpu_argmax) {
+                            const uint32_t lm_tgs = std::clamp<uint32_t>((gd.vocab_size + 15u) / 16u, 1u, 2048u);
+                            LmArgmaxParamsHost lap { woff(gd.output_weight), 0ULL, gd.vocab_size, h, lm_tgs * 16u, gd.logit_scale };
+                            [enc setComputePipelineState:pso_lm_argmax_[0][out_slot]];
+                            [enc setBuffer:graph_wbuf_    offset:0         atIndex:0];
+                            [enc setBuffer:graph_scratch_ offset:L.xn      atIndex:1];
+                            [enc setBuffer:graph_scratch_ offset:L.am_part atIndex:2];
+                            [enc setBytes:&lap length:sizeof(lap) atIndex:3];
+                            [enc dispatchThreadgroups:MTLSizeMake(lm_tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                            barrier();
+                            [enc setComputePipelineState:pso_argmax_s2_];
+                            [enc setBuffer:graph_scratch_ offset:L.am_part atIndex:0];
+                            [enc setBuffer:graph_scratch_ offset:L.am_out  atIndex:1];
+                            [enc setBytes:&lm_tgs length:sizeof(lm_tgs) atIndex:2];
+                            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        } else if (use_sparse) {
+                            SparseMvParamsHost sp { woff(gd.output_weight), rp.num_active_logit_rows, h, gd.logit_scale };
+                            [enc setComputePipelineState:pso_sparse_spec_[out_slot]];
+                            [enc setBuffer:graph_wbuf_    offset:0         atIndex:0];
+                            [enc setBuffer:graph_scratch_ offset:L.xn      atIndex:1];
+                            [enc setBuffer:graph_scratch_ offset:L.row_ids atIndex:2];
+                            [enc setBuffer:graph_scratch_ offset:L.logits  atIndex:3];
+                            [enc setBytes:&sp length:sizeof(sp) atIndex:4];
+                            [enc dispatchThreadgroups:MTLSizeMake(rp.num_active_logit_rows, 1, 1)
+                                threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                        } else {
+                            enc_linear(gd.output_weight, L.xn, L.logits, 1u, gd.vocab_size, h, 0u, gd.logit_scale);
+                        }
+                    }
+                } else if (rp.compute_all_logits && M > 1u) {
                     enc_rmsnorm(L.x, gd.output_norm, L.xn, M, h);
                     barrier();
                     enc_linear(gd.output_weight, L.xn, L.logits, M, gd.vocab_size, h, 0u, gd.logit_scale);
@@ -2629,7 +3944,7 @@ public:
                     if (do_gpu_argmax) {
                         const uint32_t lm_tgs = std::clamp<uint32_t>((gd.vocab_size + 15u) / 16u, 1u, 2048u);
                         LmArgmaxParamsHost lap { woff(gd.output_weight), woff(gd.output_norm), gd.vocab_size, h, lm_tgs * 16u, gd.logit_scale };
-                        [enc setComputePipelineState:pso_lm_argmax_rms_[out_slot]];
+                        [enc setComputePipelineState:pso_lm_argmax_[1][out_slot]];
                         [enc setBuffer:graph_wbuf_    offset:0          atIndex:0];
                         [enc setBuffer:graph_scratch_ offset:last_x_off atIndex:1];
                         [enc setBuffer:graph_scratch_ offset:L.am_part  atIndex:2];
@@ -2841,8 +4156,11 @@ public:
                 id<MTLComputePipelineState> pso = nil;
                 const uint32_t rows_per_tg = 2u;
                 if      (w_type == TensorType::Q4_0) pso = pso_q4_0_mv_[0];
+                else if (w_type == TensorType::Q4_1) pso = get_q4_1_mv_pso(false);
+                else if (w_type == TensorType::Q5_0) pso = get_q5_0_mv_pso(false);
                 else if (w_type == TensorType::Q8_0) pso = pso_q8_0_mv_[0];
                 else if (w_type == TensorType::Q4_K) pso = pso_q4_k_mv_[0];
+                else if (w_type == TensorType::Q5_K) pso = get_q5_k_mv_pso(false);
                 else if (w_type == TensorType::Q6_K) pso = pso_q6_k_mv_[0];
                 else                                 pso = get_float_mv_pso(slot, false);
                 if (!pso) { fallback_->matmul(w_type, w_data, x, y, batch_m, out_dim, in_dim, scratch); return; }
@@ -3127,6 +4445,8 @@ private:
         size_t x = 0, xn = 0, big = 0, mid1 = 0, mid2 = 0;
         size_t kbuf = 0, vbuf = 0, gate = 0, up = 0, act = 0;
         size_t conv_out = 0, alpha = 0, beta = 0;
+        size_t moe_logits = 0, moe_ids = 0, moe_w = 0, moe_act = 0, moe_sh_out = 0, moe_sh_gate = 0;
+        size_t res_hc = 0, hc_xn = 0, hc_gate = 0, hc_lo_raw = 0, hc_lo = 0, hc_inj = 0, ple_emb = 0;
         size_t pos4d = 0, ds_buf = 0, row_ids = 0, logits = 0;
         size_t am_part = 0, am_out = 0, rec_snap = 0;
     };
@@ -3168,11 +4488,32 @@ private:
 
     id<MTLComputePipelineState> get_q4_0_mv_rms() { if (!pso_q4_0_mv_[1]) pso_q4_0_mv_[1] = make_pso_rms(@"prt_q4_0_mv4", true); return pso_q4_0_mv_[1]; }
     id<MTLComputePipelineState> get_q4_0_gu_rms() { if (!pso_q4_0_gu_[1]) pso_q4_0_gu_[1] = make_pso_rms(@"prt_q4_0_gate_up_swiglu", true); return pso_q4_0_gu_[1]; }
+    id<MTLComputePipelineState> get_q4_1_mv_pso(bool rms) { int i = rms ? 1 : 0; if (!pso_q4_1_mv_[i]) pso_q4_1_mv_[i] = make_pso_rms(@"prt_q4_1_mv2", rms); return pso_q4_1_mv_[i]; }
+    id<MTLComputePipelineState> get_q5_0_mv_pso(bool rms) { int i = rms ? 1 : 0; if (!pso_q5_0_mv_[i]) pso_q5_0_mv_[i] = make_pso_rms(@"prt_q5_0_mv2", rms); return pso_q5_0_mv_[i]; }
     id<MTLComputePipelineState> get_q8_0_mv_rms() { if (!pso_q8_0_mv_[1]) pso_q8_0_mv_[1] = make_pso_rms(@"prt_q8_0_mv4", true); return pso_q8_0_mv_[1]; }
     id<MTLComputePipelineState> get_q8_0_gu_rms() { if (!pso_q8_0_gu_[1]) pso_q8_0_gu_[1] = make_pso_rms(@"prt_q8_0_gate_up_swiglu", true); return pso_q8_0_gu_[1]; }
     id<MTLComputePipelineState> get_q4_k_mv_rms() { if (!pso_q4_k_mv_[1]) pso_q4_k_mv_[1] = make_pso_rms(@"prt_q4_k_mv2", true); return pso_q4_k_mv_[1]; }
     id<MTLComputePipelineState> get_q4_k_gu_rms() { if (!pso_q4_k_gu_[1]) pso_q4_k_gu_[1] = make_pso_rms(@"prt_q4_k_gate_up_swiglu", true); return pso_q4_k_gu_[1]; }
+    id<MTLComputePipelineState> get_q5_k_mv_pso(bool rms) { int i = rms ? 1 : 0; if (!pso_q5_k_mv_[i]) pso_q5_k_mv_[i] = make_pso_rms(@"prt_q5_k_mv2", rms); return pso_q5_k_mv_[i]; }
     id<MTLComputePipelineState> get_q6_k_mv_rms() { if (!pso_q6_k_mv_[1]) pso_q6_k_mv_[1] = make_pso_rms(@"prt_q6_k_mv2", true); return pso_q6_k_mv_[1]; }
+    id<MTLComputePipelineState> get_moe_gu_pso(int sg, int su) {
+        if (sg < 0 || sg >= int(kNumSpecTypes) || su < 0 || su >= int(kNumSpecTypes)) return nil;
+        if (!pso_moe_gu_[sg][su]) {
+            MTLFunctionConstantValues* cv = [[MTLFunctionConstantValues alloc] init];
+            uint32_t cg = slot_to_wt_code(sg), cu = slot_to_wt_code(su);
+            [cv setConstantValue:&cg type:MTLDataTypeUInt atIndex:0];
+            [cv setConstantValue:&cu type:MTLDataTypeUInt atIndex:3];
+            NSError* err = nil;
+            id<MTLFunction> fn = [library_ newFunctionWithName:@"prt_moe_gate_up_swiglu" constantValues:cv error:&err];
+            if (fn) pso_moe_gu_[sg][su] = [device_ newComputePipelineStateWithFunction:fn error:&err];
+        }
+        return pso_moe_gu_[sg][su];
+    }
+    id<MTLComputePipelineState> get_moe_down_pso(int sd) {
+        if (sd < 0 || sd >= int(kNumSpecTypes)) return nil;
+        if (!pso_moe_down_[sd]) pso_moe_down_[sd] = make_pso_fc(@"prt_moe_down_accum", slot_to_wt_code(sd), 0);
+        return pso_moe_down_[sd];
+    }
 
     id<MTLComputePipelineState> get_gemm8x32_pso(int slot) {
         if (slot < 0 || slot >= int(kNumSpecTypes)) return nil;
@@ -3192,18 +4533,14 @@ private:
     }
     id<MTLComputePipelineState> get_sparse_pso(int slot) {
         if (slot < 0 || slot >= int(kNumSpecTypes)) return nil;
-        if (slot == 1 || slot == 6) return nil;
         if (!pso_sparse_spec_[slot]) pso_sparse_spec_[slot] = make_pso_fc(@"prt_sparse_mv_rows", slot_to_wt_code(slot), 0);
         return pso_sparse_spec_[slot];
     }
     id<MTLComputePipelineState> get_lm_argmax_pso(int slot, bool rms) {
-        if (slot < 0 || slot >= int(kNumSpecTypes)) return nil;
-        if (slot == 1 || slot == 6) return nil;
-        if (rms) {
-            if (!pso_lm_argmax_rms_[slot]) pso_lm_argmax_rms_[slot] = make_pso_wt_rms(@"prt_lmhead_argmax_s1", slot_to_wt_code(slot), true);
-            return pso_lm_argmax_rms_[slot];
-        }
-        return nil;
+        if (slot != 0 && slot != 2 && slot != 3 && slot != 4 && slot != 5) return nil;
+        int ri = rms ? 1 : 0;
+        if (!pso_lm_argmax_[ri][slot]) pso_lm_argmax_[ri][slot] = make_pso_wt_rms(@"prt_lmhead_argmax_s1", slot_to_wt_code(slot), rms);
+        return pso_lm_argmax_[ri][slot];
     }
     id<MTLComputePipelineState> get_gqa_pso(uint32_t hd) {
         int s = (hd == 64u) ? 0 : ((hd == 128u) ? 1 : ((hd == 256u) ? 2 : 3));
@@ -3238,8 +4575,11 @@ private:
     static bool linear_supported(TensorType t, uint32_t in_dim) noexcept {
         switch (t) {
             case TensorType::Q4_0:
+            case TensorType::Q4_1:
+            case TensorType::Q5_0:
             case TensorType::Q8_0: return (in_dim % 32u == 0);
             case TensorType::Q4_K:
+            case TensorType::Q5_K:
             case TensorType::Q6_K: return (in_dim % 256u == 0);
             case TensorType::F16:
             case TensorType::BF16:
@@ -3300,29 +4640,43 @@ private:
 
     id<MTLComputePipelineState> pso_q4_0_mv_[2]  = { nil };
     id<MTLComputePipelineState> pso_q4_0_gu_[2]  = { nil };
+    id<MTLComputePipelineState> pso_q4_1_mv_[2]  = { nil };
+    id<MTLComputePipelineState> pso_q5_0_mv_[2]  = { nil };
     id<MTLComputePipelineState> pso_q8_0_mv_[2]  = { nil };
     id<MTLComputePipelineState> pso_q8_0_gu_[2]  = { nil };
     id<MTLComputePipelineState> pso_q4_k_mv_[2]  = { nil };
     id<MTLComputePipelineState> pso_q4_k_gu_[2]  = { nil };
+    id<MTLComputePipelineState> pso_q5_k_mv_[2]  = { nil };
     id<MTLComputePipelineState> pso_q6_k_mv_[2]  = { nil };
     id<MTLComputePipelineState> pso_float_mv_[2][kNumSpecTypes]   = { { nil } };
     id<MTLComputePipelineState> pso_gemm8x32_[kNumSpecTypes]      = { nil };
     id<MTLComputePipelineState> pso_gemm32x32_[kNumSpecTypes]     = { nil };
     id<MTLComputePipelineState> pso_sparse_spec_[kNumSpecTypes]   = { nil };
-    id<MTLComputePipelineState> pso_lm_argmax_rms_[kNumSpecTypes] = { nil };
+    id<MTLComputePipelineState> pso_lm_argmax_[2][kNumSpecTypes]  = { { nil } };
+    id<MTLComputePipelineState> pso_moe_gu_[kNumSpecTypes][kNumSpecTypes] = { { nil } };
+    id<MTLComputePipelineState> pso_moe_down_[kNumSpecTypes]      = { nil };
     id<MTLComputePipelineState> pso_gqa_spec_[4]                  = { nil };
     id<MTLComputePipelineState> pso_gqa_flash_[2]                 = { nil };
-    id<MTLComputePipelineState> pso_rmsnorm_     = nil;
-    id<MTLComputePipelineState> pso_qk_rope_kv_  = nil;
-    id<MTLComputePipelineState> pso_swiglu_      = nil;
-    id<MTLComputePipelineState> pso_mul_sig_ig_  = nil;
-    id<MTLComputePipelineState> pso_ds_add_      = nil;
-    id<MTLComputePipelineState> pso_lfm2_conv_   = nil;
-    id<MTLComputePipelineState> pso_q35_convl2_  = nil;
-    id<MTLComputePipelineState> pso_q35_dmulti_  = nil;
-    id<MTLComputePipelineState> pso_q35_gnorm_   = nil;
-    id<MTLComputePipelineState> pso_argmax_s2_   = nil;
-    id<MTLComputePipelineState> pso_img_         = nil;
+    id<MTLComputePipelineState> pso_rmsnorm_          = nil;
+    id<MTLComputePipelineState> pso_qk_rope_kv_       = nil;
+    id<MTLComputePipelineState> pso_swiglu_           = nil;
+    id<MTLComputePipelineState> pso_mul_sig_ig_       = nil;
+    id<MTLComputePipelineState> pso_ds_add_           = nil;
+    id<MTLComputePipelineState> pso_lfm2_conv_        = nil;
+    id<MTLComputePipelineState> pso_q35_convl2_       = nil;
+    id<MTLComputePipelineState> pso_q35_dmulti_       = nil;
+    id<MTLComputePipelineState> pso_q35_gnorm_        = nil;
+    id<MTLComputePipelineState> pso_moe_topk_         = nil;
+    id<MTLComputePipelineState> pso_hc_init_          = nil;
+    id<MTLComputePipelineState> pso_hc_norm_          = nil;
+    id<MTLComputePipelineState> pso_hc_split_silu_    = nil;
+    id<MTLComputePipelineState> pso_hc_gate_collapse_ = nil;
+    id<MTLComputePipelineState> pso_hc_combine_       = nil;
+    id<MTLComputePipelineState> pso_hc_up_collapse_q4_ = nil;
+    id<MTLComputePipelineState> pso_ple_gate_         = nil;
+    id<MTLComputePipelineState> pso_ple_conv_         = nil;
+    id<MTLComputePipelineState> pso_argmax_s2_        = nil;
+    id<MTLComputePipelineState> pso_img_              = nil;
 
     size_t io_cap_bytes_ = 0;
     id<MTLBuffer> in_buf_  = nil;

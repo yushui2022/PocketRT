@@ -289,3 +289,28 @@ Cross-compiled and ELF-audited using **Android NDK `28.2.13676358`** (`-march=ar
 | **Dynamic Link Dependencies (`llvm-readelf -d`)** | **Zero external/3rd-party `.so` dependencies (`0` `libvulkan.so`)** | Links ONLY NDK system libs (`libdl`, `liblog`, `libandroid`, `libjnigraphics`, `libm`, `libc`); `libvulkan.so` loaded dynamically via `dlopen` (`VK_NO_PROTOTYPES`) |
 | **JNI Symbol Exports (`llvm-readelf --dyn-syms`)** | **21/21 `Java_org_pocketrt_PocketNative_*` exported** | Full Session reuse, zero-copy CameraX `extractNv12`, `generate`, `extract`, `routeToolCall`, `activeBackend`, `runHardwareBenchJson`, `notifyForeground`, `onTrimMemory` |
 | **Embedded Vulkan 1.1+ SPIR-V Compute Shaders** | **24 `spirv-val`-verified GLSL 4.50 shaders** | `image_preprocess`, `patch_hash`, `q4_0`/`q4_0_sg`/`q4_0_fp16`, `q8_0`/`q8_0_fp16`, `q4_k`/`q4_k_fp16`, `q6_k`/`q6_k_fp16`, `f32_matmul`, `rmsnorm`/`rmsnorm_sg`, `layernorm`, `rope`, `imrope`, `elementwise`, `gqa_attention_q8kv`/`gqa_attention_sg`, `vec_add_bias`, `kv_write_q8`, `kv_write_q4`, `lfm2_shortconv` |
+
+---
+
+## 6. Sparse MoE & `Qwen4-35B-A3B` (`qwen4exp`) Live Verification (Apple M5 Max + Physical Redmi K70)
+
+Added native end-to-end support for **`Qwen4-35B-A3B` (`qwen4exp`)** (40 trunk layers: 30 recurrent DeltaNet with **sigmoid** output gate + 10 full GQA, 4-stream Hyper-Connections, Layer-1 PLE n-gram Engram with `F16` dilated causal conv1d, 256-expert top-8 Sparse MoE + gated shared expert, `BF16` HC head mixer) and **`Qwen3.5-35B-A3B` (`qwen35moe`)**, along with native `Q4_1`, `Q5_0`, and `Q5_K` kernels across FP32-Ref, Arm64 KleidiAI-NEON (+ Android `8×8 BFMMLA`), and Apple Metal Unified Graph (fused `prt_hc_silu_up_collapse_q4_0`, NR=2 `Q4_0`/`Q4_1` MoE, Flash-Streaming `madvise(MADV_WILLNEED)` fallback).
+
+### 6A. Live `bartowski/Qwen4-35B-A3B-Q4_0.gguf` (`32.17 GB` / `29.95 GiB`, 912 Tensors) on Apple M5 Max (64 GB)
+
+| Backend & Workload (`n_ctx=2048`, Greedy) | Cold Load | Prefill Speed | Decode Speed | **`phys_footprint` (Dirty)** | **`resident_size` (Total RSS)** | Decode Allocs |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Apple Metal Unified Graph** · Chinese MoE Explainer (`42 → 80` tok) | **`350.1 ms`** | **`548.2 tok/s`** (`76.6 ms`) | **`111.33 tok/s`** (`718.6 ms`) | **`346.6 MB`** | **`130.2 MB`** | **`0`** |
+| **Apple Metal Unified Graph** · C++ `fib(n)` Coding (`40 → 96` tok) | — | **`537.0 tok/s`** (`74.5 ms`) | **`111.22 tok/s`** (`863.1 ms`) | **`346.6 MB`** | **`130.2 MB`** | **`0`** |
+| **Apple Metal Unified Graph** · **Strict JSON FSM (`prt_extract_json`)** | — | — | **`184.53 eff tok/s`** (`18` steps / `31` tok, `12` JA, `100% VALID`) | **`346.6 MB`** | **`130.2 MB`** | **`0`** |
+| **Apple Metal Unified Graph** · Long Prompt (`347 → 48` tok) | — | **`837.6 tok/s`** (`414.3 ms`) | **`109.94 tok/s`** (`436.6 ms`) | **`352.1 MB`** | **`211.1 MB`** | **`0`** |
+| **Arm64 KleidiAI-NEON CPU** · Chinese MoE Explainer (`42 → 24` tok) | **`145.2 ms`** | `38.4–46.0 tok/s` | **`29.86–41.1 tok/s`** | **`187.5 MB`** | `9,893.4 MB` | **`0`** |
+
+### 6B. Cross-Platform 10/10 Oracle Suite & Updated Binary Size Gates (Post-MoE/Qwen4)
+
+| Platform & Verification Gate | Verified Result |
+| :--- | :--- |
+| **Apple M5 Max Host (`./scripts/run_tests_and_bench.sh`)** | **`10/10 PASS (0 failures)`** (`Q4_1`/`Q5_0`/`Q5_K` `cos=1.000000` Metal, `qwen35moe` & `qwen4exp` `Ref == NEON == Metal` bit-exact, `0` decode allocs) + **2/2 Swift XCTests PASS** |
+| **Physical Xiaomi Redmi K70 (`SM8550`, Android 16, ADB)** | **`10/10 PASS (0 failures)`** (`Q4_1`/`Q5_0`/`Q5_K` `8×8 BFMMLA` `cos=1.000000 / 1.000000 / 0.999973`, `qwen35moe` & `qwen4exp` `Ref == NEON` bit-exact, `0` decode allocs, `20.5 MB` Dirty RAM) |
+| **Apple Universal `PocketRT.xcframework` / iOS `arm64` Delta** | **`3.65 MB`** universal (`101×` smaller than `~369 MB` llama+ORT) · **`+512.2 KB` (`+0.500 MB`)** linked iOS `arm64` Mach-O delta |
+| **Android `arm64-v8a` JNI `.so` / AAR / Showcase APK** | **`893.9 KB` (`0.873 MB`)** `.so` (16KB aligned) · **`383.7 KB`** AAR · **`964.7 KB` (`0.942 MB`)** signed 16KB Showcase APK |

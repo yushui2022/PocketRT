@@ -211,6 +211,39 @@ inline void dequant_q6_k_to_bf16_row(const BlockQ6_K* __restrict src, bfloat16_t
     }
 }
 
+inline void dequant_q4_1_to_bf16_row(const BlockQ4_1* __restrict src, bfloat16_t* __restrict dst, uint32_t k0, uint32_t k_cnt) noexcept {
+    float tmp[32];
+    const uint32_t b_start = k0 >> 5;
+    const uint32_t nb = k_cnt >> 5;
+    for (uint32_t b = 0; b < nb; ++b) {
+        dequantize_row_q4_1(src + b_start + b, tmp, 32);
+        bfloat16_t* out = dst + b * 32u;
+        for (uint32_t i = 0; i < 32u; i += 4u) vst1_bf16(out + i, vcvt_bf16_f32(vld1q_f32(tmp + i)));
+    }
+}
+
+inline void dequant_q5_0_to_bf16_row(const BlockQ5_0* __restrict src, bfloat16_t* __restrict dst, uint32_t k0, uint32_t k_cnt) noexcept {
+    float tmp[32];
+    const uint32_t b_start = k0 >> 5;
+    const uint32_t nb = k_cnt >> 5;
+    for (uint32_t b = 0; b < nb; ++b) {
+        dequantize_row_q5_0(src + b_start + b, tmp, 32);
+        bfloat16_t* out = dst + b * 32u;
+        for (uint32_t i = 0; i < 32u; i += 4u) vst1_bf16(out + i, vcvt_bf16_f32(vld1q_f32(tmp + i)));
+    }
+}
+
+inline void dequant_q5_k_to_bf16_row(const BlockQ5_K* __restrict src, bfloat16_t* __restrict dst, uint32_t k0, uint32_t k_cnt) noexcept {
+    float tmp[256];
+    const uint32_t b_start = k0 >> 8;
+    const uint32_t nb = k_cnt >> 8;
+    for (uint32_t b = 0; b < nb; ++b) {
+        dequantize_row_q5_K(src + b_start + b, tmp, 256);
+        bfloat16_t* out = dst + b * 256u;
+        for (uint32_t i = 0; i < 256u; i += 4u) vst1_bf16(out + i, vcvt_bf16_f32(vld1q_f32(tmp + i)));
+    }
+}
+
 // Core 8x8 BFMMLA micro-kernel over a packed K-chunk (`k4_cnt` steps of 4 K-elements):
 // Both xp (4 x bfloat16x8_t = 64B/step) and wp (4 x bfloat16x8_t = 64B/step) are sequential!
 inline void run_bfmmla_8x8_chunk(
@@ -375,8 +408,11 @@ void bfmmla_gemm_strip(
                 for (uint32_t j = 0; j < n_cnt; ++j) {
                     const uint8_t* rp = w_base + static_cast<size_t>(n + j) * row_bytes;
                     if (w_type == TensorType::Q4_0)      dequant_q4_0_to_bf16_row(reinterpret_cast<const BlockQ4_0*>(rp), qtmp[j], 0, in_dim);
+                    else if (w_type == TensorType::Q4_1) dequant_q4_1_to_bf16_row(reinterpret_cast<const BlockQ4_1*>(rp), qtmp[j], 0, in_dim);
+                    else if (w_type == TensorType::Q5_0) dequant_q5_0_to_bf16_row(reinterpret_cast<const BlockQ5_0*>(rp), qtmp[j], 0, in_dim);
                     else if (w_type == TensorType::Q8_0) dequant_q8_0_to_bf16_row(reinterpret_cast<const BlockQ8_0*>(rp), qtmp[j], 0, in_dim);
                     else if (w_type == TensorType::Q4_K) dequant_q4_k_to_bf16_row(reinterpret_cast<const BlockQ4_K*>(rp), qtmp[j], 0, in_dim);
+                    else if (w_type == TensorType::Q5_K) dequant_q5_k_to_bf16_row(reinterpret_cast<const BlockQ5_K*>(rp), qtmp[j], 0, in_dim);
                     else                                 dequant_q6_k_to_bf16_row(reinterpret_cast<const BlockQ6_K*>(rp), qtmp[j], 0, in_dim);
                 }
                 for (uint32_t j = n_cnt; j < 8u; ++j) std::memset(qtmp[j], 0, in_dim * sizeof(bfloat16_t));
@@ -427,8 +463,11 @@ void bfmmla_gemm_strip(
                     for (uint32_t j = 0; j < n_cnt; ++j) {
                         const uint8_t* rp = w_base + static_cast<size_t>(n + j) * row_bytes;
                         if (w_type == TensorType::Q4_0)      dequant_q4_0_to_bf16_row(reinterpret_cast<const BlockQ4_0*>(rp), qtmp[j], kb, kc);
+                        else if (w_type == TensorType::Q4_1) dequant_q4_1_to_bf16_row(reinterpret_cast<const BlockQ4_1*>(rp), qtmp[j], kb, kc);
+                        else if (w_type == TensorType::Q5_0) dequant_q5_0_to_bf16_row(reinterpret_cast<const BlockQ5_0*>(rp), qtmp[j], kb, kc);
                         else if (w_type == TensorType::Q8_0) dequant_q8_0_to_bf16_row(reinterpret_cast<const BlockQ8_0*>(rp), qtmp[j], kb, kc);
                         else if (w_type == TensorType::Q4_K) dequant_q4_k_to_bf16_row(reinterpret_cast<const BlockQ4_K*>(rp), qtmp[j], kb, kc);
+                        else if (w_type == TensorType::Q5_K) dequant_q5_k_to_bf16_row(reinterpret_cast<const BlockQ5_K*>(rp), qtmp[j], kb, kc);
                         else                                 dequant_q6_k_to_bf16_row(reinterpret_cast<const BlockQ6_K*>(rp), qtmp[j], kb, kc);
                     }
                     for (uint32_t j = n_cnt; j < 8u; ++j) std::memset(qtmp[j], 0, kc * sizeof(bfloat16_t));
