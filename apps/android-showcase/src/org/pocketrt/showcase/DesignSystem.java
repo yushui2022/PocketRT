@@ -1,6 +1,7 @@
 package org.pocketrt.showcase;
 
 import android.app.Dialog;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Color;
@@ -20,6 +21,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
 import android.widget.Button;
+import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -516,20 +518,160 @@ public final class DesignSystem {
         return box;
     }
 
+    public interface OnTextSubmitListener {
+        void onSubmit(String text);
+    }
+
+    /** Enterprise 24dp modal dialog for pasting/importing a cross-device JSON or Markdown report. */
+    public static void showJsonImportDialog(
+            Context ctx,
+            String title,
+            boolean hasExisting,
+            OnTextSubmitListener onSubmit,
+            Runnable onClear
+    ) {
+        Dialog dlg = new Dialog(ctx);
+        dlg.requestWindowFeature(Window.FEATURE_NO_TITLE);
+
+        LinearLayout sheet = new LinearLayout(ctx);
+        sheet.setOrientation(LinearLayout.VERTICAL);
+        sheet.setBackground(box(ctx, AppColors.SURFACE, AppColors.OUTLINE_STRONG, AppRadius.DIALOG));
+        int p = dp(ctx, AppSpacing.S16);
+        sheet.setPadding(p, dp(ctx, AppSpacing.S24), p, p);
+
+        sheet.addView(text(ctx, title, AppType.TITLE, AppType.W_SEMIBOLD, AppColors.ON_SURFACE, false));
+        TextView hint = text(ctx, "Paste exported PocketRT JSON or Markdown report from another device.",
+                AppType.CAPTION, AppType.W_REGULAR, AppColors.ON_SURFACE_VARIANT, false);
+        hint.setPadding(0, dp(ctx, AppSpacing.S4), 0, dp(ctx, AppSpacing.S12));
+        sheet.addView(hint);
+
+        EditText et = new EditText(ctx);
+        et.setHint("{\"version\":\"0.2.0\", ...}");
+        et.setTextColor(AppColors.ON_SURFACE);
+        et.setHintTextColor(AppColors.ON_SURFACE_VARIANT);
+        et.setTextSize(TypedValue.COMPLEX_UNIT_SP, AppType.CAPTION);
+        et.setTypeface(Typeface.MONOSPACE);
+        et.setGravity(Gravity.TOP | Gravity.START);
+        et.setBackground(box(ctx, AppColors.BG, AppColors.OUTLINE_STRONG, AppRadius.CONTROL));
+        et.setPadding(dp(ctx, AppSpacing.S12), dp(ctx, AppSpacing.S12), dp(ctx, AppSpacing.S12), dp(ctx, AppSpacing.S12));
+        et.setMinLines(5);
+        et.setMaxLines(8);
+        sheet.addView(et, new LinearLayout.LayoutParams(dp(ctx, 304), ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout utilRow = new LinearLayout(ctx);
+        utilRow.setOrientation(LinearLayout.HORIZONTAL);
+        utilRow.setPadding(0, dp(ctx, AppSpacing.S8), 0, dp(ctx, AppSpacing.S16));
+        Button btnPaste = button(ctx, "Paste Clipboard", ButtonVariant.TONAL);
+        btnPaste.setOnClickListener(v -> {
+            try {
+                ClipboardManager cm = (ClipboardManager) ctx.getSystemService(Context.CLIPBOARD_SERVICE);
+                if (cm != null && cm.hasPrimaryClip() && cm.getPrimaryClip() != null && cm.getPrimaryClip().getItemCount() > 0) {
+                    CharSequence cs = cm.getPrimaryClip().getItemAt(0).coerceToText(ctx);
+                    if (cs != null) et.setText(cs.toString());
+                }
+            } catch (Throwable ignored) {}
+        });
+        utilRow.addView(btnPaste);
+        if (hasExisting) {
+            Button btnClr = button(ctx, "Clear Ref", ButtonVariant.TEXT);
+            btnClr.setTextColor(AppColors.ERROR);
+            btnClr.setOnClickListener(v -> {
+                dlg.dismiss();
+                if (onClear != null) onClear.run();
+            });
+            LinearLayout.LayoutParams lpC = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(ctx, 40));
+            lpC.setMargins(dp(ctx, AppSpacing.S8), 0, 0, 0);
+            utilRow.addView(btnClr, lpC);
+        }
+        sheet.addView(utilRow);
+
+        LinearLayout btnRow = new LinearLayout(ctx);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+        btnRow.setGravity(Gravity.END);
+        Button btnCancel = button(ctx, "Cancel", ButtonVariant.TEXT);
+        btnCancel.setOnClickListener(v -> dlg.dismiss());
+        Button btnApply = button(ctx, "Compare", ButtonVariant.FILLED);
+        btnApply.setOnClickListener(v -> {
+            String raw = et.getText().toString().trim();
+            dlg.dismiss();
+            if (!raw.isEmpty() && onSubmit != null) onSubmit.onSubmit(raw);
+        });
+        btnRow.addView(btnCancel);
+        LinearLayout.LayoutParams lpA = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(ctx, 48));
+        lpA.setMargins(dp(ctx, AppSpacing.S8), 0, 0, 0);
+        btnRow.addView(btnApply, lpA);
+        sheet.addView(btnRow);
+
+        dlg.setContentView(sheet);
+        if (dlg.getWindow() != null) {
+            dlg.getWindow().setBackgroundDrawable(new ColorDrawable(AppColors.TRANSPARENT));
+        }
+        dlg.show();
+    }
+
+    /** Comparison metric row: label + "Local vs Ref" + semantic +/-% 8dp delta tag. */
+    public static LinearLayout compareRow(
+            Context ctx,
+            String label,
+            String localStr,
+            String refStr,
+            double deltaPct,
+            boolean lowerIsBetter,
+            boolean showDivider
+    ) {
+        LinearLayout wrap = new LinearLayout(ctx);
+        wrap.setOrientation(LinearLayout.VERTICAL);
+        wrap.setMinimumHeight(dp(ctx, 56));
+        wrap.setGravity(Gravity.CENTER_VERTICAL);
+        wrap.setPadding(0, dp(ctx, AppSpacing.S12), 0, dp(ctx, AppSpacing.S12));
+
+        LinearLayout top = new LinearLayout(ctx);
+        top.setOrientation(LinearLayout.HORIZONTAL);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+
+        LinearLayout left = new LinearLayout(ctx);
+        left.setOrientation(LinearLayout.VERTICAL);
+        left.addView(text(ctx, label, AppType.LABEL, AppType.W_MEDIUM, AppColors.ON_SURFACE, false));
+        left.addView(text(ctx, localStr + "  vs  " + refStr, AppType.CAPTION, AppType.W_REGULAR, AppColors.ON_SURFACE_VARIANT, true));
+
+        boolean better = lowerIsBetter ? (deltaPct <= 0.0) : (deltaPct >= 0.0);
+        int fg = Math.abs(deltaPct) < 0.5 ? AppColors.ON_SURFACE_VARIANT : (better ? AppColors.SUCCESS : AppColors.WARNING);
+        int bg = Math.abs(deltaPct) < 0.5 ? AppColors.SURFACE_HIGH : (better ? AppColors.SUCCESS_CONTAINER : AppColors.WARNING_CONTAINER);
+        TextView delta = tag(ctx, String.format(Locale.US, "%s%.1f%%", deltaPct >= 0 ? "+" : "", deltaPct), fg, bg);
+
+        top.addView(left, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        top.addView(delta);
+        wrap.addView(top);
+
+        if (showDivider) {
+            View div = divider(ctx);
+            LinearLayout.LayoutParams lpDiv = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(ctx, 1));
+            lpDiv.setMargins(0, dp(ctx, AppSpacing.S12), 0, 0);
+            wrap.addView(div, lpDiv);
+        }
+        return wrap;
+    }
+
     /**
-     * Minimalist Vico-Spec Per-Token Throughput Sparkline:
-     *  - 2dp anti-aliased rounded stroke in PRIMARY
-     *  - Vertical gradient area fill (PRIMARY 20% -> 0%)
+     * Minimalist Vico-Spec Single/Dual-Series Curve Chart (Sparkline & Context Scaling Sweep):
+     *  - Solid 2dp PRIMARY curve + 20%->0% vertical gradient for local device
+     *  - Optional dashed 1.5dp CHART_SECONDARY overlay curve for imported reference device
+     *  - Optional discrete point nodes + custom X-axis labels (12sp ON_SURFACE_VARIANT)
      *  - 3 subtle dashed horizontal guides (8% white)
-     *  - X-axis labels only (12sp ON_SURFACE_VARIANT)
      */
     public static final class SparklineView extends View {
         private double[] values = new double[0];
+        private double[] refValues = new double[0];
+        private String[] xLabels = null;
+        private boolean showDots = false;
         private final Paint linePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint refPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint dotPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint areaPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint gridPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint labelPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Path linePath = new Path();
+        private final Path refPath = new Path();
         private final Path areaPath = new Path();
 
         public SparklineView(Context ctx) {
@@ -539,6 +681,15 @@ public final class DesignSystem {
             linePaint.setStrokeCap(Paint.Cap.ROUND);
             linePaint.setStrokeJoin(Paint.Join.ROUND);
             linePaint.setColor(AppColors.PRIMARY);
+
+            refPaint.setStyle(Paint.Style.STROKE);
+            refPaint.setStrokeWidth(dp(ctx, 2));
+            refPaint.setStrokeCap(Paint.Cap.ROUND);
+            refPaint.setColor(AppColors.CHART_SECONDARY);
+            refPaint.setPathEffect(new DashPathEffect(new float[]{dp(ctx, 8), dp(ctx, 4)}, 0));
+
+            dotPaint.setStyle(Paint.Style.FILL);
+            dotPaint.setColor(AppColors.PRIMARY);
 
             areaPaint.setStyle(Paint.Style.FILL);
 
@@ -555,8 +706,44 @@ public final class DesignSystem {
         }
 
         public void setSeries(double[] series) {
-            this.values = (series != null) ? series : new double[0];
+            setDualSeries(series, null, null, false);
+        }
+
+        public void setDualSeries(double[] primary, double[] ref, String[] labels, boolean dots) {
+            this.values = (primary != null) ? primary : new double[0];
+            this.refValues = (ref != null) ? ref : new double[0];
+            this.xLabels = labels;
+            this.showDots = dots;
             invalidate();
+        }
+
+        private void buildSmoothPath(Path path, Path optArea, double[] pts, float w, float padTop, float chartH, double lo, double span) {
+            path.reset();
+            if (optArea != null) optArea.reset();
+            final int n = pts.length;
+            for (int i = 0; i < n; ++i) {
+                float x = (n > 1) ? (w * i) / (n - 1) : (w * 0.5f);
+                float norm = (float) ((pts[i] - lo) / span);
+                float y = padTop + chartH * (1.0f - Math.max(0f, Math.min(1f, norm)));
+                if (i == 0) {
+                    path.moveTo(x, y);
+                    if (optArea != null) {
+                        optArea.moveTo(x, padTop + chartH);
+                        optArea.lineTo(x, y);
+                    }
+                } else {
+                    float prevX = (w * (i - 1)) / (n - 1);
+                    float prevNorm = (float) ((pts[i - 1] - lo) / span);
+                    float prevY = padTop + chartH * (1.0f - Math.max(0f, Math.min(1f, prevNorm)));
+                    float midX = (prevX + x) * 0.5f;
+                    path.cubicTo(midX, prevY, midX, y, x, y);
+                    if (optArea != null) optArea.cubicTo(midX, prevY, midX, y, x, y);
+                }
+            }
+            if (optArea != null) {
+                optArea.lineTo(w, padTop + chartH);
+                optArea.close();
+            }
         }
 
         @Override
@@ -570,58 +757,58 @@ public final class DesignSystem {
             final float padBot = dp(getContext(), AppSpacing.S24);
             final float chartH = Math.max(1f, h - padTop - padBot);
 
-            // 3 ultra-subtle 8% horizontal dashed reference guides
             for (int g = 0; g < 3; ++g) {
                 float gy = padTop + chartH * (g / 2.0f);
                 canvas.drawLine(0f, gy, w, gy, gridPaint);
             }
 
             double minV = values[0], maxV = values[0];
-            for (double v : values) {
-                if (v < minV) minV = v;
-                if (v > maxV) maxV = v;
-            }
-            double lo = Math.max(0.0, minV * 0.85);
-            double hi = Math.max(lo + 1.0, maxV * 1.08);
+            for (double v : values) { if (v < minV) minV = v; if (v > maxV) maxV = v; }
+            for (double v : refValues) { if (v < minV) minV = v; if (v > maxV) maxV = v; }
+            double lo = Math.max(0.0, minV * 0.82);
+            double hi = Math.max(lo + 1.0, maxV * 1.10);
             double span = hi - lo;
 
-            linePath.reset();
-            areaPath.reset();
-            final int n = values.length;
-            for (int i = 0; i < n; ++i) {
-                float x = (w * i) / (n - 1);
-                float norm = (float) ((values[i] - lo) / span);
-                float y = padTop + chartH * (1.0f - Math.max(0f, Math.min(1f, norm)));
-                if (i == 0) {
-                    linePath.moveTo(x, y);
-                    areaPath.moveTo(x, padTop + chartH);
-                    areaPath.lineTo(x, y);
-                } else {
-                    float prevX = (w * (i - 1)) / (n - 1);
-                    float prevNorm = (float) ((values[i - 1] - lo) / span);
-                    float prevY = padTop + chartH * (1.0f - Math.max(0f, Math.min(1f, prevNorm)));
-                    float midX = (prevX + x) * 0.5f;
-                    linePath.cubicTo(midX, prevY, midX, y, x, y);
-                    areaPath.cubicTo(midX, prevY, midX, y, x, y);
-                }
+            if (refValues.length >= 2) {
+                buildSmoothPath(refPath, null, refValues, w, padTop, chartH, lo, span);
+                canvas.drawPath(refPath, refPaint);
             }
-            areaPath.lineTo(w, padTop + chartH);
-            areaPath.close();
 
+            buildSmoothPath(linePath, areaPath, values, w, padTop, chartH, lo, span);
             areaPaint.setShader(new LinearGradient(
                     0f, padTop, 0f, padTop + chartH,
                     AppColors.PRIMARY_AREA_TOP, AppColors.PRIMARY_AREA_BOT, Shader.TileMode.CLAMP));
             canvas.drawPath(areaPath, areaPaint);
             canvas.drawPath(linePath, linePaint);
 
-            // X-axis labels only (12sp ON_SURFACE_VARIANT)
+            if (showDots) {
+                float r = dp(getContext(), AppSpacing.S4) * 0.75f;
+                for (int i = 0; i < values.length; ++i) {
+                    float x = (w * i) / (values.length - 1);
+                    float norm = (float) ((values[i] - lo) / span);
+                    float y = padTop + chartH * (1.0f - Math.max(0f, Math.min(1f, norm)));
+                    canvas.drawCircle(x, y, r, dotPaint);
+                }
+            }
+
             float textY = h - dp(getContext(), AppSpacing.S4);
-            labelPaint.setTextAlign(Paint.Align.LEFT);
-            canvas.drawText("tok 1", 0f, textY, labelPaint);
-            labelPaint.setTextAlign(Paint.Align.CENTER);
-            canvas.drawText("tok " + (n / 2 + 1), w * 0.5f, textY, labelPaint);
-            labelPaint.setTextAlign(Paint.Align.RIGHT);
-            canvas.drawText("tok " + n, w, textY, labelPaint);
+            if (xLabels != null && xLabels.length == values.length) {
+                for (int i = 0; i < xLabels.length; ++i) {
+                    float x = (w * i) / (xLabels.length - 1);
+                    if (i == 0) labelPaint.setTextAlign(Paint.Align.LEFT);
+                    else if (i == xLabels.length - 1) labelPaint.setTextAlign(Paint.Align.RIGHT);
+                    else labelPaint.setTextAlign(Paint.Align.CENTER);
+                    canvas.drawText(xLabels[i], x, textY, labelPaint);
+                }
+            } else {
+                final int n = values.length;
+                labelPaint.setTextAlign(Paint.Align.LEFT);
+                canvas.drawText("tok 1", 0f, textY, labelPaint);
+                labelPaint.setTextAlign(Paint.Align.CENTER);
+                canvas.drawText("tok " + (n / 2 + 1), w * 0.5f, textY, labelPaint);
+                labelPaint.setTextAlign(Paint.Align.RIGHT);
+                canvas.drawText("tok " + n, w, textY, labelPaint);
+            }
         }
     }
 }
