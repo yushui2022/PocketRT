@@ -319,17 +319,88 @@ struct AppMemoryBreakdownBar: View {
     }
 }
 
-/// Minimalist Vico-Spec Per-Token Throughput Sparkline:
-/// 2pt smooth curve, primary 20%->0% vertical gradient, 3 subtle 8% dashed lines, X-axis labels only.
+/// Comparison metric row: label + "Local vs Ref" + semantic +/-% 8pt delta tag.
+struct AppCompareRow: View {
+    let label: String
+    let localStr: String
+    let refStr: String
+    let deltaPct: Double
+    var lowerIsBetter: Bool = false
+    var showDivider: Bool = true
+
+    var body: some View {
+        let better = lowerIsBetter ? (deltaPct <= 0) : (deltaPct >= 0)
+        let neutral = abs(deltaPct) < 0.5
+        let fg = neutral ? AppColors.onSurfaceVariant : (better ? AppColors.success : AppColors.warning)
+        let bg = neutral ? AppColors.surfaceHigh : (better ? AppColors.successContainer : AppColors.warningContainer)
+
+        HStack(spacing: AppSpacing.s12) {
+            VStack(alignment: .leading, spacing: AppSpacing.s4) {
+                Text(label)
+                    .font(AppType.label)
+                    .foregroundColor(AppColors.onSurface)
+                Text("\(localStr)  vs  \(refStr)")
+                    .font(Font.system(size: 12, weight: .regular).monospacedDigit())
+                    .foregroundColor(AppColors.onSurfaceVariant)
+            }
+            Spacer(minLength: AppSpacing.s8)
+            AppTag(text: String(format: "%@%.1f%%", deltaPct >= 0 ? "+" : "", deltaPct), fg: fg, bg: bg)
+        }
+        .frame(minHeight: 56 - AppSpacing.s12 * 2)
+        .padding(.vertical, AppSpacing.s12)
+        .overlay(alignment: .bottom) {
+            if showDivider { AppDivider() }
+        }
+    }
+}
+
+/// Minimalist Vico-Spec Single/Dual-Series Curve Chart (Sparkline & Context Scaling Sweep):
+/// 2pt smooth curve, primary 20%->0% vertical gradient, optional dashed reference overlay,
+/// optional discrete nodes, 3 subtle 8% dashed lines, and custom X-axis labels.
 struct AppSparklineChart: View {
     let values: [Double]
+    var refValues: [Double] = []
+    var xLabels: [String]? = nil
+    var showDots: Bool = false
+
+    private func buildPath(pts: [Double], width: CGFloat, padTop: CGFloat, chartH: CGFloat, lo: Double, span: Double, closeArea: Bool) -> Path {
+        var path = Path()
+        let n = pts.count
+        for i in 0..<n {
+            let x = n > 1 ? width * CGFloat(i) / CGFloat(n - 1) : width * 0.5
+            let norm = CGFloat(max(0, min(1, (pts[i] - lo) / span)))
+            let y = padTop + chartH * (1 - norm)
+            if i == 0 {
+                if closeArea {
+                    path.move(to: CGPoint(x: x, y: padTop + chartH))
+                    path.addLine(to: CGPoint(x: x, y: y))
+                } else {
+                    path.move(to: CGPoint(x: x, y: y))
+                }
+            } else {
+                let prevX = width * CGFloat(i - 1) / CGFloat(n - 1)
+                let prevNorm = CGFloat(max(0, min(1, (pts[i - 1] - lo) / span)))
+                let prevY = padTop + chartH * (1 - prevNorm)
+                let midX = (prevX + x) * 0.5
+                path.addCurve(to: CGPoint(x: x, y: y),
+                              control1: CGPoint(x: midX, y: prevY),
+                              control2: CGPoint(x: midX, y: y))
+            }
+        }
+        if closeArea {
+            path.addLine(to: CGPoint(x: width, y: padTop + chartH))
+            path.closeSubpath()
+        }
+        return path
+    }
 
     var body: some View {
         if values.count >= 2 {
-            let minV = values.min() ?? 0
-            let maxV = values.max() ?? 1
-            let lo = max(0, minV * 0.85)
-            let hi = max(lo + 1.0, maxV * 1.08)
+            let allVals = values + refValues
+            let minV = allVals.min() ?? 0
+            let maxV = allVals.max() ?? 1
+            let lo = max(0, minV * 0.82)
+            let hi = max(lo + 1.0, maxV * 1.10)
             let span = hi - lo
 
             VStack(spacing: AppSpacing.s4) {
@@ -337,7 +408,6 @@ struct AppSparklineChart: View {
                     let padTop: CGFloat = AppSpacing.s8
                     let chartH = max(1, size.height - padTop - AppSpacing.s4)
 
-                    // 3 subtle horizontal dashed guides (8% white)
                     let dashStyle = StrokeStyle(lineWidth: 1, dash: [4, 4])
                     for g in 0..<3 {
                         let gy = padTop + chartH * CGFloat(g) / 2.0
@@ -347,32 +417,14 @@ struct AppSparklineChart: View {
                         ctx.stroke(p, with: .color(AppColors.outline), style: dashStyle)
                     }
 
-                    var line = Path()
-                    var area = Path()
-                    let n = values.count
-                    for i in 0..<n {
-                        let x = size.width * CGFloat(i) / CGFloat(n - 1)
-                        let norm = CGFloat(max(0, min(1, (values[i] - lo) / span)))
-                        let y = padTop + chartH * (1 - norm)
-                        if i == 0 {
-                            line.move(to: CGPoint(x: x, y: y))
-                            area.move(to: CGPoint(x: x, y: padTop + chartH))
-                            area.addLine(to: CGPoint(x: x, y: y))
-                        } else {
-                            let prevX = size.width * CGFloat(i - 1) / CGFloat(n - 1)
-                            let prevNorm = CGFloat(max(0, min(1, (values[i - 1] - lo) / span)))
-                            let prevY = padTop + chartH * (1 - prevNorm)
-                            let midX = (prevX + x) * 0.5
-                            line.addCurve(to: CGPoint(x: x, y: y),
-                                          control1: CGPoint(x: midX, y: prevY),
-                                          control2: CGPoint(x: midX, y: y))
-                            area.addCurve(to: CGPoint(x: x, y: y),
-                                          control1: CGPoint(x: midX, y: prevY),
-                                          control2: CGPoint(x: midX, y: y))
-                        }
+                    if refValues.count >= 2 {
+                        let refLine = buildPath(pts: refValues, width: size.width, padTop: padTop, chartH: chartH, lo: lo, span: span, closeArea: false)
+                        ctx.stroke(refLine, with: .color(AppColors.chartSecondary),
+                                   style: StrokeStyle(lineWidth: 2, lineCap: .round, dash: [8, 4]))
                     }
-                    area.addLine(to: CGPoint(x: size.width, y: padTop + chartH))
-                    area.closeSubpath()
+
+                    let area = buildPath(pts: values, width: size.width, padTop: padTop, chartH: chartH, lo: lo, span: span, closeArea: true)
+                    let line = buildPath(pts: values, width: size.width, padTop: padTop, chartH: chartH, lo: lo, span: span, closeArea: false)
 
                     ctx.fill(
                         area,
@@ -387,18 +439,40 @@ struct AppSparklineChart: View {
                         with: .color(AppColors.primary),
                         style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round)
                     )
+
+                    if showDots {
+                        let n = values.count
+                        for i in 0..<n {
+                            let x = size.width * CGFloat(i) / CGFloat(n - 1)
+                            let norm = CGFloat(max(0, min(1, (values[i] - lo) / span)))
+                            let y = padTop + chartH * (1 - norm)
+                            let rect = CGRect(x: x - 3, y: y - 3, width: 6, height: 6)
+                            ctx.fill(Path(ellipseIn: rect), with: .color(AppColors.primary))
+                        }
+                    }
                 }
                 .frame(height: 112)
 
-                HStack {
-                    Text("tok 1")
-                    Spacer()
-                    Text("tok \(values.count / 2 + 1)")
-                    Spacer()
-                    Text("tok \(values.count)")
+                if let labels = xLabels, labels.count == values.count {
+                    HStack {
+                        ForEach(Array(labels.enumerated()), id: \.offset) { idx, lbl in
+                            if idx > 0 { Spacer() }
+                            Text(lbl)
+                        }
+                    }
+                    .font(Font.system(size: 12, weight: .regular).monospacedDigit())
+                    .foregroundColor(AppColors.onSurfaceVariant)
+                } else {
+                    HStack {
+                        Text("tok 1")
+                        Spacer()
+                        Text("tok \(values.count / 2 + 1)")
+                        Spacer()
+                        Text("tok \(values.count)")
+                    }
+                    .font(Font.system(size: 12, weight: .regular).monospacedDigit())
+                    .foregroundColor(AppColors.onSurfaceVariant)
                 }
-                .font(Font.system(size: 12, weight: .regular).monospacedDigit())
-                .foregroundColor(AppColors.onSurfaceVariant)
             }
         }
     }

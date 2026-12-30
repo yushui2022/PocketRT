@@ -1,13 +1,24 @@
 import SwiftUI
+import UIKit
 
 private enum BenchmarkMode: Int, CaseIterable {
     case kernelRoofline = 0
     case modelProfiler = 1
+    case contextSweep = 2
 
     var title: String {
         switch self {
-        case .kernelRoofline: return "Kernel Roofline"
-        case .modelProfiler:  return "Model Profiler"
+        case .kernelRoofline: return "Roofline"
+        case .modelProfiler:  return "Profiler"
+        case .contextSweep:   return "Sweep"
+        }
+    }
+
+    var buttonTitle: String {
+        switch self {
+        case .kernelRoofline: return "Run Roofline"
+        case .modelProfiler:  return "Run Profiler"
+        case .contextSweep:   return "Run Context Sweep"
         }
     }
 }
@@ -25,6 +36,200 @@ private struct ModelProfileRecord: Identifiable, Equatable {
     let budgetMB: Double
 }
 
+private struct SweepPointRecord: Identifiable, Equatable {
+    let id: Int
+    let targetTokens: Int
+    let actualPromptTokens: Int
+    let prefillTps: Double
+    let decodeTps: Double
+    let ttftMs: Double
+    let dirtyMB: Double
+    let kvMB: Double
+    let arenaMB: Double
+}
+
+private struct SweepRecord: Equatable {
+    let modelName: String
+    let kvLabel: String
+    let thermal: String
+    let kvMax: UInt32
+    let retentionPct: Double
+    let peakDirtyMB: Double
+    let mmapMB: Double
+    let budgetMB: Double
+    let points: [SweepPointRecord]
+}
+
+private struct ImportedReference: Equatable {
+    let device: String
+    let mode: String
+    let model: String
+    let neonGbps: Double
+    let gpuGbps: Double
+    let nv12Ms: Double
+    let dirtyMB: Double
+    let decodeTps: Double
+    let ttftMs: Double
+    let p50Ms: Double
+    let p95Ms: Double
+    let retentionPct: Double
+    let peakDirtyMB: Double
+    let tpsSeries: [Double]
+    let sweepDecode: [Double]
+
+    static func parse(_ raw: String) -> ImportedReference? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        var jsonText = trimmed
+        if let fenceRange = trimmed.range(of: "```json") {
+            let afterFence = trimmed[fenceRange.upperBound...]
+            if let open = afterFence.firstIndex(of: "{"),
+               let closeFence = afterFence.range(of: "```", range: open..<afterFence.endIndex) {
+                jsonText = String(afterFence[open..<closeFence.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        } else if let open = trimmed.firstIndex(of: "{"), let close = trimmed.lastIndex(of: "}"), open < close {
+            jsonText = String(trimmed[open...close])
+        }
+
+        guard let data = jsonText.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+
+        func num(_ keys: [String]) -> Double {
+            for k in keys {
+                if let v = obj[k] as? Double { return v }
+                if let v = obj[k] as? Int { return Double(v) }
+                if let v = obj[k] as? NSNumber { return v.doubleValue }
+            }
+            return 0
+        }
+
+        let rawDev = (obj["device"] as? String) ?? (obj["model"] as? String) ?? "Reference"
+        let device = rawDev.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Reference" : rawDev.trimmingCharacters(in: .whitespacesAndNewlines)
+        let model = (obj["model"] as? String) ?? ""
+        let neon = num(["neon_gbps"])
+        let gpu = num(["gpu_gbps", "metal_gbps", "vulkan_gbps"])
+        let nv12 = num(["nv12_ms"])
+        let dirty = num(["dirty_mb"])
+        let decode = num(["decode_tps"])
+        let ttft = num(["ttft_ms"])
+        let p50 = num(["itl_p50_ms"])
+        let p95 = num(["itl_p95_ms"])
+        let ret = num(["retention_pct"])
+        let peakDirty = num(["peak_dirty_mb", "dirty_mb"])
+
+        var series: [Double] = []
+        if let arr = obj["tps_series"] as? [NSNumber] {
+            series = arr.map { $0.doubleValue }
+        }
+        var sweep: [Double] = []
+        if let arr = obj["sweep_points"] as? [[String: Any]] {
+            sweep = arr.compactMap { pt in
+                if let d = pt["decode_tps"] as? Double { return d }
+                if let n = pt["decode_tps"] as? NSNumber { return n.doubleValue }
+                return nil
+            }
+        }
+
+        var mode = (obj["mode"] as? String) ?? ""
+        if mode.isEmpty {
+            if sweep.count >= 2 { mode = "context_sweep" }
+            else if decode > 0 { mode = "model_profiler" }
+            else if neon > 0 || gpu > 0 { mode = "kernel_roofline" }
+        }
+
+        guard neon > 0 || gpu > 0 || decode > 0 || sweep.count >= 2 else { return nil }
+        return ImportedReference(
+            device: device, mode: mode, model: model,
+            neonGbps: neon, gpuGbps: gpu, nv12Ms: nv12, dirtyMB: dirty,
+            decodeTps: decode, ttftMs: ttft, p50Ms: p50, p95Ms: p95,
+            retentionPct: ret, peakDirtyMB: peakDirty,
+            tpsSeries: series, sweepDecode: sweep
+        )
+    }
+}
+
+private struct CompareImportSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let hasExisting: Bool
+    let onImport: (String) -> String?
+    let onClear: () -> Void
+
+    @State private var inputText: String = ""
+    @State private var parseError: String?
+
+    var body: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: AppSpacing.s16) {
+                Text("Paste an exported PocketRT JSON or Markdown report from another iPhone or Android device.")
+                    .font(AppType.caption)
+                    .foregroundColor(AppColors.onSurfaceVariant)
+
+                TextEditor(text: $inputText)
+                    .font(.system(size: 12, design: .monospaced))
+                    .foregroundColor(AppColors.onSurface)
+                    .scrollContentBackground(.hidden)
+                    .padding(AppSpacing.s12)
+                    .frame(minHeight: 160, maxHeight: 240)
+                    .background(AppColors.surface)
+                    .clipShape(RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
+                            .stroke(AppColors.outlineStrong, lineWidth: 1)
+                    )
+
+                if let err = parseError {
+                    Text(err)
+                        .font(AppType.caption)
+                        .foregroundColor(AppColors.error)
+                }
+
+                HStack(spacing: AppSpacing.s8) {
+                    Button("Paste Clipboard") {
+                        if let clip = UIPasteboard.general.string {
+                            inputText = clip
+                            parseError = nil
+                        }
+                    }
+                    .buttonStyle(AppButtonStyle(.tonal))
+
+                    if hasExisting {
+                        Button("Clear Ref") {
+                            onClear()
+                            dismiss()
+                        }
+                        .buttonStyle(AppButtonStyle(.text))
+                    }
+                    Spacer()
+                }
+
+                Button("Compare") {
+                    if let err = onImport(inputText) {
+                        parseError = err
+                    } else {
+                        dismiss()
+                    }
+                }
+                .buttonStyle(AppButtonStyle(.filled, fullWidth: true))
+                .disabled(inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .opacity(inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.45 : 1.0)
+
+                Spacer()
+            }
+            .padding(AppSpacing.s16)
+            .background(AppColors.bg.ignoresSafeArea())
+            .navigationTitle("Cross-Device Compare")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                        .foregroundColor(AppColors.onSurfaceVariant)
+                }
+            }
+        }
+    }
+}
+
 struct RooflineBenchView: View {
     @EnvironmentObject var engine: EngineManager
     @State private var mode: BenchmarkMode = .kernelRoofline
@@ -39,14 +244,17 @@ struct RooflineBenchView: View {
     @State private var history: [ModelProfileRecord] = []
     @State private var baselineID: Int?
     @State private var nextRunID: Int = 1
+    @State private var lastSweep: SweepRecord?
+    @State private var importedRef: ImportedReference?
+    @State private var showCompareSheet = false
     @State private var errorMessage: String?
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: AppSpacing.s16) {
-                    // Header + Thermal State Tag
-                    HStack(alignment: .top) {
+                    // Header + Compare Trigger + Thermal State Tag
+                    HStack(alignment: .top, spacing: AppSpacing.s8) {
                         VStack(alignment: .leading, spacing: AppSpacing.s4) {
                             Text("Performance")
                                 .font(AppType.headline)
@@ -54,16 +262,34 @@ struct RooflineBenchView: View {
                             Text("\(engine.machineID) · \(engine.gpuName)")
                                 .font(AppType.caption)
                                 .foregroundColor(AppColors.onSurfaceVariant)
+                                .lineLimit(1)
                         }
-                        Spacer()
-                        AppTag(
-                            text: engine.thermalStateLabel,
-                            fg: thermalColor(engine.thermalStateLabel),
-                            bg: thermalBg(engine.thermalStateLabel)
-                        )
+                        Spacer(minLength: AppSpacing.s8)
+                        HStack(spacing: AppSpacing.s8) {
+                            Button {
+                                showCompareSheet = true
+                            } label: {
+                                Text(compareButtonTitle)
+                                    .font(Font.system(size: 12, weight: .medium))
+                                    .foregroundColor(importedRef != nil ? AppColors.primary : AppColors.onSurface)
+                                    .padding(.horizontal, AppSpacing.s12)
+                                    .frame(height: 32)
+                                    .background(importedRef != nil ? AppColors.primaryContainer : Color.clear)
+                                    .clipShape(RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous)
+                                            .stroke(importedRef != nil ? AppColors.primary : AppColors.outlineStrong, lineWidth: 1)
+                                    )
+                            }
+                            AppTag(
+                                text: engine.thermalStateLabel,
+                                fg: thermalColor(engine.thermalStateLabel),
+                                bg: thermalBg(engine.thermalStateLabel)
+                            )
+                        }
                     }
 
-                    // Mode Switcher (flat 8pt/12pt — zero capsules)
+                    // Mode Switcher (3 flat 8pt segments inside 12pt bar — zero capsules)
                     HStack(spacing: AppSpacing.s4) {
                         ForEach(BenchmarkMode.allCases, id: \.self) { m in
                             Button {
@@ -94,7 +320,7 @@ struct RooflineBenchView: View {
                             .stroke(AppColors.outline, lineWidth: 1)
                     )
 
-                    // Single Hero KPI + Per-Token Sparkline Card
+                    // Single Hero KPI + Dual-Series Curve Card
                     heroCard
 
                     // Action Row: strictly ONE filled primary CTA (48pt) + outlined Export
@@ -108,7 +334,7 @@ struct RooflineBenchView: View {
                                         .controlSize(.small)
                                         .tint(AppColors.onPrimary)
                                 }
-                                Text(isBenching ? progressLabel : "Run Benchmark")
+                                Text(isBenching ? progressLabel : mode.buttonTitle)
                             }
                         }
                         .buttonStyle(AppButtonStyle(.filled, fullWidth: true))
@@ -129,6 +355,11 @@ struct RooflineBenchView: View {
                                     )
                             }
                         }
+                    }
+
+                    // Cross-Device Comparison Section (when reference JSON imported)
+                    if let ref = importedRef {
+                        comparisonSection(ref)
                     }
 
                     // Benchmark Matrix Config (Model Profiler mode)
@@ -174,44 +405,14 @@ struct RooflineBenchView: View {
 
                     // Detailed Tabular Telemetry
                     VStack(alignment: .leading, spacing: 0) {
-                        AppSectionHeader(title: "Measured Telemetry")
+                        AppSectionHeader(title: mode == .contextSweep ? "Context Scaling Breakdown" : "Measured Telemetry")
                         telemetryCard
                     }
 
-                    // Memory Breakdown + Live Trim KV (Model Profiler)
-                    if mode == .modelProfiler, let cur = history.first {
-                        VStack(alignment: .leading, spacing: 0) {
-                            HStack {
-                                AppSectionHeader(title: "Memory Breakdown")
-                                Spacer()
-                                Button("Trim KV") { engine.trimUnusedKV() }
-                                    .buttonStyle(AppButtonStyle(.text))
-                            }
-                            AppCard {
-                                VStack(alignment: .leading, spacing: AppSpacing.s12) {
-                                    AppMemoryBreakdownBar(
-                                        kvMB: cur.telemetry.kvCacheMB,
-                                        arenaMB: cur.telemetry.arenaPeakMB,
-                                        totalDirtyMB: engine.dirtyRamMB > 0 ? engine.dirtyRamMB : cur.telemetry.dirtyRamMB,
-                                        budgetMB: cur.budgetMB
-                                    )
-                                    AppDivider()
-                                    AppMetricRow(
-                                        label: "Process Dirty RAM",
-                                        value: String(format: "%.1f MB", engine.dirtyRamMB > 0 ? engine.dirtyRamMB : cur.telemetry.dirtyRamMB),
-                                        valueColor: cur.telemetry.dirtyRamMB < cur.budgetMB ? AppColors.success : AppColors.error
-                                    )
-                                    AppMetricRow(
-                                        label: "Mapped Clean Weights",
-                                        value: String(format: "%.1f MB", cur.mmapMB),
-                                        showDivider: false
-                                    )
-                                }
-                            }
-                        }
-                    }
+                    // Memory Breakdown + Live Trim KV (Profiler & Sweep)
+                    memoryBreakdownSection
 
-                    // Recent Runs & A/B Baseline History
+                    // Recent Runs & A/B Baseline History (Profiler)
                     if mode == .modelProfiler && !history.isEmpty {
                         VStack(alignment: .leading, spacing: 0) {
                             AppSectionHeader(title: "Recent Runs · Tap to Pin Baseline")
@@ -259,11 +460,36 @@ struct RooflineBenchView: View {
             }
             .background(AppColors.bg.ignoresSafeArea())
             .toolbar(.hidden, for: .navigationBar)
+            .sheet(isPresented: $showCompareSheet) {
+                CompareImportSheet(
+                    hasExisting: importedRef != nil,
+                    onImport: { raw in
+                        guard let parsed = ImportedReference.parse(raw) else {
+                            return "Could not find a valid PocketRT JSON report in the pasted text."
+                        }
+                        withAnimation(.easeInOut(duration: 0.25)) { importedRef = parsed }
+                        return nil
+                    },
+                    onClear: {
+                        withAnimation(.easeInOut(duration: 0.2)) { importedRef = nil }
+                    }
+                )
+            }
         }
     }
 
+    private var compareButtonTitle: String {
+        guard let ref = importedRef else { return "Compare" }
+        let shortDev = ref.device.count > 10 ? String(ref.device.prefix(10)) + "…" : ref.device
+        return "vs \(shortDev)"
+    }
+
     private var hasMeasuredData: Bool {
-        mode == .kernelRoofline ? (roofline != nil) : !history.isEmpty
+        switch mode {
+        case .kernelRoofline: return roofline != nil
+        case .modelProfiler:  return !history.isEmpty
+        case .contextSweep:   return !(lastSweep?.points.isEmpty ?? true)
+        }
     }
 
     private var baselineRecord: ModelProfileRecord? {
@@ -312,6 +538,53 @@ struct RooflineBenchView: View {
                         message: "Measures Arm64 SDOT, Metal 16-op pipelined GEMV bandwidth, and 1080p NV12 shader latency."
                     )
                 }
+            } else if mode == .contextSweep {
+                if let sr = lastSweep, let first = sr.points.first, let last = sr.points.last {
+                    VStack(alignment: .leading, spacing: AppSpacing.s4) {
+                        HStack {
+                            Text("Context Retention")
+                                .font(AppType.label)
+                                .foregroundColor(AppColors.onSurfaceVariant)
+                            Spacer()
+                            AppTag(
+                                text: "\(sr.points.count) pts · \(sr.kvMax) max ctx",
+                                fg: AppColors.onSurfaceVariant,
+                                bg: AppColors.surfaceHigh
+                            )
+                        }
+                        Text(sr.points.count >= 2
+                             ? String(format: "%.1f%%", sr.retentionPct)
+                             : String(format: "%.1f tok/s", first.decodeTps))
+                            .font(AppType.heroNum)
+                            .foregroundColor(AppColors.primary)
+                        Text(String(format: "%@ · %@ KV · %.1f → %.1f tok/s",
+                                    sr.modelName, sr.kvLabel, first.decodeTps, last.decodeTps))
+                            .font(Font.system(size: 12, weight: .regular).monospacedDigit())
+                            .foregroundColor(AppColors.onSurfaceVariant)
+
+                        if sr.points.count >= 2 {
+                            let refCurve = (importedRef?.sweepDecode.count ?? 0) >= 2 ? (importedRef?.sweepDecode ?? []) : []
+                            AppSparklineChart(
+                                values: sr.points.map(\.decodeTps),
+                                refValues: refCurve,
+                                xLabels: sr.points.map { formatCtxLabel($0.actualPromptTokens) },
+                                showDots: true
+                            )
+                            .padding(.top, AppSpacing.s12)
+
+                            if !refCurve.isEmpty, let ref = importedRef {
+                                chartLegend(ref.device)
+                            }
+                        }
+                    }
+                } else {
+                    AppEmptyState(
+                        title: "Context Scaling Sweep",
+                        message: engine.selectedModel == nil
+                            ? "Import a local .gguf model from Models to sweep 128 → 512 → 2K → 4K context scaling."
+                            : "Sweeps 128 → 512 → 2K → 4K context (auto-clamped to device KV cap) to measure retention."
+                    )
+                }
             } else {
                 if let cur = history.first {
                     let t = cur.telemetry
@@ -336,8 +609,13 @@ struct RooflineBenchView: View {
                             .foregroundColor(AppColors.onSurfaceVariant)
 
                         if t.tokenTpsSeries.count >= 2 {
-                            AppSparklineChart(values: t.tokenTpsSeries)
+                            let refCurve = (importedRef?.tpsSeries.count ?? 0) >= 2 ? (importedRef?.tpsSeries ?? []) : []
+                            AppSparklineChart(values: t.tokenTpsSeries, refValues: refCurve)
                                 .padding(.top, AppSpacing.s12)
+
+                            if !refCurve.isEmpty, let ref = importedRef {
+                                chartLegend(ref.device)
+                            }
                         }
                     }
                 } else {
@@ -347,6 +625,200 @@ struct RooflineBenchView: View {
                             ? "Import a local .gguf model from Models to measure TTFT, P50/P95 ITL, and per-token throughput."
                             : "Configure the matrix below and run a real on-device profile on \(engine.selectedModel?.displayName ?? "model")."
                     )
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func chartLegend(_ refDevice: String) -> some View {
+        HStack(spacing: AppSpacing.s16) {
+            Text("━━ Local")
+                .font(AppType.caption)
+                .foregroundColor(AppColors.primary)
+            Text("┅┅ \(refDevice)")
+                .font(AppType.caption)
+                .foregroundColor(AppColors.chartSecondary)
+                .lineLimit(1)
+        }
+        .padding(.top, AppSpacing.s8)
+    }
+
+    @ViewBuilder
+    private func comparisonSection(_ ref: ImportedReference) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                AppSectionHeader(title: "Cross-Device · vs \(ref.device)")
+                Spacer()
+                Button("Clear") {
+                    withAnimation(.easeInOut(duration: 0.2)) { importedRef = nil }
+                }
+                .buttonStyle(AppButtonStyle(.text))
+            }
+            AppCard(padding: AppSpacing.s4) {
+                VStack(spacing: 0) {
+                    if mode == .kernelRoofline, let rf = roofline, (ref.neonGbps > 0 || ref.gpuGbps > 0) {
+                        AppCompareRow(
+                            label: "Arm64 SDOT GEMV",
+                            localStr: String(format: "%.2f GB/s", rf.neon_gemv_gbps),
+                            refStr: String(format: "%.2f GB/s", ref.neonGbps),
+                            deltaPct: pctDelta(rf.neon_gemv_gbps, ref.neonGbps)
+                        )
+                        AppCompareRow(
+                            label: "GPU GEMV",
+                            localStr: String(format: "%.2f GB/s", rf.metal_gemv_gbps),
+                            refStr: String(format: "%.2f GB/s", ref.gpuGbps),
+                            deltaPct: pctDelta(rf.metal_gemv_gbps, ref.gpuGbps)
+                        )
+                        AppCompareRow(
+                            label: "1080p NV12 Preprocess",
+                            localStr: String(format: "%.2f ms", rf.metal_nv12_ms),
+                            refStr: String(format: "%.2f ms", ref.nv12Ms),
+                            deltaPct: pctDelta(rf.metal_nv12_ms, ref.nv12Ms),
+                            lowerIsBetter: true
+                        )
+                        AppCompareRow(
+                            label: "Process Dirty RAM",
+                            localStr: String(format: "%.1f MB", rf.dirty_ram_mb),
+                            refStr: String(format: "%.1f MB", ref.dirtyMB),
+                            deltaPct: pctDelta(rf.dirty_ram_mb, ref.dirtyMB),
+                            lowerIsBetter: true,
+                            showDivider: false
+                        )
+                    } else if mode == .modelProfiler, let cur = history.first, ref.decodeTps > 0 {
+                        let t = cur.telemetry
+                        AppCompareRow(
+                            label: "Decode Throughput",
+                            localStr: String(format: "%.1f tok/s", t.effectiveTokPerSec),
+                            refStr: String(format: "%.1f tok/s", ref.decodeTps),
+                            deltaPct: pctDelta(t.effectiveTokPerSec, ref.decodeTps)
+                        )
+                        AppCompareRow(
+                            label: "TTFT (First Token)",
+                            localStr: String(format: "%.0f ms", t.ttftMs),
+                            refStr: String(format: "%.0f ms", ref.ttftMs),
+                            deltaPct: pctDelta(t.ttftMs, ref.ttftMs),
+                            lowerIsBetter: true
+                        )
+                        AppCompareRow(
+                            label: "ITL P95 Latency",
+                            localStr: String(format: "%.1f ms", t.itlP95Ms),
+                            refStr: String(format: "%.1f ms", ref.p95Ms),
+                            deltaPct: pctDelta(t.itlP95Ms, ref.p95Ms),
+                            lowerIsBetter: true
+                        )
+                        AppCompareRow(
+                            label: "Process Dirty RAM",
+                            localStr: String(format: "%.1f MB", t.dirtyRamMB),
+                            refStr: String(format: "%.1f MB", ref.dirtyMB),
+                            deltaPct: pctDelta(t.dirtyRamMB, ref.dirtyMB),
+                            lowerIsBetter: true,
+                            showDivider: false
+                        )
+                    } else if mode == .contextSweep, let sr = lastSweep, sr.points.count >= 2, ref.sweepDecode.count >= 2 {
+                        let lStart = sr.points.first!.decodeTps
+                        let lEnd = sr.points.last!.decodeTps
+                        let rStart = ref.sweepDecode.first!
+                        let rEnd = ref.sweepDecode.last!
+                        let rRet = ref.retentionPct > 0 ? ref.retentionPct : (rStart > 0 ? (rEnd / rStart) * 100.0 : 0)
+                        AppCompareRow(
+                            label: "Start Decode (Min Ctx)",
+                            localStr: String(format: "%.1f tok/s", lStart),
+                            refStr: String(format: "%.1f tok/s", rStart),
+                            deltaPct: pctDelta(lStart, rStart)
+                        )
+                        AppCompareRow(
+                            label: "End Decode (Max Ctx)",
+                            localStr: String(format: "%.1f tok/s", lEnd),
+                            refStr: String(format: "%.1f tok/s", rEnd),
+                            deltaPct: pctDelta(lEnd, rEnd)
+                        )
+                        AppCompareRow(
+                            label: "Context Retention",
+                            localStr: String(format: "%.1f%%", sr.retentionPct),
+                            refStr: String(format: "%.1f%%", rRet),
+                            deltaPct: pctDelta(sr.retentionPct, rRet)
+                        )
+                        AppCompareRow(
+                            label: "Peak Dirty RAM",
+                            localStr: String(format: "%.1f MB", sr.peakDirtyMB),
+                            refStr: String(format: "%.1f MB", ref.peakDirtyMB),
+                            deltaPct: pctDelta(sr.peakDirtyMB, ref.peakDirtyMB),
+                            lowerIsBetter: true,
+                            showDivider: false
+                        )
+                    } else {
+                        Text("Reference loaded (\(ref.device)\(ref.mode.isEmpty ? "" : " · \(ref.mode)")). Run this benchmark or switch to the matching tab to compare.")
+                            .font(AppType.caption)
+                            .foregroundColor(AppColors.onSurfaceVariant)
+                            .padding(.vertical, AppSpacing.s12)
+                    }
+                }
+                .padding(.horizontal, AppSpacing.s12)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var memoryBreakdownSection: some View {
+        if mode == .modelProfiler, let cur = history.first {
+            VStack(alignment: .leading, spacing: 0) {
+                HStack {
+                    AppSectionHeader(title: "Memory Breakdown")
+                    Spacer()
+                    Button("Trim KV") { engine.trimUnusedKV() }
+                        .buttonStyle(AppButtonStyle(.text))
+                }
+                AppCard {
+                    VStack(alignment: .leading, spacing: AppSpacing.s12) {
+                        AppMemoryBreakdownBar(
+                            kvMB: cur.telemetry.kvCacheMB,
+                            arenaMB: cur.telemetry.arenaPeakMB,
+                            totalDirtyMB: engine.dirtyRamMB > 0 ? engine.dirtyRamMB : cur.telemetry.dirtyRamMB,
+                            budgetMB: cur.budgetMB
+                        )
+                        AppDivider()
+                        AppMetricRow(
+                            label: "Process Dirty RAM",
+                            value: String(format: "%.1f MB", engine.dirtyRamMB > 0 ? engine.dirtyRamMB : cur.telemetry.dirtyRamMB),
+                            valueColor: cur.telemetry.dirtyRamMB < cur.budgetMB ? AppColors.success : AppColors.error
+                        )
+                        AppMetricRow(
+                            label: "Mapped Clean Weights",
+                            value: String(format: "%.1f MB", cur.mmapMB),
+                            showDivider: false
+                        )
+                    }
+                }
+            }
+        } else if mode == .contextSweep, let sr = lastSweep, let last = sr.points.last {
+            VStack(alignment: .leading, spacing: 0) {
+                HStack {
+                    AppSectionHeader(title: "Memory Breakdown")
+                    Spacer()
+                    Button("Trim KV") { engine.trimUnusedKV() }
+                        .buttonStyle(AppButtonStyle(.text))
+                }
+                AppCard {
+                    VStack(alignment: .leading, spacing: AppSpacing.s12) {
+                        AppMemoryBreakdownBar(
+                            kvMB: last.kvMB,
+                            arenaMB: last.arenaMB,
+                            totalDirtyMB: sr.peakDirtyMB,
+                            budgetMB: sr.budgetMB
+                        )
+                        AppDivider()
+                        AppMetricRow(
+                            label: "Peak Sweep Dirty RAM",
+                            value: String(format: "%.1f MB", sr.peakDirtyMB),
+                            valueColor: sr.peakDirtyMB < sr.budgetMB ? AppColors.success : AppColors.error
+                        )
+                        AppMetricRow(
+                            label: "Mapped Clean Weights",
+                            value: String(format: "%.1f MB", sr.mmapMB),
+                            showDivider: false
+                        )
+                    }
                 }
             }
         }
@@ -395,6 +867,26 @@ struct RooflineBenchView: View {
                 AppMetricRow(label: "Metal 16-op GEMV", value: "—", valueColor: AppColors.onSurfaceVariant)
                 AppMetricRow(label: "1080p NV12 Preprocess", value: "—", valueColor: AppColors.onSurfaceVariant)
                 AppMetricRow(label: "Process Dirty RAM", value: "—", valueColor: AppColors.onSurfaceVariant, showDivider: false)
+            }
+        } else if mode == .contextSweep {
+            if let sr = lastSweep, !sr.points.isEmpty {
+                let peak = max(1.0, sr.points.map(\.decodeTps).max() ?? 1.0)
+                ForEach(Array(sr.points.enumerated()), id: \.element.id) { idx, pt in
+                    let rel = pt.decodeTps / peak
+                    let col = rel >= 0.85 ? AppColors.onSurface : (rel >= 0.65 ? AppColors.warning : AppColors.error)
+                    AppMetricRow(
+                        label: "\(pt.actualPromptTokens)t Context",
+                        value: String(format: "%.1f t/s · Pre %.0f · %.0f MB", pt.decodeTps, pt.prefillTps, pt.dirtyMB),
+                        valueColor: col,
+                        ratio: rel,
+                        showDivider: idx < sr.points.count - 1
+                    )
+                }
+            } else {
+                AppMetricRow(label: "128t Context", value: "—", valueColor: AppColors.onSurfaceVariant)
+                AppMetricRow(label: "512t Context", value: "—", valueColor: AppColors.onSurfaceVariant)
+                AppMetricRow(label: "2K Context", value: "—", valueColor: AppColors.onSurfaceVariant)
+                AppMetricRow(label: "4K Context", value: "—", valueColor: AppColors.onSurfaceVariant, showDivider: false)
             }
         } else {
             if let cur = history.first {
@@ -445,6 +937,14 @@ struct RooflineBenchView: View {
         }
     }
 
+    private func pctDelta(_ local: Double, _ ref: Double) -> Double {
+        ref > 1e-6 ? ((local - ref) / ref) * 100.0 : 0.0
+    }
+
+    private func formatCtxLabel(_ tok: Int) -> String {
+        tok >= 1000 ? String(format: "%.1fK", Double(tok) / 1000.0) : "\(tok)t"
+    }
+
     private func deltaTag(_ pct: Double) -> some View {
         let pos = pct >= 0
         return AppTag(
@@ -482,6 +982,16 @@ struct RooflineBenchView: View {
         return lines.joined(separator: "\n")
     }
 
+    private func promptForTokens(_ targetTokens: Int) -> String {
+        let reps = max(1, Int(Double(targetTokens - 32) / 18.0))
+        var lines = ["Context scaling benchmark excerpt:"]
+        for i in 1...reps {
+            lines.append(String(format: "Block %03d: quantized weights stay mmap clean while KV cache pages commit on demand.", i))
+        }
+        lines.append("Summarize the dominant memory bottleneck in two brief sentences.")
+        return lines.joined(separator: "\n")
+    }
+
     private var reportText: String {
         let ver = String(cString: prt_version_string())
         if mode == .kernelRoofline, let rf = roofline {
@@ -494,13 +1004,41 @@ struct RooflineBenchView: View {
             - Process Dirty RAM: **%.1f MB** · Decode Allocs: **0**
 
             ```json
-            {"version":"%@","mode":"kernel_roofline","device":"%@","gpu":"%@","neon_gbps":%.2f,"metal_gbps":%.2f,"nv12_ms":%.2f,"dirty_mb":%.1f,"decode_allocs":0}
+            {"version":"%@","mode":"kernel_roofline","device":"%@","gpu":"%@","neon_gbps":%.2f,"gpu_gbps":%.2f,"metal_gbps":%.2f,"nv12_ms":%.2f,"dirty_mb":%.1f,"decode_allocs":0}
             ```
             """, ver, engine.machineID, engine.gpuName, engine.thermalStateLabel,
             rf.neon_gemv_gbps, rf.neon_gemv_ms, rf.metal_gemv_gbps, rf.metal_gemv_ms, rf.metal_nv12_ms, rf.dirty_ram_mb,
-            ver, engine.machineID, engine.gpuName, rf.neon_gemv_gbps, rf.metal_gemv_gbps, rf.metal_nv12_ms, rf.dirty_ram_mb)
+            ver, engine.machineID, engine.gpuName, rf.neon_gemv_gbps, rf.metal_gemv_gbps, rf.metal_gemv_gbps, rf.metal_nv12_ms, rf.dirty_ram_mb)
+        } else if mode == .contextSweep, let sr = lastSweep, !sr.points.isEmpty {
+            let mdRows = sr.points.map {
+                String(format: "| %dt | %.1f tok/s | %.0f tok/s | %.0f ms | %.1f MB |",
+                       $0.actualPromptTokens, $0.decodeTps, $0.prefillTps, $0.ttftMs, $0.dirtyMB)
+            }.joined(separator: "\n")
+            let jPts = "[" + sr.points.map {
+                String(format: "{\"tok\":%d,\"decode_tps\":%.2f,\"prefill_tps\":%.1f,\"ttft_ms\":%.1f,\"dirty_mb\":%.1f}",
+                       $0.actualPromptTokens, $0.decodeTps, $0.prefillTps, $0.ttftMs, $0.dirtyMB)
+            }.joined(separator: ",") + "]"
+            return String(format: """
+            ### PocketRT v%@ Context Scaling Sweep
+            - Device: %@ · %@ (Thermal: %@)
+            - Model: **%@** (%@ KV · Retention: **%.1f%%**)
+
+            | Context | Decode | Prefill | TTFT | Dirty RAM |
+            |---|---|---|---|---|
+            %@
+
+            ```json
+            {"version":"%@","mode":"context_sweep","device":"%@","model":"%@","kv":"%@","retention_pct":%.1f,"peak_dirty_mb":%.1f,"sweep_points":%@}
+            ```
+            """, ver, engine.machineID, engine.gpuName, sr.thermal,
+            sr.modelName, sr.kvLabel, sr.retentionPct, mdRows,
+            ver, engine.machineID, sr.modelName, sr.kvLabel, sr.retentionPct, sr.peakDirtyMB, jPts)
         } else if let cur = history.first {
             let t = cur.telemetry
+            let step = max(1, t.tokenTpsSeries.count / 24)
+            let sampled = stride(from: 0, to: t.tokenTpsSeries.count, by: step).map {
+                String(format: "%.1f", t.tokenTpsSeries[$0])
+            }.joined(separator: ",")
             return String(format: """
             ### PocketRT v%@ Model Profile
             - Device: %@ · %@ (Thermal: %@)
@@ -510,15 +1048,15 @@ struct RooflineBenchView: View {
             - Memory: **%.1f MB Dirty** (KV %.1f MB · Arena %.1f MB · mmap %.1f MB) · Allocs: **%llu**
 
             ```json
-            {"version":"%@","model":"%@","kv":"%@","spec":%@,"decode_tps":%.2f,"ttft_ms":%.1f,"itl_p50_ms":%.2f,"itl_p95_ms":%.2f,"itl_p99_ms":%.2f,"dirty_mb":%.1f,"mmap_mb":%.1f,"decode_allocs":%llu}
+            {"version":"%@","mode":"model_profiler","device":"%@","model":"%@","kv":"%@","spec":%@,"decode_tps":%.2f,"ttft_ms":%.1f,"itl_p50_ms":%.2f,"itl_p95_ms":%.2f,"itl_p99_ms":%.2f,"dirty_mb":%.1f,"mmap_mb":%.1f,"decode_allocs":%llu,"tps_series":[%@]}
             ```
             """, ver, engine.machineID, engine.gpuName, cur.thermal,
             cur.modelName, cur.kvLabel, cur.specOn ? "On" : "Off",
             t.effectiveTokPerSec, t.generatedTokens, t.decodeMs, t.ttftMs,
             t.itlP50Ms, t.itlP95Ms, t.itlP99Ms,
             t.dirtyRamMB, t.kvCacheMB, t.arenaPeakMB, cur.mmapMB, t.decodeAllocs,
-            ver, cur.modelName, cur.kvLabel, cur.specOn ? "true" : "false",
-            t.effectiveTokPerSec, t.ttftMs, t.itlP50Ms, t.itlP95Ms, t.itlP99Ms, t.dirtyRamMB, cur.mmapMB, t.decodeAllocs)
+            ver, engine.machineID, cur.modelName, cur.kvLabel, cur.specOn ? "true" : "false",
+            t.effectiveTokPerSec, t.ttftMs, t.itlP50Ms, t.itlP95Ms, t.itlP99Ms, t.dirtyRamMB, cur.mmapMB, t.decodeAllocs, sampled)
         }
         return ""
     }
@@ -541,6 +1079,85 @@ struct RooflineBenchView: View {
                 withAnimation(.easeInOut(duration: 0.25)) {
                     prevRoofline = roofline
                     roofline = rf
+                }
+            } else if activeMode == .contextSweep {
+                guard let model = engine.selectedModel else {
+                    errorMessage = "No local .gguf model selected. Import one from Models first."
+                    isBenching = false
+                    return
+                }
+                guard await engine.ensureLoaded(model) else {
+                    errorMessage = engine.statusLine
+                    isBenching = false
+                    return
+                }
+                let kvMax = max(512, Int(engine.maxContextTokens > 0 ? engine.maxContextTokens : 2048))
+                let safeCap = max(192, kvMax - 96)
+                let candidates = [128, 512, 2048, 4096]
+                var targets: [Int] = []
+                for c in candidates {
+                    if c <= safeCap {
+                        targets.append(c)
+                    } else if c == 4096 && kvMax >= 3584 && (targets.isEmpty || targets.last! < safeCap - 256) {
+                        targets.append(safeCap)
+                    }
+                }
+                if targets.count < 2 && safeCap > 192 {
+                    if targets.isEmpty { targets.append(128) }
+                    targets.append(safeCap)
+                }
+
+                var pts: [SweepPointRecord] = []
+                var peakDirty: Double = 0
+                for (idx, tgt) in targets.enumerated() {
+                    progressLabel = "Sweep \(idx + 1)/\(targets.count) (\(formatCtxLabel(tgt)))..."
+                    let res = await engine.runInference(
+                        image: nil,
+                        prompt: promptForTokens(tgt),
+                        jsonSchema: nil,
+                        maxTokens: 24,
+                        streamToUI: false
+                    )
+                    if res.telemetry.generatedTokens == 0 && res.text.isEmpty {
+                        errorMessage = engine.statusLine
+                        isBenching = false
+                        return
+                    }
+                    let t = res.telemetry
+                    let actualTok = max(1, Int(t.promptTokens))
+                    let preTps = t.prefillMs > 0 ? Double(actualTok) / (t.prefillMs / 1000.0) : 0
+                    peakDirty = max(peakDirty, t.dirtyRamMB)
+                    pts.append(SweepPointRecord(
+                        id: idx,
+                        targetTokens: tgt,
+                        actualPromptTokens: actualTok,
+                        prefillTps: preTps,
+                        decodeTps: t.effectiveTokPerSec,
+                        ttftMs: t.ttftMs,
+                        dirtyMB: t.dirtyRamMB,
+                        kvMB: t.kvCacheMB,
+                        arenaMB: t.arenaPeakMB
+                    ))
+                }
+                let retPct: Double
+                if pts.count >= 2, let f = pts.first, let l = pts.last, f.decodeTps > 0 {
+                    retPct = (l.decodeTps / f.decodeTps) * 100.0
+                } else {
+                    retPct = 100.0
+                }
+                let rec = SweepRecord(
+                    modelName: model.displayName,
+                    kvLabel: engine.activeKVLabel,
+                    thermal: engine.thermalStateLabel,
+                    kvMax: UInt32(kvMax),
+                    retentionPct: retPct,
+                    peakDirtyMB: peakDirty,
+                    mmapMB: engine.mmapWeightMB,
+                    budgetMB: engine.budgetMB,
+                    points: pts
+                )
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    lastSweep = rec
                 }
             } else {
                 guard let model = engine.selectedModel else {
