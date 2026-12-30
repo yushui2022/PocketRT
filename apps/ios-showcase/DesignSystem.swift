@@ -563,6 +563,72 @@ struct AppBrandLogo: View {
     }
 }
 
+/// Asymmetric chat bubble shape (16pt corners + 4pt speaker anchor — strictly non-capsule).
+struct AppChatBubbleShape: Shape {
+    let isUser: Bool
+
+    func path(in rect: CGRect) -> Path {
+        let tl: CGFloat = isUser ? AppRadius.card : AppSpacing.s4
+        let tr: CGFloat = AppRadius.card
+        let br: CGFloat = isUser ? AppSpacing.s4 : AppRadius.card
+        let bl: CGFloat = AppRadius.card
+        var p = Path()
+        p.move(to: CGPoint(x: rect.minX + tl, y: rect.minY))
+        p.addLine(to: CGPoint(x: rect.maxX - tr, y: rect.minY))
+        p.addArc(center: CGPoint(x: rect.maxX - tr, y: rect.minY + tr), radius: tr, startAngle: .degrees(-90), endAngle: .degrees(0), clockwise: false)
+        p.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY - br))
+        p.addArc(center: CGPoint(x: rect.maxX - br, y: rect.maxY - br), radius: br, startAngle: .degrees(0), endAngle: .degrees(90), clockwise: false)
+        p.addLine(to: CGPoint(x: rect.minX + bl, y: rect.maxY))
+        p.addArc(center: CGPoint(x: rect.minX + bl, y: rect.maxY - bl), radius: bl, startAngle: .degrees(90), endAngle: .degrees(180), clockwise: false)
+        p.addLine(to: CGPoint(x: rect.minX, y: rect.minY + tl))
+        p.addArc(center: CGPoint(x: rect.minX + tl, y: rect.minY + tl), radius: tl, startAngle: .degrees(180), endAngle: .degrees(270), clockwise: false)
+        p.closeSubpath()
+        return p
+    }
+}
+
+/// Clean collapsible reasoning disclosure block for models that emit <think>...</think> traces.
+struct AppThinkDisclosure: View {
+    let thought: String
+    let isStreaming: Bool
+    @State private var expanded: Bool = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: AppSpacing.s8) {
+            Button {
+                withAnimation(.easeOut(duration: 0.15)) { expanded.toggle() }
+            } label: {
+                HStack(spacing: AppSpacing.s8) {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(AppColors.onSurfaceVariant)
+                    Text(isStreaming ? "Reasoning..." : "Thought process")
+                        .font(AppType.caption)
+                        .foregroundColor(AppColors.onSurfaceVariant)
+                    Spacer()
+                    Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundColor(AppColors.onSurfaceVariant)
+                }
+            }
+            if expanded {
+                Text(thought)
+                    .font(AppType.caption)
+                    .foregroundColor(AppColors.onSurfaceVariant)
+                    .lineSpacing(3)
+                    .textSelection(.enabled)
+            }
+        }
+        .padding(AppSpacing.s12)
+        .background(AppColors.bg)
+        .clipShape(RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
+                .stroke(AppColors.outline, lineWidth: 1)
+        )
+    }
+}
+
 struct AppEmptyState: View {
     let title: String
     let message: String

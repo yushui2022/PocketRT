@@ -321,6 +321,123 @@ Java_org_pocketrt_PocketNative_nativeGenerateBitmap(
     return env->NewStringUTF(out_buf.data());
 }
 
+struct JniStreamCallbackCtx {
+    JNIEnv* env = nullptr;
+    jobject cb = nullptr;
+    jmethodID mid = nullptr;
+};
+
+static bool jni_stream_token_cb(const char* token_utf8, uint32_t /*token_id*/, bool /*is_jump_ahead*/, void* user_data) {
+    auto* ctx = static_cast<JniStreamCallbackCtx*>(user_data);
+    if (!ctx || !ctx->env || !ctx->cb || !ctx->mid || !token_utf8) return true;
+    jstring jPiece = ctx->env->NewStringUTF(token_utf8);
+    if (!jPiece) {
+        ctx->env->ExceptionClear();
+        return true;
+    }
+    jboolean cont = ctx->env->CallBooleanMethod(ctx->cb, ctx->mid, jPiece);
+    ctx->env->DeleteLocalRef(jPiece);
+    if (ctx->env->ExceptionCheck()) {
+        ctx->env->ExceptionClear();
+        return false;
+    }
+    return cont == JNI_TRUE;
+}
+
+JNIEXPORT jstring JNICALL
+Java_org_pocketrt_PocketNative_nativeGenerateStreamBitmap(
+    JNIEnv* env,
+    jclass,
+    jlong engineHandle,
+    jlong sessionHandle,
+    jobject jBitmap,
+    jstring jPrompt,
+    jint maxNewTokens,
+    jfloat temperature,
+    jboolean continueConversation,
+    jobject jCallback,
+    jdoubleArray outMetricsArray
+) {
+    auto* engine = reinterpret_cast<prt_engine_t*>(engineHandle);
+    if (!engine || !jPrompt) return nullptr;
+
+    prt_session_t* session = reinterpret_cast<prt_session_t*>(sessionHandle);
+    bool own_session = false;
+    if (!session) {
+        if (prt_session_create(engine, &session) != PRT_OK || !session) return nullptr;
+        own_session = true;
+    }
+
+    const char* prompt_cstr = env->GetStringUTFChars(jPrompt, nullptr);
+
+    prt_image_view_t img_view {};
+    bool bitmap_locked = false;
+#if defined(__ANDROID__)
+    if (jBitmap) {
+        AndroidBitmapInfo info {};
+        void* pixels = nullptr;
+        if (AndroidBitmap_getInfo(env, jBitmap, &info) == ANDROID_BITMAP_RESULT_SUCCESS &&
+            info.format == ANDROID_BITMAP_FORMAT_RGBA_8888 &&
+            AndroidBitmap_lockPixels(env, jBitmap, &pixels) == ANDROID_BITMAP_RESULT_SUCCESS) {
+            bitmap_locked = true;
+            img_view.format = PRT_PIXEL_RGBA8888;
+            img_view.width = info.width;
+            img_view.height = info.height;
+            img_view.stride_bytes = info.stride;
+            img_view.plane0_data = static_cast<const uint8_t*>(pixels);
+        }
+    }
+#else
+    (void)jBitmap;
+#endif
+
+    prt_generation_options_t opts = prt_default_generation_options();
+    opts.max_new_tokens = static_cast<uint32_t>(maxNewTokens > 0 ? maxNewTokens : 256);
+    opts.temperature = temperature;
+    opts.continue_conversation = (continueConversation == JNI_TRUE);
+
+    JniStreamCallbackCtx cb_ctx {};
+    prt_token_callback_fn cb_fn = nullptr;
+    if (jCallback) {
+        jclass cbCls = env->GetObjectClass(jCallback);
+        jmethodID mid = cbCls ? env->GetMethodID(cbCls, "onToken", "(Ljava/lang/String;)Z") : nullptr;
+        if (cbCls) env->DeleteLocalRef(cbCls);
+        if (mid) {
+            cb_ctx.env = env;
+            cb_ctx.cb = jCallback;
+            cb_ctx.mid = mid;
+            cb_fn = jni_stream_token_cb;
+        }
+    }
+
+    std::vector<char> out_buf(65536, '\0');
+    size_t out_len = 0;
+    prt_perf_metrics_t metrics {};
+
+    prt_status_t st = prt_session_generate(
+        session,
+        prompt_cstr,
+        bitmap_locked ? &img_view : nullptr,
+        &opts,
+        cb_fn,
+        cb_fn ? &cb_ctx : nullptr,
+        out_buf.data(),
+        out_buf.size(),
+        &out_len,
+        &metrics
+    );
+
+#if defined(__ANDROID__)
+    if (bitmap_locked) AndroidBitmap_unlockPixels(env, jBitmap);
+#endif
+    env->ReleaseStringUTFChars(jPrompt, prompt_cstr);
+    if (own_session) prt_session_destroy(session);
+    write_metrics(env, outMetricsArray, metrics);
+
+    if (st != PRT_OK && st != PRT_ERR_CANCELLED) return nullptr;
+    return env->NewStringUTF(out_buf.data());
+}
+
 JNIEXPORT jstring JNICALL
 Java_org_pocketrt_PocketNative_nativeExtractJsonBitmap(
     JNIEnv* env,
