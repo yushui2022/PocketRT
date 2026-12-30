@@ -42,6 +42,11 @@ void  dot_q6_k_q8_0_4r_dp(const BlockQ6_K* w0, const BlockQ6_K* w1, const BlockQ
                           const BlockQ8_0* x, const float* xd, uint32_t nb256, float& out0, float& out1, float& out2, float& out3) noexcept;
 void  dot_q6_k_q8_0_4m_dp(const BlockQ6_K* w, const BlockQ8_0* x0, const BlockQ8_0* x1, const BlockQ8_0* x2, const BlockQ8_0* x3,
                           const float* xd0, const float* xd1, const float* xd2, const float* xd3, uint32_t nb256, float out[4]) noexcept;
+
+float dot_q2_k_q8_0_1r_dp(const BlockQ2_K* w, const BlockQ8_0* x, const float* xd, uint32_t nb256) noexcept;
+void  dot_q2_k_q8_0_2r_dp(const BlockQ2_K* w0, const BlockQ2_K* w1, const BlockQ8_0* x, const float* xd, uint32_t nb256, float& out0, float& out1) noexcept;
+float dot_q3_k_q8_0_1r_dp(const BlockQ3_K* w, const BlockQ8_0* x, const float* xd, uint32_t nb256) noexcept;
+void  dot_q3_k_q8_0_2r_dp(const BlockQ3_K* w0, const BlockQ3_K* w1, const BlockQ8_0* x, const float* xd, uint32_t nb256, float& out0, float& out1) noexcept;
 #endif
 
 } // namespace pocketrt

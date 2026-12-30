@@ -1512,6 +1512,110 @@ void test_sparse_moe_and_qwen4_oracle() {
 #endif
         ::unlink(p.c_str());
     }
+
+    // 10D: Q2_K / Q3_K Matvec & Matmul + Batched Multi-Expert CPU MoE Differential Oracle
+    {
+        auto ref  = create_cpu_ref_backend();
+        auto neon = create_kleidiai_cpu_backend(4);
+#if defined(__APPLE__)
+        auto metal = create_metal_backend(neon.get());
+#endif
+        StaticArena scratch;
+        CHECK(scratch.init(8ULL * 1024ULL * 1024ULL), "10D scratch init failed");
+
+        const uint32_t out_d = 96, in_d = 512, M = 17;
+        auto wf = make_det_floats(size_t(out_d) * in_d, 0.25f, 1041);
+        auto xf = make_det_floats(size_t(M) * in_d, 0.50f, 1042);
+
+        std::vector<BlockQ2_K> wq2(size_t(out_d) * (in_d / QK_K));
+        std::vector<BlockQ3_K> wq3(size_t(out_d) * (in_d / QK_K));
+        for (uint32_t r = 0; r < out_d; ++r) {
+            quantize_row_q2_K(wf.data() + size_t(r) * in_d, wq2.data() + size_t(r) * (in_d / QK_K), in_d);
+            quantize_row_q3_K(wf.data() + size_t(r) * in_d, wq3.data() + size_t(r) * (in_d / QK_K), in_d);
+        }
+#if defined(__APPLE__)
+        if (metal) {
+            metal->register_mmap_weights(wq2.data(), wq2.size() * sizeof(BlockQ2_K));
+            metal->register_mmap_weights(wq3.data(), wq3.size() * sizeof(BlockQ3_K));
+        }
+#endif
+        auto verify_quant = [&](const char* label, TensorType wt, const void* wptr) {
+            std::vector<float> y_ref1(out_d), y_neon1(out_d), y_refm(size_t(M) * out_d), y_neonm(size_t(M) * out_d);
+            ref->matvec(wt, wptr, xf.data(), y_ref1.data(), out_d, in_d, scratch);
+            neon->matvec(wt, wptr, xf.data(), y_neon1.data(), out_d, in_d, scratch);
+            const double c1 = cosine_similarity(y_ref1.data(), y_neon1.data(), out_d);
+            CHECK(c1 > 0.9995, "%s MV Ref vs NEON cos=%.6f", label, c1);
+
+            ref->matmul(wt, wptr, xf.data(), y_refm.data(), M, out_d, in_d, scratch);
+            neon->matmul(wt, wptr, xf.data(), y_neonm.data(), M, out_d, in_d, scratch);
+            const double cm = cosine_similarity(y_refm.data(), y_neonm.data(), y_refm.size());
+            CHECK(cm > 0.9995, "%s MM Ref vs NEON cos=%.6f", label, cm);
+
+#if defined(__APPLE__)
+            if (metal) {
+                std::vector<float> y_m1(out_d), y_mm(size_t(M) * out_d);
+                metal->matvec(wt, wptr, xf.data(), y_m1.data(), out_d, in_d, scratch);
+                metal->matmul(wt, wptr, xf.data(), y_mm.data(), M, out_d, in_d, scratch);
+                const double gm1 = cosine_similarity(y_ref1.data(), y_m1.data(), out_d);
+                const double gmm = cosine_similarity(y_refm.data(), y_mm.data(), y_refm.size());
+                CHECK(gm1 > 0.9995, "%s MV Ref vs Metal cos=%.6f", label, gm1);
+                CHECK(gmm > 0.9995, "%s MM Ref vs Metal cos=%.6f", label, gmm);
+                std::printf("  PASS %-4s Oracle   | MV cos: NEON=%.6f Metal=%.6f | MM(M=%u) cos: NEON=%.6f Metal=%.6f\n",
+                            label, c1, gm1, M, cm, gmm);
+            } else
+#endif
+            {
+                std::printf("  PASS %-4s Oracle   | MV cos: NEON=%.6f | MM(M=%u) cos: NEON=%.6f\n", label, c1, M, cm);
+            }
+        };
+        verify_quant("Q2_K", TensorType::Q2_K, wq2.data());
+        verify_quant("Q3_K", TensorType::Q3_K, wq3.data());
+
+        // Verify batched multi-expert Arm64 CPU MoE (`matvec_moe_routed`) with Q2_K gate/up + Q3_K down
+        const uint32_t h_m = 256, e_m = 256, n_exp = 6, top_k = 3;
+        auto fg = make_det_floats(size_t(n_exp) * e_m * h_m, 0.15f, 1051);
+        auto fu = make_det_floats(size_t(n_exp) * e_m * h_m, 0.15f, 1052);
+        auto fd = make_det_floats(size_t(n_exp) * h_m * e_m, 0.15f, 1053);
+        std::vector<BlockQ2_K> qg(size_t(n_exp) * e_m * (h_m / QK_K)), qu(qg.size());
+        std::vector<BlockQ3_K> qd(size_t(n_exp) * h_m * (e_m / QK_K));
+        for (size_t r = 0; r < size_t(n_exp) * e_m; ++r) {
+            quantize_row_q2_K(fg.data() + r * h_m, qg.data() + r * (h_m / QK_K), h_m);
+            quantize_row_q2_K(fu.data() + r * h_m, qu.data() + r * (h_m / QK_K), h_m);
+        }
+        for (size_t r = 0; r < size_t(n_exp) * h_m; ++r) {
+            quantize_row_q3_K(fd.data() + r * e_m, qd.data() + r * (e_m / QK_K), e_m);
+        }
+        const uint32_t eids[3] = {4u, 1u, 5u};
+        const float ew[3] = {0.55f, 0.30f, 0.15f};
+        std::vector<float> y_ref(h_m, 0.0f), y_batched(h_m, 0.0f);
+        std::vector<float> g_tmp(e_m), u_tmp(e_m), a_tmp(e_m), o_tmp(h_m);
+        const size_t g_str = size_t(e_m) * tensor_row_bytes(TensorType::Q2_K, h_m);
+        const size_t d_str = size_t(h_m) * tensor_row_bytes(TensorType::Q3_K, e_m);
+        for (uint32_t k = 0; k < top_k; ++k) {
+            ref->matvec(TensorType::Q2_K, reinterpret_cast<const uint8_t*>(qg.data()) + size_t(eids[k]) * g_str, xf.data(), g_tmp.data(), e_m, h_m, scratch);
+            ref->matvec(TensorType::Q2_K, reinterpret_cast<const uint8_t*>(qu.data()) + size_t(eids[k]) * g_str, xf.data(), u_tmp.data(), e_m, h_m, scratch);
+            ref->swiglu(g_tmp.data(), u_tmp.data(), a_tmp.data(), e_m);
+            ref->matvec(TensorType::Q3_K, reinterpret_cast<const uint8_t*>(qd.data()) + size_t(eids[k]) * d_str, a_tmp.data(), o_tmp.data(), h_m, e_m, scratch);
+            for (uint32_t i = 0; i < h_m; ++i) y_ref[i] += ew[k] * o_tmp[i];
+        }
+        ComputeBackend::MoeRoutedDesc md {};
+        md.gate_type = TensorType::Q2_K; md.gate_data = qg.data(); md.gate_exp_stride = g_str;
+        md.up_type   = TensorType::Q2_K; md.up_data   = qu.data(); md.up_exp_stride   = g_str;
+        md.down_type = TensorType::Q3_K; md.down_data = qd.data(); md.down_exp_stride = d_str;
+        md.top_k = top_k; md.expert_ids = eids; md.expert_weights = ew; md.e_ffn = e_m; md.hidden_dim = h_m;
+        DecodeAllocationTracker::reset_violations();
+        bool ok = false;
+        {
+            DecodeNoMallocGuard guard;
+            ok = neon->matvec_moe_routed(md, xf.data(), y_batched.data(), scratch);
+        }
+        CHECK(ok, "matvec_moe_routed returned false on aligned Q2_K/Q3_K");
+        CHECK(DecodeAllocationTracker::violation_count() == 0, "matvec_moe_routed decode allocs=%llu",
+              static_cast<unsigned long long>(DecodeAllocationTracker::violation_count()));
+        const double c_moe = cosine_similarity(y_ref.data(), y_batched.data(), h_m);
+        CHECK(c_moe > 0.9990, "matvec_moe_routed Ref vs NEON cos=%.6f", c_moe);
+        std::printf("  PASS Batched MoE   | Q2_K/Q3_K 2-barrier CPU MoE cos=%.6f | Allocs=0\n", c_moe);
+    }
 }
 
 } // namespace
