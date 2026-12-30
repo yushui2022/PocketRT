@@ -5,170 +5,210 @@ struct ReceiptExtractorView: View {
     @EnvironmentObject var engine: EngineManager
     @State private var selectedItem: PhotosPickerItem?
     @State private var activeImage: UIImage?
+    @State private var instructionText: String = ""
+    @State private var schemaText: String =
+        "{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\",\"maxLength\":64},\"summary\":{\"type\":\"string\",\"maxLength\":128},\"value\":{\"type\":\"number\"}}}"
     @State private var jsonResult: String = ""
     @State private var telemetry = RunTelemetry()
-
-    private let receiptSchema = """
-    {"type":"object","properties":{"merchant":{"type":"string"},"date":{"type":"string"},"total":{"type":"number"},"currency":{"enum":["CNY","USD","EUR"]}}}
-    """
 
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(spacing: 14) {
-                    // Image Card
-                    ZStack(alignment: .topTrailing) {
-                        if let img = activeImage {
-                            Image(uiImage: img)
-                                .resizable()
-                                .scaledToFit()
-                                .frame(maxHeight: 220)
-                                .clipShape(RoundedRectangle(cornerRadius: 14))
-                        } else {
-                            RoundedRectangle(cornerRadius: 14)
-                                .fill(Color.white.opacity(0.06))
-                                .frame(height: 180)
-                                .overlay(Text("Select a Receipt or Screenshot").foregroundColor(.gray))
-                        }
-
-                        HStack(spacing: 8) {
-                            Button("Sample") {
-                                activeImage = engine.sampleReceiptImage()
-                            }
-                            .font(.caption.bold())
-                            .padding(.horizontal, 10).padding(.vertical, 6)
-                            .background(Color.black.opacity(0.75))
-                            .foregroundColor(.mint)
-                            .clipShape(Capsule())
-
-                            PhotosPicker(selection: $selectedItem, matching: .images) {
-                                Label("Photos", systemImage: "photo")
-                                    .font(.caption.bold())
-                                    .padding(.horizontal, 10).padding(.vertical, 6)
-                                    .background(Color.black.opacity(0.75))
-                                    .foregroundColor(.cyan)
-                                    .clipShape(Capsule())
-                            }
-                        }
-                        .padding(10)
+                VStack(alignment: .leading, spacing: AppSpacing.s16) {
+                    VStack(alignment: .leading, spacing: AppSpacing.s4) {
+                        Text("Structured Extraction")
+                            .font(AppType.headline)
+                            .foregroundColor(AppColors.onSurface)
+                        Text("Schema-constrained JSON output via Jump-Ahead FSM.")
+                            .font(AppType.caption)
+                            .foregroundColor(AppColors.onSurfaceVariant)
                     }
 
-                    // Engine Switches
-                    VStack(spacing: 8) {
-                        HStack {
-                            Toggle("16-Core ANE", isOn: $engine.useANE)
-                            Toggle("Jump-Ahead", isOn: $engine.useJumpAhead)
-                        }
-                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                        .tint(.mint)
-                        Toggle("Skip <think> Reasoning Tags", isOn: $engine.skipThinking)
-                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                            .tint(.cyan)
+                    // Input card: optional photo + instruction + editable JSON Schema
+                    AppCard {
+                        VStack(alignment: .leading, spacing: AppSpacing.s12) {
+                            HStack(spacing: AppSpacing.s12) {
+                                if let img = activeImage {
+                                    Image(uiImage: img)
+                                        .resizable()
+                                        .scaledToFill()
+                                        .frame(width: 56, height: 56)
+                                        .clipShape(RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous))
+                                }
 
-                        Picker("KV Quant", selection: $engine.kvQuantMode) {
-                            Text("KV Auto").tag(UInt32(0))
-                            Text("Q8_0 KV").tag(UInt32(1))
-                            Text("Q4_0 (-47% RAM)").tag(UInt32(2))
+                                VStack(alignment: .leading, spacing: AppSpacing.s4) {
+                                    Text(activeImage == nil ? "No image attached" : "Image attached")
+                                        .font(AppType.label)
+                                        .foregroundColor(AppColors.onSurface)
+                                    Text("Optional for multimodal models")
+                                        .font(AppType.caption)
+                                        .foregroundColor(AppColors.onSurfaceVariant)
+                                }
+
+                                Spacer()
+
+                                if activeImage != nil {
+                                    Button("Clear") { activeImage = nil }
+                                        .buttonStyle(AppButtonStyle(.text))
+                                }
+
+                                PhotosPicker(selection: $selectedItem, matching: .images) {
+                                    Text("Select Image")
+                                        .font(AppType.label)
+                                        .foregroundColor(AppColors.onSurface)
+                                        .padding(.horizontal, AppSpacing.s12)
+                                        .frame(minHeight: 40)
+                                        .clipShape(RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
+                                                .stroke(AppColors.outlineStrong, lineWidth: 1)
+                                        )
+                                }
+                            }
+
+                            AppDivider()
+
+                            TextField("Instruction or source text...", text: $instructionText, axis: .vertical)
+                                .font(AppType.body)
+                                .foregroundColor(AppColors.onSurface)
+                                .lineLimit(2...4)
+                                .padding(AppSpacing.s12)
+                                .background(AppColors.bg)
+                                .clipShape(RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
+                                        .stroke(AppColors.outlineStrong, lineWidth: 1)
+                                )
+
+                            VStack(alignment: .leading, spacing: AppSpacing.s4) {
+                                Text("JSON Schema")
+                                    .font(AppType.caption)
+                                    .foregroundColor(AppColors.onSurfaceVariant)
+                                TextField("JSON Schema", text: $schemaText, axis: .vertical)
+                                    .font(.system(size: 12, weight: .regular, design: .monospaced))
+                                    .foregroundColor(AppColors.onSurface)
+                                    .lineLimit(3...6)
+                                    .padding(AppSpacing.s12)
+                                    .background(AppColors.bg)
+                                    .clipShape(RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
+                                            .stroke(AppColors.outline, lineWidth: 1)
+                                    )
+                            }
                         }
-                        .pickerStyle(.segmented)
                     }
-                    .padding(12)
-                    .background(Color.white.opacity(0.06))
-                    .clipShape(RoundedRectangle(cornerRadius: 14))
 
-                    // Action Button
-                    HStack(spacing: 10) {
+                    // Runtime options card
+                    AppCard {
+                        VStack(spacing: AppSpacing.s12) {
+                            Toggle("CoreML ANE Vision", isOn: $engine.useANE)
+                                .font(AppType.body)
+                                .foregroundColor(AppColors.onSurface)
+                                .tint(AppColors.primary)
+                            AppDivider()
+                            Toggle("Jump-Ahead FSM", isOn: $engine.useJumpAhead)
+                                .font(AppType.body)
+                                .foregroundColor(AppColors.onSurface)
+                                .tint(AppColors.primary)
+                            AppDivider()
+                            Toggle("Skip <think> Tags", isOn: $engine.skipThinking)
+                                .font(AppType.body)
+                                .foregroundColor(AppColors.onSurface)
+                                .tint(AppColors.primary)
+                            AppDivider()
+                            Picker("KV Quant", selection: $engine.kvQuantMode) {
+                                Text("KV Auto").tag(UInt32(0))
+                                Text("Q8_0").tag(UInt32(1))
+                                Text("Q4_0").tag(UInt32(2))
+                            }
+                            .pickerStyle(.segmented)
+                        }
+                    }
+
+                    // Single primary FILLED action
+                    HStack(spacing: AppSpacing.s8) {
                         Button {
-                            guard let img = activeImage else { return }
+                            let prompt = instructionText.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let effective = prompt.isEmpty ? "Extract the requested fields as JSON." : prompt
                             Task {
                                 let res = await engine.runInference(
-                                    image: img,
-                                    prompt: "Read this receipt and extract merchant, date, total amount, and currency as strict JSON.",
-                                    jsonSchema: receiptSchema,
-                                    maxTokens: 96
+                                    image: activeImage,
+                                    prompt: effective,
+                                    jsonSchema: schemaText,
+                                    maxTokens: 128
                                 )
                                 jsonResult = res.text
                                 telemetry = res.telemetry
                             }
                         } label: {
-                            HStack {
+                            HStack(spacing: AppSpacing.s8) {
                                 if engine.isLoadingModel || engine.isRunning {
-                                    ProgressView().tint(.black)
+                                    ProgressView().controlSize(.small).tint(AppColors.onPrimary)
                                 }
-                                Text(engine.isLoadingModel ? "Loading Model..." : (engine.isRunning ? "Extracting..." : "Extract Strict JSON Offline"))
-                                    .font(.system(size: 15, weight: .bold))
+                                Text(engine.isLoadingModel ? "Loading..." : (engine.isRunning ? "Extracting..." : "Extract JSON"))
                             }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 13)
-                            .background(Color.mint)
-                            .foregroundColor(.black)
-                            .clipShape(RoundedRectangle(cornerRadius: 14))
                         }
-                        .disabled(engine.isRunning || engine.isLoadingModel || activeImage == nil)
+                        .buttonStyle(AppButtonStyle(.filled, fullWidth: true))
+                        .disabled(engine.isRunning || engine.isLoadingModel || (activeImage == nil && instructionText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
 
                         if engine.isRunning {
-                            Button {
-                                engine.cancelActive()
-                            } label: {
-                                Image(systemName: "stop.fill")
-                                    .foregroundColor(.white)
-                                    .frame(width: 48, height: 48)
-                                    .background(Color.red)
-                                    .clipShape(RoundedRectangle(cornerRadius: 14))
-                            }
+                            Button("Cancel") { engine.cancelActive() }
+                                .buttonStyle(AppButtonStyle(.outlined))
+                                .foregroundColor(AppColors.error)
                         }
                     }
 
-                    // JSON Result & Metrics
+                    // Output card
                     if !jsonResult.isEmpty || !engine.streamedText.isEmpty {
-                        VStack(alignment: .leading, spacing: 10) {
-                            HStack {
-                                Label(telemetry.isValidJSON ? "100% VALID TYPED JSON" : "STREAMING JSON",
-                                      systemImage: telemetry.isValidJSON ? "checkmark.seal.fill" : "bolt.fill")
-                                    .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                    .foregroundColor(telemetry.isValidJSON ? .mint : .yellow)
-                                Spacer()
-                                if telemetry.jumpAheadTokens > 0 {
-                                    Text("+\(telemetry.jumpAheadTokens) fast tok")
-                                        .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                        .padding(.horizontal, 8).padding(.vertical, 3)
-                                        .background(Color.cyan.opacity(0.2))
-                                        .foregroundColor(.cyan)
-                                        .clipShape(Capsule())
+                        AppCard {
+                            VStack(alignment: .leading, spacing: AppSpacing.s12) {
+                                HStack {
+                                    Text(telemetry.isValidJSON ? "Valid JSON" : "Streaming")
+                                        .font(AppType.label)
+                                        .foregroundColor(telemetry.isValidJSON ? AppColors.success : AppColors.onSurfaceVariant)
+                                    Spacer()
+                                    if telemetry.jumpAheadTokens > 0 {
+                                        AppTag(text: "+\(telemetry.jumpAheadTokens) fast tok", fg: AppColors.primary, bg: AppColors.primaryContainer)
+                                    }
                                 }
-                            }
 
-                            Text(prettyJSON(jsonResult.isEmpty ? engine.streamedText : jsonResult))
-                                .font(.system(size: 13, design: .monospaced))
-                                .foregroundColor(.white)
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                                Text(prettyJSON(jsonResult.isEmpty ? engine.streamedText : jsonResult))
+                                    .font(.system(size: 13, weight: .regular, design: .monospaced))
+                                    .foregroundColor(AppColors.onSurface)
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
 
-                            Divider().background(Color.white.opacity(0.15))
+                                AppDivider()
 
-                            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
-                                metricBox(telemetry.usedANE ? "ANE Vision" : "Metal Vision", String(format: "%.1f ms", telemetry.visionEncodeMs), .cyan)
-                                metricBox("Eff Speed", String(format: "%.1f t/s", telemetry.effectiveTokPerSec), .mint)
-                                metricBox("Dirty (phys)", String(format: "%.1f MB", telemetry.dirtyRamMB), .yellow)
-                                metricBox("Prefill", String(format: "%.0f ms", telemetry.prefillMs), .white)
-                                metricBox("mmap Weights", String(format: "%.0f MB", engine.mmapWeightMB), .orange)
-                                metricBox("Decode Allocs", "\(telemetry.decodeAllocs)", .green)
+                                AppMetricRow(
+                                    label: telemetry.usedANE ? "ANE Vision" : "Metal Vision",
+                                    value: String(format: "%.1f ms", telemetry.visionEncodeMs)
+                                )
+                                AppMetricRow(
+                                    label: "Throughput",
+                                    value: String(format: "%.1f tok/s", telemetry.effectiveTokPerSec)
+                                )
+                                AppMetricRow(
+                                    label: "Process Dirty RAM",
+                                    value: String(format: "%.1f MB", telemetry.dirtyRamMB)
+                                )
+                                AppMetricRow(
+                                    label: "Decode Heap Allocs",
+                                    value: "\(telemetry.decodeAllocs)",
+                                    valueColor: telemetry.decodeAllocs == 0 ? AppColors.success : AppColors.error,
+                                    showDivider: false
+                                )
                             }
                         }
-                        .padding(14)
-                        .background(Color.white.opacity(0.06))
-                        .clipShape(RoundedRectangle(cornerRadius: 14))
-                        .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.mint.opacity(0.35), lineWidth: 1))
                     }
                 }
-                .padding()
+                .padding(.horizontal, AppSpacing.s16)
+                .padding(.top, AppSpacing.s16)
+                .padding(.bottom, AppSpacing.s32)
             }
-            .background(Color(red: 0.04, green: 0.05, blue: 0.07).ignoresSafeArea())
-            .navigationTitle("Offline JSON OCR")
-            .navigationBarTitleDisplayMode(.inline)
-            .onAppear {
-                if activeImage == nil { activeImage = engine.sampleReceiptImage() }
-            }
+            .background(AppColors.bg.ignoresSafeArea())
+            .toolbar(.hidden, for: .navigationBar)
             .onChange(of: selectedItem) { item in
                 Task {
                     if let data = try? await item?.loadTransferable(type: Data.self),
@@ -178,17 +218,6 @@ struct ReceiptExtractorView: View {
                 }
             }
         }
-    }
-
-    private func metricBox(_ label: String, _ value: String, _ color: Color) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(label).font(.system(size: 9, weight: .bold, design: .monospaced)).foregroundColor(.gray)
-            Text(value).font(.system(size: 12, weight: .bold, design: .monospaced)).foregroundColor(color)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(8)
-        .background(Color.black.opacity(0.4))
-        .clipShape(RoundedRectangle(cornerRadius: 8))
     }
 
     private func prettyJSON(_ raw: String) -> String {

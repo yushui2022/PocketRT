@@ -55,10 +55,7 @@ open(sys.argv[1], 'wb').write(png)
 PY
 fi
 
-# 2. Bundle offline sample receipt image into APK assets (zero internet needed)
-if [[ -f "$APP_DIR/assets/test_receipt.png" ]]; then
-  cp "$APP_DIR/assets/test_receipt.png" "$OUT_DIR/assets/test_receipt.png"
-fi
+# 2. Pure zero-demo runtime package (no bundled sample demo images in APK)
 
 echo "==> [1/5] Compiling Android resources & Manifest with aapt2..."
 "$BUILD_TOOLS/aapt2" compile --dir "$OUT_DIR/res" -o "$OUT_DIR/res.zip"
@@ -71,12 +68,13 @@ fi
   -I "$PLATFORM_JAR" \
   --manifest "$APP_DIR/AndroidManifest.xml" \
   --java "$OUT_DIR/gen" \
-  "${AAPT_ASSETS_ARGS[@]}" \
+  ${AAPT_ASSETS_ARGS[@]+"${AAPT_ASSETS_ARGS[@]}"} \
   "$OUT_DIR/res.zip"
 
 echo "==> [2/5] Compiling Java sources (JDK -> bytecode)..."
 javac -source 11 -target 11 -cp "$PLATFORM_JAR" -d "$OUT_DIR/classes" \
   "$APP_DIR/src/org/pocketrt/PocketNative.java" \
+  "$APP_DIR/src/org/pocketrt/showcase/DesignSystem.java" \
   "$APP_DIR/src/org/pocketrt/showcase/MainActivity.java" \
   "$OUT_DIR/gen/org/pocketrt/showcase/R.java"
 
