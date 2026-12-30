@@ -13,6 +13,7 @@ struct PocketRTShowcaseApp: App {
             VStack(spacing: 0) {
                 // Single restrained glass header bar (1/3 glass budget, respects Reduce Transparency)
                 HStack(spacing: AppSpacing.s8) {
+                    AppBrandLogo(size: 28)
                     Text("PocketRT")
                         .font(AppType.title)
                         .foregroundColor(AppColors.onSurface)

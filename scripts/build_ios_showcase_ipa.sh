@@ -52,7 +52,8 @@ xcrun strip -x "${APP_DIR}/PocketRTShowcase"
 APP_BIN_KB=$(($(stat -f%z "${APP_DIR}/PocketRTShowcase") / 1024))
 echo "    Stripped Mach-O binary: ${APP_BIN_KB} KB"
 
-echo "==> [2/3] Writing Info.plist (neutral bundle id ${BUNDLE_ID}, zero private profiles)..."
+echo "==> [2/3] Compiling AppIcon Assets.car & writing Info.plist (neutral bundle id ${BUNDLE_ID})..."
+bash "${ROOT_DIR}/scripts/build_ios_appicon.sh" "${APP_DIR}"
 cat > "${APP_DIR}/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -66,6 +67,34 @@ cat > "${APP_DIR}/Info.plist" <<EOF
     <string>PocketRT</string>
     <key>CFBundleDisplayName</key>
     <string>PocketRT</string>
+    <key>CFBundleIconName</key>
+    <string>AppIcon</string>
+    <key>CFBundleIcons</key>
+    <dict>
+        <key>CFBundlePrimaryIcon</key>
+        <dict>
+            <key>CFBundleIconFiles</key>
+            <array>
+                <string>AppIcon60x60</string>
+            </array>
+            <key>CFBundleIconName</key>
+            <string>AppIcon</string>
+        </dict>
+    </dict>
+    <key>CFBundleIcons~ipad</key>
+    <dict>
+        <key>CFBundlePrimaryIcon</key>
+        <dict>
+            <key>CFBundleIconFiles</key>
+            <array>
+                <string>AppIcon60x60</string>
+                <string>AppIcon76x76</string>
+                <string>AppIcon83.5x83.5</string>
+            </array>
+            <key>CFBundleIconName</key>
+            <string>AppIcon</string>
+        </dict>
+    </dict>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
