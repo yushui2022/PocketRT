@@ -446,26 +446,4 @@ final class EngineManager: ObservableObject {
         }
         return (result.0, result.1)
     }
-
-    func sampleReceiptImage() -> UIImage? {
-        let u1 = documentsURL.appendingPathComponent("test_receipt.png")
-        if let img = UIImage(contentsOfFile: u1.path) { return img }
-        // Synthesize crisp Starbucks sample receipt on the fly if file absent
-        let size = CGSize(width: 448, height: 448)
-        let r = UIGraphicsImageRenderer(size: size)
-        return r.image { ctx in
-            UIColor.white.setFill()
-            ctx.fill(CGRect(origin: .zero, size: size))
-            let attrsH: [NSAttributedString.Key: Any] = [.font: UIFont.boldSystemFont(ofSize: 26), .foregroundColor: UIColor.black]
-            let attrsB: [NSAttributedString.Key: Any] = [.font: UIFont.monospacedSystemFont(ofSize: 18, weight: .medium), .foregroundColor: UIColor.black]
-            "STARBUCKS COFFEE".draw(at: CGPoint(x: 90, y: 40), withAttributes: attrsH)
-            "Shanghai Xuhui Store #042".draw(at: CGPoint(x: 78, y: 82), withAttributes: attrsB)
-            "Date: 2026-12-29 14:35".draw(at: CGPoint(x: 78, y: 120), withAttributes: attrsB)
-            "----------------------------".draw(at: CGPoint(x: 68, y: 155), withAttributes: attrsB)
-            "1x Flat White      38.00 CNY".draw(at: CGPoint(x: 68, y: 195), withAttributes: attrsB)
-            "1x Matcha Latte    47.50 CNY".draw(at: CGPoint(x: 68, y: 235), withAttributes: attrsB)
-            "----------------------------".draw(at: CGPoint(x: 68, y: 280), withAttributes: attrsB)
-            "TOTAL:             85.50 CNY".draw(at: CGPoint(x: 68, y: 325), withAttributes: attrsH)
-        }
-    }
 }

@@ -40,6 +40,7 @@ xcrun clang++ -target arm64-apple-ios16.4 -isysroot "${IOS_SDK}" \
 xcrun swiftc -target arm64-apple-ios16.4 -sdk "${IOS_SDK}" -O \
     -import-objc-header "${ROOT_DIR}/apps/ios-showcase/PocketRTBridge.h" \
     -I "${ROOT_DIR}/core/include" \
+    "${ROOT_DIR}/apps/ios-showcase/DesignSystem.swift" \
     "${ROOT_DIR}/apps/ios-showcase/ModelCatalog.swift" \
     "${ROOT_DIR}/apps/ios-showcase/CameraHUDView.swift" \
     "${ROOT_DIR}/apps/ios-showcase/ReceiptExtractorView.swift" \
@@ -73,7 +74,7 @@ cat > "${APP_DIR}/Info.plist" <<EOF
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.1.0</string>
+    <string>0.2.0</string>
     <key>CFBundleVersion</key>
     <string>1</string>
     <key>LSRequiresIPhoneOS</key>

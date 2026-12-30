@@ -96,12 +96,7 @@ struct CameraPreviewLayer: UIViewRepresentable {
 struct CameraHUDView: View {
     @EnvironmentObject var engine: EngineManager
     @StateObject private var camera = LiveCameraController()
-    @State private var promptText = "Describe what you see concisely."
-    @State private var jsonMode = false
-
-    private let receiptSchema = """
-    {"type":"object","properties":{"merchant":{"type":"string"},"date":{"type":"string"},"total":{"type":"number"},"currency":{"enum":["CNY","USD","EUR"]}}}
-    """
+    @State private var promptText = ""
 
     var body: some View {
         ZStack {
@@ -109,157 +104,111 @@ struct CameraHUDView: View {
                 CameraPreviewLayer(session: camera.session)
                     .ignoresSafeArea(edges: .top)
             } else {
-                Color.black.ignoresSafeArea()
-                VStack(spacing: 12) {
-                    Image(systemName: "camera.viewfinder")
-                        .font(.system(size: 48))
-                        .foregroundColor(.mint)
-                    Text("Camera Permission Needed for Live HUD")
-                        .font(.headline).foregroundColor(.white)
-                    Text("Grant camera access to run zero-copy NV12 -> CoreML ANE vision offline.")
-                        .font(.caption).foregroundColor(.gray).multilineTextAlignment(.center)
-                }.padding()
+                AppColors.bg.ignoresSafeArea()
+                AppEmptyState(
+                    title: "Camera Access Required",
+                    message: "Grant camera permission in Settings to run zero-copy NV12 vision inference."
+                )
             }
 
-            // Jarvis-style Geek HUD Overlay
-            VStack(spacing: 10) {
-                hudHeader
+            VStack(spacing: AppSpacing.s12) {
+                telemetryHeader
                 Spacer()
                 if !engine.streamedText.isEmpty || engine.isRunning {
-                    responseCard
+                    responsePanel
                 }
-                controlsDeck
+                inputDeck
             }
-            .padding(.horizontal, 14)
-            .padding(.top, 8)
-            .padding(.bottom, 12)
+            .padding(.horizontal, AppSpacing.s16)
+            .padding(.vertical, AppSpacing.s12)
         }
         .onAppear { camera.start() }
         .onDisappear { camera.stop() }
     }
 
-    private var hudHeader: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Label("AIRPLANE-SAFE · 100% ON-DEVICE", systemImage: "airplane")
-                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                    .foregroundColor(.mint)
-                Spacer()
-                Text(engine.selectedModel?.displayName ?? "No Model")
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    .foregroundColor(.white)
-            }
-            HStack(spacing: 8) {
-                hudChip("RAM", String(format: "%.0f/%.0fM", engine.dirtyRamMB, engine.budgetMB),
-                        engine.dirtyRamMB < 250 ? .mint : .orange)
-                hudChip(engine.lastTelemetry.usedANE ? "ANE" : "ViT",
-                        String(format: "%.0fms", engine.lastTelemetry.visionEncodeMs), .cyan)
-                hudChip("DEC", String(format: "%.1f t/s", engine.lastTelemetry.effectiveTokPerSec), .yellow)
-                hudChip("ALLOC", "\(engine.decodeAllocs)", .green)
+    private var telemetryHeader: some View {
+        HStack(spacing: AppSpacing.s8) {
+            AppTag(
+                text: String(format: "RAM %.0f/%.0fM", engine.dirtyRamMB, engine.budgetMB),
+                fg: engine.dirtyRamMB < engine.budgetMB ? AppColors.onSurface : AppColors.error,
+                bg: AppColors.surface.opacity(0.88)
+            )
+            AppTag(
+                text: String(format: "ViT %.0f ms", engine.lastTelemetry.visionEncodeMs),
+                fg: AppColors.onSurface,
+                bg: AppColors.surface.opacity(0.88)
+            )
+            AppTag(
+                text: String(format: "%.1f t/s", engine.lastTelemetry.effectiveTokPerSec),
+                fg: AppColors.onSurface,
+                bg: AppColors.surface.opacity(0.88)
+            )
+            Spacer()
+            Button {
+                engine.skipThinking.toggle()
+            } label: {
+                AppTag(
+                    text: engine.skipThinking ? "Fast" : "<think>",
+                    fg: engine.skipThinking ? AppColors.onSurfaceVariant : AppColors.primary,
+                    bg: AppColors.surface.opacity(0.88)
+                )
             }
         }
-        .padding(10)
-        .background(.ultraThinMaterial.opacity(0.85))
-        .background(Color.black.opacity(0.55))
-        .clipShape(RoundedRectangle(cornerRadius: 14))
-        .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.mint.opacity(0.35), lineWidth: 1))
     }
 
-    private func hudChip(_ k: String, _ v: String, _ color: Color) -> some View {
-        VStack(alignment: .leading, spacing: 1) {
-            Text(k).font(.system(size: 9, weight: .bold, design: .monospaced)).foregroundColor(.gray)
-            Text(v).font(.system(size: 11, weight: .bold, design: .monospaced)).foregroundColor(color)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private var responseCard: some View {
+    private var responsePanel: some View {
         ScrollView {
-            Text(engine.streamedText.isEmpty ? "Encoding frame on 16-Core ANE..." : engine.streamedText)
-                .font(.system(size: 13, design: jsonMode ? .monospaced : .default))
-                .foregroundColor(.white)
+            Text(engine.streamedText.isEmpty ? "Encoding frame..." : engine.streamedText)
+                .font(AppType.body)
+                .foregroundColor(AppColors.onSurface)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .frame(maxHeight: 150)
-        .padding(12)
-        .background(Color.black.opacity(0.75))
-        .clipShape(RoundedRectangle(cornerRadius: 14))
-        .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.cyan.opacity(0.4), lineWidth: 1))
+        .frame(maxHeight: 160)
+        .padding(AppSpacing.s16)
+        .background(AppColors.surface.opacity(0.92))
+        .clipShape(RoundedRectangle(cornerRadius: AppRadius.card, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: AppRadius.card, style: .continuous)
+                .stroke(AppColors.outlineStrong, lineWidth: 1)
+        )
     }
 
-    private var controlsDeck: some View {
-        VStack(spacing: 8) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    presetChip("Describe Scene", "Describe what you see concisely.", false)
-                    presetChip("Read Text", "Read all visible text and numbers accurately.", false)
-                    presetChip("Receipt JSON", "Extract merchant, date, total and currency.", true)
-                    Button {
-                        engine.skipThinking.toggle()
-                    } label: {
-                        Text(engine.skipThinking ? "Fast (No <think>)" : "<think> ON")
-                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                            .padding(.horizontal, 10).padding(.vertical, 6)
-                            .background(engine.skipThinking ? Color.cyan.opacity(0.25) : Color.orange.opacity(0.3))
-                            .foregroundColor(engine.skipThinking ? .cyan : .orange)
-                            .clipShape(Capsule())
+    private var inputDeck: some View {
+        HStack(spacing: AppSpacing.s8) {
+            TextField("Ask about live frame...", text: $promptText)
+                .font(AppType.body)
+                .foregroundColor(AppColors.onSurface)
+                .padding(.horizontal, AppSpacing.s12)
+                .frame(minHeight: 48)
+                .background(AppColors.surface.opacity(0.92))
+                .clipShape(RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
+                        .stroke(AppColors.outlineStrong, lineWidth: 1)
+                )
+
+            if engine.isRunning {
+                Button("Stop") { engine.cancelActive() }
+                    .buttonStyle(AppButtonStyle(.outlined))
+                    .foregroundColor(AppColors.error)
+                    .frame(minHeight: 48)
+            } else {
+                Button("Capture") {
+                    guard let pb = camera.snapshotPixelBuffer() else { return }
+                    let q = promptText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    Task {
+                        _ = await engine.runInference(
+                            image: nil,
+                            pixelBuffer: pb,
+                            prompt: q.isEmpty ? "Describe the current frame concisely." : q,
+                            jsonSchema: nil,
+                            maxTokens: 96
+                        )
                     }
                 }
+                .buttonStyle(AppButtonStyle(.filled))
+                .disabled(engine.isLoadingModel)
             }
-            HStack(spacing: 10) {
-                TextField("Ask about live view...", text: $promptText)
-                    .font(.system(size: 13))
-                    .padding(10)
-                    .background(Color.black.opacity(0.72))
-                    .foregroundColor(.white)
-                    .clipShape(RoundedRectangle(cornerRadius: 12))
-
-                if engine.isRunning {
-                    Button {
-                        engine.cancelActive()
-                    } label: {
-                        Image(systemName: "stop.fill")
-                            .font(.title3).foregroundColor(.white)
-                            .frame(width: 48, height: 42)
-                            .background(Color.red)
-                            .clipShape(RoundedRectangle(cornerRadius: 12))
-                    }
-                } else {
-                    Button {
-                        guard let pb = camera.snapshotPixelBuffer() else { return }
-                        Task {
-                            _ = await engine.runInference(
-                                image: nil,
-                                pixelBuffer: pb,
-                                prompt: promptText,
-                                jsonSchema: jsonMode ? receiptSchema : nil,
-                                maxTokens: 72
-                            )
-                        }
-                    } label: {
-                        Image(systemName: "viewfinder.circle.fill")
-                            .font(.title2).foregroundColor(.black)
-                            .frame(width: 52, height: 42)
-                            .background(Color.mint)
-                            .clipShape(RoundedRectangle(cornerRadius: 12))
-                    }
-                    .disabled(engine.isLoadingModel)
-                }
-            }
-        }
-    }
-
-    private func presetChip(_ title: String, _ p: String, _ isJson: Bool) -> some View {
-        Button {
-            promptText = p
-            jsonMode = isJson
-        } label: {
-            Text(title)
-                .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                .padding(.horizontal, 10).padding(.vertical, 6)
-                .background(promptText == p ? Color.mint : Color.black.opacity(0.68))
-                .foregroundColor(promptText == p ? .black : .white)
-                .clipShape(Capsule())
         }
     }
 }

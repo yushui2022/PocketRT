@@ -34,6 +34,7 @@ env -u SDKROOT xcrun clang++ -target arm64-apple-ios16.4 -isysroot "${IOS_SDK}" 
 env -u SDKROOT xcrun swiftc -target arm64-apple-ios16.4 -sdk "${IOS_SDK}" -O \
     -import-objc-header "${ROOT_DIR}/apps/ios-showcase/PocketRTBridge.h" \
     -I "${ROOT_DIR}/core/include" \
+    "${ROOT_DIR}/apps/ios-showcase/DesignSystem.swift" \
     "${ROOT_DIR}/apps/ios-showcase/ModelCatalog.swift" \
     "${ROOT_DIR}/apps/ios-showcase/CameraHUDView.swift" \
     "${ROOT_DIR}/apps/ios-showcase/ReceiptExtractorView.swift" \
@@ -91,10 +92,7 @@ cat > "${APP_DIR}/Info.plist" <<EOF
 </plist>
 EOF
 
-# Include bundled offline sample receipt if present
-if [[ -f "${ROOT_DIR}/apps/android-showcase/assets/test_receipt.png" ]]; then
-    cp "${ROOT_DIR}/apps/android-showcase/assets/test_receipt.png" "${APP_DIR}/test_receipt.png"
-fi
+# Pure zero-demo runtime package (no bundled sample demo images in IPA)
 
 echo "==> [3/3] Packaging ${IPA_OUT}..."
 (cd "${STAGE_DIR}" && zip -qr -9 "${IPA_OUT}" Payload)
