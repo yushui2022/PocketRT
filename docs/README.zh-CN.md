@@ -10,6 +10,7 @@
 
 <p>
   <a href="../LICENSE"><img src="https://img.shields.io/badge/开源协议-MIT-16a34a?style=flat-square" alt="MIT"></a>
+  <a href="https://github.com/yushui2022/PocketRT/releases/latest"><img src="https://img.shields.io/badge/Releases-v0.1.0_(APK_%7C_IPA_%7C_SDK)-2563eb?style=flat-square" alt="Releases"></a>
   <a href="BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/iOS_arm64_增量-+416_KB-b04322?style=flat-square" alt="iOS 增量"></a>
   <a href="BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/Android_AAR-358.8_KB-0d9488?style=flat-square" alt="Android AAR"></a>
   <img src="https://img.shields.io/badge/平台-iOS_16%2B_%7C_Android_8%2B_%7C_macOS_%7C_Linux-475569?style=flat-square" alt="支持平台">
@@ -20,6 +21,7 @@
 </p>
 
 <p>
+  <a href="https://github.com/yushui2022/PocketRT/releases/latest"><strong>下载 APK / IPA / SDK</strong></a> ·
   <a href="#与-llamacpp-同场实测4gb-iphone-13">同场对比 llama.cpp</a> ·
   <a href="#核心能力">核心能力</a> ·
   <a href="MODELS.md">官方模型清单</a> ·
@@ -101,8 +103,9 @@
 # 3. 编译三端通用 PocketRT.xcframework (3.19 MB) 并审计 iOS arm64 体积净增量：
 ./scripts/build_xcframework.sh && ./scripts/audit_binary_size.sh
 
-# 4. 一键编译安装 842 KB SwiftUI 真机展示 App（离线票据 JSON OCR / 实时相机 HUD / 跑分海报）到 USB iPhone：
+# 4. 一键编译安装 SwiftUI 真机展示 App 到 USB iPhone（或编译 381 KB 无签名 IPA 用于 Release）：
 ./scripts/run_showcase_ios.sh <DEVICE_UDID>
+./scripts/build_ios_showcase_ipa.sh
 
 # 5. 将支持的 mmproj 导出并编译为 Apple 16 核 ANE Bundle (.mlmodelc)：
 python3 tools/export_coreml_ane.py --mmproj mmproj.gguf --out Vision_ANE.mlpackage --quant lut8 --compile
