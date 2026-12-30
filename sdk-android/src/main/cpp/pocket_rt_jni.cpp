@@ -3,7 +3,9 @@
 #include "../../../../core/runtime/memory_budget.hpp"
 
 #include <jni.h>
+#include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -89,6 +91,47 @@ Java_org_pocketrt_PocketNative_nativeCreateEngine(
     cfg.backend = static_cast<prt_backend_type_t>(backendType);
     cfg.memory_tier = static_cast<prt_memory_tier_t>(memoryTier);
     cfg.max_context_tokens = static_cast<uint32_t>(maxContextTokens > 0 ? maxContextTokens : 0);
+    cfg.mmproj_gguf_path = (mmproj_cstr && mmproj_cstr[0] != '\0') ? mmproj_cstr : nullptr;
+    cfg.qnn_plugin_lib_path = (qnn_cstr && qnn_cstr[0] != '\0') ? qnn_cstr : nullptr;
+    if (cfg.qnn_plugin_lib_path) {
+        cfg.vision_accel = PRT_VISION_ACCEL_QNN_HTP;
+    }
+
+    prt_engine_t* engine = nullptr;
+    prt_status_t st = prt_engine_create(model_cstr, &cfg, &engine);
+
+    if (qnn_cstr) env->ReleaseStringUTFChars(jQnnPluginPath, qnn_cstr);
+    if (mmproj_cstr) env->ReleaseStringUTFChars(jMmprojPath, mmproj_cstr);
+    env->ReleaseStringUTFChars(jModelPath, model_cstr);
+
+    if (st != PRT_OK || !engine) {
+        return 0;
+    }
+    return reinterpret_cast<jlong>(engine);
+}
+
+JNIEXPORT jlong JNICALL
+Java_org_pocketrt_PocketNative_nativeCreateEngineEx(
+    JNIEnv* env,
+    jclass,
+    jstring jModelPath,
+    jstring jMmprojPath,
+    jint backendType,
+    jint memoryTier,
+    jint maxContextTokens,
+    jint kvQuant,
+    jstring jQnnPluginPath
+) {
+    if (!jModelPath) return 0;
+    const char* model_cstr = env->GetStringUTFChars(jModelPath, nullptr);
+    const char* mmproj_cstr = jMmprojPath ? env->GetStringUTFChars(jMmprojPath, nullptr) : nullptr;
+    const char* qnn_cstr = jQnnPluginPath ? env->GetStringUTFChars(jQnnPluginPath, nullptr) : nullptr;
+
+    prt_engine_config_t cfg = prt_default_engine_config();
+    cfg.backend = static_cast<prt_backend_type_t>(backendType);
+    cfg.memory_tier = static_cast<prt_memory_tier_t>(memoryTier);
+    cfg.max_context_tokens = static_cast<uint32_t>(maxContextTokens > 0 ? maxContextTokens : 0);
+    cfg.kv_quant = static_cast<prt_kv_quant_t>(kvQuant >= 0 && kvQuant <= 2 ? kvQuant : 0);
     cfg.mmproj_gguf_path = (mmproj_cstr && mmproj_cstr[0] != '\0') ? mmproj_cstr : nullptr;
     cfg.qnn_plugin_lib_path = (qnn_cstr && qnn_cstr[0] != '\0') ? qnn_cstr : nullptr;
     if (cfg.qnn_plugin_lib_path) {
@@ -482,6 +525,126 @@ Java_org_pocketrt_PocketNative_nativeRunHardwareBenchJson(JNIEnv* env, jclass) {
         gpu_name.c_str(), neon_ms, neon_gbps, vk_hw_ms, vk_gbps, nv12_ms, dirty_mb
     );
     return env->NewStringUTF(buf);
+}
+
+JNIEXPORT jstring JNICALL
+Java_org_pocketrt_PocketNative_nativeProfileModelJson(
+    JNIEnv* env,
+    jclass,
+    jlong engineHandle,
+    jlong sessionHandle,
+    jstring jPrompt,
+    jint maxNewTokens,
+    jboolean enableSpeculative
+) {
+    auto* engine = reinterpret_cast<prt_engine_t*>(engineHandle);
+    auto* session = reinterpret_cast<prt_session_t*>(sessionHandle);
+    if (!engine || !session || !jPrompt) return nullptr;
+
+    const char* prompt_cstr = env->GetStringUTFChars(jPrompt, nullptr);
+    const uint32_t max_toks = static_cast<uint32_t>(std::clamp<int>(maxNewTokens, 8, 512));
+
+    prt_generation_options_t opts = prt_default_generation_options();
+    opts.max_new_tokens = max_toks;
+    opts.temperature = 0.0f;
+    opts.enable_speculative_decode = (enableSpeculative == JNI_TRUE);
+    opts.continue_conversation = false;
+
+    using Clock = std::chrono::steady_clock;
+    struct ProfState {
+        Clock::time_point t_start;
+        Clock::time_point t_prev;
+        double ttft_ms = 0.0;
+        bool has_first = false;
+        std::vector<double> itl_ms;
+    } ps;
+    ps.itl_ms.reserve(max_toks + 16u); // Pre-reserved before decode -> 0 heap allocs during decode!
+
+    auto cb = [](const char*, uint32_t, bool, void* ud) -> bool {
+        auto* s = static_cast<ProfState*>(ud);
+        const auto now = Clock::now();
+        if (!s->has_first) {
+            s->has_first = true;
+            s->ttft_ms = std::chrono::duration<double, std::milli>(now - s->t_start).count();
+        } else if (s->itl_ms.size() < s->itl_ms.capacity()) {
+            const double dt = std::chrono::duration<double, std::milli>(now - s->t_prev).count();
+            s->itl_ms.push_back(std::max(0.05, dt));
+        }
+        s->t_prev = now;
+        return true;
+    };
+
+    std::vector<char> out_buf(32768, '\0');
+    size_t out_len = 0;
+    prt_perf_metrics_t pm {};
+    ps.t_start = Clock::now();
+    ps.t_prev = ps.t_start;
+
+    prt_status_t st = prt_session_generate(
+        session, prompt_cstr, nullptr, &opts, cb, &ps,
+        out_buf.data(), out_buf.size(), &out_len, &pm
+    );
+    env->ReleaseStringUTFChars(jPrompt, prompt_cstr);
+    if (st != PRT_OK) return nullptr;
+
+    prt_memory_stats_t ms {};
+    prt_engine_get_memory_stats(engine, &ms);
+
+    double p50 = 0.0, p95 = 0.0, p99 = 0.0;
+    if (!ps.itl_ms.empty()) {
+        std::vector<double> sorted = ps.itl_ms;
+        std::sort(sorted.begin(), sorted.end());
+        auto pct = [&](double q) -> double {
+            const size_t idx = std::min(sorted.size() - 1, static_cast<size_t>(q * (sorted.size() - 1)));
+            return sorted[idx];
+        };
+        p50 = pct(0.50);
+        p95 = pct(0.95);
+        p99 = pct(0.99);
+    } else if (pm.generated_tokens_total > 0 && pm.decode_ms > 0.0) {
+        p50 = p95 = p99 = pm.decode_ms / static_cast<double>(pm.generated_tokens_total);
+    }
+    if (ps.ttft_ms <= 0.0) ps.ttft_ms = pm.prefill_ms;
+
+    std::string json;
+    json.reserve(1024);
+    char hdr[768];
+    std::snprintf(
+        hdr, sizeof(hdr),
+        "{\"ttft_ms\":%.2f,\"prefill_ms\":%.2f,\"decode_ms\":%.2f,"
+        "\"prompt_tok\":%u,\"gen_tok\":%u,\"steps\":%u,"
+        "\"eff_tps\":%.2f,\"step_tps\":%.2f,\"bw_gbps\":%.2f,"
+        "\"spec_drafted\":%u,\"spec_accepted\":%u,"
+        "\"itl_p50_ms\":%.2f,\"itl_p95_ms\":%.2f,\"itl_p99_ms\":%.2f,"
+        "\"kv_used\":%u,\"kv_max\":%u,\"kv_quant\":%d,"
+        "\"kv_mb\":%.2f,\"arena_mb\":%.2f,\"dirty_mb\":%.2f,\"budget_mb\":%.2f,\"mmap_mb\":%.2f,"
+        "\"allocs\":%llu,\"tps_series\":[",
+        ps.ttft_ms, pm.prefill_ms, pm.decode_ms,
+        pm.prompt_tokens, pm.generated_tokens_total, pm.model_forward_steps,
+        pm.effective_tokens_per_sec, pm.single_step_tokens_per_sec, pm.effective_bandwidth_gbps,
+        pm.speculative_tokens_drafted, pm.speculative_tokens_accepted,
+        p50, p95, p99,
+        prt_session_current_context_tokens(session), prt_session_max_context_tokens(session),
+        static_cast<int>(prt_session_kv_quant(session)),
+        ms.kv_cache_allocated_bytes / 1048576.0, ms.arena_peak_used_bytes / 1048576.0,
+        ms.os_phys_footprint_bytes / 1048576.0, ms.budget_limit_bytes / 1048576.0,
+        ms.mmap_clean_weight_bytes / 1048576.0,
+        static_cast<unsigned long long>(ms.decode_heap_alloc_count)
+    );
+    json.append(hdr);
+    const size_t n = ps.itl_ms.size();
+    const size_t stride = std::max<size_t>(1, n / 64u);
+    char num[32];
+    bool first = true;
+    for (size_t i = 0; i < n; i += stride) {
+        if (!first) json.push_back(',');
+        first = false;
+        const double inst_tps = std::min(5000.0, 1000.0 / std::max(0.1, ps.itl_ms[i]));
+        std::snprintf(num, sizeof(num), "%.1f", inst_tps);
+        json.append(num);
+    }
+    json.append("]}");
+    return env->NewStringUTF(json.c_str());
 }
 
 JNIEXPORT jstring JNICALL

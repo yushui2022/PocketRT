@@ -7,7 +7,7 @@ import SwiftUI
 /// - Strict 4pt grid spacing (4 / 8 / 12 / 16 / 24 / 32)
 /// - Strict radii: Tag 8pt, Control 12pt, Card 16pt (ZERO Capsule() anywhere)
 /// - Weights strictly regular (400), medium (500), semibold (600) + tabular digits
-/// - Flat surface hierarchy with 1pt hairline outline (no heavy shadows, no nested cards)
+/// - Flat surface hierarchy with 1pt hairline outline + minimalist vector sparkline & memory breakdown
 
 enum AppColors {
     static let bg               = Color(red: 0.055, green: 0.067, blue: 0.086) // #0E1116
@@ -21,9 +21,12 @@ enum AppColors {
     static let onPrimary        = Color.white
     static let primaryContainer = Color(red: 0.102, green: 0.165, blue: 0.259) // #1A2A42
     static let success          = Color(red: 0.133, green: 0.773, blue: 0.369) // #22C55E
+    static let successContainer = Color(red: 0.071, green: 0.157, blue: 0.114) // #12281D
     static let warning          = Color(red: 0.961, green: 0.620, blue: 0.043) // #F59E0B
+    static let warningContainer = Color(red: 0.169, green: 0.129, blue: 0.071) // #2B2112
     static let error            = Color(red: 0.937, green: 0.267, blue: 0.267) // #EF4444
     static let errorContainer   = Color(red: 0.196, green: 0.094, blue: 0.106) // #32181B
+    static let chartSecondary   = Color(red: 0.392, green: 0.455, blue: 0.545) // #64748B
 }
 
 enum AppSpacing {
@@ -158,6 +161,50 @@ struct AppTag: View {
     }
 }
 
+/// Compact 8pt segmented option row for profiler configuration (non-capsule).
+struct AppOptionRow<T: Hashable>: View {
+    let label: String
+    let options: [(title: String, value: T)]
+    @Binding var selection: T
+
+    var body: some View {
+        HStack(spacing: AppSpacing.s12) {
+            Text(label)
+                .font(AppType.label)
+                .foregroundColor(AppColors.onSurfaceVariant)
+            Spacer(minLength: AppSpacing.s8)
+            HStack(spacing: AppSpacing.s4) {
+                ForEach(options, id: \.value) { opt in
+                    let isSel = (selection == opt.value)
+                    Button {
+                        withAnimation(.easeOut(duration: 0.15)) { selection = opt.value }
+                    } label: {
+                        Text(opt.title)
+                            .font(Font.system(size: 12, weight: .medium).monospacedDigit())
+                            .foregroundColor(isSel ? AppColors.onSurface : AppColors.onSurfaceVariant)
+                            .padding(.horizontal, AppSpacing.s12)
+                            .frame(height: 32)
+                            .background(isSel ? AppColors.surfaceHigh : Color.clear)
+                            .clipShape(RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous)
+                                    .stroke(isSel ? AppColors.outlineStrong : Color.clear, lineWidth: 1)
+                            )
+                    }
+                }
+            }
+            .padding(AppSpacing.s4)
+            .background(AppColors.bg)
+            .clipShape(RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous)
+                    .stroke(AppColors.outline, lineWidth: 1)
+            )
+        }
+        .frame(minHeight: 48)
+    }
+}
+
 struct AppSectionHeader: View {
     let title: String
 
@@ -225,6 +272,134 @@ struct AppMetricRow: View {
         .padding(.vertical, AppSpacing.s12)
         .overlay(alignment: .bottom) {
             if showDivider { AppDivider() }
+        }
+    }
+}
+
+/// Multi-segment memory breakdown bar (KV + Arena + Runtime vs Jetsam budget).
+struct AppMemoryBreakdownBar: View {
+    let kvMB: Double
+    let arenaMB: Double
+    let totalDirtyMB: Double
+    let budgetMB: Double
+
+    var body: some View {
+        let denom = max(budgetMB, max(totalDirtyMB, 1.0))
+        let otherMB = max(0.0, totalDirtyMB - kvMB - arenaMB)
+        VStack(alignment: .leading, spacing: AppSpacing.s8) {
+            GeometryReader { geo in
+                HStack(spacing: 1) {
+                    if kvMB > 0.1 {
+                        Rectangle()
+                            .fill(AppColors.primary)
+                            .frame(width: max(2, geo.size.width * CGFloat(min(1.0, kvMB / denom))))
+                    }
+                    if arenaMB > 0.1 {
+                        Rectangle()
+                            .fill(AppColors.chartSecondary)
+                            .frame(width: max(2, geo.size.width * CGFloat(min(1.0, arenaMB / denom))))
+                    }
+                    if otherMB > 0.1 {
+                        Rectangle()
+                            .fill(AppColors.outlineStrong)
+                            .frame(width: max(2, geo.size.width * CGFloat(min(1.0, otherMB / denom))))
+                    }
+                    Spacer(minLength: 0)
+                }
+                .background(AppColors.surfaceHigh)
+                .clipShape(RoundedRectangle(cornerRadius: AppRadius.bar, style: .continuous))
+            }
+            .frame(height: AppSpacing.s8)
+
+            Text(String(format: "KV %.1f MB · Arena %.1f MB · Runtime %.1f MB / %.0f MB",
+                        kvMB, arenaMB, otherMB, budgetMB))
+                .font(Font.system(size: 12, weight: .regular).monospacedDigit())
+                .foregroundColor(AppColors.onSurfaceVariant)
+        }
+    }
+}
+
+/// Minimalist Vico-Spec Per-Token Throughput Sparkline:
+/// 2pt smooth curve, primary 20%->0% vertical gradient, 3 subtle 8% dashed lines, X-axis labels only.
+struct AppSparklineChart: View {
+    let values: [Double]
+
+    var body: some View {
+        if values.count >= 2 {
+            let minV = values.min() ?? 0
+            let maxV = values.max() ?? 1
+            let lo = max(0, minV * 0.85)
+            let hi = max(lo + 1.0, maxV * 1.08)
+            let span = hi - lo
+
+            VStack(spacing: AppSpacing.s4) {
+                Canvas { ctx, size in
+                    let padTop: CGFloat = AppSpacing.s8
+                    let chartH = max(1, size.height - padTop - AppSpacing.s4)
+
+                    // 3 subtle horizontal dashed guides (8% white)
+                    let dashStyle = StrokeStyle(lineWidth: 1, dash: [4, 4])
+                    for g in 0..<3 {
+                        let gy = padTop + chartH * CGFloat(g) / 2.0
+                        var p = Path()
+                        p.move(to: CGPoint(x: 0, y: gy))
+                        p.addLine(to: CGPoint(x: size.width, y: gy))
+                        ctx.stroke(p, with: .color(AppColors.outline), style: dashStyle)
+                    }
+
+                    var line = Path()
+                    var area = Path()
+                    let n = values.count
+                    for i in 0..<n {
+                        let x = size.width * CGFloat(i) / CGFloat(n - 1)
+                        let norm = CGFloat(max(0, min(1, (values[i] - lo) / span)))
+                        let y = padTop + chartH * (1 - norm)
+                        if i == 0 {
+                            line.move(to: CGPoint(x: x, y: y))
+                            area.move(to: CGPoint(x: x, y: padTop + chartH))
+                            area.addLine(to: CGPoint(x: x, y: y))
+                        } else {
+                            let prevX = size.width * CGFloat(i - 1) / CGFloat(n - 1)
+                            let prevNorm = CGFloat(max(0, min(1, (values[i - 1] - lo) / span)))
+                            let prevY = padTop + chartH * (1 - prevNorm)
+                            let midX = (prevX + x) * 0.5
+                            line.addCurve(to: CGPoint(x: x, y: y),
+                                          control1: CGPoint(x: midX, y: prevY),
+                                          control2: CGPoint(x: midX, y: y))
+                            area.addCurve(to: CGPoint(x: x, y: y),
+                                          control1: CGPoint(x: midX, y: prevY),
+                                          control2: CGPoint(x: midX, y: y))
+                        }
+                    }
+                    area.addLine(to: CGPoint(x: size.width, y: padTop + chartH))
+                    area.closeSubpath()
+
+                    ctx.fill(
+                        area,
+                        with: .linearGradient(
+                            Gradient(colors: [AppColors.primary.opacity(0.20), AppColors.primary.opacity(0.0)]),
+                            startPoint: CGPoint(x: 0, y: padTop),
+                            endPoint: CGPoint(x: 0, y: padTop + chartH)
+                        )
+                    )
+                    ctx.stroke(
+                        line,
+                        with: .color(AppColors.primary),
+                        style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round)
+                    )
+                }
+                .frame(height: 112)
+
+                HStack {
+                    Text("tok 1")
+                    Spacer()
+                    Text("tok \(values.count / 2 + 1)")
+                    Spacer()
+                    Text("tok \(values.count)")
+                }
+                .font(Font.system(size: 12, weight: .regular).monospacedDigit())
+                .foregroundColor(AppColors.onSurfaceVariant)
+            }
         }
     }
 }

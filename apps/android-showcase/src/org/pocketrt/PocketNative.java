@@ -22,6 +22,14 @@ public final class PocketNative {
             int memoryTier,
             int maxContextTokens,
             String qnnPluginPath);
+    public static native long nativeCreateEngineEx(
+            String modelPath,
+            String mmprojPath,
+            int backendType,
+            int memoryTier,
+            int maxContextTokens,
+            int kvQuant,
+            String qnnPluginPath);
     public static native void nativeDestroyEngine(long engineHandle);
     public static native void nativeSetForeground(long engineHandle, boolean isForeground);
     public static native int nativeActiveBackend(long engineHandle);
@@ -70,4 +78,10 @@ public final class PocketNative {
             String toolsJson,
             double[] outMetrics);
     public static native String nativeRunHardwareBenchJson();
+    public static native String nativeProfileModelJson(
+            long engineHandle,
+            long sessionHandle,
+            String prompt,
+            int maxNewTokens,
+            boolean enableSpeculative);
 }
