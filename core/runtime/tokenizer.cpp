@@ -266,13 +266,21 @@ bool Tokenizer::load_from_gguf(const GGUFModelFile& gguf) {
         style_ = Style::RAW_UTF8;
     }
 
-    bos_id_ = static_cast<uint32_t>(gguf.get_u64("tokenizer.ggml.bos_token_id", 1));
-    eos_id_ = static_cast<uint32_t>(gguf.get_u64("tokenizer.ggml.eos_token_id", 2));
-    should_add_bos_ = gguf.get_bool("tokenizer.ggml.add_bos_token", style_ == Style::SENTENCEPIECE);
+    const bool has_bos = gguf.has_meta("tokenizer.ggml.bos_token_id");
+    const bool has_eos = gguf.has_meta("tokenizer.ggml.eos_token_id");
+    bos_id_ = has_bos
+        ? static_cast<uint32_t>(gguf.get_u64("tokenizer.ggml.bos_token_id", UINT32_MAX))
+        : (style_ == Style::SENTENCEPIECE ? 1u : UINT32_MAX);
+    eos_id_ = has_eos
+        ? static_cast<uint32_t>(gguf.get_u64("tokenizer.ggml.eos_token_id", UINT32_MAX))
+        : (style_ == Style::SENTENCEPIECE ? 2u : UINT32_MAX);
+    should_add_bos_ = gguf.get_bool("tokenizer.ggml.add_bos_token",
+                                    style_ == Style::SENTENCEPIECE && bos_id_ != UINT32_MAX);
     {
         const std::string pre = gguf.get_string("tokenizer.ggml.pre", "");
-        // Qwen2-family splits every digit; Llama-3 / llama-bpe / MiniCPM5 groups up to 3 digits
+        // Qwen2/Qwen3.5/Qwen4-family splits every digit; Llama-3 / llama-bpe / MiniCPM5 groups up to 3 digits
         max_digit_group_ = (pre.rfind("qwen", 0) == 0 || pre == "deepseek-llm") ? 1u : 3u;
+        ignore_merges_   = (pre == "qwen4");
     }
     // GGUF llama_token_type: 1=NORMAL 2=UNKNOWN 3=CONTROL 4=USER_DEFINED 5=UNUSED 6=BYTE
     const auto* token_types = gguf.get_int_array("tokenizer.ggml.token_type");
@@ -308,7 +316,9 @@ bool Tokenizer::load_from_gguf(const GGUFModelFile& gguf) {
             continue;
         }
         const int64_t ttype = (token_types && i < token_types->size()) ? (*token_types)[i] : 1;
-        if (ttype == 3 || looks_like_control_token(raw) || i == bos_id_ || i == eos_id_) {
+        if (ttype == 3 || looks_like_control_token(raw) ||
+            (bos_id_ != UINT32_MAX && i == bos_id_) ||
+            (eos_id_ != UINT32_MAX && i == eos_id_)) {
             is_special_[i] = true;
             if (!raw.empty()) special_tokens_.emplace_back(raw, id);
             continue;
@@ -368,8 +378,9 @@ bool Tokenizer::load_from_gguf(const GGUFModelFile& gguf) {
         }
     }
 
-    // When true BPE merges are available, drop the redundant 151k-entry string hash map to save ~18 MB Dirty RAM!
-    if (!bpe_merges_.empty()) {
+    // When true BPE merges are available (and ignore_merges is false), drop the redundant 151k-entry
+    // string hash map to save ~18 MB Dirty RAM on 4GB devices!
+    if (!bpe_merges_.empty() && !ignore_merges_) {
         std::unordered_map<std::string, uint32_t>().swap(decoded_to_id_);
     }
     return true;
@@ -430,6 +441,13 @@ void Tokenizer::encode_bpe_segment(const std::string& seg, std::vector<uint32_t>
     auto chunks = pretokenize_bpe(seg, max_digit_group_);
     std::vector<uint32_t> syms;
     for (const auto& chunk : chunks) {
+        if (ignore_merges_) {
+            auto exact_it = decoded_to_id_.find(chunk);
+            if (exact_it != decoded_to_id_.end()) {
+                out.push_back(exact_it->second);
+                continue;
+            }
+        }
         syms.clear();
         syms.reserve(chunk.size());
         for (unsigned char ch : chunk) {
@@ -489,7 +507,7 @@ void Tokenizer::encode_greedy_segment(const std::string& seg, std::vector<uint32
 
 std::vector<uint32_t> Tokenizer::encode(const std::string& text, bool add_bos) const {
     std::vector<uint32_t> out;
-    if (add_bos) out.push_back(bos_id_);
+    if (add_bos && bos_id_ < id_to_decoded_.size()) out.push_back(bos_id_);
     if (text.empty()) return out;
 
     // Split on special tokens verbatim first (e.g. <|im_start|>, <|im_end|>)

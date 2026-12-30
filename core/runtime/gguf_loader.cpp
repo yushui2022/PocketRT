@@ -142,8 +142,11 @@ bool skip_or_parse_value(ByteCursor& cur, GGUFMetaType vtype, GGUFScalarOrVec* o
                 *out_val = std::move(arr);
                 return true;
             }
-            if ((elem_type == GGUFMetaType::INT32 || elem_type == GGUFMetaType::UINT32 ||
-                 elem_type == GGUFMetaType::INT64 || elem_type == GGUFMetaType::UINT64) && out_val) {
+            if ((elem_type == GGUFMetaType::INT8   || elem_type == GGUFMetaType::UINT8 ||
+                 elem_type == GGUFMetaType::INT16  || elem_type == GGUFMetaType::UINT16 ||
+                 elem_type == GGUFMetaType::INT32  || elem_type == GGUFMetaType::UINT32 ||
+                 elem_type == GGUFMetaType::INT64  || elem_type == GGUFMetaType::UINT64 ||
+                 elem_type == GGUFMetaType::BOOL) && out_val) {
                 std::vector<int64_t> arr;
                 arr.reserve(static_cast<size_t>(count));
                 for (uint64_t i = 0; i < count; ++i) {
@@ -151,6 +154,7 @@ bool skip_or_parse_value(ByteCursor& cur, GGUFMetaType vtype, GGUFScalarOrVec* o
                     if (!skip_or_parse_value(cur, elem_type, &item)) return false;
                     if (auto* u = std::get_if<uint64_t>(&item)) arr.push_back(static_cast<int64_t>(*u));
                     else if (auto* s = std::get_if<int64_t>(&item)) arr.push_back(*s);
+                    else if (auto* b = std::get_if<bool>(&item)) arr.push_back(*b ? 1 : 0);
                 }
                 *out_val = std::move(arr);
                 return true;
@@ -282,8 +286,11 @@ prt_status_t GGUFModelFile::open_mmap(const char* path) {
             case TensorType::F16:
             case TensorType::BF16:
             case TensorType::Q4_0:
+            case TensorType::Q4_1:
+            case TensorType::Q5_0:
             case TensorType::Q8_0:
             case TensorType::Q4_K:
+            case TensorType::Q5_K:
             case TensorType::Q6_K:
                 break;
             default:
@@ -432,6 +439,39 @@ void GGUFBuilder::add_f32_array(const std::string& key, const std::vector<float>
     append_pod(e.encoded_val, et);
     append_pod(e.encoded_val, cnt);
     for (float v : vals) append_pod(e.encoded_val, v);
+    kvs_.push_back(std::move(e));
+}
+
+void GGUFBuilder::add_i32_array(const std::string& key, const std::vector<int32_t>& vals) {
+    KVEntry e{key, GGUFMetaType::ARRAY, {}};
+    uint32_t et = static_cast<uint32_t>(GGUFMetaType::INT32);
+    uint64_t cnt = vals.size();
+    append_pod(e.encoded_val, et);
+    append_pod(e.encoded_val, cnt);
+    for (int32_t v : vals) append_pod(e.encoded_val, v);
+    kvs_.push_back(std::move(e));
+}
+
+void GGUFBuilder::add_u64_array(const std::string& key, const std::vector<uint64_t>& vals) {
+    KVEntry e{key, GGUFMetaType::ARRAY, {}};
+    uint32_t et = static_cast<uint32_t>(GGUFMetaType::UINT64);
+    uint64_t cnt = vals.size();
+    append_pod(e.encoded_val, et);
+    append_pod(e.encoded_val, cnt);
+    for (uint64_t v : vals) append_pod(e.encoded_val, v);
+    kvs_.push_back(std::move(e));
+}
+
+void GGUFBuilder::add_bool_array(const std::string& key, const std::vector<uint8_t>& vals) {
+    KVEntry e{key, GGUFMetaType::ARRAY, {}};
+    uint32_t et = static_cast<uint32_t>(GGUFMetaType::BOOL);
+    uint64_t cnt = vals.size();
+    append_pod(e.encoded_val, et);
+    append_pod(e.encoded_val, cnt);
+    for (uint8_t v : vals) {
+        uint8_t b = v ? 1u : 0u;
+        append_pod(e.encoded_val, b);
+    }
     kvs_.push_back(std::move(e));
 }
 

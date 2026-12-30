@@ -56,6 +56,55 @@ float dot_row_ref(TensorType w_type, const uint8_t* row_ptr, const float* x, uin
             }
             break;
         }
+        case TensorType::Q4_1: {
+            const auto* blks = reinterpret_cast<const BlockQ4_1*>(row_ptr);
+            const uint32_t nb = in_dim / QK4_1;
+            for (uint32_t b = 0; b < nb; ++b) {
+                const float d = fp16_to_fp32(blks[b].d);
+                const float m = fp16_to_fp32(blks[b].m);
+                float sub_d = 0.0f, sub_x = 0.0f;
+                for (uint32_t j = 0; j < QK4_1 / 2; ++j) {
+                    const int v0 = (blks[b].qs[j] & 0x0F);
+                    const int v1 = (blks[b].qs[j] >> 4);
+                    const float x0 = x[b * QK4_1 + j];
+                    const float x1 = x[b * QK4_1 + j + QK4_1 / 2];
+                    sub_d += static_cast<float>(v0) * x0 + static_cast<float>(v1) * x1;
+                    sub_x += x0 + x1;
+                }
+                acc += static_cast<double>(d * sub_d + m * sub_x);
+            }
+            break;
+        }
+        case TensorType::Q5_0: {
+            const auto* blks = reinterpret_cast<const BlockQ5_0*>(row_ptr);
+            const uint32_t nb = in_dim / QK5_0;
+            for (uint32_t b = 0; b < nb; ++b) {
+                const float d = fp16_to_fp32(blks[b].d);
+                uint32_t qh = 0;
+                std::memcpy(&qh, blks[b].qh, sizeof(qh));
+                float sub = 0.0f;
+                for (uint32_t j = 0; j < QK5_0 / 2; ++j) {
+                    const uint8_t xh0 = static_cast<uint8_t>(((qh >> (j +  0)) << 4) & 0x10u);
+                    const uint8_t xh1 = static_cast<uint8_t>(((qh >> (j + 12))     ) & 0x10u);
+                    const int32_t v0  = static_cast<int32_t>((blks[b].qs[j] & 0x0Fu) | xh0) - 16;
+                    const int32_t v1  = static_cast<int32_t>((blks[b].qs[j] >> 4)    | xh1) - 16;
+                    sub += static_cast<float>(v0) * x[b * QK5_0 + j];
+                    sub += static_cast<float>(v1) * x[b * QK5_0 + j + QK5_0 / 2];
+                }
+                acc += static_cast<double>(d * sub);
+            }
+            break;
+        }
+        case TensorType::Q5_K: {
+            const auto* blks = reinterpret_cast<const BlockQ5_K*>(row_ptr);
+            const uint32_t nb = in_dim / QK_K;
+            float tmp[QK_K];
+            for (uint32_t b = 0; b < nb; ++b) {
+                dequantize_row_q5_K(blks + b, tmp, QK_K);
+                for (uint32_t j = 0; j < QK_K; ++j) acc += static_cast<double>(tmp[j]) * x[b * QK_K + j];
+            }
+            break;
+        }
         case TensorType::Q6_K: {
             const auto* blks = reinterpret_cast<const BlockQ6_K*>(row_ptr);
             const uint32_t nb = in_dim / QK_K;

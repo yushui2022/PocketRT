@@ -13,13 +13,18 @@ enum class TensorType : uint32_t {
     F32   = 0,
     F16   = 1,
     Q4_0  = 2,
+    Q4_1  = 3,
+    Q5_0  = 6,
     Q8_0  = 8,
     Q4_K  = 12,
+    Q5_K  = 13,
     Q6_K  = 14,
     BF16  = 30,
 };
 
 constexpr uint32_t QK4_0 = 32;
+constexpr uint32_t QK4_1 = 32;
+constexpr uint32_t QK5_0 = 32;
 constexpr uint32_t QK8_0 = 32;
 constexpr uint32_t QK_K  = 256;
 constexpr uint32_t K_SCALE_SIZE = 12;
@@ -30,6 +35,20 @@ struct BlockQ4_0 {
     uint8_t  qs[QK4_0 / 2]; // 32 x 4-bit unsigned nibbles (offset by -8)
 };
 static_assert(sizeof(BlockQ4_0) == 18, "BlockQ4_0 must be 18 bytes");
+
+struct BlockQ4_1 {
+    uint16_t d;             // IEEE-754 FP16 scale
+    uint16_t m;             // IEEE-754 FP16 min
+    uint8_t  qs[QK4_1 / 2]; // 32 x 4-bit unsigned nibbles (val = q * d + m)
+};
+static_assert(sizeof(BlockQ4_1) == 20, "BlockQ4_1 must be 20 bytes");
+
+struct BlockQ5_0 {
+    uint16_t d;             // IEEE-754 FP16 scale
+    uint8_t  qh[4];         // 32 x 5th high bits
+    uint8_t  qs[QK5_0 / 2]; // 32 x low 4-bit nibbles (val = (q5 - 16) * d)
+};
+static_assert(sizeof(BlockQ5_0) == 22, "BlockQ5_0 must be 22 bytes");
 
 struct BlockQ8_0 {
     uint16_t d;            // IEEE-754 FP16 scale
@@ -44,6 +63,15 @@ struct BlockQ4_K {
     uint8_t  qs[QK_K / 2];         // 256 x 4-bit unsigned quants
 };
 static_assert(sizeof(BlockQ4_K) == 144, "BlockQ4_K must be 144 bytes");
+
+struct BlockQ5_K {
+    uint16_t d;                    // FP16 super-block scale
+    uint16_t dmin;                 // FP16 super-block min scale
+    uint8_t  scales[K_SCALE_SIZE]; // Packed 6-bit sub-block scales & mins (8 sub-blocks of 32)
+    uint8_t  qh[QK_K / 8];         // 256 x 5th high bits
+    uint8_t  qs[QK_K / 2];         // 256 x low 4-bit unsigned quants
+};
+static_assert(sizeof(BlockQ5_K) == 176, "BlockQ5_K must be 176 bytes");
 
 struct BlockQ6_K {
     uint8_t  ql[QK_K / 2];      // lower 4 bits of 256 x 6-bit quants
@@ -118,8 +146,11 @@ inline size_t tensor_type_block_elements(TensorType t) noexcept {
         case TensorType::F16:
         case TensorType::BF16: return 1;
         case TensorType::Q4_0: return QK4_0;
+        case TensorType::Q4_1: return QK4_1;
+        case TensorType::Q5_0: return QK5_0;
         case TensorType::Q8_0: return QK8_0;
-        case TensorType::Q4_K: return QK_K;
+        case TensorType::Q4_K:
+        case TensorType::Q5_K:
         case TensorType::Q6_K: return QK_K;
     }
     return 1;
@@ -131,8 +162,11 @@ inline size_t tensor_type_block_bytes(TensorType t) noexcept {
         case TensorType::F16:
         case TensorType::BF16: return 2;
         case TensorType::Q4_0: return sizeof(BlockQ4_0);
+        case TensorType::Q4_1: return sizeof(BlockQ4_1);
+        case TensorType::Q5_0: return sizeof(BlockQ5_0);
         case TensorType::Q8_0: return sizeof(BlockQ8_0);
         case TensorType::Q4_K: return sizeof(BlockQ4_K);
+        case TensorType::Q5_K: return sizeof(BlockQ5_K);
         case TensorType::Q6_K: return sizeof(BlockQ6_K);
     }
     return 4;
@@ -297,6 +331,106 @@ inline void dequantize_row_q4_K(const BlockQ4_K* src, float* dst, size_t n) noex
             for (int l = 0; l < 32; ++l) y[j + 32 + l] = d2 * static_cast<float>(q[l] >> 4)   - m2f;
             q += 32;
             is += 2;
+        }
+    }
+}
+
+inline void dequantize_row_q4_1(const BlockQ4_1* src, float* dst, size_t n) noexcept {
+    const size_t nb = n / QK4_1;
+    for (size_t i = 0; i < nb; ++i) {
+        const float d = fp16_to_fp32(src[i].d);
+        const float m = fp16_to_fp32(src[i].m);
+        for (size_t j = 0; j < QK4_1 / 2; ++j) {
+            const int x0 = (src[i].qs[j] & 0x0F);
+            const int x1 = (src[i].qs[j] >> 4);
+            dst[i * QK4_1 + j]             = static_cast<float>(x0) * d + m;
+            dst[i * QK4_1 + j + QK4_1 / 2] = static_cast<float>(x1) * d + m;
+        }
+    }
+}
+
+inline void quantize_row_q4_1(const float* src, BlockQ4_1* dst, size_t n) noexcept {
+    const size_t nb = n / QK4_1;
+    for (size_t i = 0; i < nb; ++i) {
+        float vmin = src[i * QK4_1], vmax = vmin;
+        for (size_t j = 1; j < QK4_1; ++j) {
+            vmin = std::min(vmin, src[i * QK4_1 + j]);
+            vmax = std::max(vmax, src[i * QK4_1 + j]);
+        }
+        const float d = (vmax - vmin) / 15.0f;
+        const float id = d != 0.0f ? 1.0f / d : 0.0f;
+        dst[i].d = fp32_to_fp16(d);
+        dst[i].m = fp32_to_fp16(vmin);
+        for (size_t j = 0; j < QK4_1 / 2; ++j) {
+            const uint8_t q0 = static_cast<uint8_t>(std::clamp(static_cast<int>(std::round((src[i * QK4_1 + j] - vmin) * id)), 0, 15));
+            const uint8_t q1 = static_cast<uint8_t>(std::clamp(static_cast<int>(std::round((src[i * QK4_1 + j + QK4_1 / 2] - vmin) * id)), 0, 15));
+            dst[i].qs[j] = static_cast<uint8_t>(q0 | (q1 << 4));
+        }
+    }
+}
+
+inline void dequantize_row_q5_0(const BlockQ5_0* src, float* dst, size_t n) noexcept {
+    const size_t nb = n / QK5_0;
+    for (size_t i = 0; i < nb; ++i) {
+        const float d = fp16_to_fp32(src[i].d);
+        uint32_t qh = 0;
+        std::memcpy(&qh, src[i].qh, sizeof(qh));
+        for (size_t j = 0; j < QK5_0 / 2; ++j) {
+            const uint8_t xh0 = static_cast<uint8_t>(((qh >> (j +  0)) << 4) & 0x10u);
+            const uint8_t xh1 = static_cast<uint8_t>(((qh >> (j + 12))     ) & 0x10u);
+            const int32_t x0  = static_cast<int32_t>((src[i].qs[j] & 0x0Fu) | xh0) - 16;
+            const int32_t x1  = static_cast<int32_t>((src[i].qs[j] >> 4)    | xh1) - 16;
+            dst[i * QK5_0 + j]             = static_cast<float>(x0) * d;
+            dst[i * QK5_0 + j + QK5_0 / 2] = static_cast<float>(x1) * d;
+        }
+    }
+}
+
+inline void quantize_row_q5_0(const float* src, BlockQ5_0* dst, size_t n) noexcept {
+    const size_t nb = n / QK5_0;
+    for (size_t i = 0; i < nb; ++i) {
+        float max_abs = 0.0f, max_val = 0.0f;
+        for (size_t j = 0; j < QK5_0; ++j) {
+            const float v = src[i * QK5_0 + j];
+            if (std::fabs(v) > max_abs) { max_abs = std::fabs(v); max_val = v; }
+        }
+        const float d = max_val / -16.0f;
+        const float id = d != 0.0f ? 1.0f / d : 0.0f;
+        dst[i].d = fp32_to_fp16(d);
+        uint32_t qh = 0;
+        for (size_t j = 0; j < QK5_0 / 2; ++j) {
+            const uint8_t q0 = static_cast<uint8_t>(std::clamp(static_cast<int>(std::round(src[i * QK5_0 + j] * id)) + 16, 0, 31));
+            const uint8_t q1 = static_cast<uint8_t>(std::clamp(static_cast<int>(std::round(src[i * QK5_0 + j + QK5_0 / 2] * id)) + 16, 0, 31));
+            dst[i].qs[j] = static_cast<uint8_t>((q0 & 0x0Fu) | ((q1 & 0x0Fu) << 4));
+            qh |= (static_cast<uint32_t>((q0 >> 4) & 1u) << j);
+            qh |= (static_cast<uint32_t>((q1 >> 4) & 1u) << (j + 16));
+        }
+        std::memcpy(dst[i].qh, &qh, sizeof(qh));
+    }
+}
+
+inline void dequantize_row_q5_K(const BlockQ5_K* src, float* dst, size_t n) noexcept {
+    const size_t nb = n / QK_K;
+    for (size_t i = 0; i < nb; ++i) {
+        const float d = fp16_to_fp32(src[i].d);
+        const float dmin = fp16_to_fp32(src[i].dmin);
+        const uint8_t* ql = src[i].qs;
+        const uint8_t* qh = src[i].qh;
+        float* y = dst + i * QK_K;
+        int is = 0;
+        uint8_t u1 = 1, u2 = 2;
+        for (int j = 0; j < static_cast<int>(QK_K); j += 64) {
+            uint8_t sc0, m0, sc1, m1;
+            unpack_q4_k_scale_min(is + 0, src[i].scales, sc0, m0);
+            unpack_q4_k_scale_min(is + 1, src[i].scales, sc1, m1);
+            const float d1 = d * sc0, m1f = dmin * m0;
+            const float d2 = d * sc1, m2f = dmin * m1;
+            for (int l = 0; l < 32; ++l) y[j + l]      = d1 * static_cast<float>((ql[l] & 0x0F) + ((qh[l] & u1) ? 16 : 0)) - m1f;
+            for (int l = 0; l < 32; ++l) y[j + 32 + l] = d2 * static_cast<float>((ql[l] >> 4)   + ((qh[l] & u2) ? 16 : 0)) - m2f;
+            ql += 32;
+            is += 2;
+            u1 <<= 2;
+            u2 <<= 2;
         }
     }
 }

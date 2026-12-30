@@ -86,7 +86,8 @@ typedef enum prt_model_family_e {
     PRT_FAMILY_MINICPM_V  = 1, /* MiniCPM-V 4.7 1B / MiniCPM-OCR 1.0 / MiniCPM5 */
     PRT_FAMILY_QWEN3_VL   = 2, /* Qwen2-VL / Qwen3-VL 0.6B - 2B                 */
     PRT_FAMILY_LFM2_VL    = 3, /* LiquidAI LFM2.5-VL 450M - 1.6B                */
-    PRT_FAMILY_SMOLVLM2   = 4  /* HuggingFace SmolVLM2 500M                     */
+    PRT_FAMILY_SMOLVLM2   = 4, /* HuggingFace SmolVLM2 500M                     */
+    PRT_FAMILY_QWEN4_MOE  = 5  /* Qwen4-35B-A3B / Qwen3.5-35B-A3B Sparse MoE    */
 } prt_model_family_t;
 
 /* ── Capability & Telemetry Structs ───────────────────────────────────── */

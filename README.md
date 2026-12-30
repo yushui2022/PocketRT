@@ -11,8 +11,8 @@
 <p>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-16a34a?style=flat-square" alt="MIT License"></a>
   <a href="https://github.com/yushui2022/PocketRT/releases/latest"><img src="https://img.shields.io/badge/Releases-v0.1.0_(APK_%7C_IPA_%7C_SDK)-2563eb?style=flat-square" alt="Releases"></a>
-  <a href="docs/BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/iOS_arm64_Delta-+416_KB-b04322?style=flat-square" alt="iOS Binary Delta"></a>
-  <a href="docs/BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/Android_AAR-358.8_KB-0d9488?style=flat-square" alt="Android AAR Size"></a>
+  <a href="docs/BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/iOS_arm64_Delta-+512_KB-b04322?style=flat-square" alt="iOS Binary Delta"></a>
+  <a href="docs/BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/Android_AAR-383.7_KB-0d9488?style=flat-square" alt="Android AAR Size"></a>
   <img src="https://img.shields.io/badge/Targets-iOS_16%2B_%7C_Android_8%2B_%7C_macOS_%7C_Linux-475569?style=flat-square" alt="Platforms">
 </p>
 
@@ -32,9 +32,9 @@
 
 ---
 
-**PocketRT** is a standalone, MIT-licensed C++20 inference runtime and native SDK (`Swift Package` + `Android AAR`) for embedding **0.5B–2B Vision-Language & Tool-Calling models** (`Qwen3-VL`, `MiniCPM-V 4.7`, `LiquidAI LFM2.5-VL`, `SmolVLM2`, `Qwen2.5/3`) directly inside iOS and Android apps — including **4GB RAM legacy devices like iPhone 13**.
+**PocketRT** is a standalone, MIT-licensed C++20 inference runtime and native SDK (`Swift Package` + `Android AAR`) for embedding **0.5B–2B Vision-Language & Tool-Calling models** (`Qwen3-VL`, `MiniCPM-V 4.7`, `LiquidAI LFM2.5-VL`, `SmolVLM2`, `Qwen2.5/3`) and **35B-A3B Sparse MoE models** (`Qwen4-35B-A3B` `qwen4exp`, `Qwen3.5-35B-A3B` `qwen35moe`) directly inside iOS, macOS, and Android apps — including **4GB RAM legacy devices like iPhone 13**.
 
-Built from scratch (not a `llama.cpp` fork) behind a single C ABI ([`core/include/pocket_rt.h`](core/include/pocket_rt.h)), PocketRT combines a **tiny binary delta (`+416 KB` iOS / `358.8 KB` Android AAR / `924.7 KB` Android Showcase APK)**, **whole-model concurrent Apple Metal & Adreno/Mali Vulkan GPU graphs**, **runtime `ARMv8.6/v9 8×8 BFMMLA` (`365 GFLOPS`) + 4-row `SDOT`**, **zero-blocking async 16-Core CoreML ANE vision offload**, and **Jump-Ahead structured JSON extraction** with strictly zero network access inside the runtime.
+Built from scratch (not a `llama.cpp` fork) behind a single C ABI ([`core/include/pocket_rt.h`](core/include/pocket_rt.h)), PocketRT combines a **tiny binary delta (`+512 KB` iOS / `383.7 KB` Android AAR / `964.7 KB` Android Showcase APK)**, **whole-model concurrent Apple Metal (Dense + Hybrid + Sparse MoE + Qwen4 Hyper-Connections & PLE Engram) & Adreno/Mali Vulkan GPU graphs**, **runtime `ARMv8.6/v9 8×8 BFMMLA` (`365 GFLOPS`) + 4-row `SDOT`**, **zero-blocking async 16-Core CoreML ANE vision offload**, and **Jump-Ahead structured JSON extraction** with strictly zero network access inside the runtime.
 
 ---
 
@@ -70,6 +70,7 @@ Measured live on the same physical **4GB iPhone 13 (`iPhone14,5`, Apple A15, iOS
 | **`LFM2.5-VL-450M Q4_0`** (Text / VLM) | `6.2 ms` · `816.9 / 819.2 tok/s` · `451.5 MB` | **`5.0 ms`** · **`1,157.1 / 1,027.1 tok/s`** · **`240.3 MB`** | **`1.42×` decode · `1.88×` RAM** |
 | **`MiniCPM-V-4.7-1B Q4_0`** (Text / VLM) | `12.2 / 23.2 ms` · `399.3 / 396.4 tok/s` · `1,589 MB` | **`8.9 / 17.0 ms`** · **`510.5 / 499.1 tok/s`** · **`335.6 MB`** | **`1.28×` decode · `4.73×` RAM** |
 | **`Qwen3-VL-2B Q4_K_M`** (Text / VLM) | `18.6 ms` · `292.9 / 252.8* tok/s` · `1,391 MB` | **`16.0 ms`** · **`328.5 / 291.7 tok/s`** · **`286.2 MB`** | **`1.12×–1.15×` · `4.86×` RAM** |
+| **`Qwen4-35B-A3B Q4_0`** (`32.17 GB` Sparse MoE, 256E/top-8, HC=4 + PLE) | *— (PocketRT native `qwen4exp`)* | **`837.6 tok/s`** prefill · **`111.3 tok/s`** decode · **`184.5 eff tok/s`** JSON · **`352.1 MB`** Dirty RAM | **`0` decode allocs · `350 ms` load** |
 
 *\*`llama.cpp` VLM Q8_0 KV matched is `252.8 tok/s` (`290.7 tok/s` with FP16 KV at `1,391 MB`); PocketRT Q4_0 KV hits `291.7 tok/s` at `285.6 MB`.*
 
@@ -127,7 +128,7 @@ PocketEngine(
 ## Build, Showcase App & Reproduce Benchmarks
 
 ```bash
-# 1. Run 9-part numerical oracle, roofline benchmark, and Swift XCTests:
+# 1. Run 10-part numerical oracle (including Qwen4-35B-A3B & Qwen3.5-MoE), roofline benchmark, and Swift XCTests:
 ./scripts/run_tests_and_bench.sh
 
 # 2. Reproduce PocketRT vs. llama.cpp head-to-head on your Mac:

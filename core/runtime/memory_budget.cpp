@@ -219,6 +219,20 @@ void* StaticArena::alloc_bytes(size_t byte_len, size_t alignment) noexcept {
 QuantizedKVCache::~QuantizedKVCache() {
     release_mmap();
     release_rec_mmap();
+    release_ple_mmap();
+}
+
+void QuantizedKVCache::release_ple_mmap() noexcept {
+    if (ple_mmap_ && ple_mmap_bytes_ > 0) {
+#if defined(__APPLE__) || defined(__linux__) || defined(__ANDROID__)
+        ::munmap(ple_mmap_, ple_mmap_bytes_);
+#else
+        std::free(ple_mmap_);
+#endif
+    }
+    ple_mmap_ = nullptr;
+    ple_mmap_bytes_ = 0;
+    ple_floats_ = 0;
 }
 
 void QuantizedKVCache::release_rec_mmap() noexcept {
@@ -383,6 +397,15 @@ void QuantizedKVCache::clear(bool keep_pinned_prefix) noexcept {
             std::memset(rec_mmap_, 0, rec_floats_ * sizeof(float));
         }
     }
+    if (ple_mmap_ && ple_floats_ > 0) {
+        if (cur_len_ > 0 && ple_conv_snapshot_.size() == ple_floats_) {
+            std::memcpy(ple_mmap_, ple_conv_snapshot_.data(), ple_floats_ * sizeof(float));
+            for (int i = 0; i < 4; ++i) ple_prev_tokens_[i] = ple_prev_snapshot_[i];
+        } else {
+            std::memset(ple_mmap_, 0, ple_floats_ * sizeof(float));
+            for (int i = 0; i < 4; ++i) ple_prev_tokens_[i] = -1;
+        }
+    }
     // Reclaim physical RAM pages back to iOS/Android OS when shrinking from a long sequence (>512 toks).
     if (!DecodeAllocationTracker::is_in_decode_scope() && prev_hw > cur_len_ + 512u) {
         trim_unused_pages();
@@ -418,6 +441,36 @@ bool QuantizedKVCache::init_recurrent(uint32_t num_rec_layers, uint32_t conv_len
     std::memset(ptr, 0, aligned_bytes);
     rec_mmap_ = static_cast<float*>(ptr);
     rec_mmap_bytes_ = aligned_bytes;
+#endif
+    return true;
+}
+
+bool QuantizedKVCache::init_ple(uint32_t ple_hist_len, uint32_t ple_hc_dim, uint32_t ple_ngram_size) {
+    release_ple_mmap();
+    ple_hist_len_ = ple_hist_len;
+    ple_hc_dim_ = ple_hc_dim;
+    ple_n_prev_ = (ple_ngram_size > 1u) ? std::min<uint32_t>(4u, ple_ngram_size - 1u) : 0u;
+    for (int i = 0; i < 4; ++i) {
+        ple_prev_tokens_[i] = -1;
+        ple_prev_snapshot_[i] = -1;
+    }
+    ple_conv_snapshot_.clear();
+    ple_floats_ = static_cast<size_t>(ple_hist_len_) * ple_hc_dim_;
+    if (ple_floats_ == 0) return true;
+    const size_t raw_bytes = ple_floats_ * sizeof(float);
+    const size_t ps = std::max<size_t>(page_size_, 16384ULL);
+    const size_t aligned_bytes = (raw_bytes + ps - 1) & ~(ps - 1);
+#if defined(__APPLE__) || defined(__linux__) || defined(__ANDROID__)
+    void* ptr = ::mmap(nullptr, aligned_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (ptr == MAP_FAILED || !ptr) { ple_floats_ = 0; return false; }
+    ple_mmap_ = static_cast<float*>(ptr);
+    ple_mmap_bytes_ = aligned_bytes;
+#else
+    void* ptr = nullptr;
+    if (::posix_memalign(&ptr, ps, aligned_bytes) != 0 || !ptr) { ple_floats_ = 0; return false; }
+    std::memset(ptr, 0, aligned_bytes);
+    ple_mmap_ = static_cast<float*>(ptr);
+    ple_mmap_bytes_ = aligned_bytes;
 #endif
     return true;
 }
