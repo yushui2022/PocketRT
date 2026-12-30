@@ -71,6 +71,8 @@ struct LlmModelGraphDesc {
     float logit_scale = 1.0f;
     bool hybrid_qwen35 = false;
     bool hybrid_lfm2 = false;
+    bool kv_is_q4 = false;
+    uint32_t n_deepstack_layers = 0;
     uint32_t ssm_conv_kernel = 4;
     uint32_t ssm_head_k_dim = 128;
     uint32_t ssm_n_k_heads = 16;
@@ -116,6 +118,9 @@ public:
         (void)base_ptr;
         (void)byte_len;
     }
+
+    // True when GPU/compute can read mmap weights directly without copying into anonymous dirty RAM.
+    virtual bool supports_zero_copy_weights() const noexcept { return false; }
 
     // Notify foreground/background state (iOS GPU guard)
     virtual void set_app_foreground(bool is_foreground) noexcept {

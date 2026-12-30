@@ -1,0 +1,73 @@
+package org.pocketrt;
+
+import android.graphics.Bitmap;
+import java.nio.ByteBuffer;
+
+/**
+ * Direct JNI bridge to PocketRT's stripped 16KB-aligned libpocketrt_jni.so (~0.83 MB).
+ */
+public final class PocketNative {
+    static {
+        System.loadLibrary("pocketrt_jni");
+    }
+
+    private PocketNative() {}
+
+    public static native String nativeVersion();
+    public static native String nativeProbeCapabilitiesJson();
+    public static native long nativeCreateEngine(
+            String modelPath,
+            String mmprojPath,
+            int backendType,
+            int memoryTier,
+            int maxContextTokens,
+            String qnnPluginPath);
+    public static native void nativeDestroyEngine(long engineHandle);
+    public static native void nativeSetForeground(long engineHandle, boolean isForeground);
+    public static native int nativeActiveBackend(long engineHandle);
+    public static native long nativeCreateSession(long engineHandle);
+    public static native void nativeResetSession(long sessionHandle, boolean keepPinnedPrefix);
+    public static native void nativeDestroySession(long sessionHandle);
+    public static native void nativeCancelSession(long sessionHandle);
+    public static native void nativeClearCancelSession(long sessionHandle);
+    public static native int nativeMaxContextTokens(long sessionHandle);
+    public static native int nativeCurrentContextTokens(long sessionHandle);
+    public static native void nativeTrimUnusedKv(long sessionHandle);
+    public static native boolean nativePinSystemPrefix(long sessionHandle, String systemPrompt);
+    public static native long[] nativeGetMemoryStats(long engineHandle);
+    public static native String nativeGenerateBitmap(
+            long engineHandle,
+            long sessionHandle,
+            Bitmap bitmap,
+            String prompt,
+            int maxNewTokens,
+            float temperature,
+            boolean continueConversation,
+            double[] outMetrics);
+    public static native String nativeExtractJsonBitmap(
+            long engineHandle,
+            long sessionHandle,
+            Bitmap bitmap,
+            String instruction,
+            String jsonSchema,
+            double[] outMetrics);
+    public static native String nativeExtractJsonNv12(
+            long engineHandle,
+            long sessionHandle,
+            ByteBuffer yDirectBuf,
+            int yStride,
+            ByteBuffer uvDirectBuf,
+            int uvStride,
+            int width,
+            int height,
+            String instruction,
+            String jsonSchema,
+            double[] outMetrics);
+    public static native String nativeRouteToolCall(
+            long engineHandle,
+            long sessionHandle,
+            String query,
+            String toolsJson,
+            double[] outMetrics);
+    public static native String nativeRunHardwareBenchJson();
+}

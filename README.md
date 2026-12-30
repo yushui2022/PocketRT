@@ -11,7 +11,7 @@
 <p>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-16a34a?style=flat-square" alt="MIT License"></a>
   <a href="docs/BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/iOS_arm64_Delta-+416_KB-b04322?style=flat-square" alt="iOS Binary Delta"></a>
-  <a href="docs/BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/Android_AAR-299.5_KB-0d9488?style=flat-square" alt="Android AAR Size"></a>
+  <a href="docs/BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/Android_AAR-358.8_KB-0d9488?style=flat-square" alt="Android AAR Size"></a>
   <img src="https://img.shields.io/badge/Targets-iOS_16%2B_%7C_Android_8%2B_%7C_macOS_%7C_Linux-475569?style=flat-square" alt="Platforms">
 </p>
 
@@ -23,7 +23,8 @@
   <a href="#head-to-head-vs-llamacpp-4gb-iphone-13">Benchmarks vs llama.cpp</a> ·
   <a href="#3-line-quickstart">Quickstart</a> ·
   <a href="docs/MODELS.md">Models</a> ·
-  <a href="apps/ios-showcase/">iOS Showcase App</a> ·
+  <a href="apps/ios-showcase/">iOS Showcase</a> ·
+  <a href="apps/android-showcase/">Android Showcase (925 KB APK)</a> ·
   <a href="docs/BENCHMARK_REPORT.md">Full Report</a>
 </p>
 
@@ -33,7 +34,7 @@
 
 **PocketRT** is a standalone, MIT-licensed C++20 inference runtime and native SDK (`Swift Package` + `Android AAR`) for embedding **0.5B–2B Vision-Language & Tool-Calling models** (`Qwen3-VL`, `MiniCPM-V 4.7`, `LiquidAI LFM2.5-VL`, `SmolVLM2`, `Qwen2.5/3`) directly inside iOS and Android apps — including **4GB RAM legacy devices like iPhone 13**.
 
-Built from scratch (not a `llama.cpp` fork) behind a single C ABI ([`core/include/pocket_rt.h`](core/include/pocket_rt.h)), PocketRT combines a **tiny binary delta (`+416 KB` iOS / `299.5 KB` Android AAR)**, **whole-model concurrent Apple Metal GPU graph** (with `MAP_SHARED` zero-copy `mmap` & algebraically fused `RMSNorm+Linear`), **zero-blocking async 16-Core CoreML ANE vision offload**, and **Jump-Ahead structured JSON extraction** with strictly zero network access inside the runtime.
+Built from scratch (not a `llama.cpp` fork) behind a single C ABI ([`core/include/pocket_rt.h`](core/include/pocket_rt.h)), PocketRT combines a **tiny binary delta (`+416 KB` iOS / `358.8 KB` Android AAR / `924.7 KB` Android Showcase APK)**, **whole-model concurrent Apple Metal & Adreno/Mali Vulkan GPU graphs**, **runtime `ARMv8.6/v9 8×8 BFMMLA` (`365 GFLOPS`) + 4-row `SDOT`**, **zero-blocking async 16-Core CoreML ANE vision offload**, and **Jump-Ahead structured JSON extraction** with strictly zero network access inside the runtime.
 
 ---
 
@@ -76,13 +77,13 @@ Measured live on the same physical **4GB iPhone 13 (`iPhone14,5`, Apple A15, iOS
 - **Choose PocketRT when** you want `28.9×` smaller iOS binary (`+416 KB`), `3×–8×` lower iOS Jetsam dirty memory (`MAP_SHARED` zero-copy Metal survives 2B VLMs on 4GB iPhones where `llama.cpp` hits `SIGKILL`), faster Apple Silicon Metal LLM decode (`1.12×–1.50×` across all 4 families on both iPhone 13 and M5 Max), `3.9×–8.4×` faster strict JSON extraction, non-blocking async 16-Core ANE vision (`105–219 ms` cold load), demand-paged 16K–32K KV, and strictly `0` decode heap allocations.
 - **Choose `llama.cpp` when** you need ultra-fast desktop Metal ViT vision (`9–27 ms` vs PocketRT's `45–97 ms` ANE / `104–213 ms` per-op Metal ViT on M5 Max), faster very long `M > 200` VLM prefill on `LFM2.5-VL`/`Qwen3-VL-2B`, or 100+ model architectures / audio / server continuous batching.
 
-> Full M5 Max head-to-head numbers, 4-VLM matrix, 32K long-context needle hit, speculative decode (`1.19×–1.71×`), and physical Android verification (**Redmi K70 Adreno 740** + **RK3568 Mali-G52**, 14 `spirv-val` Vulkan 1.1 shaders, 16KB ELF aligned) are in [docs/BENCHMARK_REPORT.md](docs/BENCHMARK_REPORT.md). Reproduce locally with [`./scripts/bench_vs_llamacpp.sh`](scripts/bench_vs_llamacpp.sh).
+> Full M5 Max head-to-head numbers, 4-VLM matrix, 32K long-context needle hit, speculative decode (`1.19×–1.71×`), and physical Android real-model verification (**Xiaomi Redmi K70 `SM8550` / Adreno 740**: `35×–42×` faster VLM Vision via `8×8 BFMMLA`, `98.8 tok/s` `LFM2.5-VL`, `56–61 eff tok/s` `MiniCPM-V-4.7` Receipt JSON, `32–148 MB` Dirty RAM, 24 `spirv-val` Vulkan 1.1 shaders, 9/9 Oracle PASS, + **RK3568 Mali-G52**) are in [docs/BENCHMARK_REPORT.md](docs/BENCHMARK_REPORT.md). Reproduce locally with [`./scripts/bench_vs_llamacpp.sh`](scripts/bench_vs_llamacpp.sh).
 
 ---
 
 ## Key Capabilities
 
-- **Cross-Platform Vendor-Native Core**: Apple Metal, Accelerate AMX, CoreML 16-Core ANE, runtime `FEAT_DotProd` / `AT_HWCAP` Arm64 `SDOT` kernels, 14 embedded Vulkan 1.1+ SPIR-V shaders (with dynamic `dlopen` — zero hard `libvulkan.so` dependency), and an optional Qualcomm QNN Hexagon HTP plugin.
+- **Cross-Platform Vendor-Native Core**: Apple Metal, Accelerate AMX, CoreML 16-Core ANE, runtime `FEAT_DotProd` / `AT_HWCAP` Arm64 4-row `SDOT` + `AT_HWCAP2` `ARMv8.6/v9 8×8 BFMMLA` (`365 GFLOPS`), 24 embedded Vulkan 1.1+ SPIR-V shaders (with dynamic `dlopen` — zero hard `libvulkan.so` dependency — covering Dense, `LFM2.5`, and `Qwen3-VL` `Q4_K`/`Q6_K`/`Q4_0 KV`/`3D IMRoPE`), and an optional Qualcomm QNN Hexagon HTP plugin.
 - **Structured JSON & Tool Calling**: Jump-Ahead Compressed FSM skips deterministic JSON syntax tokens and evaluates only FSM-allowed rows in the LM head (`matvec_rows`), producing 100% schema-valid output (`Swift Codable` / `Kotlin Serializable`).
 - **4GB Mobile Hardening**: Demand-paged anonymous `mmap` KV cache (`16K–32K` ctx) with `MADV_FREE_REUSABLE` / `MADV_DONTNEED` reclaim, `Q4_0`/`Q8_0` KV quantization, incremental multi-turn reuse (`continue_conversation`), Attention-Sink sliding window, atomic `cancel()`, and oversized image downsampling.
 - **Zero-Network Runtime**: Official verified GGUF links and CN mirrors live in [docs/MODELS.md](docs/MODELS.md); the SDK never phones home or downloads weights on its own.
@@ -141,8 +142,8 @@ PocketEngine(
 # 5. Export any supported mmproj to Apple 16-Core ANE (.mlmodelc):
 python3 tools/export_coreml_ane.py --mmproj mmproj.gguf --out Vision_ANE.mlpackage --quant lut8 --compile
 
-# 6. Build Android arm64-v8a AAR (299.5 KB, 16KB aligned) & run ADB device verification:
-./scripts/build_android_aar.sh && ./scripts/run_on_android.sh --models-dir /path/to/ggufs
+# 6. Build Android arm64-v8a AAR (358.8 KB, 16KB aligned) + 925 KB native Android Showcase APK & run ADB verification:
+./scripts/build_android_aar.sh && ./scripts/build_android_showcase_apk.sh && ./scripts/run_on_android.sh --models-dir /path/to/ggufs
 ```
 
 See [docs/MODELS.md](docs/MODELS.md) for verified model downloads, [docs/BENCHMARK_REPORT.md](docs/BENCHMARK_REPORT.md) for full telemetry, [plan.md](plan.md) for architecture design, and [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines.

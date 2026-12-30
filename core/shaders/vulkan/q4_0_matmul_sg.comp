@@ -2,11 +2,10 @@
 #extension GL_KHR_shader_subgroup_basic : enable
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 
-// PocketRT Vulkan 1.1+ Subgroup-Accelerated Q4_0 Batched MatMul / GEMV (18B / 32-elem block)
-// - 1 lane per BlockQ4_0 (1 iteration for in_dim=2048 on wave=64 Adreno 740; 8 iters on wave=8 Mali-G52).
-// - Zero shared memory & zero workgroup barriers (native subgroupAdd across wave sizes 8/16/32/64).
-// - Reads 5 aligned uint32 words per block, reuses vec4 x loads & precomputed -8*sum(x) bias across 4 rows.
-// Requires: (w_byte_off & 3u) == 0 && (in_dim & 63u) == 0 (else backend dispatches pure-v1.0 q4_0_matmul).
+// PocketRT Vulkan 1.1+ Subgroup-Accelerated Q4_0 Batched MatMul / GEMV (FP32 exact activations)
+// - local_size_x = 64, NR = 4 output rows per workgroup (100% immune to Adreno gl_NumSubgroups bug).
+// - Zero barriers on 64-lane Adreno; clean shared reduction on wave8/16/32 (Mali/NVIDIA).
+// Requires: (w_byte_off & 3u) == 0 && (in_dim & 63u) == 0 && (x_elem_off & 3u) == 0.
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -22,6 +21,8 @@ layout(push_constant) uniform MatmulPush {
     uint x_elem_off;
     uint y_elem_off;
 } pc;
+
+shared float s_red[8 * 4];
 
 float dot_q4_block_x(uint widx, uint is_odd, float x_sum8,
                      vec4 x0, vec4 x1, vec4 x2, vec4 x3,
@@ -41,10 +42,7 @@ float dot_q4_block_x(uint widx, uint is_odd, float x_sum8,
         q3 = (w3 >> 16) | (w4 << 16);
     } else {
         d  = unpackHalf2x16(w0 >> 16).x;
-        q0 = w1;
-        q1 = w2;
-        q2 = w3;
-        q3 = w4;
+        q0 = w1; q1 = w2; q2 = w3; q3 = w4;
     }
 
     float acc = -x_sum8;
@@ -60,8 +58,7 @@ float dot_q4_block_x(uint widx, uint is_odd, float x_sum8,
 }
 
 void main() {
-    uint sg_idx = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
-    uint row_base = sg_idx * 4u;
+    uint row_base = gl_WorkGroupID.x * 4u;
     uint m = gl_WorkGroupID.y;
     if (row_base >= pc.out_dim || m >= pc.batch_m) return;
 
@@ -69,25 +66,17 @@ void main() {
     uint row_stride = nb * 18u;
     uint r0 = pc.w_byte_off + row_base * row_stride;
     uint x_v4_base = (pc.x_elem_off + m * pc.in_dim) >> 2;
+    uint tid = gl_LocalInvocationID.x;
 
     bool has1 = (row_base + 1u) < pc.out_dim;
     bool has2 = (row_base + 2u) < pc.out_dim;
     bool has3 = (row_base + 3u) < pc.out_dim;
 
     float s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
-    uint lane = gl_SubgroupInvocationID;
-    uint sg_sz = gl_SubgroupSize;
-
-    for (uint b = lane; b < nb; b += sg_sz) {
+    for (uint b = tid; b < nb; b += 64u) {
         uint xb = x_v4_base + (b << 3);
-        vec4 x0 = x_vec4[xb + 0u];
-        vec4 x1 = x_vec4[xb + 1u];
-        vec4 x2 = x_vec4[xb + 2u];
-        vec4 x3 = x_vec4[xb + 3u];
-        vec4 x4 = x_vec4[xb + 4u];
-        vec4 x5 = x_vec4[xb + 5u];
-        vec4 x6 = x_vec4[xb + 6u];
-        vec4 x7 = x_vec4[xb + 7u];
+        vec4 x0 = x_vec4[xb + 0u], x1 = x_vec4[xb + 1u], x2 = x_vec4[xb + 2u], x3 = x_vec4[xb + 3u];
+        vec4 x4 = x_vec4[xb + 4u], x5 = x_vec4[xb + 5u], x6 = x_vec4[xb + 6u], x7 = x_vec4[xb + 7u];
         vec4 xs = (x0 + x1) + (x2 + x3) + (x4 + x5) + (x6 + x7);
         float x_sum8 = 8.0 * (xs.x + xs.y + xs.z + xs.w);
 
@@ -104,11 +93,34 @@ void main() {
     float t2 = has2 ? subgroupAdd(s2) : 0.0;
     float t3 = has3 ? subgroupAdd(s3) : 0.0;
 
-    if (subgroupElect()) {
-        uint y_base = pc.y_elem_off + m * pc.out_dim + row_base;
-        y_data[y_base] = t0;
-        if (has1) y_data[y_base + 1u] = t1;
-        if (has2) y_data[y_base + 2u] = t2;
-        if (has3) y_data[y_base + 3u] = t3;
+    uint y_base = pc.y_elem_off + m * pc.out_dim + row_base;
+    uint num_sg = 64u / gl_SubgroupSize;
+    if (num_sg <= 1u) {
+        if (tid == 0u) {
+            y_data[y_base] = t0;
+            if (has1) y_data[y_base + 1u] = t1;
+            if (has2) y_data[y_base + 2u] = t2;
+            if (has3) y_data[y_base + 3u] = t3;
+        }
+    } else {
+        if (subgroupElect()) {
+            uint sg = tid / gl_SubgroupSize;
+            s_red[sg * 4u + 0u] = t0;
+            s_red[sg * 4u + 1u] = t1;
+            s_red[sg * 4u + 2u] = t2;
+            s_red[sg * 4u + 3u] = t3;
+        }
+        barrier();
+        if (tid == 0u) {
+            float o0 = 0.0, o1 = 0.0, o2 = 0.0, o3 = 0.0;
+            for (uint sg = 0u; sg < num_sg; ++sg) {
+                o0 += s_red[sg * 4u + 0u]; o1 += s_red[sg * 4u + 1u];
+                o2 += s_red[sg * 4u + 2u]; o3 += s_red[sg * 4u + 3u];
+            }
+            y_data[y_base] = o0;
+            if (has1) y_data[y_base + 1u] = o1;
+            if (has2) y_data[y_base + 2u] = o2;
+            if (has3) y_data[y_base + 3u] = o3;
+        }
     }
 }

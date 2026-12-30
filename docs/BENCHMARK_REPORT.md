@@ -7,7 +7,7 @@ All measurements below are reproducible via `./scripts/run_tests_and_bench.sh`, 
   2. **Xiaomi Redmi K70** (Snapdragon 8 Gen 2 / `SM8550`, Adreno 740 GPU, Android 16)
   3. **RK3568** (4× Cortex-A55, ARM Mali-G52 GPU, 3.4 GB RAM, Android 11)
 - **Host Workstation Hardware**: **Apple M5 Max** (18 logical cores, 64.0 GB Unified Memory)
-- **Toolchain**: Apple Clang / Xcode 27.3 (`arm64-apple-ios16.4` + isolated runtime `FEAT_DotProd` TU) · Android NDK `28.2.13676358` (`aarch64-linux-android26-clang++ -march=armv8-a` baseline + isolated `-march=armv8.2-a+dotprod` runtime `AT_HWCAP` TU, `glslc --target-env=vulkan1.1 -O`, `spirv-val`)
+- **Toolchain**: Apple Clang / Xcode 27.3 (`arm64-apple-ios16.4` + isolated runtime `FEAT_DotProd` TU) · Android NDK `28.2.13676358` (`aarch64-linux-android26-clang++ -march=armv8-a` baseline + isolated `-march=armv8.2-a+dotprod` runtime `AT_HWCAP` TU + isolated `-march=armv8.6-a+bf16+fp16` runtime `AT_HWCAP2` `8×8 BFMMLA` TU, `glslc --target-env=vulkan1.1 -O`, `spirv-val`)
 
 ### Memory Accounting Methodology (Important)
 
@@ -109,8 +109,9 @@ Each entry ran in a fresh isolated macOS process (`n_ctx=2048`), with explicit `
 | **2. Single-Slice `ios-arm64` Library** | Multi-ten MB unstripped static archive | **`1,058.0 KB`** (`.a`) / **`481.9 KB`** (`.dylib`, `.dSYM` separated) | **>98% smaller** |
 | **3. Linked iOS `arm64` Mach-O App Binary Delta** | Prohibitive for size-sensitive mobile apps | **`+416.3 KB` (`+0.407 MB`)** (`48.5 KB` blank → `464.8 KB` linked) | **14.7× under 6 MB budget** |
 | **4. Complete Installable iOS SwiftUI Showcase App (`PocketRTShowcase.app`)** | 50+ MB consumer mobile AI apps | **`842 KB` (`0.82 MB`)** total stripped Mach-O binary (Unified Metal Graph + Async ANE + Camera HUD + JSON OCR + Roofline + 32K KV) | **60× smaller** |
-| **5. Android `arm64-v8a` Stripped JNI `.so` (`c++_static`)** | Tens of MBs (`libllama.so + libonnxruntime.so`) | **`691.8 KB` (`0.676 MB`)** (14 `spirv-val` SPIR-V shaders + whole-model Vulkan graph + vectorized `4-M` DotProd, 16KB aligned `0x4000`) | **>98% smaller** |
-| **6. Android Packaged `PocketRT-arm64-v8a.aar`** | Tens of MBs | **`299.5 KB` (`0.293 MB`)** compressed APK delta | **Android 15/16+ 16KB ready** |
+| **5. Android `arm64-v8a` Stripped JNI `.so` (`c++_static`)** | Tens of MBs (`libllama.so + libonnxruntime.so`) | **`853.1 KB` (`0.833 MB`)** (24 `spirv-val` SPIR-V shaders + whole-model Vulkan graph + `8×8 BFMMLA` + 4-row `Q4_K`/`Q6_K` `SDOT`, 16KB aligned `0x4000`) | **>98% smaller** |
+| **6. Android Packaged `PocketRT-arm64-v8a.aar`** | Tens of MBs | **`358.8 KB` (`0.350 MB`)** compressed APK delta | **Android 15/16+ 16KB ready** |
+| **7. Complete Installable Android Showcase APK (`PocketRTShowcase.apk`)** | 50+ MB consumer mobile AI apps | **`924.7 KB` (`0.903 MB`)** total signed 16KB-aligned APK (Zero Gradle, Receipt JSON OCR + Local VLM/Chat + Live Silicon Roofline) | **55× smaller** |
 
 ---
 
@@ -237,35 +238,54 @@ Validated against unoptimized FP32 scalar reference (`CPU-FP32-Reference-Oracle`
 
 ---
 
-## 5. Physical Android Hardware Verification (Qualcomm Adreno 740 + ARM Mali-G52) & `arm64-v8a` SDK Audit
+## 5. Physical Android Hardware Verification (Xiaomi Redmi K70 Adreno 740 + RK3568 Mali-G52) & `arm64-v8a` SDK Audit
 
-### 5A. Live Physical Android Device Benchmarks (Verified via `adb` in PR #17 by `@xwhder`)
+### 5A. Live 4-Family Real-Model VLM/LLM Optimization on Physical Xiaomi Redmi K70 (`SM8550` · Snapdragon 8 Gen 2 · Adreno 740 · 16 GB · Android 16 / HyperOS 3.0)
 
-Verified end-to-end across **both Qualcomm Adreno and low-end ARM Mali** Android devices with **14 `spirv-val`-verified Vulkan 1.1+ SPIR-V shaders (93.4 KB)**, whole-model single-`VkCommandBuffer` layer fusion, runtime `AT_HWCAP` `HWCAP_ASIMDDP` `SDOT` (safe on ARMv8.0), and `cpufreq` `big.LITTLE` `sched_setaffinity` pinning:
+Verified live over USB ADB with real official GGUFs + `448×448` Starbucks receipt (`test_receipt.png`), comparing initial Android baseline vs. **ARMv8.6/v9 `8×8 BFMMLA` (`365 GFLOPS`) + Parallel Android ViT + 4-Row `Q4_K`/`Q6_K` `SDOT` + 24-Shader Adreno 740 Vulkan 1.1+ Unified Graph** (`0` decode heap allocations across all runs):
 
-| Physical Android Device | Metric | Baseline | **PocketRT (Vulkan 1.1+ Layer-Fused + Runtime DotProd)** |
+| Official GGUF & Task (Redmi K70 · `n_ctx=2048`) | Baseline (Before) | **After (`PRT_BACKEND_AUTO` Hybrid)** | **Speedup / Win** | Kernel Dirty RAM (`/proc/self/smaps_rollup`) |
+| :--- | :---: | :---: | :---: | :---: |
+| **`Qwen2.5-0.5B Q4_0`** · Text Q&A | Pre `157 ms` · `78.4 tok/s` | Pre **`91.4 ms`** · **`70.7–78.6 tok/s`** | **`1.72×` faster prefill** | **`50.5 MB`** |
+| **`Qwen2.5-0.5B Q4_0`** · **Strict Receipt JSON** | Pre `275 ms` · `96.1 eff tok/s` | Pre **`219.1 ms`** · **`98.0 eff tok/s`** (`13` JA) | **100% VALID JSON** | **`38.0 MB`** |
+| **`LFM2.5-VL-450M Q4_0`** · Text LLM (`ShortConv`) | `20.9 tok/s` *(AUTO regression)* | Pre **`78.9 ms`** · **`97.3 tok/s`** | **`4.66×` faster decode** | **`32.7 MB`** |
+| **`LFM2.5-VL-450M Q4_0`** · **`448×448` Receipt VLM** | Vision `25,127.6 ms` · `20.9 tok/s` | Vision **`596–655 ms`** · Pre **`574 ms`** · **`98.8–104.4 tok/s`** | **`38.3×–42.2×` Vision · `4.73×` decode** | **`71.0 MB`** |
+| **`MiniCPM-V-4.7-1B Q4_0`** · **`448×448` Receipt VLM** | Vision `16,628.9 ms` · Pre `942 ms` | Vision **`1,223–1,282 ms`** · Pre **`487.6 ms`** · **`39.9–46.0 tok/s`** | **`13.0×–13.6×` Vision · `1.93×` prefill** | **`148.1 MB`** |
+| **`MiniCPM-V-4.7-1B Q4_0`** · **`448×448` Strict JSON** | Vision `16,629 ms` · Pre `942 ms` | Vision **`1,332 ms`** · Pre **`557.9 ms`** · **`56.1–61.4 eff tok/s`** | **Full VLM → VALID JSON in `2.90 s`** | **`129.3 MB`** |
+| **`Qwen3-VL-2B Q4_K_M`** · Text LLM (`Q4_0` KV) | Pre `924 ms` · `16.9 tok/s` | Pre **`374.4 ms`** · **`18.9 tok/s`** | **`2.47×` prefill · `+12%` decode** | **`39.1 MB`** |
+| **`Qwen3-VL-2B Q4_K_M`** · **`448×448` Receipt VLM** | Vision `60,830.8 ms` · Pre `5,583 ms` | Vision **`1,632–1,737 ms`** · Pre **`2,211.9 ms`** · **`16.4 tok/s`** | **`35.0×–37.8×` Vision · `2.52×` prefill** | **`90.3 MB`** |
+| **`Qwen3-VL-2B Q4_K_M`** · **Explicit Vulkan GPU Graph** | Unsupported (`>64 MB` head / no `Q6_K`) | Vision `1,696 ms` · Pre **`2,197.6 ms`** · **`16.5 tok/s`** *(exact parity)* | **Full 2B `Q4_K`/`Q6_K`+`IMRoPE`+`Q4 KV` on Adreno 740!** | `1,143.7 MB` *(copy-graph)* |
+| **Oracle & Roofline Suite on Redmi K70** | 8/9 (`Q6_K` Vulkan FAIL) · `1.24 ms` NV12 | **`9/9 PASS (0 failures)`** (`Q6_K` Vulkan `cos=1.000000`) · **`1.023 ms`** NV12 | **`50.57 GB/s`** verified Adreno 740 `Q4_0` FP16 kernel (`errs=0/16384`) | **`20.2 MB` / `350 MB`** |
+
+> **Silicon Discovery (Qualcomm Adreno 740 Vulkan 1.3 Driver Bug & Zero-Copy Auto Routing)**:
+> - Live silicon probing on Redmi K70 caught a real Adreno 740 Vulkan 1.3 driver bug where SPIR-V `gl_NumSubgroups` erroneously reports `1` even when `gl_SubgroupID` spans `0..3` in `local_size_x=256` workgroups. PocketRT's FP16/subgroup Vulkan shaders eliminate `gl_NumSubgroups` completely (`local_size_x=64`, explicit `num_sg = 64u / gl_SubgroupSize`, `NR=8` for `Q4_0`), achieving **`50.57 GB/s` (100% of raw 38 MB DRAM ceiling, `0/16384` errors)** at full KGSL boost while staying portable on Mali wave8/16.
+> - Because Adreno lacks `VK_EXT_external_memory_host`, uploading weights into Vulkan slabs copies `350–1,144 MB` into dirty RAM. In `PRT_BACKEND_AUTO` on `DotProd/BFMMLA` Android SoCs, PocketRT uses **Adreno Vulkan for 1.02 ms 1080p NV12 GPU preprocessing** while executing LLM/VLM directly on zero-copy `mmap` **Arm64 `SDOT` + `8×8 BFMMLA`** (`32–148 MB` Dirty RAM, `2×–3×` faster than copy-graph, lazy shader init). Explicit `PRT_BACKEND_VULKAN` always runs the full single-`VkCommandBuffer` Vulkan GPU Graph (Dense, `LFM2.5`, `Qwen3-VL`).
+
+### 5B. Cross-Vendor Android Device Verification (Qualcomm Adreno 740 + Low-End ARM Mali-G52)
+
+| Physical Android Device | Metric | Baseline | **PocketRT (Vulkan 1.1+ + Runtime DotProd/BFMMLA)** |
 | :--- | :--- | :--- | :--- |
-| **Xiaomi Redmi K70 (`SM8550` · Snapdragon 8 Gen 2 · Adreno 740 · Android 16)** | `Capabilities` | `DotProd=0 I8MM=0` | **`DotProd=1 I8MM=1 Vulkan=1`** |
-| **SM8550 (Adreno 740)** | `Q4_0` 16-op Vulkan HW (`subgroupAdd`) | `0.696 ms` (`6.31 GB/s`) | **`0.331 ms` (`13.27 GB/s`, `2.10×`)** |
-| **SM8550 (Adreno 740)** | `Bench 3` CPU Standard FSM | `178.56 ms` (`767 tok/s`) | **`134.84 ms` (`1,016.1 tok/s`)** |
-| **SM8550 (Adreno 740)** | `Bench 3` CPU Jump-Ahead FSM | `358.62 ms` (`0.49×`) | **`95.55 ms` (`1,433.8 tok/s`, `1.41×` speedup)** |
-| **SM8550 (Adreno 740)** | `Bench 3` Vulkan Layer-Fused `1CmdBuf` | `1,157.36 ms` | **`356.92 ms` (`3.24×` speedup)** |
-| **SM8550 (Adreno 740)** | Oracle + 4GB Strict Gate (`/proc/self/smaps_rollup`) | — | **`5/5 PASS (cos=1.000000)` · Dirty RAM `17.2 MB / 350 MB` · `0` decode allocs** |
+| **Xiaomi Redmi K70 (`SM8550` · Snapdragon 8 Gen 2 · Adreno 740 · Android 16)** | `Capabilities` | `DotProd=0 I8MM=0` | **`DotProd=1 I8MM=1 BF16=1 Vulkan=1`** |
+| **SM8550 (Adreno 740)** | `1080p NV12 → 448×448` + 1,024 Hashes | `1.24 ms/frame` | **`1.023 ms/frame` (~977 FPS on Adreno 740!)** |
+| **SM8550 (Adreno 740)** | `Bench 3` CPU Jump-Ahead FSM | `358.62 ms` (`0.49×`) | **`76.36 ms` (`1,794.1 eff tok/s`, `1.65×` vs Std)** |
+| **SM8550 (Adreno 740)** | `Bench 3` Vulkan Layer-Fused `1CmdBuf` | `1,157.36 ms` | **`279.03 ms` (`491.0 eff tok/s`, `2.58×` vs Std)** |
+| **SM8550 (Adreno 740)** | Oracle + 4GB Strict Gate (`/proc/self/smaps_rollup`) | 8/9 | **`9/9 PASS (cos=1.000000)` · Dirty RAM `20.2 MB / 350 MB` · `0` decode allocs** |
 | **RK3568 (`4× Cortex-A55` · Mali-G52 · 3.4 GB · Android 11)** | `1080p NV12 → 448×448` + 1,024 FNV-1a Hashes | `71.739 ms/frame` | **`8.314 ms/frame` (`8.63×` speedup on Mali-G52!)** |
 | **RK3568 (Mali-G52)** | `Bench 3` CPU Jump-Ahead FSM | `1,909.11 ms` (`0.69×`) | **`611.00 ms` (`224.2 tok/s`, `1.42×` speedup)** |
 | **RK3568 (Mali-G52)** | `Bench 3` Vulkan Layer-Fused `1CmdBuf` | `3,744.00 ms` | **`2,886.51 ms` (`1.30×` speedup)** |
 | **RK3568 (Mali-G52)** | Oracle + 4GB Strict Gate | — | **`5/5 PASS (cos=1.000000)` · Dirty RAM `17.1 MB / 350 MB` · `0` decode allocs** |
 
-### 5B. Android `arm64-v8a` Binary, ELF & JNI Audit (`./scripts/build_android_aar.sh` & GitHub Actions `android-ndk-arm64-size-gate`)
+### 5C. Android `arm64-v8a` Binary, ELF & Showcase APK Audit (`./scripts/build_android_aar.sh` & `./scripts/build_android_showcase_apk.sh`)
 
-Cross-compiled and ELF-audited using **Android NDK `28.2.13676358`** (`-march=armv8-a` ARMv8.0-safe baseline + isolated `-march=armv8.2-a+dotprod` runtime `AT_HWCAP` TU, `0` compiler warnings, `0` errors):
+Cross-compiled and ELF-audited using **Android NDK `28.2.13676358`** (`-march=armv8-a` ARMv8.0-safe baseline + isolated `-march=armv8.2-a+dotprod` & `-march=armv8.6-a+bf16+fp16` runtime `AT_HWCAP`/`AT_HWCAP2` TUs, `0` compiler warnings, `0` errors):
 
 | Android `arm64-v8a` Artifact & Audit Gate | Verified Result | Details |
 | :--- | :--- | :--- |
-| **Stripped JNI Library (`libpocketrt_jni.so`)** | **`691.8 KB` (`0.676 MB`)** | `c++_static`, `-Oz` slim glue + `-O3` vectorized `4-M` KleidiAI-NEON/DotProd/Vulkan compute, hidden visibility, `--gc-sections` |
-| **Packaged AAR (`PocketRT-arm64-v8a.aar`)** | **`299.5 KB` (`0.293 MB`)** | Ready-to-drop Android AAR with `jni/arm64-v8a/libpocketrt_jni.so`, `AndroidManifest.xml`, `prefab`, `classes.jar` |
-| **Standalone ADB Device Binaries** | **`893.7 KB`** (`pocketrt_android_bench`) + `test_oracle_and_runtime` + `bench_roofline` | Runs 8/8 Oracle, Roofline GEMV, Jump-Ahead FSM, Demand-Paged 32K KV, Speculative Decode, and real 4-VLM GGUF benchmarks over ADB |
-| **Android 15/16+ 16 KB ELF Page Alignment (`llvm-readelf -l`)** | **PASS (`4/4` `PT_LOAD` segments strictly `Align = 0x4000`)** | Enforced locally & on GitHub Actions CI (`-Wl,-z,max-page-size=16384`) |
+| **Stripped JNI Library (`libpocketrt_jni.so`)** | **`853.1 KB` (`0.833 MB`)** | `c++_static`, `-Oz` slim glue + `-O3` vectorized `8×8 BFMMLA` + 4-row `Q4_0`/`Q8_0`/`Q4_K`/`Q6_K` `SDOT` + 24 Vulkan shaders, hidden visibility, `--gc-sections` |
+| **Packaged AAR (`PocketRT-arm64-v8a.aar`)** | **`358.8 KB` (`0.350 MB`)** | Ready-to-drop Android AAR with `jni/arm64-v8a/libpocketrt_jni.so`, `AndroidManifest.xml`, `prefab`, `classes.jar` |
+| **Native Installable Android Showcase APK (`PocketRTShowcase.apk`)** | **`924.7 KB` (`0.903 MB`)** | Built via zero-Gradle SDK CLI (`aapt2` + `javac` + `d8` + `zipalign -P 16` + `apksigner`): Offline Receipt JSON OCR, Local VLM/Chat, Live Silicon Roofline |
+| **Standalone ADB Device Binaries** | **`1,051.7 KB`** (`pocketrt_android_bench`) + `test_oracle_and_runtime` + `bench_roofline` | Runs 9/9 Oracle, Roofline GEMV, Jump-Ahead FSM, Demand-Paged 32K KV, Speculative Decode, and real 4-VLM GGUF benchmarks over ADB |
+| **Android 15/16+ 16 KB ELF Page Alignment (`llvm-readelf -l`)** | **PASS (`4/4` `PT_LOAD` segments strictly `Align = 0x4000`)** | Enforced locally & on GitHub Actions CI (`-Wl,-z,max-page-size=16384`, uncompressed `-0` `.so` in APK with `zipalign -P 16`) |
 | **Dynamic Link Dependencies (`llvm-readelf -d`)** | **Zero external/3rd-party `.so` dependencies (`0` `libvulkan.so`)** | Links ONLY NDK system libs (`libdl`, `liblog`, `libandroid`, `libjnigraphics`, `libm`, `libc`); `libvulkan.so` loaded dynamically via `dlopen` (`VK_NO_PROTOTYPES`) |
-| **JNI Symbol Exports (`llvm-readelf --dyn-syms`)** | **19/19 `Java_org_pocketrt_PocketNative_*` exported** | Full Session reuse (`pinSystemPrefix`, `resetSession`, `cancel`, `clearCancel`, `maxContextTokens`, `currentContextTokens`, `trimUnusedKv`), zero-copy CameraX `extractNv12`, `generate`, `extract`, `routeToolCall`, `notifyForeground`, `onTrimMemory` |
-| **Embedded Vulkan 1.1+ SPIR-V Compute Shaders** | **14 `spirv-val`-verified GLSL 4.50 shaders (`93.40 KB`)** | `image_preprocess`, `patch_hash` (`uvec2` 64-bit FNV-1a), `q4_0`/`q4_0_sg`/`q8_0`/`q4_k`/`f32_matmul`, `rmsnorm`, `layernorm`, `rope`, `elementwise`, `gqa_attention_q8kv`, `vec_add_bias`, race-free paired-block `kv_write_q8` |
+| **JNI Symbol Exports (`llvm-readelf --dyn-syms`)** | **21/21 `Java_org_pocketrt_PocketNative_*` exported** | Full Session reuse, zero-copy CameraX `extractNv12`, `generate`, `extract`, `routeToolCall`, `activeBackend`, `runHardwareBenchJson`, `notifyForeground`, `onTrimMemory` |
+| **Embedded Vulkan 1.1+ SPIR-V Compute Shaders** | **24 `spirv-val`-verified GLSL 4.50 shaders** | `image_preprocess`, `patch_hash`, `q4_0`/`q4_0_sg`/`q4_0_fp16`, `q8_0`/`q8_0_fp16`, `q4_k`/`q4_k_fp16`, `q6_k`/`q6_k_fp16`, `f32_matmul`, `rmsnorm`/`rmsnorm_sg`, `layernorm`, `rope`, `imrope`, `elementwise`, `gqa_attention_q8kv`/`gqa_attention_sg`, `vec_add_bias`, `kv_write_q8`, `kv_write_q4`, `lfm2_shortconv` |

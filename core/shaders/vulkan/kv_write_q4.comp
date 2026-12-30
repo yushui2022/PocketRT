@@ -1,0 +1,80 @@
+#version 450
+
+// Writes [batch_m, n_kv_heads, head_dim] FP32 K/V vectors straight into Q4_0 KV Cache on GPU.
+// Each thread writes ONE adjacent pair of BlockQ4_0 blocks (36 bytes = 9 disjoint uint32 words) -> 100% race-free!
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer SrcKBuf { float src_k[]; };
+layout(std430, binding = 1) readonly buffer SrcVBuf { float src_v[]; };
+layout(std430, binding = 2) writeonly buffer DstKBuf { uint dst_k_words[]; };
+layout(std430, binding = 3) writeonly buffer DstVBuf { uint dst_v_words[]; };
+
+layout(push_constant) uniform KvWritePush {
+    uint batch_m;
+    uint start_pos;
+    uint n_kv_heads;
+    uint head_dim;
+    uint blocks_per_head;
+} pc;
+
+void quantize_q4_blk(uint src_off, bool is_v, out uint d16, out uint qs_bytes[16]) {
+    float amax = 0.0;
+    float maxv = 0.0;
+    for (int j = 0; j < 32; ++j) {
+        float val = is_v ? src_v[src_off + uint(j)] : src_k[src_off + uint(j)];
+        if (abs(val) > amax) { amax = abs(val); maxv = val; }
+    }
+    float d = maxv / -8.0;
+    float id = (d != 0.0) ? (1.0 / d) : 0.0;
+    d16 = packHalf2x16(vec2(d, 0.0)) & 0xFFFFu;
+    for (int j = 0; j < 16; ++j) {
+        float v0 = is_v ? src_v[src_off + uint(j)]       : src_k[src_off + uint(j)];
+        float v1 = is_v ? src_v[src_off + uint(j + 16)]  : src_k[src_off + uint(j + 16)];
+        uint q0 = uint(clamp(int(floor(v0 * id + 8.5)), 0, 15));
+        uint q1 = uint(clamp(int(floor(v1 * id + 8.5)), 0, 15));
+        qs_bytes[j] = q0 | (q1 << 4);
+    }
+}
+
+void write_pair(uint base_word, uint src0, uint src1, bool is_v) {
+    uint d0, d1;
+    uint b0[16], b1[16];
+    quantize_q4_blk(src0, is_v, d0, b0);
+    quantize_q4_blk(src1, is_v, d1, b1);
+
+    // Block 0 (bytes 0..17): d0 at 0..1, b0[0..15] at 2..17
+    // Block 1 (bytes 18..35): d1 at 18..19, b1[0..15] at 20..35
+    uint w[9];
+    w[0] = d0 | (b0[0] << 16) | (b0[1] << 24);
+    w[1] = b0[2]  | (b0[3]  << 8) | (b0[4]  << 16) | (b0[5]  << 24);
+    w[2] = b0[6]  | (b0[7]  << 8) | (b0[8]  << 16) | (b0[9]  << 24);
+    w[3] = b0[10] | (b0[11] << 8) | (b0[12] << 16) | (b0[13] << 24);
+    w[4] = b0[14] | (b0[15] << 8) | (d1 << 16);
+    w[5] = b1[0]  | (b1[1]  << 8) | (b1[2]  << 16) | (b1[3]  << 24);
+    w[6] = b1[4]  | (b1[5]  << 8) | (b1[6]  << 16) | (b1[7]  << 24);
+    w[7] = b1[8]  | (b1[9]  << 8) | (b1[10] << 16) | (b1[11] << 24);
+    w[8] = b1[12] | (b1[13] << 8) | (b1[14] << 16) | (b1[15] << 24);
+
+    if (is_v) {
+        for (int k = 0; k < 9; ++k) dst_v_words[base_word + uint(k)] = w[k];
+    } else {
+        for (int k = 0; k < 9; ++k) dst_k_words[base_word + uint(k)] = w[k];
+    }
+}
+
+void main() {
+    uint blocks_per_pos = pc.n_kv_heads * pc.blocks_per_head;
+    uint pairs_per_pos = blocks_per_pos >> 1;
+    uint total_pairs = pc.batch_m * pairs_per_pos;
+    uint pid = gl_GlobalInvocationID.x;
+    if (pid >= total_pairs) return;
+
+    uint m = pid / pairs_per_pos;
+    uint b0 = (pid % pairs_per_pos) * 2u;
+    uint pos = pc.start_pos + m;
+    uint src_pos_base = m * blocks_per_pos * 32u;
+    uint base_word = ((pos * blocks_per_pos + b0) * 18u) >> 2;
+
+    write_pair(base_word, src_pos_base + b0 * 32u, src_pos_base + (b0 + 1u) * 32u, false);
+    write_pair(base_word, src_pos_base + b0 * 32u, src_pos_base + (b0 + 1u) * 32u, true);
+}

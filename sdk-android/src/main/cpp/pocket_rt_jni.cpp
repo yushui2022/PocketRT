@@ -1,6 +1,9 @@
 #include "../../../../core/include/pocket_rt.h"
+#include "../../../../core/internal/backend_iface.hpp"
+#include "../../../../core/runtime/memory_budget.hpp"
 
 #include <jni.h>
+#include <chrono>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -418,6 +421,67 @@ Java_org_pocketrt_PocketNative_nativeExtractJsonNv12(
     write_metrics(env, outMetricsArray, metrics);
     if (st != PRT_OK) return nullptr;
     return env->NewStringUTF(out_buf.data());
+}
+
+JNIEXPORT jint JNICALL
+Java_org_pocketrt_PocketNative_nativeActiveBackend(JNIEnv*, jclass, jlong engineHandle) {
+    auto* engine = reinterpret_cast<const prt_engine_t*>(engineHandle);
+    return engine ? static_cast<jint>(prt_engine_active_backend(engine)) : 0;
+}
+
+JNIEXPORT jstring JNICALL
+Java_org_pocketrt_PocketNative_nativeRunHardwareBenchJson(JNIEnv* env, jclass) {
+    using Clock = std::chrono::steady_clock;
+    constexpr uint32_t out_dim = 4096, in_dim = 2048;
+    const size_t nb = static_cast<size_t>(out_dim) * (in_dim / 32u);
+    std::vector<pocketrt::BlockQ4_0> w_q4(nb);
+    for (size_t i = 0; i < nb; ++i) {
+        w_q4[i].d = pocketrt::fp32_to_fp16(0.02f);
+        std::memset(w_q4[i].qs, 0x5A, 16);
+    }
+    std::vector<float> x(in_dim, 0.25f), y(out_dim, 0.0f);
+    pocketrt::StaticArena arena;
+    arena.init(1024ULL * 1024ULL);
+    const double weight_gb = (static_cast<double>(nb) * sizeof(pocketrt::BlockQ4_0)) / 1e9;
+
+    auto neon = pocketrt::create_kleidiai_cpu_backend(0);
+    neon->matvec(pocketrt::TensorType::Q4_0, w_q4.data(), x.data(), y.data(), out_dim, in_dim, arena);
+    auto t0 = Clock::now();
+    for (int i = 0; i < 16; ++i) {
+        neon->matvec(pocketrt::TensorType::Q4_0, w_q4.data(), x.data(), y.data(), out_dim, in_dim, arena);
+    }
+    const double neon_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count() / 16.0;
+    const double neon_gbps = (neon_ms > 0.0) ? (weight_gb / (neon_ms * 1e-3)) : 0.0;
+
+    double vk_hw_ms = 0.0, vk_gbps = 0.0, nv12_ms = 0.0;
+    std::string gpu_name = "None";
+    if (auto vk = pocketrt::create_vulkan_backend(nullptr)) {
+        gpu_name = vk->name();
+        vk->benchmark_pipelined_q4_0_gemv(w_q4.data(), x.data(), y.data(), out_dim, in_dim, 16, 4, arena, &vk_hw_ms);
+        vk_gbps = (vk_hw_ms > 0.0) ? (weight_gb / (vk_hw_ms * 1e-3)) : 0.0;
+
+        // 1080p NV12 -> 448x448 Fused GPU Preprocess + 1024 patch hashes
+        std::vector<uint8_t> y_pl(1920 * 1080, 128), uv_pl(1920 * 540, 128);
+        std::vector<float> chw(3 * 448 * 448);
+        std::vector<uint64_t> hashes(1024);
+        const float mean[3] = {0.5f, 0.5f, 0.5f}, istd[3] = {2.0f, 2.0f, 2.0f};
+        prt_image_view_t nv12 {PRT_PIXEL_NV12, 1920, 1080, 1920, y_pl.data(), uv_pl.data(), 1920, nullptr};
+        vk->preprocess_image_fused(nv12, 448, 448, 14, mean, istd, chw.data(), hashes.data());
+        auto tp0 = Clock::now();
+        for (int i = 0; i < 6; ++i) {
+            vk->preprocess_image_fused(nv12, 448, 448, 14, mean, istd, chw.data(), hashes.data());
+        }
+        nv12_ms = std::chrono::duration<double, std::milli>(Clock::now() - tp0).count() / 6.0;
+    }
+
+    const double dirty_mb = static_cast<double>(pocketrt::query_os_phys_footprint_bytes()) / 1048576.0;
+    char buf[512];
+    std::snprintf(
+        buf, sizeof(buf),
+        "{\"gpu\":\"%s\",\"neon_ms\":%.3f,\"neon_gbps\":%.2f,\"vk_ms\":%.3f,\"vk_gbps\":%.2f,\"nv12_ms\":%.3f,\"dirty_mb\":%.1f}",
+        gpu_name.c_str(), neon_ms, neon_gbps, vk_hw_ms, vk_gbps, nv12_ms, dirty_mb
+    );
+    return env->NewStringUTF(buf);
 }
 
 JNIEXPORT jstring JNICALL

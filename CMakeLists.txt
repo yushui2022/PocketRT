@@ -33,6 +33,7 @@ set(POCKETRT_KERNEL_SOURCES
     backends/kleidiai_cpu/cpu_ref_backend.cpp
     backends/kleidiai_cpu/kleidiai_cpu_backend.cpp
     backends/kleidiai_cpu/kleidiai_cpu_dotprod.cpp
+    backends/kleidiai_cpu/kleidiai_cpu_bf16.cpp
     backends/vulkan/vulkan_backend.cpp
     backends/qnn_plugin/qnn_htp_plugin.cpp
 )
@@ -73,6 +74,11 @@ if(POCKETRT_SLIM)
         set_source_files_properties(backends/kleidiai_cpu/kleidiai_cpu_dotprod.cpp PROPERTIES
             COMPILE_OPTIONS "-O3;-march=armv8.2-a+dotprod;-ffunction-sections;-fdata-sections;-fvisibility=hidden"
         )
+        if(NOT APPLE)
+            set_source_files_properties(backends/kleidiai_cpu/kleidiai_cpu_bf16.cpp PROPERTIES
+                COMPILE_OPTIONS "-O3;-march=armv8.6-a+bf16+fp16;-ffunction-sections;-fdata-sections;-fvisibility=hidden"
+            )
+        endif()
     endif()
 else()
     if((ANDROID AND ANDROID_ABI STREQUAL "arm64-v8a") OR
@@ -80,6 +86,11 @@ else()
         set_source_files_properties(backends/kleidiai_cpu/kleidiai_cpu_dotprod.cpp PROPERTIES
             COMPILE_OPTIONS "-O3;-march=armv8.2-a+dotprod"
         )
+        if(NOT APPLE)
+            set_source_files_properties(backends/kleidiai_cpu/kleidiai_cpu_bf16.cpp PROPERTIES
+                COMPILE_OPTIONS "-O3;-march=armv8.6-a+bf16+fp16"
+            )
+        endif()
     endif()
 endif()
 
