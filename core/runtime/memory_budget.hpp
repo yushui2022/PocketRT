@@ -139,6 +139,26 @@ public:
     bool init_recurrent(uint32_t num_rec_layers, uint32_t conv_len, uint32_t conv_channels, size_t ssm_elems);
     // Optional Qwen4 PLE (Per-Layer N-gram Engram) dilated causal conv history + predecessor token IDs.
     bool init_ple(uint32_t ple_hist_len, uint32_t ple_hc_dim, uint32_t ple_ngram_size);
+    // Optional Qwen4 QSA Sparse Attention demand-paged indexer cache (raw K + pooled K in one mmap).
+    bool init_qsa_indexer(uint32_t num_qsa_layers, uint32_t max_seq_len, uint32_t idx_dim, uint32_t kpool);
+    float* qsa_k_raw(uint32_t qsa_slot, uint32_t pos) noexcept {
+        return reinterpret_cast<float*>(qsa_mmap_ + static_cast<size_t>(qsa_slot) * qsa_raw_layer_stride_) +
+               static_cast<size_t>(pos) * qsa_idx_dim_;
+    }
+    float* qsa_k_pool(uint32_t qsa_slot, uint32_t pool_idx) noexcept {
+        return reinterpret_cast<float*>(qsa_mmap_ + qsa_pool_base_off_ + static_cast<size_t>(qsa_slot) * qsa_pool_layer_stride_) +
+               static_cast<size_t>(pool_idx) * qsa_idx_dim_;
+    }
+    uint8_t* raw_qsa_mmap_base() noexcept { return qsa_mmap_; }
+    size_t raw_qsa_total_bytes() const noexcept { return qsa_mmap_bytes_; }
+    size_t raw_qsa_raw_layer_stride_bytes() const noexcept { return qsa_raw_layer_stride_; }
+    size_t raw_qsa_pool_base_offset_bytes() const noexcept { return qsa_pool_base_off_; }
+    size_t raw_qsa_pool_layer_stride_bytes() const noexcept { return qsa_pool_layer_stride_; }
+    uint32_t qsa_num_layers() const noexcept { return qsa_num_layers_; }
+    uint32_t qsa_idx_dim() const noexcept { return qsa_idx_dim_; }
+    uint32_t qsa_kpool() const noexcept { return qsa_kpool_; }
+    uint32_t mtp_kv_len() const noexcept { return mtp_kv_len_; }
+    void set_mtp_kv_len(uint32_t len) noexcept { mtp_kv_len_ = len; }
     float* ple_conv_state() noexcept { return ple_mmap_; }
     size_t ple_conv_floats() const noexcept { return ple_floats_; }
     size_t ple_conv_mmap_bytes() const noexcept { return ple_mmap_bytes_; }
@@ -229,6 +249,7 @@ private:
     void release_mmap() noexcept;
     void release_rec_mmap() noexcept;
     void release_ple_mmap() noexcept;
+    void release_qsa_mmap() noexcept;
 
     uint32_t num_layers_ = 0;
     uint32_t max_seq_len_ = 0;
@@ -268,6 +289,16 @@ private:
     size_t ple_mmap_bytes_ = 0;
     float* ple_mmap_ = nullptr;
     std::vector<float> ple_conv_snapshot_;
+
+    uint32_t qsa_num_layers_ = 0;
+    uint32_t qsa_idx_dim_ = 0;
+    uint32_t qsa_kpool_ = 0;
+    size_t qsa_raw_layer_stride_ = 0;
+    size_t qsa_pool_layer_stride_ = 0;
+    size_t qsa_pool_base_off_ = 0;
+    size_t qsa_mmap_bytes_ = 0;
+    uint8_t* qsa_mmap_ = nullptr;
+    uint32_t mtp_kv_len_ = 0;
 };
 
 } // namespace pocketrt

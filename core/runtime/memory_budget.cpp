@@ -220,6 +220,23 @@ QuantizedKVCache::~QuantizedKVCache() {
     release_mmap();
     release_rec_mmap();
     release_ple_mmap();
+    release_qsa_mmap();
+}
+
+void QuantizedKVCache::release_qsa_mmap() noexcept {
+    if (qsa_mmap_ && qsa_mmap_bytes_ > 0) {
+#if defined(__APPLE__) || defined(__linux__) || defined(__ANDROID__)
+        ::munmap(qsa_mmap_, qsa_mmap_bytes_);
+#else
+        std::free(qsa_mmap_);
+#endif
+    }
+    qsa_mmap_ = nullptr;
+    qsa_mmap_bytes_ = 0;
+    qsa_num_layers_ = 0;
+    qsa_raw_layer_stride_ = 0;
+    qsa_pool_layer_stride_ = 0;
+    qsa_pool_base_off_ = 0;
 }
 
 void QuantizedKVCache::release_ple_mmap() noexcept {
@@ -349,6 +366,25 @@ void QuantizedKVCache::trim_unused_pages() noexcept {
             ::madvise(v_mmap_ + layer_off, reclaim_len, advice);
         }
     }
+    if (qsa_mmap_ && qsa_num_layers_ > 0 && qsa_idx_dim_ > 0 && qsa_kpool_ > 0) {
+#if defined(__APPLE__) && defined(MADV_FREE_REUSABLE)
+        const int advice = MADV_FREE_REUSABLE;
+#else
+        const int advice = MADV_DONTNEED;
+#endif
+        const size_t raw_keep = (static_cast<size_t>(cur_len_) * qsa_idx_dim_ * sizeof(float) + page_size_ - 1) & ~(page_size_ - 1);
+        const size_t pool_keep = (static_cast<size_t>(cur_len_ / qsa_kpool_) * qsa_idx_dim_ * sizeof(float) + page_size_ - 1) & ~(page_size_ - 1);
+        for (uint32_t l = 0; l < qsa_num_layers_; ++l) {
+            if (raw_keep < qsa_raw_layer_stride_) {
+                ::madvise(qsa_mmap_ + static_cast<size_t>(l) * qsa_raw_layer_stride_ + raw_keep,
+                          qsa_raw_layer_stride_ - raw_keep, advice);
+            }
+            if (pool_keep < qsa_pool_layer_stride_) {
+                ::madvise(qsa_mmap_ + qsa_pool_base_off_ + static_cast<size_t>(l) * qsa_pool_layer_stride_ + pool_keep,
+                          qsa_pool_layer_stride_ - pool_keep, advice);
+            }
+        }
+    }
 #endif
     high_water_len_ = cur_len_;
 }
@@ -382,12 +418,14 @@ void QuantizedKVCache::clear(bool keep_pinned_prefix) noexcept {
     if (keep_pinned_prefix) {
         cur_len_ = pinned_len_;
         rope_pos_ = pinned_rope_pos_;
+        mtp_kv_len_ = pinned_len_;
     } else {
         pinned_len_ = 0;
         cur_len_ = 0;
         pinned_rope_pos_ = 0;
         rope_pos_ = 0;
         total_evicted_tokens_ = 0;
+        mtp_kv_len_ = 0;
     }
     if (rec_mmap_ && rec_floats_ > 0) {
         // Recurrent state cannot be truncated like a KV cache: restore the pinned snapshot or zero it.
@@ -471,6 +509,35 @@ bool QuantizedKVCache::init_ple(uint32_t ple_hist_len, uint32_t ple_hc_dim, uint
     std::memset(ptr, 0, aligned_bytes);
     ple_mmap_ = static_cast<float*>(ptr);
     ple_mmap_bytes_ = aligned_bytes;
+#endif
+    return true;
+}
+
+bool QuantizedKVCache::init_qsa_indexer(uint32_t num_qsa_layers, uint32_t max_seq_len, uint32_t idx_dim, uint32_t kpool) {
+    release_qsa_mmap();
+    if (num_qsa_layers == 0 || max_seq_len == 0 || idx_dim == 0 || kpool <= 1u) return true;
+    qsa_num_layers_ = num_qsa_layers;
+    qsa_idx_dim_ = idx_dim;
+    qsa_kpool_ = kpool;
+    const size_t ps = std::max<size_t>(page_size_, 16384ULL);
+    const size_t raw_layer = static_cast<size_t>(max_seq_len) * idx_dim * sizeof(float);
+    const size_t max_pools = std::max<size_t>(1ULL, static_cast<size_t>(max_seq_len) / kpool);
+    const size_t pool_layer = max_pools * idx_dim * sizeof(float);
+    qsa_raw_layer_stride_  = (raw_layer  + ps - 1) & ~(ps - 1);
+    qsa_pool_layer_stride_ = (pool_layer + ps - 1) & ~(ps - 1);
+    qsa_pool_base_off_     = static_cast<size_t>(num_qsa_layers) * qsa_raw_layer_stride_;
+    const size_t total     = qsa_pool_base_off_ + static_cast<size_t>(num_qsa_layers) * qsa_pool_layer_stride_;
+#if defined(__APPLE__) || defined(__linux__) || defined(__ANDROID__)
+    void* ptr = ::mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (ptr == MAP_FAILED || !ptr) { release_qsa_mmap(); return false; }
+    qsa_mmap_ = static_cast<uint8_t*>(ptr);
+    qsa_mmap_bytes_ = total;
+#else
+    void* ptr = nullptr;
+    if (::posix_memalign(&ptr, ps, total) != 0 || !ptr) { release_qsa_mmap(); return false; }
+    std::memset(ptr, 0, total);
+    qsa_mmap_ = static_cast<uint8_t*>(ptr);
+    qsa_mmap_bytes_ = total;
 #endif
     return true;
 }

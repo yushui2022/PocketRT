@@ -78,6 +78,12 @@ struct LlmLayerGraphDesc {
     GraphTensorRef ple_norm_conv;
     GraphTensorRef ple_conv1d;
 
+    // Optional Qwen4 QSA Sparse Attention Indexer tensors (full-attention layers)
+    GraphTensorRef index_q_proj;
+    GraphTensorRef index_k_proj;
+    GraphTensorRef index_q_norm;
+    GraphTensorRef index_k_norm;
+
     // Optional LiquidAI LFM2 ShortConv hybrid tensors
     GraphTensorRef sc_conv;
     GraphTensorRef sc_in_proj;
@@ -123,12 +129,26 @@ struct LlmModelGraphDesc {
     uint32_t ple_ngram_size = 0;
     uint32_t ple_conv_kernel = 0;
     uint32_t ple_dim = 0;
+    uint32_t indexer_n_head = 0;
+    uint32_t indexer_head_size = 0;
+    uint32_t indexer_top_k = 0;
+    uint32_t indexer_kpool = 0;
     const LlmLayerGraphDesc* layers = nullptr;
     GraphTensorRef output_norm;
     GraphTensorRef output_weight;
     GraphTensorRef hc_head_norm;
     GraphTensorRef hc_head_down;
     GraphTensorRef hc_head_up;
+    // Optional Qwen4 native blk.40 MTP (Multi-Token Prediction) draft block
+    bool has_mtp = false;
+    uint32_t mtp_kv_slot = 0;
+    LlmLayerGraphDesc mtp_layer {};
+    GraphTensorRef mtp_enorm;
+    GraphTensorRef mtp_hnorm;
+    GraphTensorRef mtp_eh_proj;
+    GraphTensorRef mtp_hc_head_norm;
+    GraphTensorRef mtp_hc_head_down;
+    GraphTensorRef mtp_hc_head_up;
 };
 
 struct LlmGraphRunParams {
@@ -148,9 +168,29 @@ struct LlmGraphRunParams {
     bool compute_all_logits = false;
     float* out_logits = nullptr;
     // Optional on-GPU greedy argmax: skips 600KB-1MB logit memcpy + CPU scan!
+    // When `out_argmax_all_m == true`, writes ALL `batch_m` greedy argmax IDs to `out_argmax_token[0..batch_m-1]`
+    // while reading output.weight ONCE across all M tokens!
     uint32_t* out_argmax_token = nullptr;
     bool* out_argmax_computed = nullptr;
+    bool out_argmax_all_m = false;
     float* out_rec_step_snapshots = nullptr;
+    // Optional Qwen4 MTP outputs & O(1) zero-replay step-0 DeltaNet/PLE snapshots
+    float* out_h_nextn = nullptr;          // [batch_m, hc * hidden_dim] pre-head-mixer res_hc
+    float* rec_step0_snap_buf = nullptr;   // [kv.recurrent_floats()] step-0 DeltaNet snapshot
+    float* ple_step0_snap_buf = nullptr;   // [kv.ple_conv_floats()]  step-0 PLE conv snapshot
+};
+
+struct Qwen4MtpRunParams {
+    QuantizedKVCache* kv_cache = nullptr;
+    const float* tok_embeds = nullptr;     // [batch_m, hidden_dim]
+    const float* h_in = nullptr;           // [batch_m, hc * hidden_dim]
+    uint32_t batch_m = 0;
+    uint32_t start_pos = 0;
+    uint32_t rope_base = 0;
+    float* out_h_nextn = nullptr;          // [batch_m, hc * hidden_dim] (optional)
+    bool compute_last_argmax = false;
+    uint32_t* out_argmax_token = nullptr;  // single predicted next draft token ID
+    float* out_last_logits = nullptr;      // optional [vocab_size] if non-greedy
 };
 
 // Pluggable Hardware Execution Interface (Metal / Vulkan / Arm KleidiAI-NEON / FP32 Reference)
@@ -555,6 +595,10 @@ public:
     }
 
     virtual bool forward_llm_unified_graph(const LlmGraphRunParams&) {
+        return false;
+    }
+
+    virtual bool forward_qwen4_mtp_graph(const Qwen4MtpRunParams&) {
         return false;
     }
 

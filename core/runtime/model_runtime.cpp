@@ -332,9 +332,9 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
             uint32_t pow2 = 1024u;
             while (pow2 * 2u <= max_fit) pow2 *= 2u;
             resolved_max_context_tokens_ = (hard_cap < 1024u) ? hard_cap : std::min(pow2, hard_cap);
-            // Qwen4 QSA sparse attention is 100% mathematically identical to dense causal GQA up to indexer_top_k (2048).
-            if (hp_.is_qwen4 && hp_.indexer_top_k > 0 && resolved_max_context_tokens_ > hp_.indexer_top_k) {
-                resolved_max_context_tokens_ = hp_.indexer_top_k;
+            // Qwen4 supports full QSA 32K sparse attention (dense <= 2048, sparse top-512 pools above 2048).
+            if (hp_.is_qwen4 && resolved_max_context_tokens_ > 32768u) {
+                resolved_max_context_tokens_ = 32768u;
             }
         }
     }
@@ -420,6 +420,10 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
             gl[l].ple_norm_query      = ref(lw.ple_norm_query);
             gl[l].ple_norm_conv       = ref(lw.ple_norm_conv);
             gl[l].ple_conv1d          = ref(lw.ple_conv1d);
+            gl[l].index_q_proj        = ref(lw.index_q_proj);
+            gl[l].index_k_proj        = ref(lw.index_k_proj);
+            gl[l].index_q_norm        = ref(lw.index_q_norm);
+            gl[l].index_k_norm        = ref(lw.index_k_norm);
             gl[l].sc_conv        = ref(lw.sc_conv);
             gl[l].sc_in_proj     = ref(lw.sc_in_proj);
             gl[l].sc_out_proj    = ref(lw.sc_out_proj);
@@ -463,12 +467,64 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
         gd.ple_ngram_size       = hp_.ple_ngram_size;
         gd.ple_conv_kernel      = hp_.ple_conv_kernel;
         gd.ple_dim              = hp_.has_ple ? (hp_.ple_n_heads * hp_.ple_head_dim) : 0u;
+        gd.indexer_n_head       = hp_.indexer_n_head;
+        gd.indexer_head_size    = hp_.indexer_head_size;
+        gd.indexer_top_k        = hp_.indexer_top_k;
+        gd.indexer_kpool        = hp_.indexer_kpool;
         gd.layers             = gl.data();
         if (output_norm_)  gd.output_norm   = {output_norm_->type, output_norm_->data};
         gd.output_weight                    = {output_weight_->type, output_weight_->data};
         if (hc_head_norm_) gd.hc_head_norm  = {hc_head_norm_->type, hc_head_norm_->data};
         if (hc_head_down_) gd.hc_head_down  = {hc_head_down_->type, hc_head_down_->data};
         if (hc_head_up_)   gd.hc_head_up    = {hc_head_up_->type, hc_head_up_->data};
+        if (hp_.is_qwen4 && hp_.has_mtp) {
+            auto ref = [](const TensorView* tv) -> GraphTensorRef {
+                return tv ? GraphTensorRef{tv->type, tv->data} : GraphTensorRef{};
+            };
+            gd.has_mtp           = true;
+            gd.mtp_kv_slot       = hp_.mtp_kv_slot;
+            gd.mtp_enorm         = ref(mtp_weights_.enorm);
+            gd.mtp_hnorm         = ref(mtp_weights_.hnorm);
+            gd.mtp_eh_proj       = ref(mtp_weights_.eh_proj);
+            gd.mtp_hc_head_norm  = ref(mtp_weights_.hc_head_norm);
+            gd.mtp_hc_head_down  = ref(mtp_weights_.hc_head_down);
+            gd.mtp_hc_head_up    = ref(mtp_weights_.hc_head_up);
+            const auto& ml = mtp_weights_.layer;
+            gd.mtp_layer.is_recurrent        = 0;
+            gd.mtp_layer.slot                = hp_.mtp_kv_slot;
+            gd.mtp_layer.wq                  = ref(ml.wq);
+            gd.mtp_layer.wk                  = ref(ml.wk);
+            gd.mtp_layer.wv                  = ref(ml.wv);
+            gd.mtp_layer.q_norm              = ref(ml.q_norm);
+            gd.mtp_layer.k_norm              = ref(ml.k_norm);
+            gd.mtp_layer.wo                  = ref(ml.wo);
+            gd.mtp_layer.w_gate              = ref(ml.w_gate);
+            gd.mtp_layer.w_up                = ref(ml.w_up);
+            gd.mtp_layer.w_down              = ref(ml.w_down);
+            gd.mtp_layer.ffn_gate_inp        = ref(ml.ffn_gate_inp);
+            gd.mtp_layer.ffn_gate_exps       = ref(ml.ffn_gate_exps);
+            gd.mtp_layer.ffn_up_exps         = ref(ml.ffn_up_exps);
+            gd.mtp_layer.ffn_gate_up_exps    = ref(ml.ffn_gate_up_exps);
+            gd.mtp_layer.ffn_down_exps       = ref(ml.ffn_down_exps);
+            gd.mtp_layer.ffn_gate_inp_shexp  = ref(ml.ffn_gate_inp_shexp);
+            gd.mtp_layer.ffn_gate_shexp      = ref(ml.ffn_gate_shexp);
+            gd.mtp_layer.ffn_up_shexp        = ref(ml.ffn_up_shexp);
+            gd.mtp_layer.ffn_down_shexp      = ref(ml.ffn_down_shexp);
+            gd.mtp_layer.hc_attn_norm        = ref(ml.hc_attn_norm);
+            gd.mtp_layer.hc_attn_down        = ref(ml.hc_attn_down);
+            gd.mtp_layer.hc_attn_up          = ref(ml.hc_attn_up);
+            gd.mtp_layer.hc_attn_inject      = ref(ml.hc_attn_inject);
+            gd.mtp_layer.hc_attn_down_inject = ref(ml.hc_attn_down_inject);
+            gd.mtp_layer.hc_ffn_norm         = ref(ml.hc_ffn_norm);
+            gd.mtp_layer.hc_ffn_down         = ref(ml.hc_ffn_down);
+            gd.mtp_layer.hc_ffn_up           = ref(ml.hc_ffn_up);
+            gd.mtp_layer.hc_ffn_inject       = ref(ml.hc_ffn_inject);
+            gd.mtp_layer.hc_ffn_down_inject  = ref(ml.hc_ffn_down_inject);
+            gd.mtp_layer.index_q_proj        = ref(ml.index_q_proj);
+            gd.mtp_layer.index_k_proj        = ref(ml.index_k_proj);
+            gd.mtp_layer.index_q_norm        = ref(ml.index_q_norm);
+            gd.mtp_layer.index_k_norm        = ref(ml.index_k_norm);
+        }
 
         const uint32_t max_chunk = (mem_policy_.tier == PRT_MEM_TIER_4GB_STRICT) ? 128u : 256u;
         const uint32_t graph_batch = enable_metal_graph
@@ -517,8 +573,9 @@ size_t EngineImpl::recommended_session_arena_bytes(uint32_t max_batch_tokens) co
     }
     if (hp_.is_qwen4) {
         const size_t hc_dim = static_cast<size_t>(hp_.hc_mult) * h;
-        per_tok_floats += hc_dim * 6 + static_cast<size_t>(hp_.hc_low_rank) * 2 +
-                          static_cast<size_t>(hp_.ple_n_heads) * hp_.ple_head_dim + 128;
+        per_tok_floats += hc_dim * 8 + static_cast<size_t>(hp_.hc_low_rank) * 2 +
+                          static_cast<size_t>(hp_.ple_n_heads) * hp_.ple_head_dim +
+                          static_cast<size_t>(hp_.indexer_n_head + 1u) * hp_.indexer_head_size + 256;
     }
     size_t llm_bytes = static_cast<size_t>(max_batch_tokens) * per_tok_floats * sizeof(float)
                        + static_cast<size_t>(hp_.vocab_size) * sizeof(float) * 6
@@ -589,7 +646,11 @@ prt_status_t EngineImpl::forward_llm_embeddings(
     float* out_rec_step_snapshots,
     uint32_t* out_argmax_token,
     bool* out_argmax_computed,
-    const uint32_t* batch_token_ids
+    const uint32_t* batch_token_ids,
+    float* out_h_nextn,
+    bool out_argmax_all_m,
+    float* rec_step0_snap_buf,
+    float* ple_step0_snap_buf
 ) {
     if (out_argmax_computed) *out_argmax_computed = false;
     if (batch_m == 0) return PRT_ERR_INVALID_ARGUMENT;
@@ -597,7 +658,7 @@ prt_status_t EngineImpl::forward_llm_embeddings(
 
     // Fast path 1: Unified zero-copy single-MTLCommandBuffer Apple Metal GPU graph
     // (supports Dense Causal, Qwen3-VL 3D IMRoPE + DeepStack, LFM2 ShortConv, Qwen3.5 DeltaNet,
-    // Sparse MoE, Qwen4 Hyper-Connections + PLE Engram, Q8_0/Q4_0 KV, Sparse FSM LM Head, on-GPU greedy argmax!).
+    // Sparse MoE, Qwen4 Hyper-Connections + PLE Engram + QSA 32K + MTP, Q8_0/Q4_0 KV, Sparse FSM, GPU argmax!).
     {
         StaticArena::Scope ple_graph_scope(arena);
         int32_t saved_ple_prev[4] = {-1, -1, -1, -1};
@@ -632,7 +693,11 @@ prt_status_t EngineImpl::forward_llm_embeddings(
         grp.out_logits             = out_last_logits;
         grp.out_argmax_token       = out_argmax_token;
         grp.out_argmax_computed    = out_argmax_computed;
+        grp.out_argmax_all_m       = out_argmax_all_m;
         grp.out_rec_step_snapshots = out_rec_step_snapshots;
+        grp.out_h_nextn            = out_h_nextn;
+        grp.rec_step0_snap_buf     = rec_step0_snap_buf;
+        grp.ple_step0_snap_buf     = ple_step0_snap_buf;
         if (backend_->forward_llm_unified_graph(grp)) {
             kv_cache.advance_seq_len(start_pos + batch_m);
             if (!pos_4d) kv_cache.advance_rope_pos(batch_m);
@@ -646,7 +711,8 @@ prt_status_t EngineImpl::forward_llm_embeddings(
     if (hp_.is_qwen4) {
         return forward_qwen4_moe(
             input_embeds, batch_m, start_pos, kv_cache, arena, out_last_logits,
-            pos_4d, active_logit_rows, num_active_logit_rows, compute_all_logits, batch_token_ids
+            pos_4d, active_logit_rows, num_active_logit_rows, compute_all_logits,
+            batch_token_ids, out_h_nextn, rec_step0_snap_buf, ple_step0_snap_buf
         );
     }
     if (hp_.hybrid_qwen35) {
@@ -1358,11 +1424,232 @@ void EngineImpl::gather_ple_embeddings(
     }
 }
 
+// ── Qwen4 QSA 32K Sparse Attention CPU Helper (zero-malloc, bit-exact with Metal) ─
+static void run_qsa_gqa_cpu(
+    ComputeBackend& backend,
+    const ModelHyperparams& hp,
+    const LLMLayerWeights& lw,
+    uint32_t slot,
+    const float* cur_in,
+    const float* q_buf,
+    const float* k_buf,
+    const float* v_buf,
+    float* attn_out,
+    uint32_t M,
+    uint32_t start_pos,
+    uint32_t rope_base,
+    const float* inv_freq,
+    QuantizedKVCache& kv,
+    StaticArena& arena
+) {
+    const uint32_t h     = hp.hidden_dim;
+    const uint32_t nh    = hp.n_heads;
+    const uint32_t nkv   = hp.n_kv_heads;
+    const uint32_t hd    = hp.head_dim;
+    const float attn_sc  = 1.0f / std::sqrt(static_cast<float>(hd));
+    const uint32_t kpool = hp.indexer_kpool;
+    const uint32_t idx_d = hp.indexer_head_size;
+    const uint32_t idx_h = hp.indexer_n_head;
+    const bool has_qsa   = (kpool > 1u && idx_d > 0 && idx_h > 0 &&
+                            lw.index_k_proj && lw.index_q_proj && lw.index_k_norm && lw.index_q_norm &&
+                            kv.raw_qsa_mmap_base() != nullptr && slot < kv.qsa_num_layers());
+    if (!has_qsa) {
+        backend.gqa_attention_q8kv(slot, q_buf, k_buf, v_buf, attn_out, M, start_pos, nh, nkv, hd, attn_sc, kv, arena);
+        return;
+    }
+
+    StaticArena::Scope qsa_sc(arena);
+    const uint32_t rope_dims = hp.rope_dims ? hp.rope_dims : hd;
+    const uint32_t half_rot  = rope_dims / 2u;
+    const int32_t rope_delta = static_cast<int32_t>(rope_base) - static_cast<int32_t>(start_pos);
+
+    // 1. Always project raw indexer K and populate completed k-pools [p_first .. p_end)
+    float* k_raw = arena.alloc_array<float>(size_t(M) * idx_d);
+    if (!k_raw) {
+        backend.gqa_attention_q8kv(slot, q_buf, k_buf, v_buf, attn_out, M, start_pos, nh, nkv, hd, attn_sc, kv, arena);
+        return;
+    }
+    if (M == 1) backend.matvec(lw.index_k_proj->type, lw.index_k_proj->data, cur_in, k_raw, idx_d, h, arena);
+    else        backend.matmul(lw.index_k_proj->type, lw.index_k_proj->data, cur_in, k_raw, M, idx_d, h, arena);
+    for (uint32_t m = 0; m < M; ++m) {
+        std::memcpy(kv.qsa_k_raw(slot, start_pos + m), k_raw + size_t(m) * idx_d, size_t(idx_d) * sizeof(float));
+    }
+
+    const uint32_t p_first = start_pos / kpool;
+    const uint32_t p_end   = (start_pos + M) / kpool;
+    const float inv_kp     = 1.0f / static_cast<float>(kpool);
+    const auto* knw        = static_cast<const float*>(lw.index_k_norm->data);
+    for (uint32_t pid = p_first; pid < p_end; ++pid) {
+        float* kp = kv.qsa_k_pool(slot, pid);
+        std::memset(kp, 0, size_t(idx_d) * sizeof(float));
+        for (uint32_t k = 0; k < kpool; ++k) {
+            const float* kr = kv.qsa_k_raw(slot, pid * kpool + k);
+            for (uint32_t i = 0; i < idx_d; ++i) kp[i] += kr[i];
+        }
+        float ss = 0.0f;
+        for (uint32_t i = 0; i < idx_d; ++i) { kp[i] *= inv_kp; ss += kp[i] * kp[i]; }
+        const float inv = 1.0f / std::sqrt(ss / static_cast<float>(idx_d) + hp.rms_eps);
+        for (uint32_t i = 0; i < idx_d; ++i) kp[i] *= inv * knw[i];
+        const float pos = static_cast<float>(static_cast<int32_t>(pid * kpool) + rope_delta);
+        for (uint32_t i = 0; i < half_rot; ++i) {
+            const float ang = pos * inv_freq[i];
+            const float c = std::cos(ang), sn = std::sin(ang);
+            const float x0 = kp[i], x1 = kp[i + half_rot];
+            kp[i]            = x0 * c - x1 * sn;
+            kp[i + half_rot] = x0 * sn + x1 * c;
+        }
+    }
+
+    // 2. Fast-path dense GQA whenever every token in this batch has n_complete_pools <= n_top_pool!
+    const uint32_t n_top_pool = std::max<uint32_t>(1u, hp.indexer_top_k / kpool);
+    if ((start_pos + M) / kpool <= n_top_pool) {
+        backend.gqa_attention_q8kv(slot, q_buf, k_buf, v_buf, attn_out, M, start_pos, nh, nkv, hd, attn_sc, kv, arena);
+        return;
+    }
+
+    // 3. Sparse QSA path: write KV batch, score k_pool per token, select top-n_top_pool, run quantized GQA
+    kv.write_kv_batch(slot, start_pos, M, k_buf, v_buf);
+    float* q_idx = arena.alloc_array<float>(size_t(M) * idx_h * idx_d);
+    const uint32_t max_pools_batch = (start_pos + M) / kpool;
+    float* scores    = arena.alloc_array<float>(max_pools_batch);
+    uint32_t* porder = arena.alloc_array<uint32_t>(max_pools_batch);
+    uint32_t* cells  = arena.alloc_array<uint32_t>(n_top_pool * kpool + kpool);
+    float* weights   = arena.alloc_array<float>(std::max<uint32_t>(start_pos + M, n_top_pool * kpool + kpool));
+    if (!q_idx || !scores || !porder || !cells || !weights) {
+        backend.gqa_attention_q8kv(slot, q_buf, k_buf, v_buf, attn_out, M, start_pos, nh, nkv, hd, attn_sc, kv, arena);
+        return;
+    }
+    if (M == 1) backend.matvec(lw.index_q_proj->type, lw.index_q_proj->data, cur_in, q_idx, idx_h * idx_d, h, arena);
+    else        backend.matmul(lw.index_q_proj->type, lw.index_q_proj->data, cur_in, q_idx, M, idx_h * idx_d, h, arena);
+    const auto* qnw = static_cast<const float*>(lw.index_q_norm->data);
+    backend.rmsnorm(q_idx, qnw, q_idx, M * idx_h, idx_d, hp.rms_eps);
+    for (uint32_t m = 0; m < M; ++m) {
+        const float pos = static_cast<float>(rope_base + m);
+        for (uint32_t ih = 0; ih < idx_h; ++ih) {
+            float* qh = q_idx + (size_t(m) * idx_h + ih) * idx_d;
+            for (uint32_t i = 0; i < half_rot; ++i) {
+                const float ang = pos * inv_freq[i];
+                const float c = std::cos(ang), sn = std::sin(ang);
+                const float x0 = qh[i], x1 = qh[i + half_rot];
+                qh[i]            = x0 * c - x1 * sn;
+                qh[i + half_rot] = x0 * sn + x1 * c;
+            }
+        }
+    }
+
+    const float inv_sqrt_idx = 1.0f / std::sqrt(static_cast<float>(idx_d));
+    const uint32_t bph       = kv.blocks_per_head();
+    const uint32_t g_ratio   = nh / nkv;
+    const bool is_q4         = kv.is_q4_kv();
+
+    for (uint32_t m = 0; m < M; ++m) {
+        const uint32_t causal_len = start_pos + m + 1u;
+        const uint32_t n_pool     = causal_len / kpool;
+        uint32_t n_cells          = 0;
+        const bool sparse_m       = (n_pool > n_top_pool);
+        if (sparse_m) {
+            const float* qm = q_idx + size_t(m) * idx_h * idx_d;
+            for (uint32_t pid = 0; pid < n_pool; ++pid) {
+                const float* kp = kv.qsa_k_pool(slot, pid);
+                float sc = 0.0f;
+                for (uint32_t ih = 0; ih < idx_h; ++ih) {
+                    const float* qh = qm + size_t(ih) * idx_d;
+                    float dp = 0.0f;
+                    for (uint32_t i = 0; i < idx_d; ++i) dp += qh[i] * kp[i];
+                    if (dp > 0.0f) sc += dp;
+                }
+                scores[pid] = sc * inv_sqrt_idx;
+                porder[pid] = pid;
+            }
+            auto cmp = [&](uint32_t a, uint32_t b) {
+                if (scores[a] != scores[b]) return scores[a] > scores[b];
+                return a < b;
+            };
+            std::nth_element(porder, porder + n_top_pool, porder + n_pool, cmp);
+            std::sort(porder, porder + n_top_pool);
+            for (uint32_t k = 0; k < n_top_pool; ++k) {
+                const uint32_t base_p = porder[k] * kpool;
+                for (uint32_t j = 0; j < kpool; ++j) cells[n_cells++] = base_p + j;
+            }
+            for (uint32_t p = n_pool * kpool; p < causal_len; ++p) cells[n_cells++] = p;
+        } else {
+            n_cells = causal_len;
+        }
+
+        for (uint32_t hh = 0; hh < nh; ++hh) {
+            const uint32_t kv_h = hh / g_ratio;
+            const float* qh = q_buf + (size_t(m) * nh + hh) * hd;
+            float* oh       = attn_out + (size_t(m) * nh + hh) * hd;
+            float max_s = -1e30f;
+            for (uint32_t ci = 0; ci < n_cells; ++ci) {
+                const uint32_t pos = sparse_m ? cells[ci] : ci;
+                float dot = 0.0f;
+                if (is_q4) {
+                    const BlockQ4_0* kb = kv.k_blocks_q4(slot, pos, kv_h);
+                    for (uint32_t b = 0; b < bph; ++b) {
+                        const float d = fp16_to_fp32(kb[b].d);
+                        const float* qb = qh + size_t(b) * 32u;
+                        float s = 0.0f;
+                        for (uint32_t j = 0; j < 16u; ++j) {
+                            const uint8_t byte = kb[b].qs[j];
+                            s += qb[j] * static_cast<float>(int(byte & 0x0F) - 8)
+                               + qb[j + 16u] * static_cast<float>(int(byte >> 4) - 8);
+                        }
+                        dot += d * s;
+                    }
+                } else {
+                    const BlockQ8_0* kb = kv.k_blocks(slot, pos, kv_h);
+                    for (uint32_t b = 0; b < bph; ++b) {
+                        const float d = fp16_to_fp32(kb[b].d);
+                        const float* qb = qh + size_t(b) * 32u;
+                        float s = 0.0f;
+                        for (uint32_t j = 0; j < 32u; ++j) s += qb[j] * static_cast<float>(kb[b].qs[j]);
+                        dot += d * s;
+                    }
+                }
+                const float sc = dot * attn_sc;
+                weights[ci] = sc;
+                if (sc > max_s) max_s = sc;
+            }
+            float sum_w = 0.0f;
+            for (uint32_t ci = 0; ci < n_cells; ++ci) {
+                weights[ci] = std::exp(weights[ci] - max_s);
+                sum_w += weights[ci];
+            }
+            const float inv_w = 1.0f / std::max(1e-30f, sum_w);
+            std::memset(oh, 0, size_t(hd) * sizeof(float));
+            for (uint32_t ci = 0; ci < n_cells; ++ci) {
+                const float w = weights[ci] * inv_w;
+                const uint32_t pos = sparse_m ? cells[ci] : ci;
+                if (is_q4) {
+                    const BlockQ4_0* vb = kv.v_blocks_q4(slot, pos, kv_h);
+                    for (uint32_t b = 0; b < bph; ++b) {
+                        const float d = fp16_to_fp32(vb[b].d) * w;
+                        float* ob = oh + size_t(b) * 32u;
+                        for (uint32_t j = 0; j < 16u; ++j) {
+                            const uint8_t byte = vb[b].qs[j];
+                            ob[j]       += d * static_cast<float>(int(byte & 0x0F) - 8);
+                            ob[j + 16u] += d * static_cast<float>(int(byte >> 4) - 8);
+                        }
+                    }
+                } else {
+                    const BlockQ8_0* vb = kv.v_blocks(slot, pos, kv_h);
+                    for (uint32_t b = 0; b < bph; ++b) {
+                        const float d = fp16_to_fp32(vb[b].d) * w;
+                        float* ob = oh + size_t(b) * 32u;
+                        for (uint32_t j = 0; j < 32u; ++j) ob[j] += d * static_cast<float>(vb[b].qs[j]);
+                    }
+                }
+            }
+        }
+    }
+}
+
 // ── Qwen4-35B-A3B (`qwen4exp`) Forward Pass ────────────────────────────────
 // Exact mirror of upstream llama.cpp `src/models/qwen4exp.cpp`:
 //   - Hyper-Connections (hc=4 parallel residual streams, low-rank gated mixing)
 //   - PLE N-gram Hash Engram (layer 1, signed-sqrt gate + dilated depthwise conv1d)
-//   - Hybrid Gated DeltaNet (sigmoid output gate!) + Full GQA/QSA Attention
+//   - Hybrid Gated DeltaNet (sigmoid output gate!) + Full GQA/QSA 32K Sparse Attention
 //   - Sparse MoE (256 experts, top-8) + Gated Shared Expert
 //   - Final Hyper-Connection Head Mixer -> LM Head (0 heap allocations in decode!)
 prt_status_t EngineImpl::forward_qwen4_moe(
@@ -1376,7 +1663,10 @@ prt_status_t EngineImpl::forward_qwen4_moe(
     const uint32_t* active_logit_rows,
     uint32_t num_active_logit_rows,
     bool compute_all_logits,
-    const uint32_t* batch_token_ids
+    const uint32_t* batch_token_ids,
+    float* out_h_nextn,
+    float* rec_step0_snap_buf,
+    float* ple_step0_snap_buf
 ) {
     if (M == 0) return PRT_ERR_INVALID_ARGUMENT;
     if (start_pos + M > kv.max_seq_len()) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
@@ -1638,6 +1928,9 @@ prt_status_t EngineImpl::forward_qwen4_moe(
                         std::memmove(hist_buf, hist_buf + hc_dim, size_t(hist - 1u) * hc_dim * sizeof(float));
                     }
                     std::memcpy(hist_buf + size_t(hist - 1u) * hc_dim, nt, size_t(hc_dim) * sizeof(float));
+                    if (ple_step0_snap_buf && t == 0u) {
+                        std::memcpy(ple_step0_snap_buf, hist_buf, size_t(hist) * hc_dim * sizeof(float));
+                    }
                 }
             }
         }
@@ -1709,6 +2002,13 @@ prt_status_t EngineImpl::forward_qwen4_moe(
                     core + size_t(t) * value_dim,
                     Hk, Hv, Sk, Sv, out_scale
                 );
+                if (rec_step0_snap_buf && t == 0u) {
+                    const size_t rstr = kv.recurrent_layer_stride();
+                    const size_t c_el = kv.recurrent_conv_elems();
+                    float* snap_l = rec_step0_snap_buf + size_t(slot) * rstr;
+                    if (c_el > 0) std::memcpy(snap_l, cs, c_el * sizeof(float));
+                    if (rstr > c_el) std::memcpy(snap_l + c_el, S, (rstr - c_el) * sizeof(float));
+                }
 
                 // Qwen4 GDN output gate: RMSNorm(o) * w * sigmoid(z) (differs from Qwen3.5's SiLU(z)!)
                 float* o_t = core + size_t(t) * value_dim;
@@ -1732,8 +2032,8 @@ prt_status_t EngineImpl::forward_qwen4_moe(
             rope_rows(core, nh);
             rope_rows(kbuf, nkv);
             float* attn_out = big;
-            backend_->gqa_attention_q8kv(slot, core, kbuf, vbuf, attn_out, M, start_pos, nh, nkv, hd,
-                                         1.0f / std::sqrt(float(hd)), kv, arena);
+            run_qsa_gqa_cpu(*backend_, hp_, lw, slot, cur, core, kbuf, vbuf, attn_out,
+                            M, start_pos, rope_base, inv_freq, kv, arena);
             backend_->mul_sigmoid_inplace(attn_out, zbuf, M * q_dim);
             linear(lw.wo, attn_out, proj, M, h, q_dim);
         }
@@ -1760,6 +2060,10 @@ prt_status_t EngineImpl::forward_qwen4_moe(
     kv.advance_seq_len(start_pos + M);
     if (!pos_4d) kv.advance_rope_pos(M);
 
+    if (out_h_nextn) {
+        std::memcpy(out_h_nextn, res_hc, size_t(M) * hc_dim * sizeof(float));
+    }
+
     // Final Hyper-Connection Head Mixer -> LM Head (no separate output_norm!)
     if (out_last_logits) {
         if (compute_all_logits && M > 1u) {
@@ -1775,6 +2079,233 @@ prt_status_t EngineImpl::forward_qwen4_moe(
             } else {
                 backend_->matvec(output_weight_->type, output_weight_->data, cur, out_last_logits, hp_.vocab_size, h, arena);
             }
+        }
+    }
+    return PRT_OK;
+}
+
+// ── Qwen4 Native blk.40 MTP (Multi-Token Prediction) Draft Block ───────────
+prt_status_t EngineImpl::forward_qwen4_mtp(
+    const float* tok_embeds,
+    const float* h_in,
+    uint32_t M,
+    uint32_t start_pos,
+    QuantizedKVCache& kv,
+    StaticArena& arena,
+    float* out_h_nextn,
+    bool compute_last_argmax,
+    uint32_t* out_argmax_token,
+    float* out_last_logits
+) {
+    if (!hp_.is_qwen4 || !hp_.has_mtp || M == 0) return PRT_ERR_INVALID_ARGUMENT;
+    if (start_pos + M > kv.max_seq_len()) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+
+    // Fast path: Single-Command-Buffer Metal GPU MTP graph
+    {
+        Qwen4MtpRunParams mp {};
+        mp.kv_cache            = &kv;
+        mp.tok_embeds          = tok_embeds;
+        mp.h_in                = h_in;
+        mp.batch_m             = M;
+        mp.start_pos           = start_pos;
+        mp.rope_base           = start_pos;
+        mp.out_h_nextn         = out_h_nextn;
+        mp.compute_last_argmax = compute_last_argmax;
+        mp.out_argmax_token    = out_argmax_token;
+        mp.out_last_logits     = out_last_logits;
+        if (backend_->forward_qwen4_mtp_graph(mp)) {
+            return PRT_OK;
+        }
+    }
+
+    // CPU Fallback (KleidiAI-NEON / Reference)
+    StaticArena::Scope scope(arena);
+    const auto& mw       = mtp_weights_;
+    const auto& lw       = mw.layer;
+    const uint32_t h     = hp_.hidden_dim;
+    const uint32_t hc    = hp_.hc_mult;
+    const uint32_t hc_dim= hc * h;
+    const uint32_t hc_lr = hp_.hc_low_rank;
+    const uint32_t hd    = hp_.head_dim;
+    const uint32_t nh    = hp_.n_heads;
+    const uint32_t nkv   = hp_.n_kv_heads;
+    const uint32_t q_dim = nh * hd;
+    const uint32_t kv_dim= nkv * hd;
+    const uint32_t rope_dims = hp_.rope_dims ? hp_.rope_dims : hd;
+    const uint32_t half_rot  = rope_dims / 2u;
+    const float eps      = hp_.rms_eps;
+    const float inv_hc   = 1.0f / static_cast<float>(hc);
+
+    float* e_norm   = arena.alloc_array<float>(size_t(M) * h);
+    float* h_norm   = arena.alloc_array<float>(size_t(M) * hc_dim);
+    float* eh_in    = arena.alloc_array<float>(size_t(M) * hc * 2u * h);
+    float* res_hc   = arena.alloc_array<float>(size_t(M) * hc_dim);
+    float* hc_xn    = arena.alloc_array<float>(size_t(M) * hc_dim);
+    float* hc_gate  = arena.alloc_array<float>(size_t(M) * hc_dim);
+    float* hc_lo    = arena.alloc_array<float>(size_t(M) * (hc_lr + hc));
+    float* inject   = arena.alloc_array<float>(size_t(M) * hc);
+    float* cur      = arena.alloc_array<float>(size_t(M) * h);
+    float* proj     = arena.alloc_array<float>(size_t(M) * h);
+    float* big      = arena.alloc_array<float>(size_t(M) * std::max<size_t>(2ULL * q_dim, hc_dim));
+    float* core     = arena.alloc_array<float>(size_t(M) * q_dim);
+    float* zbuf     = arena.alloc_array<float>(size_t(M) * q_dim);
+    float* kbuf     = arena.alloc_array<float>(size_t(M) * kv_dim);
+    float* vbuf     = arena.alloc_array<float>(size_t(M) * kv_dim);
+    float* inv_freq = arena.alloc_array<float>(half_rot);
+    if (!e_norm || !h_norm || !eh_in || !res_hc || !hc_xn || !hc_gate || !hc_lo || !inject ||
+        !cur || !proj || !big || !core || !zbuf || !kbuf || !vbuf || !inv_freq) {
+        return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+    }
+
+    auto linear = [&](const TensorView* w, const float* in, float* out, uint32_t m_cnt, uint32_t out_d, uint32_t in_d) {
+        if (m_cnt == 1) backend_->matvec(w->type, w->data, in, out, out_d, in_d, arena);
+        else            backend_->matmul(w->type, w->data, in, out, m_cnt, out_d, in_d, arena);
+    };
+    auto grouped_rmsnorm = [&](const float* in, const TensorView* w_tv, float* out, uint32_t m_cnt) {
+        const auto* gw = static_cast<const float*>(w_tv->data);
+        for (uint32_t m = 0; m < m_cnt; ++m) {
+            for (uint32_t s = 0; s < hc; ++s) {
+                backend_->rmsnorm(in + (size_t(m) * hc + s) * h, gw + size_t(s) * h,
+                                  out + (size_t(m) * hc + s) * h, 1, h, eps);
+            }
+        }
+    };
+    auto run_hc_mix = [&](const float* in_hc, uint32_t m_cnt,
+                          const TensorView* w_norm, const TensorView* w_down,
+                          const TensorView* w_up, const TensorView* w_inj,
+                          const TensorView* w_down_inj, float* out_mixed, float* out_inj) {
+        grouped_rmsnorm(in_hc, w_norm, hc_xn, m_cnt);
+        if (w_down_inj) {
+            const uint32_t total_out = hc_lr + hc;
+            linear(w_down_inj, hc_xn, hc_lo, m_cnt, total_out, hc_dim);
+            for (uint32_t m = 0; m < m_cnt; ++m) {
+                const float* src = hc_lo + size_t(m) * total_out;
+                if (out_inj) {
+                    float* di = out_inj + size_t(m) * hc;
+                    for (uint32_t s = 0; s < hc; ++s) di[s] = src[hc_lr + s] * inv_hc;
+                }
+                float* dl = hc_lo + size_t(m) * hc_lr;
+                for (uint32_t i = 0; i < hc_lr; ++i) {
+                    const float v = src[i] * inv_hc;
+                    dl[i] = v / (1.0f + std::exp(-v));
+                }
+            }
+        } else {
+            linear(w_down, hc_xn, hc_lo, m_cnt, hc_lr, hc_dim);
+            for (size_t i = 0; i < size_t(m_cnt) * hc_lr; ++i) {
+                const float v = hc_lo[i] * inv_hc;
+                hc_lo[i] = v / (1.0f + std::exp(-v));
+            }
+            if (out_inj && w_inj) {
+                linear(w_inj, hc_xn, out_inj, m_cnt, hc, hc_dim);
+                for (size_t i = 0; i < size_t(m_cnt) * hc; ++i) out_inj[i] *= inv_hc;
+            }
+        }
+        linear(w_up, hc_lo, hc_gate, m_cnt, hc_dim, hc_lr);
+        for (uint32_t m = 0; m < m_cnt; ++m) {
+            float* om = out_mixed + size_t(m) * h;
+            std::memset(om, 0, size_t(h) * sizeof(float));
+            for (uint32_t s = 0; s < hc; ++s) {
+                const float* xs = hc_xn   + (size_t(m) * hc + s) * h;
+                const float* gs = hc_gate + (size_t(m) * hc + s) * h;
+                for (uint32_t d = 0; d < h; ++d) om[d] += xs[d] / (1.0f + std::exp(-gs[d]));
+            }
+            for (uint32_t d = 0; d < h; ++d) om[d] *= inv_hc;
+        }
+    };
+    auto run_hc_combine = [&](float* dst_hc, const float* block_out, const float* inj, uint32_t m_cnt) {
+        for (uint32_t m = 0; m < m_cnt; ++m) {
+            const float* bm = block_out + size_t(m) * h;
+            const float* im = inj + size_t(m) * hc;
+            for (uint32_t s = 0; s < hc; ++s) {
+                const float w = 2.0f / (1.0f + std::exp(-im[s]));
+                vec_add_scaled_inplace(dst_hc + (size_t(m) * hc + s) * h, bm, w, h);
+            }
+        }
+    };
+
+    // 1. RMSNorm(tok_embeds) [M, h] + RMSNorm(h_in) [M, hc*h] -> concat -> eh_proj -> res_hc
+    backend_->rmsnorm(tok_embeds, static_cast<const float*>(mw.enorm->data), e_norm, M, h,      eps);
+    backend_->rmsnorm(h_in,       static_cast<const float*>(mw.hnorm->data), h_norm, M, hc_dim, eps);
+    for (uint32_t m = 0; m < M; ++m) {
+        const float* em = e_norm + size_t(m) * h;
+        for (uint32_t s = 0; s < hc; ++s) {
+            float* dst = eh_in + (size_t(m) * hc + s) * (2u * h);
+            std::memcpy(dst,     em,                                 size_t(h) * sizeof(float));
+            std::memcpy(dst + h, h_norm + (size_t(m) * hc + s) * h,  size_t(h) * sizeof(float));
+        }
+    }
+    linear(mw.eh_proj, eh_in, res_hc, M * hc, h, 2u * h);
+
+    // 2. Full Attention (KV slot hp_.mtp_kv_slot + optional QSA)
+    for (uint32_t i = 0; i < half_rot; ++i) inv_freq[i] = std::pow(hp_.rope_theta, -2.0f * float(i) / float(rope_dims));
+    run_hc_mix(res_hc, M, lw.hc_attn_norm, lw.hc_attn_down, lw.hc_attn_up, lw.hc_attn_inject, lw.hc_attn_down_inject, cur, inject);
+    linear(lw.wq, cur, big, M, 2u * q_dim, h);
+    linear(lw.wk, cur, kbuf, M, kv_dim, h);
+    linear(lw.wv, cur, vbuf, M, kv_dim, h);
+    for (uint32_t t = 0; t < M; ++t) {
+        for (uint32_t hh = 0; hh < nh; ++hh) {
+            const float* src = big + size_t(t) * 2u * q_dim + size_t(hh) * 2u * hd;
+            std::memcpy(core + size_t(t) * q_dim + size_t(hh) * hd, src,      hd * sizeof(float));
+            std::memcpy(zbuf + size_t(t) * q_dim + size_t(hh) * hd, src + hd, hd * sizeof(float));
+        }
+    }
+    backend_->rmsnorm(core, static_cast<const float*>(lw.q_norm->data), core, M * nh,  hd, eps);
+    backend_->rmsnorm(kbuf, static_cast<const float*>(lw.k_norm->data), kbuf, M * nkv, hd, eps);
+    auto rope_1d = [&](float* buf, uint32_t n_hr) {
+        for (uint32_t t = 0; t < M; ++t) {
+            const float pos = static_cast<float>(start_pos + t);
+            for (uint32_t hh = 0; hh < n_hr; ++hh) {
+                float* v = buf + (size_t(t) * n_hr + hh) * hd;
+                for (uint32_t i = 0; i < half_rot; ++i) {
+                    const float ang = pos * inv_freq[i];
+                    const float c = std::cos(ang), sn = std::sin(ang);
+                    const float x0 = v[i], x1 = v[i + half_rot];
+                    v[i]            = x0 * c - x1 * sn;
+                    v[i + half_rot] = x0 * sn + x1 * c;
+                }
+            }
+        }
+    };
+    rope_1d(core, nh);
+    rope_1d(kbuf, nkv);
+    float* attn_out = big;
+    run_qsa_gqa_cpu(*backend_, hp_, lw, hp_.mtp_kv_slot, cur, core, kbuf, vbuf, attn_out,
+                    M, start_pos, start_pos, inv_freq, kv, arena);
+    backend_->mul_sigmoid_inplace(attn_out, zbuf, M * q_dim);
+    linear(lw.wo, attn_out, proj, M, h, q_dim);
+    run_hc_combine(res_hc, proj, inject, M);
+
+    // 3. FFN (Sparse MoE + Gated Shared Expert, or Dense SwiGLU)
+    run_hc_mix(res_hc, M, lw.hc_ffn_norm, lw.hc_ffn_down, lw.hc_ffn_up, lw.hc_ffn_inject, lw.hc_ffn_down_inject, cur, inject);
+    if (hp_.is_moe && lw.ffn_gate_inp) {
+        run_moe_ffn(lw, cur, proj, M, arena);
+    } else {
+        StaticArena::Scope ffn_sc(arena);
+        float* gbuf = arena.alloc_array<float>(size_t(M) * hp_.ffn_dim);
+        float* ubuf = arena.alloc_array<float>(size_t(M) * hp_.ffn_dim);
+        float* abuf = arena.alloc_array<float>(size_t(M) * hp_.ffn_dim);
+        if (!gbuf || !ubuf || !abuf) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+        linear(lw.w_gate, cur, gbuf, M, hp_.ffn_dim, h);
+        linear(lw.w_up,   cur, ubuf, M, hp_.ffn_dim, h);
+        backend_->swiglu(gbuf, ubuf, abuf, M * hp_.ffn_dim);
+        linear(lw.w_down, abuf, proj, M, h, hp_.ffn_dim);
+    }
+    run_hc_combine(res_hc, proj, inject, M);
+
+    if (out_h_nextn) {
+        std::memcpy(out_h_nextn, res_hc, size_t(M) * hc_dim * sizeof(float));
+    }
+
+    // 4. Optional MTP Head Mixer -> shared output_weight_ -> draft argmax / logits
+    if (compute_last_argmax || out_last_logits) {
+        const float* last_hc = res_hc + size_t(M - 1u) * hc_dim;
+        run_hc_mix(last_hc, 1u, mw.hc_head_norm, mw.hc_head_down, mw.hc_head_up, nullptr, nullptr, cur, nullptr);
+        float* ldst = out_last_logits ? out_last_logits : arena.alloc_array<float>(hp_.vocab_size);
+        if (!ldst) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+        backend_->matvec(output_weight_->type, output_weight_->data, cur, ldst, hp_.vocab_size, h, arena);
+        if (compute_last_argmax && out_argmax_token) {
+            *out_argmax_token = static_cast<uint32_t>(std::max_element(ldst, ldst + hp_.vocab_size) - ldst);
         }
     }
     return PRT_OK;
@@ -1924,17 +2455,33 @@ SessionImpl::~SessionImpl() {
         rec_verify_save_mmap_ = nullptr;
         rec_verify_save_bytes_ = 0;
     }
+    if (ple_verify_save_mmap_ && ple_verify_save_bytes_ > 0) {
+#if defined(__APPLE__) || defined(__linux__) || defined(__ANDROID__)
+        ::munmap(ple_verify_save_mmap_, ple_verify_save_bytes_);
+#else
+        std::free(ple_verify_save_mmap_);
+#endif
+        ple_verify_save_mmap_ = nullptr;
+        ple_verify_save_bytes_ = 0;
+    }
 }
 
 prt_status_t SessionImpl::init() {
     const auto& hp = engine_.hparams();
     const auto& pol = engine_.memory_policy();
 
-    const uint32_t kv_layers = (hp.hybrid_qwen35 || hp.hybrid_lfm2) ? std::max(1u, hp.n_attn_layers) : hp.n_layers;
+    const uint32_t kv_layers = (hp.hybrid_qwen35 || hp.hybrid_lfm2)
+        ? (std::max(1u, hp.n_attn_layers) + (hp.has_mtp ? 1u : 0u))
+        : hp.n_layers;
     const prt_kv_quant_t kv_quant = engine_.resolved_kv_quant();
     const uint32_t ctx_tokens = engine_.resolved_max_context_tokens();
     if (!kv_cache_.init(kv_layers, ctx_tokens, hp.n_kv_heads, hp.head_dim, kv_quant)) {
         return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+    }
+    if (hp.is_qwen4 && hp.indexer_kpool > 1u && hp.indexer_head_size > 0) {
+        if (!kv_cache_.init_qsa_indexer(kv_layers, ctx_tokens, hp.indexer_head_size, hp.indexer_kpool)) {
+            return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+        }
     }
     if (hp.hybrid_qwen35) {
         const size_t ssm_elems = static_cast<size_t>(hp.ssm_n_v_heads) * hp.ssm_head_v_dim * hp.ssm_head_k_dim;
@@ -1960,6 +2507,16 @@ prt_status_t SessionImpl::init() {
     if (hp.has_ple) {
         const uint32_t ple_hist = (hp.ple_conv_kernel > 0 ? (hp.ple_conv_kernel - 1u) : 0u) * hp.ple_ngram_size;
         kv_cache_.init_ple(ple_hist, hp.hc_mult * hp.hidden_dim, hp.ple_ngram_size);
+        if (kv_cache_.ple_conv_mmap_bytes() > 0 && !ple_verify_save_mmap_) {
+            const size_t aligned_sz = kv_cache_.ple_conv_mmap_bytes();
+#if defined(__APPLE__) || defined(__linux__) || defined(__ANDROID__)
+            void* p = ::mmap(nullptr, aligned_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+            if (p != MAP_FAILED && p) {
+                ple_verify_save_mmap_ = static_cast<float*>(p);
+                ple_verify_save_bytes_ = aligned_sz;
+            }
+#endif
+        }
     }
 
     const uint32_t max_chunk = (pol.tier == PRT_MEM_TIER_4GB_STRICT) ? 128u : 256u;
@@ -1994,14 +2551,23 @@ bool SessionImpl::maybe_evict_sliding_window(uint32_t needed_slots) noexcept {
 void SessionImpl::reset(bool keep_pinned_prefix) noexcept {
     kv_cache_.clear(keep_pinned_prefix);
     has_pending_unfed_token_ = false;
+    mtp_kv_synced_ = false;
     if (!keep_pinned_prefix) {
         engine_.backend().invalidate_llm_graph(&kv_cache_);
         draft_provider_.reset();
+        mtp_pending_h_.clear();
         if (rec_verify_save_mmap_ && rec_verify_save_bytes_ > 0) {
 #if defined(__APPLE__) && defined(MADV_FREE_REUSABLE)
             ::madvise(rec_verify_save_mmap_, rec_verify_save_bytes_, MADV_FREE_REUSABLE);
 #elif defined(__linux__) || defined(__ANDROID__)
             ::madvise(rec_verify_save_mmap_, rec_verify_save_bytes_, MADV_DONTNEED);
+#endif
+        }
+        if (ple_verify_save_mmap_ && ple_verify_save_bytes_ > 0) {
+#if defined(__APPLE__) && defined(MADV_FREE_REUSABLE)
+            ::madvise(ple_verify_save_mmap_, ple_verify_save_bytes_, MADV_FREE_REUSABLE);
+#elif defined(__linux__) || defined(__ANDROID__)
+            ::madvise(ple_verify_save_mmap_, ple_verify_save_bytes_, MADV_DONTNEED);
 #endif
         }
     }
@@ -2190,6 +2756,19 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
 
     // 1. Prefill visual embeddings + text prompt embeddings (with chunked prefill & exact 4D IMRoPE)
     const bool greedy_unconstrained = (!constrained && opts.temperature <= 1e-5f);
+    const bool use_qwen4_mtp = (!constrained && opts.enable_speculative_decode &&
+                                hp.is_qwen4 && hp.has_mtp &&
+                                (!hp.hybrid_qwen35 || rec_verify_save_mmap_ != nullptr) &&
+                                (!hp.has_ple || ple_verify_save_mmap_ != nullptr));
+    const uint32_t q4_hc_dim = hp.is_qwen4 ? (hp.hc_mult * hp.hidden_dim) : 0u;
+    if (!opts.continue_conversation) {
+        mtp_kv_synced_ = false;
+    }
+    if (use_qwen4_mtp && kv_cache_.current_len() == 0) {
+        mtp_pending_h_.assign(q4_hc_dim, 0.0f);
+        kv_cache_.set_mtp_kv_len(0);
+        mtp_kv_synced_ = true;
+    }
     bool pre_argmax_ok = false;
     uint32_t pre_argmax_id = 0;
 
@@ -2317,6 +2896,8 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
             if (kv_cache_.max_seq_len() <= keep_pfx + 1u) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
             chunk_lim = std::min<uint32_t>(chunk_lim, kv_cache_.max_seq_len() - keep_pfx);
         }
+        std::vector<float> prefill_h_chunk;
+        std::vector<float> mtp_h_chunk;
         for (uint32_t off = 0; off < full_len; off += chunk_lim) {
             if (is_cancelled()) {
                 reset(true);
@@ -2328,6 +2909,12 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
                 return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
             }
             const bool is_last = (off + cnt == full_len);
+            const uint32_t chunk_start = kv_cache_.current_len();
+            const bool want_mtp_chunk = (use_qwen4_mtp && mtp_kv_synced_ && chunk_start == kv_cache_.mtp_kv_len() &&
+                                         mtp_pending_h_.size() == q4_hc_dim);
+            if (want_mtp_chunk) {
+                prefill_h_chunk.resize(static_cast<size_t>(cnt) * q4_hc_dim);
+            }
             const int32_t* pos_ptr = full_pos_4d.empty() ? nullptr : (full_pos_4d.data() + static_cast<size_t>(off) * 4);
             DeepStackBatchView ds_view {};
             const DeepStackBatchView* ds_ptr = nullptr;
@@ -2347,7 +2934,7 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
             prt_status_t st = engine_.forward_llm_embeddings(
                 full_embeds.data() + static_cast<size_t>(off) * hp.hidden_dim,
                 cnt,
-                kv_cache_.current_len(),
+                chunk_start,
                 kv_cache_,
                 arena_,
                 is_last ? logits : nullptr,
@@ -2359,9 +2946,33 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
                 nullptr,
                 (is_last && greedy_unconstrained) ? &pre_argmax_id : nullptr,
                 (is_last && greedy_unconstrained) ? &pre_argmax_ok : nullptr,
-                full_tok_ids.empty() ? nullptr : (full_tok_ids.data() + off)
+                full_tok_ids.empty() ? nullptr : (full_tok_ids.data() + off),
+                want_mtp_chunk ? prefill_h_chunk.data() : nullptr
             );
             if (st != PRT_OK) return st;
+
+            if (want_mtp_chunk) {
+                mtp_h_chunk.resize(static_cast<size_t>(cnt) * q4_hc_dim);
+                std::memcpy(mtp_h_chunk.data(), mtp_pending_h_.data(), size_t(q4_hc_dim) * sizeof(float));
+                if (cnt > 1u) {
+                    std::memcpy(mtp_h_chunk.data() + q4_hc_dim, prefill_h_chunk.data(),
+                                size_t(cnt - 1u) * q4_hc_dim * sizeof(float));
+                }
+                prt_status_t mst = engine_.forward_qwen4_mtp(
+                    full_embeds.data() + static_cast<size_t>(off) * hp.hidden_dim,
+                    mtp_h_chunk.data(), cnt, chunk_start, kv_cache_, arena_, nullptr, false, nullptr
+                );
+                if (mst == PRT_OK) {
+                    kv_cache_.set_mtp_kv_len(chunk_start + cnt);
+                    std::memcpy(mtp_pending_h_.data(),
+                                prefill_h_chunk.data() + size_t(cnt - 1u) * q4_hc_dim,
+                                size_t(q4_hc_dim) * sizeof(float));
+                } else {
+                    mtp_kv_synced_ = false;
+                }
+            } else if (use_qwen4_mtp) {
+                mtp_kv_synced_ = false;
+            }
         }
         kv_cache_.set_rope_pos(final_rope_pos);
 
@@ -2465,6 +3076,22 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
     bool has_pending_token = pre_argmax_ok;
     uint32_t pending_token = pre_argmax_id;
     uint32_t spec_backoff = 0;
+
+    // Pre-allocated arena buffers for Qwen4 Native blk.40 MTP speculative decode (0 decode heap allocs!)
+    const bool q4_mtp_active = (use_qwen4_mtp && mtp_kv_synced_ && mtp_pending_h_.size() == q4_hc_dim);
+    uint32_t mtp_cu_ids[4] = {};
+    uint32_t mtp_cu_cnt = 0;
+    uint32_t mtp_cu_start_pos = 0;
+    float* mtp_cu_h      = q4_mtp_active ? arena_.alloc_array<float>(4ULL * q4_hc_dim) : nullptr;
+    float* mtp_h_cur     = q4_mtp_active ? arena_.alloc_array<float>(q4_hc_dim)        : nullptr;
+    float* mtp_verify_h  = q4_mtp_active ? arena_.alloc_array<float>(4ULL * q4_hc_dim) : nullptr;
+    float* mtp_chain_h   = q4_mtp_active ? arena_.alloc_array<float>(q4_hc_dim)        : nullptr;
+    float* mtp_chain_nxt = q4_mtp_active ? arena_.alloc_array<float>(q4_hc_dim)        : nullptr;
+    const bool q4_mtp_ready = (q4_mtp_active && mtp_cu_h && mtp_h_cur && mtp_verify_h && mtp_chain_h && mtp_chain_nxt);
+    if (q4_mtp_ready) {
+        std::memcpy(mtp_h_cur, mtp_pending_h_.data(), size_t(q4_hc_dim) * sizeof(float));
+    }
+
     auto t_dec0 = Clock::now();
 
     while (metrics.generated_tokens_total < max_new) {
@@ -2549,6 +3176,211 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
 
         if (constrained && json_fsm_.is_finished()) break;
         if (metrics.generated_tokens_total >= max_new) break;
+
+        // Qwen4 Native blk.40 MTP Lossless Speculative Decode (fused catch-up + draft -> M=K+1 verify -> O(1) rollback!)
+        if (q4_mtp_ready && mtp_kv_synced_) {
+            const uint32_t rem_gen = max_new - metrics.generated_tokens_total;
+            const uint32_t mtp_k_cfg = (opts.speculative_draft_tokens > 0)
+                ? std::min<uint32_t>(3u, opts.speculative_draft_tokens)
+                : 1u;
+            uint32_t k_lim = std::min<uint32_t>(mtp_k_cfg, rem_gen);
+            if (kv_cache_.current_len() + 1u < kv_cache_.max_seq_len()) {
+                k_lim = std::min<uint32_t>(k_lim, kv_cache_.max_seq_len() - kv_cache_.current_len() - 1u);
+            } else {
+                k_lim = 0u;
+            }
+            if (k_lim > 0) {
+                const uint32_t saved_len  = kv_cache_.current_len();
+                const uint32_t saved_rope = kv_cache_.current_rope_pos();
+                const uint32_t base_gen   = metrics.generated_tokens_total;
+                uint32_t draft_ids[4]     = {};
+                uint32_t k_draft          = 0;
+                uint32_t accepted         = 0;
+                uint32_t next_after_verify = 0;
+                prt_status_t vst          = PRT_OK;
+                {
+                    StaticArena::Scope step_scope(arena_);
+                    DecodeNoMallocGuard nomalloc;
+
+                    // 1. Draft 0 fused with any accepted catch-up tokens from previous round
+                    const uint32_t m_d0 = mtp_cu_cnt + 1u;
+                    const uint32_t d0_start = (mtp_cu_cnt > 0) ? mtp_cu_start_pos : saved_len;
+                    uint32_t d0_toks[4] = {};
+                    for (uint32_t i = 0; i < mtp_cu_cnt; ++i) d0_toks[i] = mtp_cu_ids[i];
+                    d0_toks[mtp_cu_cnt] = next_id;
+
+                    float* d0_embeds = arena_.alloc_array<float>(size_t(m_d0) * hp.hidden_dim);
+                    float* d0_h_in   = arena_.alloc_array<float>(size_t(m_d0) * q4_hc_dim);
+                    float* d0_h_out  = arena_.alloc_array<float>(size_t(m_d0) * q4_hc_dim);
+                    if (!d0_embeds || !d0_h_in || !d0_h_out) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+                    engine_.embed_tokens(d0_toks, m_d0, d0_embeds);
+                    if (mtp_cu_cnt > 0) {
+                        std::memcpy(d0_h_in, mtp_cu_h, size_t(mtp_cu_cnt) * q4_hc_dim * sizeof(float));
+                    }
+                    std::memcpy(d0_h_in + size_t(mtp_cu_cnt) * q4_hc_dim, mtp_h_cur, size_t(q4_hc_dim) * sizeof(float));
+
+                    vst = engine_.forward_qwen4_mtp(
+                        d0_embeds, d0_h_in, m_d0, d0_start, kv_cache_, arena_,
+                        d0_h_out, /*compute_last_argmax=*/true, &draft_ids[0]
+                    );
+                    if (vst == PRT_OK) {
+                        kv_cache_.set_mtp_kv_len(d0_start + m_d0);
+                        mtp_cu_cnt = 0;
+                        k_draft = 1u;
+                        std::memcpy(mtp_chain_h, d0_h_out + size_t(m_d0 - 1u) * q4_hc_dim, size_t(q4_hc_dim) * sizeof(float));
+
+                        // Optional multi-step chaining (j = 1 .. k_lim - 1)
+                        float* dj_embed = (k_lim > 1u) ? arena_.alloc_array<float>(hp.hidden_dim) : nullptr;
+                        for (uint32_t j = 1u; j < k_lim && dj_embed; ++j) {
+                            if (tok.is_eos(draft_ids[j - 1u])) break;
+                            engine_.embed_tokens(&draft_ids[j - 1u], 1u, dj_embed);
+                            vst = engine_.forward_qwen4_mtp(
+                                dj_embed, mtp_chain_h, 1u, saved_len + j, kv_cache_, arena_,
+                                mtp_chain_nxt, /*compute_last_argmax=*/true, &draft_ids[j]
+                            );
+                            if (vst != PRT_OK) break;
+                            std::memcpy(mtp_chain_h, mtp_chain_nxt, size_t(q4_hc_dim) * sizeof(float));
+                            ++k_draft;
+                        }
+                    }
+
+                    // 2. Trunk Verify M = k_draft + 1 with step-0 DeltaNet + PLE snapshots!
+                    if (vst == PRT_OK && k_draft > 0) {
+                        const uint32_t vm = k_draft + 1u;
+                        uint32_t verify_ids[5] = {};
+                        verify_ids[0] = next_id;
+                        for (uint32_t i = 0; i < k_draft; ++i) verify_ids[i + 1u] = draft_ids[i];
+
+                        int32_t ple_prev_before[4] = {-1, -1, -1, -1};
+                        if (hp.has_ple) {
+                            std::memcpy(ple_prev_before, kv_cache_.ple_prev_tokens(), sizeof(ple_prev_before));
+                        }
+
+                        float* verify_embeds = arena_.alloc_array<float>(size_t(vm) * hp.hidden_dim);
+                        float* verify_logits = arena_.alloc_array<float>(size_t(vm) * hp.vocab_size);
+                        if (!verify_embeds || !verify_logits) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+                        engine_.embed_tokens(verify_ids, vm, verify_embeds);
+
+                        uint32_t verify_argmax[4] = {};
+                        bool verify_am_ok = false;
+                        const bool greedy_v = (opts.temperature <= 1e-5f);
+                        vst = engine_.forward_llm_embeddings(
+                            verify_embeds, vm, saved_len, kv_cache_, arena_, verify_logits,
+                            nullptr, nullptr, 0, nullptr, /*compute_all_logits=*/true, nullptr,
+                            greedy_v ? verify_argmax : nullptr,
+                            greedy_v ? &verify_am_ok : nullptr,
+                            verify_ids,
+                            mtp_verify_h,
+                            greedy_v,
+                            rec_verify_save_mmap_,
+                            ple_verify_save_mmap_
+                        );
+                        if (vst == PRT_OK) {
+                            ++metrics.model_forward_steps;
+                            metrics.speculative_tokens_drafted += k_draft;
+
+                            bool all_ok = true;
+                            for (uint32_t i = 0; i < k_draft; ++i) {
+                                uint32_t target_id = 0;
+                                bool matched = false;
+                                if (verify_am_ok) {
+                                    target_id = verify_argmax[i];
+                                    matched = (target_id == draft_ids[i]);
+                                } else {
+                                    const float* row = verify_logits + size_t(i) * hp.vocab_size;
+                                    matched = verify_draft_token(row, draft_ids[i], base_gen + i, target_id);
+                                }
+                                if (matched) {
+                                    ++accepted;
+                                    if (tok.is_eos(draft_ids[i])) {
+                                        all_ok = false;
+                                        next_after_verify = tok.eos_id();
+                                        break;
+                                    }
+                                } else {
+                                    all_ok = false;
+                                    next_after_verify = target_id;
+                                    break;
+                                }
+                            }
+                            if (all_ok) {
+                                next_after_verify = verify_am_ok
+                                    ? verify_argmax[k_draft]
+                                    : sample_logits_row(verify_logits + size_t(k_draft) * hp.vocab_size, base_gen + k_draft);
+                            }
+
+                            // 3. O(1) zero-replay rollback on accepted == 0 (or minimal replay if 0 < accepted < k_draft)
+                            if (accepted < k_draft) {
+                                if (rec_verify_save_mmap_ && kv_cache_.recurrent_bytes() > 0) {
+                                    std::memcpy(kv_cache_.recurrent_data(), rec_verify_save_mmap_, kv_cache_.recurrent_bytes());
+                                }
+                                if (hp.has_ple) {
+                                    if (ple_verify_save_mmap_ && kv_cache_.ple_conv_floats() > 0) {
+                                        std::memcpy(kv_cache_.ple_conv_state(), ple_verify_save_mmap_,
+                                                    kv_cache_.ple_conv_floats() * sizeof(float));
+                                    }
+                                    int32_t* pprev = kv_cache_.ple_prev_tokens();
+                                    std::memcpy(pprev, ple_prev_before, sizeof(ple_prev_before));
+                                    const uint32_t n_prev = kv_cache_.ple_n_prev();
+                                    if (n_prev > 0) {
+                                        for (uint32_t k = 0; k + 1u < n_prev; ++k) pprev[k] = pprev[k + 1u];
+                                        pprev[n_prev - 1u] = static_cast<int32_t>(verify_ids[0]);
+                                    }
+                                }
+                                kv_cache_.rewind_to(saved_len + 1u, saved_rope + 1u);
+                                if (accepted > 0) {
+                                    vst = engine_.forward_llm_embeddings(
+                                        verify_embeds + hp.hidden_dim, accepted, saved_len + 1u,
+                                        kv_cache_, arena_, nullptr, nullptr, nullptr, 0, nullptr,
+                                        false, nullptr, nullptr, nullptr, verify_ids + 1u
+                                    );
+                                }
+                            }
+
+                            // 4. Stage next-round MTP catch-up & carryover h_tgt
+                            mtp_cu_cnt = accepted;
+                            mtp_cu_start_pos = saved_len + 1u;
+                            for (uint32_t i = 0; i < accepted; ++i) {
+                                mtp_cu_ids[i] = draft_ids[i];
+                                std::memcpy(mtp_cu_h + size_t(i) * q4_hc_dim,
+                                            mtp_verify_h + size_t(i) * q4_hc_dim,
+                                            size_t(q4_hc_dim) * sizeof(float));
+                            }
+                            std::memcpy(mtp_h_cur,
+                                        mtp_verify_h + size_t(accepted) * q4_hc_dim,
+                                        size_t(q4_hc_dim) * sizeof(float));
+                        }
+                    }
+                }
+                if (vst != PRT_OK) return vst;
+                has_pending_unfed_token_ = false;
+
+                bool hit_eos = false;
+                for (uint32_t i = 0; i < accepted; ++i) {
+                    if (metrics.generated_tokens_total >= max_new) break;
+                    const uint32_t did = draft_ids[i];
+                    if (tok.is_eos(did)) { hit_eos = true; break; }
+                    const std::string& dpiece = tok.decode_token(did);
+                    out_text += dpiece;
+                    ++metrics.generated_tokens_total;
+                    ++metrics.speculative_tokens_accepted;
+                    if (callback && !callback(dpiece.c_str(), did, true, user_data)) {
+                        mtp_kv_synced_ = false;
+                        return PRT_ERR_CANCELLED;
+                    }
+                }
+                if (hit_eos || metrics.generated_tokens_total >= max_new) {
+                    if (mtp_cu_cnt > 0) mtp_kv_synced_ = false;
+                    else if (mtp_pending_h_.size() == q4_hc_dim) {
+                        std::memcpy(mtp_pending_h_.data(), mtp_h_cur, size_t(q4_hc_dim) * sizeof(float));
+                    }
+                    break;
+                }
+                has_pending_token = true;
+                pending_token = next_after_verify;
+                continue;
+            }
+        }
 
         // Lossless M=4 Speculative Verify fast path (Prompt-Lookup / N-gram Draft -> 4-M SDOT GEMM)
         if (use_spec) {
@@ -2908,7 +3740,7 @@ prt_generation_options_t prt_default_generation_options(void) {
     opts.json_schema = nullptr;
     opts.enable_jump_ahead_fsm = true;
     opts.enable_speculative_decode = true;
-    opts.speculative_draft_tokens = 3;
+    opts.speculative_draft_tokens = 0; // auto: K=1 for Qwen4 single-layer MTP, K=3 for N-gram Prompt-Lookup
     opts.continue_conversation = false;
     return opts;
 }
