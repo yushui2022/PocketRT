@@ -4,7 +4,7 @@ package org.pocketrt.showcase
  * PocketRT Enterprise Design System Tokens (Kotlin / Jetpack Compose reference).
  *
  * Aligns 1:1 with DesignSystem.java and DesignSystem.swift:
- *  - Semantic color tokens only (brand accent <= 10% screen area, dark neutral surface #0E1116/#161B22)
+ *  - Semantic color tokens only (Enterprise Light scale #F6F7F9/#FFFFFF, brand accent <= 10% screen area)
  *  - Strict 4dp spacing grid (4 / 8 / 12 / 16 / 24 / 32)
  *  - Strict radii: Tag 8dp, Control 12dp, Card 16dp (ZERO capsule indicators or pill buttons)
  *  - Weights strictly 400 / 500 / 600 with tabular numerals ("tnum") on all telemetry values
@@ -28,19 +28,19 @@ data class PerformanceTelemetry(
 )
 
 object PocketDesignTokens {
-    // Semantic Colors (ARGB)
-    const val BG: Long                 = 0xFF0E1116
-    const val SURFACE: Long            = 0xFF161B22
-    const val SURFACE_HIGH: Long       = 0xFF1F2630
-    const val OUTLINE: Long            = 0x14FFFFFF
-    const val ON_SURFACE: Long         = 0xFFF0F3F8
-    const val ON_SURFACE_VARIANT: Long = 0xFF9BA3B0
-    const val PRIMARY: Long            = 0xFF3B82F6
+    // Semantic Colors — Enterprise Light (ARGB)
+    const val BG: Long                 = 0xFFF6F7F9
+    const val SURFACE: Long            = 0xFFFFFFFF
+    const val SURFACE_HIGH: Long       = 0xFFEEF1F5
+    const val OUTLINE: Long            = 0x140F172A
+    const val ON_SURFACE: Long         = 0xFF0F172A
+    const val ON_SURFACE_VARIANT: Long = 0xFF475569
+    const val PRIMARY: Long            = 0xFF2563EB
     const val ON_PRIMARY: Long         = 0xFFFFFFFF
-    const val PRIMARY_CONTAINER: Long  = 0xFF1A2A42
-    const val SUCCESS: Long            = 0xFF22C55E
-    const val WARNING: Long            = 0xFFF59E0B
-    const val ERROR: Long              = 0xFFEF4444
+    const val PRIMARY_CONTAINER: Long  = 0xFFEFF6FF
+    const val SUCCESS: Long            = 0xFF15803D
+    const val WARNING: Long            = 0xFFB45309
+    const val ERROR: Long              = 0xFFB91C1C
 
     // 4dp Spacing Grid
     const val SPACE_4: Int  = 4

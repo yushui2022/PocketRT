@@ -19,6 +19,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowInsets;
+import android.view.WindowInsetsController;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
@@ -245,12 +246,27 @@ public final class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         requestWindowFeature(Window.FEATURE_NO_TITLE);
         if (Build.VERSION.SDK_INT >= 21) {
-            getWindow().setStatusBarColor(AppColors.BG);
-            getWindow().setNavigationBarColor(AppColors.BG);
+            getWindow().setStatusBarColor(AppColors.SURFACE);
+            getWindow().setNavigationBarColor(AppColors.SURFACE);
         }
 
         discoverModels();
         setContentView(buildRootView());
+        if (Build.VERSION.SDK_INT >= 30) {
+            WindowInsetsController wic = getWindow().getInsetsController();
+            if (wic != null) {
+                wic.setSystemBarsAppearance(
+                        WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                                | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS,
+                        WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                                | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS);
+            }
+        } else if (Build.VERSION.SDK_INT >= 26) {
+            View decor = getWindow().getDecorView();
+            decor.setSystemUiVisibility(decor.getSystemUiVisibility()
+                    | View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+                    | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
+        }
         probeHardwareAsync();
         refreshThermalTag();
         selectTab(0);
@@ -303,7 +319,7 @@ public final class MainActivity extends Activity {
         String th = queryThermalLabel();
         tvThermalTag.setText(th);
         int fg = AppColors.ON_SURFACE_VARIANT;
-        int bg = AppColors.SURFACE;
+        int bg = AppColors.SURFACE_HIGH;
         if ("Serious".equals(th) || "Critical".equals(th)) {
             fg = AppColors.ERROR;
             bg = AppColors.ERROR_CONTAINER;
@@ -320,10 +336,10 @@ public final class MainActivity extends Activity {
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(AppColors.BG);
 
-        // ── 1. Top App Bar (Edge-to-Edge WindowInsets + Enterprise Modal Pickers) ──
+        // ── 1. Top App Bar (Enterprise Light Surface + Edge-to-Edge WindowInsets) ──
         LinearLayout topBar = new LinearLayout(this);
         topBar.setOrientation(LinearLayout.VERTICAL);
-        topBar.setBackgroundColor(AppColors.BG);
+        topBar.setBackgroundColor(AppColors.SURFACE);
         topBar.setPadding(dp(AppSpacing.S16), dp(AppSpacing.S16), dp(AppSpacing.S16), dp(AppSpacing.S12));
         topBar.setOnApplyWindowInsetsListener((v, insets) -> {
             int topInset = (Build.VERSION.SDK_INT >= 30)
@@ -338,9 +354,9 @@ public final class MainActivity extends Activity {
         titleRow.setGravity(Gravity.CENTER_VERTICAL);
 
         TextView tvBrand = DesignSystem.text(this, "PocketRT", AppType.TITLE, AppType.W_SEMIBOLD, AppColors.ON_SURFACE, false);
-        TextView tvVerTag = DesignSystem.tag(this, "v" + PocketNative.nativeVersion(), AppColors.ON_SURFACE_VARIANT, AppColors.SURFACE);
-        tvThermalTag = DesignSystem.tag(this, "Nominal", AppColors.ON_SURFACE_VARIANT, AppColors.SURFACE);
-        tvMemTag = DesignSystem.tag(this, "0.0 MB", AppColors.ON_SURFACE_VARIANT, AppColors.SURFACE);
+        TextView tvVerTag = DesignSystem.tag(this, "v" + PocketNative.nativeVersion(), AppColors.ON_SURFACE_VARIANT, AppColors.SURFACE_HIGH);
+        tvThermalTag = DesignSystem.tag(this, "Nominal", AppColors.ON_SURFACE_VARIANT, AppColors.SURFACE_HIGH);
+        tvMemTag = DesignSystem.tag(this, "0.0 MB", AppColors.ON_SURFACE_VARIANT, AppColors.SURFACE_HIGH);
 
         LinearLayout left = new LinearLayout(this);
         left.setOrientation(LinearLayout.HORIZONTAL);
@@ -506,10 +522,10 @@ public final class MainActivity extends Activity {
         tvDeviceSpec.setPadding(0, dp(AppSpacing.S4), 0, dp(AppSpacing.S16));
         col.addView(tvDeviceSpec);
 
-        // Mode Switcher (flat 8dp segments inside 12dp bar — zero capsules)
+        // Mode Switcher (recessed Light track + pure white 8dp active segment — zero capsules)
         LinearLayout seg = new LinearLayout(this);
         seg.setOrientation(LinearLayout.HORIZONTAL);
-        seg.setBackground(DesignSystem.box(this, AppColors.SURFACE, AppColors.OUTLINE, AppRadius.CONTROL));
+        seg.setBackground(DesignSystem.box(this, AppColors.SURFACE_HIGH, AppColors.OUTLINE, AppRadius.CONTROL));
         seg.setPadding(dp(AppSpacing.S4), dp(AppSpacing.S4), dp(AppSpacing.S4), dp(AppSpacing.S4));
 
         btnModeKernel = makeSegmentButton("Roofline");
@@ -650,7 +666,7 @@ public final class MainActivity extends Activity {
 
     private void styleSegmentButton(Button b, boolean active) {
         b.setBackground(DesignSystem.box(this,
-                active ? AppColors.SURFACE_HIGH : AppColors.TRANSPARENT,
+                active ? AppColors.SURFACE : AppColors.TRANSPARENT,
                 active ? AppColors.OUTLINE_STRONG : 0, AppRadius.TAG));
         b.setTextColor(active ? AppColors.ON_SURFACE : AppColors.ON_SURFACE_VARIANT);
     }
@@ -683,7 +699,7 @@ public final class MainActivity extends Activity {
         } else {
             btnCompareRef.setText("Compare");
             btnCompareRef.setTextColor(AppColors.ON_SURFACE);
-            btnCompareRef.setBackground(DesignSystem.box(this, AppColors.TRANSPARENT, AppColors.OUTLINE_STRONG, AppRadius.CONTROL));
+            btnCompareRef.setBackground(DesignSystem.box(this, AppColors.SURFACE, AppColors.OUTLINE_STRONG, AppRadius.CONTROL));
         }
     }
 

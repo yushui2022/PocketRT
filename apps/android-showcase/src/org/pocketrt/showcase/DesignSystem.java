@@ -44,26 +44,26 @@ public final class DesignSystem {
 
     private DesignSystem() {}
 
-    // ── Semantic Color Tokens (Dark Neutral Scale — never pure #000000) ──
+    // ── Semantic Color Tokens (Enterprise Light Scale — Porcelain Canvas + Pure White Surface) ──
     public static final class AppColors {
-        public static final int BG                 = Color.parseColor("#0E1116");
-        public static final int SURFACE            = Color.parseColor("#161B22");
-        public static final int SURFACE_HIGH       = Color.parseColor("#1F2630");
-        public static final int OUTLINE            = Color.parseColor("#14FFFFFF"); // 8% hairline
-        public static final int OUTLINE_STRONG     = Color.parseColor("#24FFFFFF"); // 14% active control
-        public static final int ON_SURFACE         = Color.parseColor("#F0F3F8");
-        public static final int ON_SURFACE_VARIANT = Color.parseColor("#9BA3B0");
-        public static final int PRIMARY            = Color.parseColor("#3B82F6");
-        public static final int PRIMARY_AREA_TOP   = Color.parseColor("#333B82F6"); // 20% primary
-        public static final int PRIMARY_AREA_BOT   = Color.parseColor("#003B82F6"); // 0% primary
+        public static final int BG                 = Color.parseColor("#F6F7F9");
+        public static final int SURFACE            = Color.parseColor("#FFFFFF");
+        public static final int SURFACE_HIGH       = Color.parseColor("#EEF1F5");
+        public static final int OUTLINE            = Color.parseColor("#140F172A"); // 8% slate ink
+        public static final int OUTLINE_STRONG     = Color.parseColor("#240F172A"); // 14% active control
+        public static final int ON_SURFACE         = Color.parseColor("#0F172A");
+        public static final int ON_SURFACE_VARIANT = Color.parseColor("#475569");
+        public static final int PRIMARY            = Color.parseColor("#2563EB");
+        public static final int PRIMARY_AREA_TOP   = Color.parseColor("#332563EB"); // 20% primary
+        public static final int PRIMARY_AREA_BOT   = Color.parseColor("#002563EB"); // 0% primary
         public static final int ON_PRIMARY         = Color.parseColor("#FFFFFF");
-        public static final int PRIMARY_CONTAINER  = Color.parseColor("#1A2A42");
-        public static final int SUCCESS            = Color.parseColor("#22C55E");
-        public static final int SUCCESS_CONTAINER  = Color.parseColor("#12281D");
-        public static final int WARNING            = Color.parseColor("#F59E0B");
-        public static final int WARNING_CONTAINER  = Color.parseColor("#2B2112");
-        public static final int ERROR              = Color.parseColor("#EF4444");
-        public static final int ERROR_CONTAINER    = Color.parseColor("#32181B");
+        public static final int PRIMARY_CONTAINER  = Color.parseColor("#EFF6FF");
+        public static final int SUCCESS            = Color.parseColor("#15803D");
+        public static final int SUCCESS_CONTAINER  = Color.parseColor("#ECFDF5");
+        public static final int WARNING            = Color.parseColor("#B45309");
+        public static final int WARNING_CONTAINER  = Color.parseColor("#FFFBEB");
+        public static final int ERROR              = Color.parseColor("#B91C1C");
+        public static final int ERROR_CONTAINER    = Color.parseColor("#FEF2F2");
         public static final int CHART_SECONDARY    = Color.parseColor("#64748B");
         public static final int TRANSPARENT        = Color.TRANSPARENT;
     }
@@ -215,7 +215,7 @@ public final class DesignSystem {
             case OUTLINED:
                 b.setTextSize(TypedValue.COMPLEX_UNIT_SP, AppType.LABEL);
                 b.setTextColor(AppColors.ON_SURFACE);
-                b.setBackground(box(ctx, AppColors.TRANSPARENT, AppColors.OUTLINE_STRONG, AppRadius.CONTROL));
+                b.setBackground(box(ctx, AppColors.SURFACE, AppColors.OUTLINE_STRONG, AppRadius.CONTROL));
                 hPad = dp(ctx, AppSpacing.S16);
                 minH = dp(ctx, 40);
                 break;
@@ -244,7 +244,7 @@ public final class DesignSystem {
         b.setTextSize(TypedValue.COMPLEX_UNIT_SP, AppType.LABEL);
         b.setTextColor(AppColors.ON_SURFACE);
         b.setTypeface(font(AppType.W_MEDIUM));
-        b.setBackground(box(ctx, AppColors.SURFACE, AppColors.OUTLINE_STRONG, AppRadius.CONTROL));
+        b.setBackground(box(ctx, AppColors.BG, AppColors.OUTLINE_STRONG, AppRadius.CONTROL));
         b.setMinHeight(0);
         b.setMinimumHeight(dp(ctx, 40));
         b.setStateListAnimator(null);
@@ -257,7 +257,7 @@ public final class DesignSystem {
         void onPick(int index);
     }
 
-    /** Dark enterprise selection dialog (24dp radius, 56dp rows, 1dp hairline dividers). */
+    /** Enterprise Light selection dialog (24dp radius, 56dp rows, 1dp hairline dividers). */
     public static void showPickerDialog(
             Context ctx,
             String title,
@@ -271,6 +271,7 @@ public final class DesignSystem {
         LinearLayout sheet = new LinearLayout(ctx);
         sheet.setOrientation(LinearLayout.VERTICAL);
         sheet.setBackground(box(ctx, AppColors.SURFACE, AppColors.OUTLINE_STRONG, AppRadius.DIALOG));
+        sheet.setElevation(dp(ctx, AppSpacing.S8));
         int p = dp(ctx, AppSpacing.S16);
         sheet.setPadding(p, dp(ctx, AppSpacing.S24), p, dp(ctx, AppSpacing.S16));
 
@@ -292,7 +293,7 @@ public final class DesignSystem {
             row.setMinimumHeight(dp(ctx, 56));
             row.setPadding(dp(ctx, AppSpacing.S8), dp(ctx, AppSpacing.S12), dp(ctx, AppSpacing.S8), dp(ctx, AppSpacing.S12));
             if (sel) {
-                row.setBackground(box(ctx, AppColors.SURFACE_HIGH, 0, AppRadius.CONTROL));
+                row.setBackground(box(ctx, AppColors.PRIMARY_CONTAINER, 0, AppRadius.CONTROL));
             }
             TextView tvL = text(ctx, items.get(i), AppType.BODY,
                     sel ? AppType.W_SEMIBOLD : AppType.W_REGULAR,
@@ -337,7 +338,7 @@ public final class DesignSystem {
 
         LinearLayout group = new LinearLayout(ctx);
         group.setOrientation(LinearLayout.HORIZONTAL);
-        group.setBackground(box(ctx, AppColors.BG, AppColors.OUTLINE, AppRadius.TAG));
+        group.setBackground(box(ctx, AppColors.SURFACE_HIGH, AppColors.OUTLINE, AppRadius.TAG));
         group.setPadding(dp(ctx, AppSpacing.S4), dp(ctx, AppSpacing.S4), dp(ctx, AppSpacing.S4), dp(ctx, AppSpacing.S4));
 
         final Button[] btns = new Button[options.length];
@@ -362,7 +363,7 @@ public final class DesignSystem {
         Runnable refresh = () -> {
             for (int i = 0; i < btns.length; ++i) {
                 boolean sel = (i == activeHolder[0]);
-                btns[i].setBackground(box(ctx, sel ? AppColors.SURFACE_HIGH : AppColors.TRANSPARENT,
+                btns[i].setBackground(box(ctx, sel ? AppColors.SURFACE : AppColors.TRANSPARENT,
                         sel ? AppColors.OUTLINE_STRONG : 0, AppRadius.TAG));
                 btns[i].setTextColor(sel ? AppColors.ON_SURFACE : AppColors.ON_SURFACE_VARIANT);
             }
@@ -536,6 +537,7 @@ public final class DesignSystem {
         LinearLayout sheet = new LinearLayout(ctx);
         sheet.setOrientation(LinearLayout.VERTICAL);
         sheet.setBackground(box(ctx, AppColors.SURFACE, AppColors.OUTLINE_STRONG, AppRadius.DIALOG));
+        sheet.setElevation(dp(ctx, AppSpacing.S8));
         int p = dp(ctx, AppSpacing.S16);
         sheet.setPadding(p, dp(ctx, AppSpacing.S24), p, p);
 

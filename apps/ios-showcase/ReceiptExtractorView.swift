@@ -58,6 +58,7 @@ struct ReceiptExtractorView: View {
                                         .foregroundColor(AppColors.onSurface)
                                         .padding(.horizontal, AppSpacing.s12)
                                         .frame(minHeight: 40)
+                                        .background(AppColors.bg)
                                         .clipShape(RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous))
                                         .overlay(
                                             RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)

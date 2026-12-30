@@ -38,7 +38,7 @@ struct PocketRTShowcaseApp: App {
                         .foregroundColor(AppColors.onSurface)
                         .padding(.horizontal, AppSpacing.s12)
                         .frame(minHeight: 36)
-                        .background(AppColors.surface)
+                        .background(AppColors.bg)
                         .clipShape(RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous))
                         .overlay(
                             RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
@@ -50,9 +50,9 @@ struct PocketRTShowcaseApp: App {
                 .padding(.vertical, AppSpacing.s12)
                 .background {
                     if reduceTransparency {
-                        AppColors.bg
+                        AppColors.surface
                     } else {
-                        AppColors.bg.opacity(0.65).background(.ultraThinMaterial)
+                        AppColors.surface.opacity(0.78).background(.ultraThinMaterial)
                     }
                 }
 
@@ -69,7 +69,7 @@ struct PocketRTShowcaseApp: App {
                 .tint(AppColors.primary)
             }
             .background(AppColors.bg.ignoresSafeArea())
-            .preferredColorScheme(.dark)
+            .preferredColorScheme(.light)
             .environmentObject(engine)
             .sheet(isPresented: $showModelsSheet) {
                 ModelPickerSheet()
@@ -163,6 +163,6 @@ struct ModelPickerSheet: View {
                 }
             }
         }
-        .preferredColorScheme(.dark)
+        .preferredColorScheme(.light)
     }
 }
