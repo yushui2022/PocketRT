@@ -3639,7 +3639,7 @@ struct prt_session_s {
 extern "C" {
 
 const char* prt_version_string(void) {
-    return "0.1.0";
+    return "0.2.0";
 }
 
 const char* prt_status_message(prt_status_t status) {

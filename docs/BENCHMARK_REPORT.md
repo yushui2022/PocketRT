@@ -1,4 +1,4 @@
-# PocketRT v0.1.0 Verified Binary Size & Hardware Benchmark Report
+# PocketRT v0.2.0 Verified Binary Size & Hardware Benchmark Report
 
 All measurements below are reproducible via `./scripts/run_tests_and_bench.sh`, `./scripts/bench_vs_llamacpp.sh`, `./scripts/build_xcframework.sh`, `./scripts/audit_binary_size.sh`, `./scripts/run_on_iphone.sh <UDID>`, `./scripts/build_android_aar.sh`, and `./scripts/run_on_android.sh`.
 
@@ -312,5 +312,46 @@ Added native end-to-end support for **`Qwen4-35B-A3B` (`qwen4exp`)** (40 trunk l
 | :--- | :--- |
 | **Apple M5 Max Host (`./scripts/run_tests_and_bench.sh`)** | **`10/10 PASS (0 failures)`** (`Q4_1`/`Q5_0`/`Q5_K` `cos=1.000000` Metal, `qwen35moe` & `qwen4exp` `Ref == NEON == Metal` bit-exact, `0` decode allocs) + **2/2 Swift XCTests PASS** |
 | **Physical Xiaomi Redmi K70 (`SM8550`, Android 16, ADB)** | **`10/10 PASS (0 failures)`** (`Q4_1`/`Q5_0`/`Q5_K` `8×8 BFMMLA` `cos=1.000000 / 1.000000 / 0.999973`, `qwen35moe` & `qwen4exp` `Ref == NEON` bit-exact, `0` decode allocs, `20.5 MB` Dirty RAM) |
-| **Apple Universal `PocketRT.xcframework` / iOS `arm64` Delta** | **`3.65 MB`** universal (`101×` smaller than `~369 MB` llama+ORT) · **`+512.2 KB` (`+0.500 MB`)** linked iOS `arm64` Mach-O delta |
-| **Android `arm64-v8a` JNI `.so` / AAR / Showcase APK** | **`893.9 KB` (`0.873 MB`)** `.so` (16KB aligned) · **`383.7 KB`** AAR · **`964.7 KB` (`0.942 MB`)** signed 16KB Showcase APK |
+| **Apple Universal `PocketRT.xcframework` / iOS `arm64` Delta (v0.2.0, zlib-packed MSL)** | **`3.64 MB`** universal (`101×` smaller than `~369 MB` llama+ORT) · **`+464.6 KB` (`+0.454 MB`, `<480 KB`)** linked iOS `arm64` Mach-O delta · **`453.8 KB`** unsigned Showcase IPA |
+| **Android `arm64-v8a` JNI `.so` / AAR / Showcase APK (v0.2.0)** | **`942.1 KB` (`0.920 MB`)** `.so` (16KB aligned) · **`411.4 KB`** AAR · **`1,016.7 KB` (`0.993 MB`, `<1.0 MB`)** signed 16KB Showcase APK (with SAF `.gguf` importer, `<think>` toggle, scorecard share) |
+
+---
+
+## 7. v0.2.0 Mega-Sprint Verification (PR #36 – PR #39)
+
+### 7A. `Q2_K` / `Q3_K` & Live `35B-A3B` Sparse MoE on Physical 16GB Android Phone (PR #36)
+
+| Hardware & Model (`Qwen3.5-35B-A3B-Q2_K.gguf`, `13.51 GB`) | Decode Speed | Strict JSON Speed | Dirty RAM | Decode Allocs |
+| :--- | :---: | :---: | :---: | :---: |
+| **Xiaomi Redmi K70 (`SM8550`, 16 GB HyperOS 3.0)** · 2-Barrier Batched CPU MoE | **`7.49–9.40 tok/s`** | — | **`137.8 MB`** | **`0`** |
+| **Apple M5 Max (64 GB)** · Unified Metal Graph | **`136.39 tok/s`** | **`194.10 eff tok/s`** | — | **`0`** |
+
+### 7B. `Qwen4-35B-A3B` QSA 32K Sparse Attention + Native `blk.40` MTP Lossless Speculative Decoding (PR #37, Apple M5 Max)
+
+Measured live on `Qwen4-35B-A3B-Q4_0.gguf` (`32.17 GB`, `416–551 ms` cold load, `72 MB` load dirty RAM), verified bit-exact against `K=0` standard greedy decode (`0` decode heap allocations):
+
+| Workload (`Qwen4-35B-A3B-Q4_0.gguf`) | `llama.cpp` Baseline | PocketRT `K=0` | **PocketRT `K=1` MTP (Default)** | Gain & Acceptance | Dirty RAM (`phys_footprint`) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **C++ Coding (`117` tok)** | `97.73 tok/s` | `105.08 tok/s` | **`149.86 tok/s`** *(`K=2`: `145.02`)* | **`+42.6%` vs `K=0` · `+53.3%` vs `llama.cpp` · `91.8%` acc (`56/61`) · Bit-Exact** | **`438.6 MB`** |
+| **Chinese MoE Explainer (`80` tok)** | — | `107.41 tok/s` | **`122.00 tok/s`** | **`+13.6%` vs `K=0` · `58.0%` acc (`29/50`) · Bit-Exact** | **`438.2 MB`** |
+| **Polished Strict JSON FSM (PR #38)** | — | — | **`212.4 eff tok/s`** (`15` steps, `160 ms`) | Clean `42.50` (zero `.500000` / trailing comma), `100% VALID` | **`417.0 MB`** |
+
+**QSA 32K Long-Context Needle-in-a-Haystack (`POCKET-7492`) on `Qwen4-35B-A3B-Q4_0.gguf` (Apple M5 Max)**:
+- `3,008` prompt tokens: **`FOUND!`** · Prefill **`624.0 tok/s`** · Dirty RAM **`476.4 MB`** · `Allocs = 0`
+- `6,738` prompt tokens: **`FOUND!`** · Prefill **`662.4 tok/s`** · Dirty RAM **`436.5 MB`** · `Allocs = 0`
+- `12,858` prompt tokens: **`FOUND!`** · Prefill **`642.2 tok/s`** · Dirty RAM **`467.5 MB`** · `Allocs = 0`
+
+### 7C. Whole-Graph Single-CmdBuf Metal Vision Encoder (`forward_vit_block_graph`) Across All 4 VLM Families (PR #38, Apple M5 Max)
+
+Transient `@autoreleasepool` scratch buffer (0 MB persistent dirty RAM after ViT return), tiled FP32 FlashAttention (`hd <= 128`, supporting both `hd=64` and MiniCPM-V `hd=72`), fused bias+residual/GELU epilogues, 2D Vision RoPE + 3 DeepStack mergers (`test_receipt.png` `448×448`, `0` decode allocs):
+
+| VLM Family (`test_receipt.png`) | CPU AMX ViT (warm / cold) | **Metal Whole-Graph ViT (warm / cold)** | Speedup | Prefill / Decode (Metal) | Greedy Output Parity |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`LFM2.5-VL-450M`** | `158.7 / 279.0 ms` | **`80.0 / 100.3 ms`** | **`1.98×`** (`2.78×` cold) | `13,533 / 1,010.1 tok/s` | **Bit-Exact** |
+| **`SmolVLM2-500M`** | `156.7 / 327.4 ms` | **`78.3 / 95.5 ms`** | **`2.00×`** (`3.43×` cold) | `9,463 / 606.8 tok/s` | **Bit-Exact** |
+| **`MiniCPM-V-4.7-1B`** (`hd=72`) | `321.2 / 1,147.9 ms` | **`109.2 / 145.5 ms`** | **`2.94×`** (`7.89×` cold) | `4,944 / 502.0 tok/s` | **Bit-Exact** |
+| **`Qwen3-VL-2B`** (2D RoPE + DeepStack) | `369.4 / 940.0 ms` | **`146.3 / 178.4 ms`** | **`2.52×`** (`5.27×` cold) | `3,322 / 288.8 tok/s` | **Bit-Exact** |
+
+### 7D. Optional Standalone `tools/pocketrt-serve` (PR #39)
+
+Zero-dependency POSIX HTTP/SSE OpenAI-compatible local server (`775 KB` binary, strictly outside zero-network Core SDK). Verified live against `Qwen3-0.6B-Q8_0.gguf` (`--no-think`): `GET /health` (`42.7 MB` dirty), `GET /v1/models`, non-streaming `POST /v1/chat/completions` (**`502.8 tok/s`**, `0` allocs), SSE `stream: true` (`11` chunks), and `response_format.json_schema` (**`1,014.3 eff tok/s`**, `10` jump-ahead tokens, `0` allocs).

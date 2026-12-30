@@ -13,7 +13,7 @@ struct SampleReceipt: Codable, Equatable {
 final class PocketRTTests: XCTestCase {
 
     func testCapabilitiesProbeAndVersion() {
-        XCTAssertEqual(PocketEngine.version, "0.1.0")
+        XCTAssertEqual(PocketEngine.version, "0.2.0")
         var caps = prt_capabilities_t()
         XCTAssertEqual(prt_probe_capabilities(&caps), PRT_OK)
         XCTAssertGreaterThan(caps.total_physical_ram_bytes, 0)

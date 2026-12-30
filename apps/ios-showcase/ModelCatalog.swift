@@ -38,6 +38,7 @@ final class EngineManager: ObservableObject {
     @Published var selectedModel: LocalModelEntry?
     @Published var useANE: Bool = true
     @Published var useJumpAhead: Bool = true
+    @Published var skipThinking: Bool = true
     @Published var kvQuantMode: UInt32 = 0 // 0=AUTO, 1=Q8_0, 2=Q4_0
     @Published var isLoadingModel: Bool = false
     @Published var isRunning: Bool = false
@@ -131,7 +132,9 @@ final class EngineManager: ObservableObject {
             ("qwen3vl2b", "Qwen3-VL-2B", "2B · Q4 KV 4K", "Qwen3VL-2B-Instruct-Q4_K_M.gguf", "mmproj-Qwen3VL-2B-Instruct-F16.gguf", "Qwen3VL_2B_ViT_448_ANE.mlmodelc"),
             ("qwen25-05b", "Qwen2.5-0.5B", "0.5B Text", "qwen2.5-0.5b-instruct-q4_0.gguf", nil, nil),
             ("qwen3-06b", "Qwen3-0.6B", "0.6B Text", "Qwen3-0.6B-Q8_0.gguf", nil, nil),
-            ("minicpm5-1b", "MiniCPM5-1B", "1B Text", "MiniCPM5-1B-Q8_0.gguf", nil, nil)
+            ("minicpm5-1b", "MiniCPM5-1B", "1B Text", "MiniCPM5-1B-Q8_0.gguf", nil, nil),
+            ("qwen35-35b-q2", "Qwen3.5-35B-A3B", "35B MoE · Q2_K", "Qwen3.5-35B-A3B-Q2_K.gguf", nil, nil),
+            ("qwen4-35b-q4", "Qwen4-35B-A3B", "35B MoE · QSA 32K + MTP", "Qwen4-35B-A3B-Q4_0.gguf", nil, nil)
         ]
 
         var found: [LocalModelEntry] = []
@@ -152,16 +155,29 @@ final class EngineManager: ObservableObject {
             ))
         }
 
-        // Also surface any user-imported GGUFs in Documents/
+        // Also surface any user-imported GGUFs in Documents/ (auto-pairing matching mmproj*.gguf)
         if let items = try? fm.contentsOfDirectory(at: docs, includingPropertiesForKeys: [.fileSizeKey]) {
+            let mmprojs = items.filter {
+                $0.pathExtension.lowercased() == "gguf" && $0.lastPathComponent.lowercased().contains("mmproj")
+            }
             for url in items where url.pathExtension.lowercased() == "gguf" {
                 let fname = url.lastPathComponent
-                if seenFiles.contains(fname) || fname.lowercased().hasPrefix("mmproj") { continue }
+                if seenFiles.contains(fname) || fname.lowercased().contains("mmproj") { continue }
+                let low = fname.lowercased()
+                let pairedMM = mmprojs.first { m in
+                    let ml = m.lastPathComponent.lowercased()
+                    return (low.contains("minicpm") && (ml.contains("minicpm") || ml == "mmproj-model-f16.gguf")) ||
+                           (low.contains("qwen3") && ml.contains("qwen3")) ||
+                           (low.contains("lfm2") && ml.contains("lfm2")) ||
+                           (low.contains("smolvlm") && ml.contains("smolvlm"))
+                }
                 let bytes = (try? fm.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.doubleValue ?? 0
+                let mmBytes = pairedMM.flatMap { (try? fm.attributesOfItem(atPath: $0.path)[.size] as? NSNumber)?.doubleValue } ?? 0
                 found.append(LocalModelEntry(
                     id: fname, displayName: url.deletingPathExtension().lastPathComponent,
-                    badge: "Custom GGUF", modelURL: url, mmprojURL: nil, aneBundleURL: nil,
-                    sizeMB: bytes / (1024.0 * 1024.0)
+                    badge: pairedMM != nil ? "Custom VLM GGUF" : "Custom GGUF",
+                    modelURL: url, mmprojURL: pairedMM, aneBundleURL: nil,
+                    sizeMB: (bytes + mmBytes) / (1024.0 * 1024.0)
                 ))
             }
         }
@@ -274,6 +290,16 @@ final class EngineManager: ObservableObject {
         isRunning = true
         streamedText = ""
         let jumpAhead = useJumpAhead
+        let skipThink = skipThinking
+        let modelIdLow = model.id.lowercased()
+        let isThinkingFamily = modelIdLow.contains("qwen3") || modelIdLow.contains("qwen4") ||
+                               modelIdLow.contains("minicpm") || (!model.isMultimodal && !modelIdLow.contains("lfm2") && !modelIdLow.contains("smolvlm"))
+        let effectivePrompt: String
+        if jsonSchema == nil && isThinkingFamily && !prompt.contains("<|im_start|>") {
+            effectivePrompt = "<|im_start|>user\n\(prompt)<|im_end|>\n<|im_start|>assistant\n" + (skipThink ? "<think>\n\n</think>\n\n" : "")
+        } else {
+            effectivePrompt = prompt
+        }
         let usedANE = native.loadedWithANE
         let holder = native
         statusLine = jsonSchema != nil ? "Extracting strict JSON..." : "Running on-device inference..."
@@ -346,7 +372,7 @@ final class EngineManager: ObservableObject {
                 let ud = Unmanaged.passUnretained(box).toOpaque()
 
                 let invokeWithView: (UnsafePointer<prt_image_view_t>?) -> prt_status_t = { imgPtr in
-                    prompt.withCString { pC in
+                    effectivePrompt.withCString { pC in
                         if let schema = jsonSchema {
                             return schema.withCString { sC in
                                 opts.json_schema = sC

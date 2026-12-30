@@ -41,12 +41,21 @@ struct RooflineBenchView: View {
                             item: Image(uiImage: poster),
                             preview: SharePreview("PocketRT Hardware Scorecard", image: Image(uiImage: poster))
                         ) {
-                            Label("Export Geek Scorecard Poster (PNG)", systemImage: "square.and.arrow.up")
+                            Label("Share Geek Scorecard Poster (PNG)", systemImage: "square.and.arrow.up")
                                 .font(.system(size: 14, weight: .bold))
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 12)
                                 .background(Color.white.opacity(0.12))
                                 .foregroundColor(.white)
+                                .clipShape(RoundedRectangle(cornerRadius: 12))
+                        }
+                        ShareLink(item: textScorecardSummary) {
+                            Label("Share Plain-Text Benchmark Summary", systemImage: "doc.on.doc")
+                                .font(.system(size: 13, weight: .semibold))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                                .background(Color.white.opacity(0.07))
+                                .foregroundColor(.cyan)
                                 .clipShape(RoundedRectangle(cornerRadius: 12))
                         }
                     }
@@ -71,7 +80,7 @@ struct RooflineBenchView: View {
                         .foregroundColor(.white)
                 }
                 Spacer()
-                Text("+303 KB SDK")
+                Text("+465 KB SDK")
                     .font(.system(size: 10, weight: .bold, design: .monospaced))
                     .padding(.horizontal, 8).padding(.vertical, 4)
                     .background(Color.mint.opacity(0.18))
@@ -104,7 +113,7 @@ struct RooflineBenchView: View {
                         .font(.system(size: 10, weight: .bold, design: .monospaced))
                         .foregroundColor(.cyan)
                     HStack(spacing: 10) {
-                        bigStat(t.usedANE ? "16-Core ANE" : "CPU ViT", String(format: "%.0f ms", t.visionEncodeMs), .cyan)
+                        bigStat(t.usedANE ? "16-Core ANE" : "Metal ViT", String(format: "%.0f ms", t.visionEncodeMs), .cyan)
                         bigStat("JSON Speed", String(format: "%.1f t/s", t.effectiveTokPerSec), .mint)
                         bigStat("Dirty (phys)", String(format: "%.0f MB", t.dirtyRamMB), .yellow)
                     }
@@ -154,6 +163,24 @@ struct RooflineBenchView: View {
         .padding(10)
         .background(Color.black.opacity(0.45))
         .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+
+    private var textScorecardSummary: String {
+        var lines: [String] = [
+            "PocketRT v\(String(cString: prt_version_string())) On-Device Roofline Scorecard",
+            "Device: \(engine.machineID) · \(engine.gpuName)"
+        ]
+        if let rf = roofline {
+            lines.append(String(format: "Arm64 SDOT Q4_0: %.1f GB/s | Metal 16-op: %.1f GB/s | 1080p NV12: %.2f ms",
+                                rf.neon_gemv_gbps, rf.metal_gemv_gbps, rf.metal_nv12_ms))
+        }
+        if let t = vlmTel {
+            lines.append(String(format: "Live VLM (%@): %@ %.0f ms | JSON %.1f tok/s | Dirty %.1f MB | Allocs %llu",
+                                vlmName, t.usedANE ? "ANE" : "Metal ViT", t.visionEncodeMs,
+                                t.effectiveTokPerSec, t.dirtyRamMB, t.decodeAllocs))
+        }
+        lines.append("https://github.com/yushui2022/PocketRT")
+        return lines.joined(separator: "\n")
     }
 
     private func runSuite() {
