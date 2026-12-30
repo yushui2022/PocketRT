@@ -52,6 +52,7 @@ let package = Package(
             name: "PocketRTMetal",
             dependencies: ["PocketRTCore"],
             path: "backends/metal",
+            exclude: ["pocketrt_kernels.metal", "metal_kernels_packed.inc"],
             sources: ["metal_backend.mm"],
             publicHeadersPath: ".",
             cxxSettings: [
@@ -61,6 +62,7 @@ let package = Package(
                 .unsafeFlags(["-std=c++20", "-O3", "-fobjc-arc"])
             ],
             linkerSettings: [
+                .linkedLibrary("z", .when(platforms: [.iOS, .macOS])),
                 .linkedFramework("Foundation", .when(platforms: [.iOS, .macOS])),
                 .linkedFramework("Metal", .when(platforms: [.iOS, .macOS])),
                 .linkedFramework("CoreVideo", .when(platforms: [.iOS, .macOS]))

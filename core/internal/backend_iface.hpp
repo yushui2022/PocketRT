@@ -193,6 +193,44 @@ struct Qwen4MtpRunParams {
     float* out_last_logits = nullptr;      // optional [vocab_size] if non-greedy
 };
 
+struct VitLayerGraphDesc {
+    GraphTensorRef ln1_w, ln1_b;
+    GraphTensorRef wq, qb, wk, kb, wv, vb;
+    GraphTensorRef wqkv, qkvb;             // Optional fused QKV (Qwen3-VL)
+    GraphTensorRef wo, ob;
+    GraphTensorRef ln2_w, ln2_b;
+    GraphTensorRef fc1_w, fc1_b;
+    GraphTensorRef fc2_w, fc2_b;
+    // Optional Qwen3-VL DeepStack branch
+    GraphTensorRef ds_norm_w, ds_norm_b;
+    GraphTensorRef ds_fc1_w, ds_fc1_b;
+    GraphTensorRef ds_fc2_w, ds_fc2_b;
+    uint32_t ds_fc1_dim = 0;
+};
+
+struct VitBlockGraphParams {
+    const VitLayerGraphDesc* layers = nullptr;
+    uint32_t n_layers = 0;
+    uint32_t n_tok = 0;
+    uint32_t hidden_dim = 0;
+    uint32_t ffn_dim = 0;
+    uint32_t n_heads = 0;
+    float ln_eps = 1e-6f;
+    // Optional Qwen3-VL 2D Vision RoPE
+    bool use_rope_2d = false;
+    uint32_t pos_w = 0;
+    uint32_t pos_h = 0;
+    uint32_t spatial_merge = 2;
+    // Optional trailing post-LayerNorm
+    GraphTensorRef post_ln_w, post_ln_b;
+    // Input/Output [n_tok, hidden_dim] updated in-place
+    float* x_inout = nullptr;
+    // Optional DeepStack outputs [n_out, n_ds, llm_hidden_dim] (token-interleaved)
+    uint32_t n_deepstack_layers = 0;
+    uint32_t llm_hidden_dim = 0;
+    float* out_deepstack = nullptr;
+};
+
 // Pluggable Hardware Execution Interface (Metal / Vulkan / Arm KleidiAI-NEON / FP32 Reference)
 class ComputeBackend {
 public:
@@ -599,6 +637,10 @@ public:
     }
 
     virtual bool forward_qwen4_mtp_graph(const Qwen4MtpRunParams&) {
+        return false;
+    }
+
+    virtual bool forward_vit_block_graph(const VitBlockGraphParams&) {
         return false;
     }
 

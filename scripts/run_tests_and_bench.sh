@@ -50,7 +50,7 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
             -c "${mm_src}" -o "${obj}"
         OBJS+=("${obj}")
     done
-    LINK_FLAGS=(-Wl,-dead_strip -framework Foundation -framework Metal -framework CoreVideo -framework CoreML -framework Accelerate)
+    LINK_FLAGS=(-Wl,-dead_strip -lz -framework Foundation -framework Metal -framework CoreVideo -framework CoreML -framework Accelerate)
 else
     LINK_FLAGS=(-Wl,--gc-sections -lpthread -ldl)
 fi

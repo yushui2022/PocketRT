@@ -374,7 +374,7 @@ xcrun clang++ -std=c++17 -O3 -Wno-deprecated-declarations \
 xcrun clang++ -std=c++20 -O3 -fobjc-arc -I"${ROOT_DIR}/core/include" \
     "${OUT_DIR}/h2h_pocketrt.mm" "${ROOT_DIR}/build-host/libpocketrt.a" \
     -framework Foundation -framework CoreGraphics -framework ImageIO \
-    -framework Metal -framework CoreML -framework CoreVideo -framework Accelerate \
+    -framework Metal -framework CoreML -framework CoreVideo -framework Accelerate -lz \
     -o "${OUT_DIR}/h2h_pocketrt"
 
 run_text() {
