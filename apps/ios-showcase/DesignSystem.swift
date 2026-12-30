@@ -27,6 +27,7 @@ enum AppColors {
     static let error            = Color(red: 0.725, green: 0.110, blue: 0.110) // #B91C1C
     static let errorContainer   = Color(red: 0.996, green: 0.949, blue: 0.949) // #FEF2F2
     static let chartSecondary   = Color(red: 0.392, green: 0.455, blue: 0.545) // #64748B
+    static let brandMark        = Color(red: 0.690, green: 0.263, blue: 0.133) // #B04322
 }
 
 enum AppSpacing {
@@ -475,6 +476,90 @@ struct AppSparklineChart: View {
                 }
             }
         }
+    }
+}
+
+/// Native crisp vector PocketRT Kangaroo brand mark inside a 28pt 8pt-rounded Light badge.
+struct AppBrandLogo: View {
+    var size: CGFloat = 28
+
+    private func kangarooPath(in rect: CGRect) -> Path {
+        let scale = (min(rect.width, rect.height) * 0.78) / 157.4
+        let ox = rect.width * 0.50 - 80.7 * scale
+        let oy = rect.height * 0.51 - 57.85 * scale
+        func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+            CGPoint(x: ox + x * scale, y: oy + y * scale)
+        }
+
+        var p = Path()
+        // 1. Tail
+        p.move(to: pt(73.5, 75.5))
+        p.addCurve(to: pt(13.0, 92.5), control1: pt(57.5, 91.5), control2: pt(35.5, 99.5))
+        p.addCurve(to: pt(2.0, 79.8),  control1: pt(6.5, 90.5),  control2: pt(2.5, 85.2))
+        p.addCurve(to: pt(22.5, 82.6), control1: pt(7.5, 82.8),  control2: pt(14.5, 84.0))
+        p.addCurve(to: pt(67.8, 53.0), control1: pt(39.5, 79.8), control2: pt(55.2, 69.5))
+        p.addCurve(to: pt(73.5, 75.5), control1: pt(67.0, 61.8), control2: pt(69.2, 69.8))
+        p.closeSubpath()
+        // 2. Body + ears + snout
+        p.move(to: pt(72.5, 50.2))
+        p.addCurve(to: pt(114.5, 30.5), control1: pt(83.5, 38.2),  control2: pt(98.5, 32.2))
+        p.addCurve(to: pt(123.0, 15.8), control1: pt(119.5, 26.5), control2: pt(122.5, 20.8))
+        p.addCurve(to: pt(115.0, 2.2),  control1: pt(118.4, 10.2), control2: pt(114.0, 4.8))
+        p.addCurve(to: pt(127.5, 11.8), control1: pt(116.5, 0.2),  control2: pt(122.0, 2.8))
+        p.addCurve(to: pt(134.0, 2.2),  control1: pt(128.5, 5.2),  control2: pt(131.0, 1.2))
+        p.addCurve(to: pt(135.5, 18.8), control1: pt(136.5, 3.2),  control2: pt(137.0, 9.8))
+        p.addCurve(to: pt(158.0, 28.2), control1: pt(143.5, 20.2), control2: pt(151.5, 23.8))
+        p.addCurve(to: pt(156.2, 34.6), control1: pt(160.0, 29.8), control2: pt(159.4, 33.4))
+        p.addCurve(to: pt(137.8, 36.2), control1: pt(150.6, 36.8), control2: pt(143.6, 36.8))
+        p.addCurve(to: pt(130.0, 57.2), control1: pt(134.2, 42.4), control2: pt(131.6, 49.4))
+        p.addCurve(to: pt(99.5, 86.2),  control1: pt(127.4, 71.4), control2: pt(116.2, 82.8))
+        p.addCurve(to: pt(70.2, 67.8),  control1: pt(84.5, 89.2),  control2: pt(71.8, 81.8))
+        p.addCurve(to: pt(72.5, 50.2),  control1: pt(69.4, 61.2),  control2: pt(70.4, 55.0))
+        p.closeSubpath()
+        // Eye & pouch cutouts
+        let eyeC = pt(142.0, 27.8)
+        let eyeR = 3.4 * scale
+        p.addEllipse(in: CGRect(x: eyeC.x - eyeR, y: eyeC.y - eyeR, width: eyeR * 2, height: eyeR * 2))
+        p.move(to: pt(120.8, 57.4))
+        p.addCurve(to: pt(93.0, 78.4),  control1: pt(116.0, 69.0), control2: pt(106.2, 76.4))
+        p.addCurve(to: pt(117.0, 57.0), control1: pt(96.8, 75.5),  control2: pt(108.4, 71.2))
+        p.addCurve(to: pt(120.8, 57.4), control1: pt(118.2, 55.0), control2: pt(121.4, 55.6))
+        p.closeSubpath()
+        // 3. Forepaw
+        p.move(to: pt(134.2, 47.4))
+        p.addLine(to: pt(146.2, 51.4))
+        p.addCurve(to: pt(148.0, 56.8), control1: pt(148.8, 52.2), control2: pt(149.4, 54.6))
+        p.addLine(to: pt(143.2, 63.4))
+        p.addCurve(to: pt(139.8, 62.0), control1: pt(142.0, 65.0), control2: pt(139.4, 64.2))
+        p.addLine(to: pt(141.6, 56.2))
+        p.addLine(to: pt(132.6, 54.4))
+        p.closeSubpath()
+        // 4. Hind leg
+        p.move(to: pt(94.0, 91.8))
+        p.addCurve(to: pt(107.6, 98.8), control1: pt(103.0, 90.2), control2: pt(110.5, 93.8))
+        p.addLine(to: pt(95.8, 108.4))
+        p.addLine(to: pt(124.2, 109.2))
+        p.addCurve(to: pt(124.0, 114.2), control1: pt(127.6, 109.3), control2: pt(128.0, 113.6))
+        p.addLine(to: pt(83.2, 114.2))
+        p.addCurve(to: pt(78.8, 104.6), control1: pt(77.2, 114.2), control2: pt(74.8, 109.2))
+        p.addLine(to: pt(91.6, 92.6))
+        p.addCurve(to: pt(94.0, 91.8), control1: pt(92.3, 92.0), control2: pt(93.2, 91.9))
+        p.closeSubpath()
+        return p
+    }
+
+    var body: some View {
+        Canvas { ctx, sz in
+            let path = kangarooPath(in: CGRect(origin: .zero, size: sz))
+            ctx.fill(path, with: .color(AppColors.brandMark), style: FillStyle(eoFill: true))
+        }
+        .frame(width: size, height: size)
+        .background(AppColors.bg)
+        .clipShape(RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous)
+                .stroke(AppColors.outline, lineWidth: 1)
+        )
     }
 }
 

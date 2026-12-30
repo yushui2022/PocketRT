@@ -361,6 +361,10 @@ public final class MainActivity extends Activity {
         LinearLayout left = new LinearLayout(this);
         left.setOrientation(LinearLayout.HORIZONTAL);
         left.setGravity(Gravity.CENTER_VERTICAL);
+        DesignSystem.BrandLogoView brandLogo = new DesignSystem.BrandLogoView(this);
+        LinearLayout.LayoutParams lpLogo = new LinearLayout.LayoutParams(dp(28), dp(28));
+        lpLogo.setMargins(0, 0, dp(AppSpacing.S8), 0);
+        left.addView(brandLogo, lpLogo);
         left.addView(tvBrand);
         LinearLayout.LayoutParams lpVer = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lpVer.setMargins(dp(AppSpacing.S8), 0, 0, 0);

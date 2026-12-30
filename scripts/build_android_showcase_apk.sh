@@ -25,18 +25,37 @@ if [[ ! -f "$SO_PATH" ]]; then
 fi
 
 rm -rf "$OUT_DIR"
-mkdir -p "$OUT_DIR/res/mipmap-xxhdpi" "$OUT_DIR/assets" "$OUT_DIR/gen" "$OUT_DIR/classes" "$OUT_DIR/dex" "$OUT_DIR/pkg/lib/arm64-v8a"
+mkdir -p \
+  "$OUT_DIR/res/mipmap-xhdpi" \
+  "$OUT_DIR/res/mipmap-xxhdpi" \
+  "$OUT_DIR/res/mipmap-xxxhdpi" \
+  "$OUT_DIR/res/mipmap-anydpi-v26" \
+  "$OUT_DIR/res/drawable-xxxhdpi" \
+  "$OUT_DIR/res/values" \
+  "$OUT_DIR/assets" "$OUT_DIR/gen" "$OUT_DIR/classes" "$OUT_DIR/dex" "$OUT_DIR/pkg/lib/arm64-v8a"
 
-# 1. Generate 144x144 launcher icon from docs/assets/pocketrt-icon.svg (falls back cleanly if qlmanage unavailable)
-ICON_PNG="$OUT_DIR/res/mipmap-xxhdpi/ic_launcher.png"
-if command -v qlmanage >/dev/null 2>&1 && [[ -f "$REPO_ROOT/docs/assets/pocketrt-icon.svg" ]]; then
-  qlmanage -t -s 144 -o "$OUT_DIR" "$REPO_ROOT/docs/assets/pocketrt-icon.svg" >/dev/null 2>&1 || true
-  if [[ -f "$OUT_DIR/pocketrt-icon.svg.png" ]]; then
-    mv "$OUT_DIR/pocketrt-icon.svg.png" "$ICON_PNG"
-  fi
+# 1. Generate optically centered high-DPI & Android Adaptive PocketRT Kangaroo launcher icons
+if command -v swift >/dev/null 2>&1 && [[ -f "$REPO_ROOT/scripts/render_app_icons.swift" ]]; then
+  env -u SDKROOT swift "$REPO_ROOT/scripts/render_app_icons.swift" "$OUT_DIR/res/mipmap-xhdpi/ic_launcher.png" 96
+  env -u SDKROOT swift "$REPO_ROOT/scripts/render_app_icons.swift" "$OUT_DIR/res/mipmap-xxhdpi/ic_launcher.png" 144
+  env -u SDKROOT swift "$REPO_ROOT/scripts/render_app_icons.swift" "$OUT_DIR/res/mipmap-xxxhdpi/ic_launcher.png" 192
+  env -u SDKROOT swift "$REPO_ROOT/scripts/render_app_icons.swift" "$OUT_DIR/res/drawable-xxxhdpi/ic_launcher_foreground.png" 432 --transparent
+  cat > "$OUT_DIR/res/values/ic_launcher_background.xml" <<'EOF'
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="ic_launcher_background">#FAFBFD</color>
+</resources>
+EOF
+  cat > "$OUT_DIR/res/mipmap-anydpi-v26/ic_launcher.xml" <<'EOF'
+<?xml version="1.0" encoding="utf-8"?>
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@color/ic_launcher_background"/>
+    <foreground android:drawable="@drawable/ic_launcher_foreground"/>
+</adaptive-icon>
+EOF
 fi
-if [[ ! -f "$ICON_PNG" ]]; then
-  python3 - "$ICON_PNG" <<'PY'
+if [[ ! -f "$OUT_DIR/res/mipmap-xxhdpi/ic_launcher.png" ]]; then
+  python3 - "$OUT_DIR/res/mipmap-xxhdpi/ic_launcher.png" <<'PY'
 import struct, zlib, sys
 w, h = 144, 144
 raw = bytearray()
@@ -44,10 +63,10 @@ for y in range(h):
     raw.append(0)
     for x in range(w):
         dx, dy = x - 72, y - 72
-        if dx*dx + dy*dy < 58*58:
-            raw.extend((249, 115, 22, 255))
+        if dx*dx + dy*dy < 52*52:
+            raw.extend((176, 67, 34, 255))
         else:
-            raw.extend((11, 15, 20, 255))
+            raw.extend((250, 251, 253, 255))
 def chunk(t, d):
     return struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d) & 0xffffffff)
 png = b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 6, 0, 0, 0)) + chunk(b'IDAT', zlib.compress(bytes(raw), 9)) + chunk(b'IEND', b'')

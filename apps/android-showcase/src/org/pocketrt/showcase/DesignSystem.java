@@ -65,6 +65,7 @@ public final class DesignSystem {
         public static final int ERROR              = Color.parseColor("#B91C1C");
         public static final int ERROR_CONTAINER    = Color.parseColor("#FEF2F2");
         public static final int CHART_SECONDARY    = Color.parseColor("#64748B");
+        public static final int BRAND_MARK         = Color.parseColor("#B04322");
         public static final int TRANSPARENT        = Color.TRANSPARENT;
     }
 
@@ -652,6 +653,89 @@ public final class DesignSystem {
             wrap.addView(div, lpDiv);
         }
         return wrap;
+    }
+
+    /** Native crisp vector PocketRT Kangaroo brand mark inside a 28dp 8dp-rounded Light badge. */
+    public static final class BrandLogoView extends View {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path rawPath = new Path();
+        private final Path drawPath = new Path();
+        private final android.graphics.Matrix matrix = new android.graphics.Matrix();
+
+        public BrandLogoView(Context ctx) {
+            super(ctx);
+            setBackground(box(ctx, AppColors.BG, AppColors.OUTLINE, AppRadius.TAG));
+            paint.setStyle(Paint.Style.FILL);
+            paint.setColor(AppColors.BRAND_MARK);
+
+            rawPath.setFillType(Path.FillType.EVEN_ODD);
+            // 1. Tail
+            rawPath.moveTo(73.5f, 75.5f);
+            rawPath.cubicTo(57.5f, 91.5f, 35.5f, 99.5f, 13.0f, 92.5f);
+            rawPath.cubicTo(6.5f, 90.5f, 2.5f, 85.2f, 2.0f, 79.8f);
+            rawPath.cubicTo(7.5f, 82.8f, 14.5f, 84.0f, 22.5f, 82.6f);
+            rawPath.cubicTo(39.5f, 79.8f, 55.2f, 69.5f, 67.8f, 53.0f);
+            rawPath.cubicTo(67.0f, 61.8f, 69.2f, 69.8f, 73.5f, 75.5f);
+            rawPath.close();
+            // 2. Body + ears + snout
+            rawPath.moveTo(72.5f, 50.2f);
+            rawPath.cubicTo(83.5f, 38.2f, 98.5f, 32.2f, 114.5f, 30.5f);
+            rawPath.cubicTo(119.5f, 26.5f, 122.5f, 20.8f, 123.0f, 15.8f);
+            rawPath.cubicTo(118.4f, 10.2f, 114.0f, 4.8f, 115.0f, 2.2f);
+            rawPath.cubicTo(116.5f, 0.2f, 122.0f, 2.8f, 127.5f, 11.8f);
+            rawPath.cubicTo(128.5f, 5.2f, 131.0f, 1.2f, 134.0f, 2.2f);
+            rawPath.cubicTo(136.5f, 3.2f, 137.0f, 9.8f, 135.5f, 18.8f);
+            rawPath.cubicTo(143.5f, 20.2f, 151.5f, 23.8f, 158.0f, 28.2f);
+            rawPath.cubicTo(160.0f, 29.8f, 159.4f, 33.4f, 156.2f, 34.6f);
+            rawPath.cubicTo(150.6f, 36.8f, 143.6f, 36.8f, 137.8f, 36.2f);
+            rawPath.cubicTo(134.2f, 42.4f, 131.6f, 49.4f, 130.0f, 57.2f);
+            rawPath.cubicTo(127.4f, 71.4f, 116.2f, 82.8f, 99.5f, 86.2f);
+            rawPath.cubicTo(84.5f, 89.2f, 71.8f, 81.8f, 70.2f, 67.8f);
+            rawPath.cubicTo(69.4f, 61.2f, 70.4f, 55.0f, 72.5f, 50.2f);
+            rawPath.close();
+            // Eye & pouch cutouts
+            rawPath.addCircle(142.0f, 27.8f, 3.4f, Path.Direction.CW);
+            rawPath.moveTo(120.8f, 57.4f);
+            rawPath.cubicTo(116.0f, 69.0f, 106.2f, 76.4f, 93.0f, 78.4f);
+            rawPath.cubicTo(96.8f, 75.5f, 108.4f, 71.2f, 117.0f, 57.0f);
+            rawPath.cubicTo(118.2f, 55.0f, 121.4f, 55.6f, 120.8f, 57.4f);
+            rawPath.close();
+            // 3. Forepaw
+            rawPath.moveTo(134.2f, 47.4f);
+            rawPath.lineTo(146.2f, 51.4f);
+            rawPath.cubicTo(148.8f, 52.2f, 149.4f, 54.6f, 148.0f, 56.8f);
+            rawPath.lineTo(143.2f, 63.4f);
+            rawPath.cubicTo(142.0f, 65.0f, 139.4f, 64.2f, 139.8f, 62.0f);
+            rawPath.lineTo(141.6f, 56.2f);
+            rawPath.lineTo(132.6f, 54.4f);
+            rawPath.close();
+            // 4. Hind leg
+            rawPath.moveTo(94.0f, 91.8f);
+            rawPath.cubicTo(103.0f, 90.2f, 110.5f, 93.8f, 107.6f, 98.8f);
+            rawPath.lineTo(95.8f, 108.4f);
+            rawPath.lineTo(124.2f, 109.2f);
+            rawPath.cubicTo(127.6f, 109.3f, 128.0f, 113.6f, 124.0f, 114.2f);
+            rawPath.lineTo(83.2f, 114.2f);
+            rawPath.cubicTo(77.2f, 114.2f, 74.8f, 109.2f, 78.8f, 104.6f);
+            rawPath.lineTo(91.6f, 92.6f);
+            rawPath.cubicTo(92.3f, 92.0f, 93.2f, 91.9f, 94.0f, 91.8f);
+            rawPath.close();
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            float w = getWidth();
+            float h = getHeight();
+            if (w <= 0 || h <= 0) return;
+            float scale = (Math.min(w, h) * 0.78f) / 157.4f;
+            matrix.reset();
+            matrix.postScale(scale, scale);
+            matrix.postTranslate(w * 0.50f - 80.7f * scale, h * 0.51f - 57.85f * scale);
+            rawPath.transform(matrix, drawPath);
+            drawPath.setFillType(Path.FillType.EVEN_ODD);
+            canvas.drawPath(drawPath, paint);
+        }
     }
 
     /**
