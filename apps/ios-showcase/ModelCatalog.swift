@@ -52,6 +52,8 @@ final class EngineManager: ObservableObject {
     @Published var skipThinking: Bool = true
     @Published var enableSpeculative: Bool = true
     @Published var kvQuantMode: UInt32 = 0 // 0=AUTO, 1=Q8_0, 2=Q4_0
+    @Published var temperature: Float = 0.0
+    @Published var systemPrompt: String = ""
     @Published var isLoadingModel: Bool = false
     @Published var isRunning: Bool = false
     @Published var loadedModelID: String?
@@ -77,6 +79,7 @@ final class EngineManager: ObservableObject {
     private let worker = DispatchQueue(label: "org.pocketrt.showcase.worker", qos: .userInitiated)
     private let native = NativeHolder()
     private var telemetryTimer: Timer?
+    private var memWarnObserver: NSObjectProtocol?
 
     init() {
         var mBuf = [CChar](repeating: 0, count: 64)
@@ -89,10 +92,22 @@ final class EngineManager: ObservableObject {
         telemetryTimer = Timer.scheduledTimer(withTimeInterval: 0.75, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refreshMemory() }
         }
+        memWarnObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, !self.isRunning else { return }
+                self.trimUnusedKV()
+                self.statusLine = "Memory pressure · Trimmed unused KV pages"
+            }
+        }
     }
 
     deinit {
         telemetryTimer?.invalidate()
+        if let obs = memWarnObserver { NotificationCenter.default.removeObserver(obs) }
         let holder = native
         worker.sync {
             if let s = holder.sessionPtr { prt_session_destroy(s); holder.sessionPtr = nil }
@@ -332,7 +347,10 @@ final class EngineManager: ObservableObject {
         jsonSchema: String? = nil,
         maxTokens: UInt32 = 96,
         streamToUI: Bool = true,
-        continueConversation: Bool = false
+        continueConversation: Bool = false,
+        temperatureOverride: Float? = nil,
+        systemPromptOverride: String? = nil,
+        onTokenStream: (@Sendable (String) -> Void)? = nil
     ) async -> (text: String, telemetry: RunTelemetry) {
         guard let model = selectedModel else {
             statusLine = "No GGUF model found in Documents/"
@@ -345,12 +363,15 @@ final class EngineManager: ObservableObject {
         let jumpAhead = useJumpAhead
         let skipThink = skipThinking
         let useSpec = enableSpeculative
+        let temp = temperatureOverride ?? temperature
+        let sysTxt = (systemPromptOverride ?? systemPrompt).trimmingCharacters(in: .whitespacesAndNewlines)
         let modelIdLow = model.id.lowercased()
         let isThinkingFamily = modelIdLow.contains("qwen3") || modelIdLow.contains("qwen4") ||
                                modelIdLow.contains("minicpm") || (!model.isMultimodal && !modelIdLow.contains("lfm2") && !modelIdLow.contains("smolvlm"))
         let effectivePrompt: String
         if jsonSchema == nil && isThinkingFamily && !prompt.contains("<|im_start|>") {
-            effectivePrompt = "<|im_start|>user\n\(prompt)<|im_end|>\n<|im_start|>assistant\n" + (skipThink ? "<think>\n\n</think>\n\n" : "")
+            let sysPrefix = (!continueConversation && !sysTxt.isEmpty) ? "<|im_start|>system\n\(sysTxt)<|im_end|>\n" : ""
+            effectivePrompt = "\(sysPrefix)<|im_start|>user\n\(prompt)<|im_end|>\n<|im_start|>assistant\n" + (skipThink ? "<think>\n\n</think>\n\n" : "")
         } else {
             effectivePrompt = prompt
         }
@@ -383,15 +404,17 @@ final class EngineManager: ObservableObject {
         final class StreamBox: @unchecked Sendable {
             weak var mgr: EngineManager?
             let streamToUI: Bool
+            let onToken: (@Sendable (String) -> Void)?
             var acc = ""
             var startSec: Double = 0
             var prevSec: Double = 0
             var ttftMs: Double = 0
             var hasFirst: Bool = false
             var itlMs: [Double] = []
-            init(_ m: EngineManager, _ streamUI: Bool, _ cap: Int) {
+            init(_ m: EngineManager, _ streamUI: Bool, _ cap: Int, _ onToken: (@Sendable (String) -> Void)?) {
                 self.mgr = m
                 self.streamToUI = streamUI
+                self.onToken = onToken
                 self.itlMs.reserveCapacity(cap)
             }
         }
@@ -399,7 +422,7 @@ final class EngineManager: ObservableObject {
             let buf: CVPixelBuffer?
             init(_ b: CVPixelBuffer?) { self.buf = b }
         }
-        let box = StreamBox(self, streamToUI, Int(maxTokens) + 16)
+        let box = StreamBox(self, streamToUI, Int(maxTokens) + 16, onTokenStream)
         let pbBox = PixelBufBox(pixelBuffer)
         let rgbaCopy = rgbaData
         let wCopy = imgW, hCopy = imgH
@@ -417,7 +440,7 @@ final class EngineManager: ObservableObject {
 
                 var opts = prt_default_generation_options()
                 opts.max_new_tokens = maxTokens
-                opts.temperature = 0.0
+                opts.temperature = temp
                 opts.enable_jump_ahead_fsm = jumpAhead
                 opts.enable_speculative_decode = useSpec && (jsonSchema == nil)
                 opts.continue_conversation = continueConversation
@@ -440,12 +463,15 @@ final class EngineManager: ObservableObject {
                         b.itlMs.append(max(0.05, (now - b.prevSec) * 1000.0))
                     }
                     b.prevSec = now
-                    if b.streamToUI {
+                    if b.streamToUI || b.onToken != nil {
                         let piece = String(cString: tokPtr)
-                        b.acc += piece
-                        let snapshot = b.acc
-                        Task { @MainActor in
-                            b.mgr?.streamedText = snapshot
+                        if let extCb = b.onToken { extCb(piece) }
+                        if b.streamToUI {
+                            b.acc += piece
+                            let snapshot = b.acc
+                            Task { @MainActor in
+                                b.mgr?.streamedText = snapshot
+                            }
                         }
                     }
                     return true

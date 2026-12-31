@@ -1,0 +1,138 @@
+import Foundation
+
+struct PersistedChatMessage: Codable, Identifiable, Equatable {
+    let id: UUID
+    let isUser: Bool
+    var text: String
+    var modelName: String
+    var tokPerSec: Double
+    var generatedTokens: UInt32
+    var ttftMs: Double
+    var wasCancelled: Bool
+}
+
+struct ChatSessionRecord: Codable, Identifiable, Equatable {
+    let id: UUID
+    var title: String
+    var updatedAt: TimeInterval
+    var modelName: String
+    var messages: [PersistedChatMessage]
+}
+
+/// Atomic local JSON persistence for multi-session offline chat history (zero external deps).
+@MainActor
+final class ChatStore: ObservableObject {
+    @Published var sessions: [ChatSessionRecord] = []
+    @Published var activeSessionID: UUID
+
+    private let storeURL: URL
+
+    init() {
+        let fm = FileManager.default
+        let base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let dir = base.appendingPathComponent("PocketRT", isDirectory: true)
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        self.storeURL = dir.appendingPathComponent("chat_sessions.json")
+
+        let loaded = Self.loadFromDisk(url: storeURL)
+        if let first = loaded.first {
+            self.sessions = loaded
+            self.activeSessionID = first.id
+        } else {
+            let fresh = ChatSessionRecord(
+                id: UUID(),
+                title: "New Chat",
+                updatedAt: Date().timeIntervalSince1970,
+                modelName: "",
+                messages: []
+            )
+            self.sessions = [fresh]
+            self.activeSessionID = fresh.id
+        }
+    }
+
+    var activeSession: ChatSessionRecord {
+        sessions.first(where: { $0.id == activeSessionID }) ?? sessions[0]
+    }
+
+    func createNewSession(modelName: String) -> ChatSessionRecord {
+        // Reuse current session if it is already empty
+        if let cur = sessions.first(where: { $0.id == activeSessionID }), cur.messages.isEmpty {
+            return cur
+        }
+        let fresh = ChatSessionRecord(
+            id: UUID(),
+            title: "New Chat",
+            updatedAt: Date().timeIntervalSince1970,
+            modelName: modelName,
+            messages: []
+        )
+        sessions.insert(fresh, at: 0)
+        if sessions.count > 40 { sessions.removeLast() }
+        activeSessionID = fresh.id
+        persist()
+        return fresh
+    }
+
+    func selectSession(_ id: UUID) {
+        if sessions.contains(where: { $0.id == id }) {
+            activeSessionID = id
+        }
+    }
+
+    func deleteSession(_ id: UUID) {
+        sessions.removeAll(where: { $0.id == id })
+        if sessions.isEmpty {
+            let fresh = ChatSessionRecord(
+                id: UUID(),
+                title: "New Chat",
+                updatedAt: Date().timeIntervalSince1970,
+                modelName: "",
+                messages: []
+            )
+            sessions = [fresh]
+            activeSessionID = fresh.id
+        } else if activeSessionID == id {
+            activeSessionID = sessions[0].id
+        }
+        persist()
+    }
+
+    func updateActive(messages: [PersistedChatMessage], modelName: String) {
+        guard let idx = sessions.firstIndex(where: { $0.id == activeSessionID }) else { return }
+        sessions[idx].messages = messages
+        sessions[idx].updatedAt = Date().timeIntervalSince1970
+        if !modelName.isEmpty { sessions[idx].modelName = modelName }
+        if let firstUser = messages.first(where: { $0.isUser }) {
+            let clean = firstUser.text
+                .replacingOccurrences(of: "\n", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !clean.isEmpty {
+                sessions[idx].title = clean.count > 36 ? String(clean.prefix(36)) + "…" : clean
+            }
+        }
+        // Keep most recently updated session on top
+        let updated = sessions.remove(at: idx)
+        sessions.insert(updated, at: 0)
+        persist()
+    }
+
+    private func persist() {
+        let snap = sessions
+        let url = storeURL
+        DispatchQueue.global(qos: .utility).async {
+            if let data = try? JSONEncoder().encode(snap) {
+                try? data.write(to: url, options: .atomic)
+            }
+        }
+    }
+
+    private static func loadFromDisk(url: URL) -> [ChatSessionRecord] {
+        guard let data = try? Data(contentsOf: url),
+              let decoded = try? JSONDecoder().decode([ChatSessionRecord].self, from: data) else {
+            return []
+        }
+        return decoded
+    }
+}

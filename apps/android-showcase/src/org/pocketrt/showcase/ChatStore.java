@@ -1,0 +1,227 @@
+package org.pocketrt.showcase;
+
+import android.content.Context;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.UUID;
+
+/**
+ * Atomic local JSON multi-session conversation store (zero external dependencies).
+ * Persists chats in app-private filesDir/chat_sessions.json so history survives app restarts.
+ */
+public final class ChatStore {
+
+    public static final class StoredMessage {
+        public final boolean isUser;
+        public String text;
+        public final String modelName;
+        public double tokPerSec;
+        public int genTokens;
+        public double ttftMs;
+        public boolean cancelled;
+
+        public StoredMessage(boolean isUser, String text, String modelName) {
+            this.isUser = isUser;
+            this.text = text;
+            this.modelName = modelName;
+        }
+    }
+
+    public static final class Session {
+        public final String id;
+        public String title;
+        public long updatedAtMs;
+        public String modelName;
+        public final List<StoredMessage> messages = new ArrayList<>();
+
+        public Session(String id, String title, long updatedAtMs, String modelName) {
+            this.id = id;
+            this.title = title;
+            this.updatedAtMs = updatedAtMs;
+            this.modelName = modelName;
+        }
+    }
+
+    private final File file;
+    private final List<Session> sessions = new ArrayList<>();
+    private String activeId;
+
+    public ChatStore(Context ctx) {
+        this.file = new File(ctx.getFilesDir(), "chat_sessions.json");
+        loadFromDisk();
+        if (sessions.isEmpty()) {
+            Session s = new Session(UUID.randomUUID().toString(), "New Chat", System.currentTimeMillis(), "");
+            sessions.add(s);
+            activeId = s.id;
+        } else {
+            activeId = sessions.get(0).id;
+        }
+    }
+
+    public List<Session> getSessions() {
+        return sessions;
+    }
+
+    public String getActiveId() {
+        return activeId;
+    }
+
+    public Session getActiveSession() {
+        for (Session s : sessions) {
+            if (s.id.equals(activeId)) return s;
+        }
+        return sessions.get(0);
+    }
+
+    public Session createNewSession(String modelName) {
+        Session cur = getActiveSession();
+        if (cur.messages.isEmpty()) return cur;
+        Session fresh = new Session(UUID.randomUUID().toString(), "New Chat", System.currentTimeMillis(), modelName);
+        sessions.add(0, fresh);
+        while (sessions.size() > 40) sessions.remove(sessions.size() - 1);
+        activeId = fresh.id;
+        saveToDisk();
+        return fresh;
+    }
+
+    public void selectSession(String id) {
+        for (Session s : sessions) {
+            if (s.id.equals(id)) {
+                activeId = id;
+                return;
+            }
+        }
+    }
+
+    public void deleteSession(String id) {
+        for (int i = 0; i < sessions.size(); ++i) {
+            if (sessions.get(i).id.equals(id)) {
+                sessions.remove(i);
+                break;
+            }
+        }
+        if (sessions.isEmpty()) {
+            Session fresh = new Session(UUID.randomUUID().toString(), "New Chat", System.currentTimeMillis(), "");
+            sessions.add(fresh);
+            activeId = fresh.id;
+        } else if (activeId.equals(id)) {
+            activeId = sessions.get(0).id;
+        }
+        saveToDisk();
+    }
+
+    public void updateActive(List<StoredMessage> msgs, String modelName) {
+        Session target = null;
+        int idx = -1;
+        for (int i = 0; i < sessions.size(); ++i) {
+            if (sessions.get(i).id.equals(activeId)) {
+                target = sessions.get(i);
+                idx = i;
+                break;
+            }
+        }
+        if (target == null) return;
+        target.messages.clear();
+        target.messages.addAll(msgs);
+        target.updatedAtMs = System.currentTimeMillis();
+        if (modelName != null && !modelName.isEmpty()) target.modelName = modelName;
+        for (StoredMessage m : msgs) {
+            if (m.isUser && m.text != null) {
+                String clean = m.text.replace('\n', ' ').trim();
+                if (!clean.isEmpty()) {
+                    target.title = clean.length() > 36 ? clean.substring(0, 36) + "…" : clean;
+                    break;
+                }
+            }
+        }
+        if (idx > 0) {
+            sessions.remove(idx);
+            sessions.add(0, target);
+        }
+        saveToDisk();
+    }
+
+    private void loadFromDisk() {
+        if (!file.isFile()) return;
+        try (FileInputStream fis = new FileInputStream(file)) {
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int r;
+            while ((r = fis.read(buf)) > 0) bos.write(buf, 0, r);
+            JSONArray arr = new JSONArray(bos.toString("UTF-8"));
+            for (int i = 0; i < arr.length(); ++i) {
+                JSONObject o = arr.optJSONObject(i);
+                if (o == null) continue;
+                Session s = new Session(
+                        o.optString("id", UUID.randomUUID().toString()),
+                        o.optString("title", "New Chat"),
+                        o.optLong("updatedAtMs", System.currentTimeMillis()),
+                        o.optString("modelName", ""));
+                JSONArray mArr = o.optJSONArray("messages");
+                if (mArr != null) {
+                    for (int j = 0; j < mArr.length(); ++j) {
+                        JSONObject mo = mArr.optJSONObject(j);
+                        if (mo == null) continue;
+                        StoredMessage sm = new StoredMessage(
+                                mo.optBoolean("isUser", false),
+                                mo.optString("text", ""),
+                                mo.optString("modelName", ""));
+                        sm.tokPerSec = mo.optDouble("tokPerSec", 0);
+                        sm.genTokens = mo.optInt("genTokens", 0);
+                        sm.ttftMs = mo.optDouble("ttftMs", 0);
+                        sm.cancelled = mo.optBoolean("cancelled", false);
+                        s.messages.add(sm);
+                    }
+                }
+                sessions.add(s);
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private void saveToDisk() {
+        try {
+            JSONArray arr = new JSONArray();
+            for (Session s : sessions) {
+                JSONObject o = new JSONObject();
+                o.put("id", s.id);
+                o.put("title", s.title);
+                o.put("updatedAtMs", s.updatedAtMs);
+                o.put("modelName", s.modelName);
+                JSONArray mArr = new JSONArray();
+                for (StoredMessage m : s.messages) {
+                    JSONObject mo = new JSONObject();
+                    mo.put("isUser", m.isUser);
+                    mo.put("text", m.text);
+                    mo.put("modelName", m.modelName);
+                    mo.put("tokPerSec", m.tokPerSec);
+                    mo.put("genTokens", m.genTokens);
+                    mo.put("ttftMs", m.ttftMs);
+                    mo.put("cancelled", m.cancelled);
+                    mArr.put(mo);
+                }
+                o.put("messages", mArr);
+                arr.put(o);
+            }
+            File tmp = new File(file.getParentFile(), "chat_sessions.json.tmp");
+            try (FileOutputStream fos = new FileOutputStream(tmp)) {
+                fos.write(arr.toString().getBytes(StandardCharsets.UTF_8));
+                fos.getFD().sync();
+            }
+            if (!tmp.renameTo(file)) {
+                try (FileOutputStream fos = new FileOutputStream(file)) {
+                    fos.write(arr.toString().getBytes(StandardCharsets.UTF_8));
+                }
+                tmp.delete();
+            }
+        } catch (Throwable ignored) {}
+    }
+}

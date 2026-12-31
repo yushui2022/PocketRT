@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// PocketRT Enterprise Design System Tokens & Primitives (iOS / SwiftUI).
 ///
@@ -620,6 +621,171 @@ struct AppThinkDisclosure: View {
             }
         }
         .padding(AppSpacing.s12)
+        .background(AppColors.bg)
+        .clipShape(RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
+                .stroke(AppColors.outline, lineWidth: 1)
+        )
+    }
+}
+
+/// Lightweight native Markdown & fenced-code-block renderer for Enterprise Light chat bubbles.
+struct AppMarkdownView: View {
+    let text: String
+
+    private enum Segment: Identifiable {
+        case prose(id: Int, text: String)
+        case code(id: Int, lang: String, body: String)
+
+        var id: Int {
+            switch self {
+            case .prose(let id, _), .code(let id, _, _): return id
+            }
+        }
+    }
+
+    private func parseSegments(_ raw: String) -> [Segment] {
+        var out: [Segment] = []
+        let lines = raw.components(separatedBy: "\n")
+        var inCode = false
+        var codeLang = ""
+        var acc: [String] = []
+        var nextId = 0
+
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("```") {
+                if !inCode {
+                    if !acc.isEmpty {
+                        out.append(.prose(id: nextId, text: acc.joined(separator: "\n")))
+                        nextId += 1
+                        acc.removeAll()
+                    }
+                    inCode = true
+                    codeLang = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+                } else {
+                    out.append(.code(id: nextId, lang: codeLang.isEmpty ? "code" : codeLang, body: acc.joined(separator: "\n")))
+                    nextId += 1
+                    acc.removeAll()
+                    inCode = false
+                    codeLang = ""
+                }
+            } else {
+                acc.append(line)
+            }
+        }
+        if !acc.isEmpty {
+            if inCode {
+                out.append(.code(id: nextId, lang: codeLang.isEmpty ? "code" : codeLang, body: acc.joined(separator: "\n")))
+            } else {
+                out.append(.prose(id: nextId, text: acc.joined(separator: "\n")))
+            }
+        }
+        return out
+    }
+
+    var body: some View {
+        let segs = parseSegments(text)
+        VStack(alignment: .leading, spacing: AppSpacing.s12) {
+            ForEach(segs) { seg in
+                switch seg {
+                case .code(_, let lang, let body):
+                    AppCodeBlockView(language: lang, code: body)
+                case .prose(_, let prose):
+                    proseBlock(prose)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder
+    private func proseBlock(_ prose: String) -> some View {
+        let lines = prose.components(separatedBy: "\n")
+        VStack(alignment: .leading, spacing: AppSpacing.s4) {
+            ForEach(Array(lines.enumerated()), id: \.offset) { _, rawLine in
+                let line = rawLine.trimmingCharacters(in: .whitespaces)
+                if line.isEmpty {
+                    Spacer().frame(height: AppSpacing.s4)
+                } else if line.hasPrefix("### ") {
+                    inlineText(String(line.dropFirst(4)))
+                        .font(Font.system(size: 15, weight: .semibold))
+                        .foregroundColor(AppColors.onSurface)
+                        .padding(.top, AppSpacing.s4)
+                } else if line.hasPrefix("## ") {
+                    inlineText(String(line.dropFirst(3)))
+                        .font(Font.system(size: 16, weight: .semibold))
+                        .foregroundColor(AppColors.onSurface)
+                        .padding(.top, AppSpacing.s4)
+                } else if line.hasPrefix("# ") {
+                    inlineText(String(line.dropFirst(2)))
+                        .font(AppType.title)
+                        .foregroundColor(AppColors.onSurface)
+                        .padding(.top, AppSpacing.s4)
+                } else if line.hasPrefix("- ") || line.hasPrefix("* ") {
+                    HStack(alignment: .top, spacing: AppSpacing.s8) {
+                        Text("•")
+                            .font(AppType.body)
+                            .foregroundColor(AppColors.onSurfaceVariant)
+                        inlineText(String(line.dropFirst(2)))
+                            .font(AppType.body)
+                            .foregroundColor(AppColors.onSurface)
+                            .lineSpacing(4)
+                    }
+                } else {
+                    inlineText(rawLine)
+                        .font(AppType.body)
+                        .foregroundColor(AppColors.onSurface)
+                        .lineSpacing(4)
+                }
+            }
+        }
+        .textSelection(.enabled)
+    }
+
+    private func inlineText(_ s: String) -> Text {
+        if let attr = try? AttributedString(markdown: s, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)) {
+            return Text(attr)
+        }
+        return Text(s)
+    }
+}
+
+private struct AppCodeBlockView: View {
+    let language: String
+    let code: String
+    @State private var copied = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text(language)
+                    .font(Font.system(size: 11, weight: .medium, design: .monospaced))
+                    .foregroundColor(AppColors.onSurfaceVariant)
+                Spacer()
+                Button(copied ? "Copied" : "Copy") {
+                    UIPasteboard.general.string = code
+                    copied = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { copied = false }
+                }
+                .font(AppType.caption)
+                .foregroundColor(copied ? AppColors.success : AppColors.onSurfaceVariant)
+            }
+            .padding(.horizontal, AppSpacing.s12)
+            .padding(.vertical, AppSpacing.s8)
+            .background(AppColors.surfaceHigh)
+
+            AppDivider()
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                Text(code)
+                    .font(.system(size: 12, weight: .regular, design: .monospaced))
+                    .foregroundColor(AppColors.onSurface)
+                    .textSelection(.enabled)
+                    .padding(AppSpacing.s12)
+            }
+        }
         .background(AppColors.bg)
         .clipShape(RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous))
         .overlay(

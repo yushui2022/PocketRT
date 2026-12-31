@@ -36,6 +36,8 @@ env -u SDKROOT xcrun swiftc -target arm64-apple-ios16.4 -sdk "${IOS_SDK}" -O \
     -I "${ROOT_DIR}/core/include" \
     "${ROOT_DIR}/apps/ios-showcase/DesignSystem.swift" \
     "${ROOT_DIR}/apps/ios-showcase/ModelCatalog.swift" \
+    "${ROOT_DIR}/apps/ios-showcase/ChatStore.swift" \
+    "${ROOT_DIR}/apps/ios-showcase/LocalApiServer.swift" \
     "${ROOT_DIR}/apps/ios-showcase/ChatView.swift" \
     "${ROOT_DIR}/apps/ios-showcase/CameraHUDView.swift" \
     "${ROOT_DIR}/apps/ios-showcase/ReceiptExtractorView.swift" \
@@ -45,7 +47,7 @@ env -u SDKROOT xcrun swiftc -target arm64-apple-ios16.4 -sdk "${IOS_SDK}" -O \
     "${OUT_ROOT}/ios-arm64/libpocketrt.a" \
     -lc++ -lz -Xlinker -dead_strip \
     -framework SwiftUI -framework UIKit -framework Foundation -framework Combine \
-    -framework AVFoundation -framework PhotosUI -framework UniformTypeIdentifiers \
+    -framework AVFoundation -framework PhotosUI -framework UniformTypeIdentifiers -framework Network \
     -framework CoreGraphics -framework CoreVideo -framework Metal -framework CoreML -framework Accelerate \
     -o "${APP_DIR}/PocketRTShowcase"
 

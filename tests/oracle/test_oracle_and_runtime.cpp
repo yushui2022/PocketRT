@@ -1772,6 +1772,104 @@ void test_sparse_moe_and_qwen4_oracle() {
     }
 }
 
+void test_corrupt_gguf_hardening() {
+    std::printf("\n[11/11] Hostile & Corrupt GGUF Crash-Proofing Suite\n");
+    auto write_tmp = [](const char* suffix, const std::vector<uint8_t>& data) -> std::string {
+        std::string p = std::string("/tmp/pocketrt_corrupt_") + suffix + ".gguf";
+        FILE* fp = std::fopen(p.c_str(), "wb");
+        if (fp) {
+            if (!data.empty()) std::fwrite(data.data(), 1, data.size(), fp);
+            std::fclose(fp);
+        }
+        return p;
+    };
+    auto append_u32 = [](std::vector<uint8_t>& b, uint32_t v) {
+        const auto* p = reinterpret_cast<const uint8_t*>(&v);
+        b.insert(b.end(), p, p + 4);
+    };
+    auto append_u64 = [](std::vector<uint8_t>& b, uint64_t v) {
+        const auto* p = reinterpret_cast<const uint8_t*>(&v);
+        b.insert(b.end(), p, p + 8);
+    };
+
+    // 1. Bad magic
+    {
+        std::vector<uint8_t> buf(64, 0xAB);
+        std::string p = write_tmp("bad_magic", buf);
+        GGUFModelFile f;
+        CHECK(f.open_mmap(p.c_str()) == PRT_ERR_CORRUPT_GGUF, "bad magic must fail cleanly");
+    }
+    // 2. Huge n_tensors OOM bomb (0xFFFFFFFFFFFF in 64-byte file)
+    {
+        std::vector<uint8_t> buf;
+        append_u32(buf, 0x46554747u); append_u32(buf, 3u);
+        append_u64(buf, 0x0000FFFFFFFFFFFFULL); append_u64(buf, 0ULL);
+        buf.resize(64, 0);
+        std::string p = write_tmp("oom_tensors", buf);
+        GGUFModelFile f;
+        CHECK(f.open_mmap(p.c_str()) == PRT_ERR_CORRUPT_GGUF, "huge n_tensors must fail without OOM");
+    }
+    // 3. Huge ARRAY count OOM bomb (60M strings in 80-byte file)
+    {
+        std::vector<uint8_t> buf;
+        append_u32(buf, 0x46554747u); append_u32(buf, 3u);
+        append_u64(buf, 0ULL); append_u64(buf, 1ULL);
+        append_u64(buf, 1ULL); buf.push_back('k');
+        append_u32(buf, static_cast<uint32_t>(GGUFMetaType::ARRAY));
+        append_u32(buf, static_cast<uint32_t>(GGUFMetaType::STRING));
+        append_u64(buf, 60000000ULL);
+        buf.resize(96, 0);
+        std::string p = write_tmp("oom_array", buf);
+        GGUFModelFile f;
+        CHECK(f.open_mmap(p.c_str()) == PRT_ERR_CORRUPT_GGUF, "huge array count must fail without OOM");
+    }
+    // 4. Deep nested ARRAY stack-overflow bomb (depth=32)
+    {
+        std::vector<uint8_t> buf;
+        append_u32(buf, 0x46554747u); append_u32(buf, 3u);
+        append_u64(buf, 0ULL); append_u64(buf, 1ULL);
+        append_u64(buf, 1ULL); buf.push_back('r');
+        append_u32(buf, static_cast<uint32_t>(GGUFMetaType::ARRAY));
+        for (int d = 0; d < 32; ++d) {
+            append_u32(buf, static_cast<uint32_t>(GGUFMetaType::ARRAY));
+            append_u64(buf, 1ULL);
+        }
+        buf.resize(buf.size() + 64, 0);
+        std::string p = write_tmp("deep_array", buf);
+        GGUFModelFile f;
+        CHECK(f.open_mmap(p.c_str()) == PRT_ERR_CORRUPT_GGUF, "deep nested array must fail cleanly");
+    }
+    // 5. Tensor offset wraparound (UINT64_MAX - 8 + byte_size overflows uint64_t)
+    {
+        std::vector<uint8_t> buf;
+        append_u32(buf, 0x46554747u); append_u32(buf, 3u);
+        append_u64(buf, 1ULL); append_u64(buf, 0ULL);
+        append_u64(buf, 1ULL); buf.push_back('w');
+        append_u32(buf, 1u); append_u64(buf, 32ULL);
+        append_u32(buf, static_cast<uint32_t>(TensorType::F32));
+        append_u64(buf, UINT64_MAX - 8ULL);
+        buf.resize(256, 0);
+        std::string p = write_tmp("offset_wrap", buf);
+        GGUFModelFile f;
+        CHECK(f.open_mmap(p.c_str()) == PRT_ERR_CORRUPT_GGUF, "offset wraparound must fail cleanly");
+    }
+    // 6. Tensor dims multiplication overflow (2^33 * 2^33 wraps to 0)
+    {
+        std::vector<uint8_t> buf;
+        append_u32(buf, 0x46554747u); append_u32(buf, 3u);
+        append_u64(buf, 1ULL); append_u64(buf, 0ULL);
+        append_u64(buf, 1ULL); buf.push_back('d');
+        append_u32(buf, 2u); append_u64(buf, 1ULL << 33); append_u64(buf, 1ULL << 33);
+        append_u32(buf, static_cast<uint32_t>(TensorType::F32));
+        append_u64(buf, 0ULL);
+        buf.resize(256, 0);
+        std::string p = write_tmp("dims_overflow", buf);
+        GGUFModelFile f;
+        CHECK(f.open_mmap(p.c_str()) == PRT_ERR_CORRUPT_GGUF, "dims overflow must fail cleanly");
+    }
+    std::printf("  PASS Corrupt GGUF  | 6/6 hostile GGUF payloads rejected cleanly (0 crashes, 0 OOM)\n");
+}
+
 } // namespace
 
 int main() {
@@ -1786,9 +1884,10 @@ int main() {
     test_lossless_speculative_decoding();
     test_incremental_multiturn_conversation();
     test_sparse_moe_and_qwen4_oracle();
+    test_corrupt_gguf_hardening();
 
     if (g_failures == 0) {
-        std::printf("\nALL 10 POCKETRT ORACLE & RUNTIME SUITES PASSED (0 failures).\n");
+        std::printf("\nALL 11 POCKETRT ORACLE & RUNTIME SUITES PASSED (0 failures).\n");
         return 0;
     }
     std::fprintf(stderr, "\nFAILED with %d error(s).\n", g_failures);
