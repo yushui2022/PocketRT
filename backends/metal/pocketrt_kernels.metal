@@ -1894,6 +1894,10 @@ struct QkRopeKvParams {
     int   sect_dims;
     float theta;
     float eps;
+    uint  rope_scaling_type;
+    uint  rope_orig_ctx;
+    float rope_scaling_factor;
+    uint  _pad0;
 };
 
 inline void quant_write_kv_head(
@@ -1958,6 +1962,27 @@ inline void quant_write_kv_head(
     }
 }
 
+inline float rope_inv_freq_msl(
+    uint i,
+    uint rope_dims,
+    float theta,
+    uint scaling_type,
+    float factor,
+    uint orig_ctx
+) {
+    const float base = pow(theta, -2.0f * float(i) / float(rope_dims));
+    if (scaling_type == 0u || factor <= 1.0f) return base;
+    if (scaling_type == 1u) return base / factor;
+    const float kTwoPi   = 6.28318530717958647692f;
+    const float l_orig   = float(orig_ctx > 0u ? orig_ctx : 4096u);
+    const float log_base = 2.0f * log(theta);
+    const float d_f      = float(rope_dims);
+    const float low  = max(0.0f, floor(d_f * log(l_orig / (32.0f * kTwoPi)) / log_base));
+    const float high = min(d_f - 1.0f, ceil(d_f * log(l_orig / kTwoPi) / log_base));
+    const float ramp = clamp((float(i) - low) / max(high - low, 1e-3f), 0.0f, 1.0f);
+    return base * (1.0f - ramp) + (base / factor) * ramp;
+}
+
 inline void apply_rope_hbuf(
     threadgroup float* hbuf,
     device const int* pos_4d,
@@ -1978,7 +2003,8 @@ inline void apply_rope_hbuf(
             else if (sector % 3 == 0 && sector < 3 * p.sec0) pos = float(p4[0]);
             else                                             pos = float(p4[3]);
         }
-        const float ang = pos * pow(p.theta, -2.0f * float(i) / float(p.rope_dims));
+        const float ang = pos * rope_inv_freq_msl(i, p.rope_dims, p.theta,
+                                                  p.rope_scaling_type, p.rope_scaling_factor, p.rope_orig_ctx);
         const float c = cos(ang), s = sin(ang);
         if (neox) {
             const float x0 = hbuf[i], x1 = hbuf[i + half_rot];
@@ -3105,6 +3131,7 @@ struct QsaKpoolParams {
     uint p_first; uint n_new; uint kpool; uint idx_dim; uint rope_dims;
     int  rope_delta;
     float theta; float eps;
+    uint rope_scaling_type; uint rope_orig_ctx; float rope_scaling_factor; uint _pad0;
 };
 kernel void prt_qsa_kpool_build(
     device uchar* qsa_mmap     [[buffer(0)]],
@@ -3134,7 +3161,8 @@ kernel void prt_qsa_kpool_build(
     const uint half_rot = p.rope_dims >> 1;
     const float pos = float(int(pid * p.kpool) + p.rope_delta);
     for (uint i = tiisg; i < half_rot; i += 32u) {
-        const float ang = pos * pow(p.theta, -2.0f * float(i) / float(p.rope_dims));
+        const float ang = pos * rope_inv_freq_msl(i, p.rope_dims, p.theta,
+                                                  p.rope_scaling_type, p.rope_scaling_factor, p.rope_orig_ctx);
         const float c = cos(ang), sn = sin(ang);
         const float x0 = kbuf[i], x1 = kbuf[i + half_rot];
         kbuf[i]            = x0 * c - x1 * sn;
@@ -3148,6 +3176,7 @@ struct QsaQnormParams {
     ulong qn_off;
     uint batch_m; uint idx_nh; uint idx_dim; uint rope_dims; uint rope_base;
     float theta; float eps;
+    uint rope_scaling_type; uint rope_orig_ctx; float rope_scaling_factor;
 };
 kernel void prt_qsa_qnorm_rope(
     device float* q_idx        [[buffer(0)]],
@@ -3173,7 +3202,8 @@ kernel void prt_qsa_qnorm_rope(
     const uint half_rot = p.rope_dims >> 1;
     const float pos = float(p.rope_base + m);
     for (uint i = tiisg; i < half_rot; i += 32u) {
-        const float ang = pos * pow(p.theta, -2.0f * float(i) / float(p.rope_dims));
+        const float ang = pos * rope_inv_freq_msl(i, p.rope_dims, p.theta,
+                                                  p.rope_scaling_type, p.rope_scaling_factor, p.rope_orig_ctx);
         const float c = cos(ang), sn = sin(ang);
         const float x0 = qbuf[i], x1 = qbuf[i + half_rot];
         qbuf[i]            = x0 * c - x1 * sn;

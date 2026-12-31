@@ -169,7 +169,7 @@ struct ChatView: View {
 
             if engine.maxContextTokens > 0 {
                 AppTag(
-                    text: "KV \(engine.currentContextTokens)/\(engine.maxContextTokens)",
+                    text: "KV \(EngineManager.formatTokCount(engine.currentContextTokens))/\(EngineManager.formatTokCount(engine.maxContextTokens))",
                     fg: kvColor,
                     bg: AppColors.surfaceHigh
                 )

@@ -395,6 +395,12 @@ struct RooflineBenchView: View {
                                     )
                                     AppDivider()
                                     AppOptionRow(
+                                        label: "Context",
+                                        options: [("Auto", UInt32(0)), ("8K", UInt32(8192)), ("32K", UInt32(32768)), ("128K", UInt32(131072))],
+                                        selection: $engine.maxContextOverride
+                                    )
+                                    AppDivider()
+                                    AppOptionRow(
                                         label: "Speculative",
                                         options: [("On", true), ("Off", false)],
                                         selection: $engine.enableSpeculative

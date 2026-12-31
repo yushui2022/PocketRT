@@ -143,13 +143,16 @@ void apply_interleaved_mrope(
     float rope_theta,
     const int32_t mrope_sections[4],
     const int32_t* pos_4d,
-    uint32_t rope_base
+    uint32_t rope_base,
+    uint32_t rope_scaling_type = 0,
+    float rope_scaling_factor = 1.0f,
+    uint32_t rope_orig_ctx = 0
 ) noexcept {
     const uint32_t rdims = rope_dims ? rope_dims : head_dim;
     const uint32_t half_rot = rdims / 2;
     float inv_freq[128];
     for (uint32_t i = 0; i < half_rot; ++i) {
-        inv_freq[i] = std::pow(rope_theta, -2.0f * static_cast<float>(i) / static_cast<float>(rdims));
+        inv_freq[i] = rope_inv_freq(i, rdims, rope_theta, rope_scaling_type, rope_scaling_factor, rope_orig_ctx);
     }
     const int32_t sec0 = mrope_sections[0];
     const int32_t sec1 = mrope_sections[1];
@@ -281,10 +284,10 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
         backend_->register_mmap_weights(mmproj_gguf_.mmap_base(), mmproj_gguf_.mmap_size());
     }
 
-    // Resolve KV cache quantization + model-aware adaptive context window.
+    // Resolve KV cache quantization + model-aware adaptive context window (up to 128K / 131,072 tokens).
     // Because QuantizedKVCache uses demand-paged anonymous mmap with 16KB per-layer alignment,
-    // hybrid models with few attention layers (MiniCPM-V-4.7 / LFM2.5-VL: 6 Attn layers = 3.38-6.38 MB/1K)
-    // safely unlock 16K-32K context even on 4GB iPhone 13 while faulting only ~1 MB on short prompts!
+    // hybrid models with few attention layers safely reserve up to 128K context while faulting only
+    // the physical pages actually touched, and reclaiming unused tail pages via madvise().
     {
         const uint32_t kv_layers = (hp_.hybrid_qwen35 || hp_.hybrid_lfm2)
             ? std::max(1u, hp_.n_attn_layers) : hp_.n_layers;
@@ -295,9 +298,16 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
         const size_t t3_bytes_per_tok = static_cast<size_t>(kv_layers) * hp_.n_kv_heads *
             (hp_.head_dim / QK_TURBO3) * sizeof(BlockTurbo3) * 2ULL;
 
+        const uint64_t phys_ram = query_total_physical_ram_bytes();
         size_t kv_budget = 136ULL * 1024ULL * 1024ULL;
-        if (mem_policy_.tier == PRT_MEM_TIER_6GB_BALANCED) kv_budget = 256ULL * 1024ULL * 1024ULL;
-        else if (mem_policy_.tier == PRT_MEM_TIER_8GB_PRO) kv_budget = 512ULL * 1024ULL * 1024ULL;
+        if (mem_policy_.tier == PRT_MEM_TIER_6GB_BALANCED) {
+            kv_budget = 256ULL * 1024ULL * 1024ULL;
+        } else if (mem_policy_.tier == PRT_MEM_TIER_8GB_PRO) {
+            kv_budget = std::max<size_t>(
+                512ULL * 1024ULL * 1024ULL,
+                static_cast<size_t>(std::min<uint64_t>(2048ULL * 1024ULL * 1024ULL, phys_ram / 4ULL))
+            );
+        }
         if (mem_policy_.max_dirty_ram_bytes > 0) {
             kv_budget = std::min<size_t>(kv_budget, static_cast<size_t>(mem_policy_.max_dirty_ram_bytes / 2ULL));
         }
@@ -308,6 +318,10 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
             resolved_kv_quant_ = PRT_KV_QUANT_Q4_0;
         } else if (cfg.kv_quant == PRT_KV_QUANT_Q8_0) {
             resolved_kv_quant_ = PRT_KV_QUANT_Q8_0;
+        } else if (cfg.max_context_tokens >= 65536u ||
+                   (cfg.max_context_tokens > 0u && q8_bytes_per_tok * cfg.max_context_tokens > kv_budget)) {
+            // Auto-upgrade long-context sessions (>=64K or exceeding Q8_0 budget) to Turbo3 (3.5-bit RHT+LSQ).
+            resolved_kv_quant_ = PRT_KV_QUANT_TURBO3;
         } else if (mem_policy_.tier == PRT_MEM_TIER_4GB_STRICT &&
                    q8_bytes_per_tok * 4096ULL > kv_budget) {
             resolved_kv_quant_ = PRT_KV_QUANT_Q4_0;
@@ -329,24 +343,36 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
             }
             resolved_max_context_tokens_ = ctx;
         } else {
-            uint32_t tier_cap = 16384u;
+            uint32_t tier_cap = 32768u;
             if (mem_policy_.tier == PRT_MEM_TIER_4GB_STRICT) {
-                tier_cap = (resolved_kv_quant_ == PRT_KV_QUANT_Q4_0 || resolved_kv_quant_ == PRT_KV_QUANT_TURBO3) ? 32768u : 16384u;
+                tier_cap = (resolved_kv_quant_ == PRT_KV_QUANT_TURBO3) ? 131072u
+                         : (resolved_kv_quant_ == PRT_KV_QUANT_Q4_0)   ? 65536u : 32768u;
             } else if (mem_policy_.tier == PRT_MEM_TIER_6GB_BALANCED) {
-                tier_cap = (resolved_kv_quant_ == PRT_KV_QUANT_TURBO3) ? 65536u : 32768u;
+                tier_cap = (resolved_kv_quant_ == PRT_KV_QUANT_Q8_0) ? 65536u : 131072u;
             } else {
-                tier_cap = 65536u;
+                tier_cap = 131072u;
             }
             const uint32_t hard_cap = std::min<uint32_t>(tier_cap, hp_.n_ctx_train);
             const uint32_t max_fit = static_cast<uint32_t>(std::min<size_t>(hard_cap, kv_budget / bytes_per_tok));
-            // Round down to clean power-of-two (1K, 2K, 4K, 8K, 16K, 32K, 64K) for predictable paging.
+            // Round down to clean power-of-two (1K .. 128K) for predictable paging.
             uint32_t pow2 = 1024u;
             while (pow2 * 2u <= max_fit) pow2 *= 2u;
             resolved_max_context_tokens_ = (hard_cap < 1024u) ? hard_cap : std::min(pow2, hard_cap);
-            // Qwen4 supports full QSA 32K sparse attention (dense <= 2048, sparse top-512 pools above 2048).
-            if (hp_.is_qwen4 && resolved_max_context_tokens_ > 32768u) {
-                resolved_max_context_tokens_ = 32768u;
+            // Qwen4 supports full QSA up to 128K sparse attention (dense <= 2048, sparse top-512 pools above 2048).
+            if (hp_.is_qwen4 && resolved_max_context_tokens_ > 131072u) {
+                resolved_max_context_tokens_ = 131072u;
             }
+        }
+
+        // Auto-engage YaRN NTK-by-parts context extension when resolved context exceeds native training length
+        // and the GGUF did not already specify explicit RoPE scaling.
+        if (hp_.rope_scaling_type == 0u && hp_.n_ctx_train > 0u &&
+            resolved_max_context_tokens_ > hp_.n_ctx_train) {
+            hp_.rope_scaling_type     = 2u;
+            hp_.rope_scaling_factor   = static_cast<float>(resolved_max_context_tokens_) /
+                                        static_cast<float>(hp_.n_ctx_train);
+            hp_.rope_orig_ctx         = hp_.n_ctx_train;
+            hp_.rope_yarn_attn_factor = rope_yarn_mscale(2u, hp_.rope_scaling_factor);
         }
     }
 
@@ -368,6 +394,7 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
                                  !hw_caps.has_arm_dotprod;
     const bool enable_vulkan_graph = (!hp_.hybrid_qwen35 && !hp_.is_moe && !hp_.is_qwen4 &&
                                       resolved_kv_quant_ != PRT_KV_QUANT_TURBO3 &&
+                                      hp_.rope_scaling_type == 0u &&
                                       cfg.sliding_window_sink_tokens == 0 &&
                                       backend_->type() == PRT_BACKEND_VULKAN &&
                                       prefer_vk_graph &&
@@ -448,11 +475,15 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
         gd.n_kv_heads         = hp_.n_kv_heads;
         gd.head_dim           = hp_.head_dim;
         gd.vocab_size         = hp_.vocab_size;
-        gd.rms_eps            = hp_.rms_eps;
-        gd.rope_theta         = hp_.rope_theta;
-        gd.rope_neox          = hp_.rope_neox;
-        gd.rope_dims          = hp_.rope_dims;
-        gd.use_imrope         = hp_.use_imrope;
+        gd.rms_eps               = hp_.rms_eps;
+        gd.rope_theta            = hp_.rope_theta;
+        gd.rope_neox             = hp_.rope_neox;
+        gd.rope_dims             = hp_.rope_dims;
+        gd.rope_scaling_type     = hp_.rope_scaling_type;
+        gd.rope_scaling_factor   = hp_.rope_scaling_factor;
+        gd.rope_orig_ctx         = hp_.rope_orig_ctx;
+        gd.rope_yarn_attn_factor = hp_.rope_yarn_attn_factor;
+        gd.use_imrope            = hp_.use_imrope;
         for (int k = 0; k < 4; ++k) gd.mrope_sections[k] = hp_.mrope_sections[k];
         gd.scale_depth_factor = hp_.scale_depth_factor;
         gd.logit_scale        = hp_.logit_scale;
@@ -592,7 +623,8 @@ size_t EngineImpl::recommended_session_arena_bytes(uint32_t max_batch_tokens) co
     }
     size_t llm_bytes = static_cast<size_t>(max_batch_tokens) * per_tok_floats * sizeof(float)
                        + static_cast<size_t>(hp_.vocab_size) * sizeof(float) * 6
-                       + 6 * 1024 * 1024; // includes 4 MB AMX strip-dequant tile + M=4 verify logits
+                       + static_cast<size_t>(resolved_max_context_tokens_) * sizeof(float) * 2ULL
+                       + 6 * 1024 * 1024; // includes 4 MB AMX strip-dequant tile + M=4 verify logits + 128K attn score scratch
     if (hp_.hybrid_lfm2) {
         // Reserve 4 per-step ShortConv snapshots (~320 KB) for zero-replay O(1) speculative rollback
         llm_bytes += 4ULL * static_cast<size_t>(hp_.n_rec_layers) *
@@ -805,7 +837,8 @@ prt_status_t EngineImpl::forward_llm_embeddings(
         return PRT_ERR_BACKEND_UNAVAILABLE;
     }
 
-    const float attn_scale = 1.0f / std::sqrt(static_cast<float>(hp_.head_dim));
+    const float attn_scale = (hp_.rope_yarn_attn_factor * hp_.rope_yarn_attn_factor) /
+                             std::sqrt(static_cast<float>(hp_.head_dim));
 
     auto linear_op = [&](const TensorView* w, const float* in, float* out, uint32_t out_d, uint32_t in_d) {
         if (batch_m == 1) {
@@ -855,12 +888,16 @@ prt_status_t EngineImpl::forward_llm_embeddings(
 
         if (hp_.use_imrope && pos_4d) {
             apply_interleaved_mrope(q_buf, batch_m, hp_.n_heads, hp_.head_dim, hp_.rope_dims,
-                                    hp_.rope_theta, hp_.mrope_sections, pos_4d, rope_base);
+                                    hp_.rope_theta, hp_.mrope_sections, pos_4d, rope_base,
+                                    hp_.rope_scaling_type, hp_.rope_scaling_factor, hp_.rope_orig_ctx);
             apply_interleaved_mrope(k_buf, batch_m, hp_.n_kv_heads, hp_.head_dim, hp_.rope_dims,
-                                    hp_.rope_theta, hp_.mrope_sections, pos_4d, rope_base);
+                                    hp_.rope_theta, hp_.mrope_sections, pos_4d, rope_base,
+                                    hp_.rope_scaling_type, hp_.rope_scaling_factor, hp_.rope_orig_ctx);
         } else {
-            backend_->rope_inplace(q_buf, batch_m, hp_.n_heads, hp_.head_dim, pos_ids, hp_.rope_theta, hp_.rope_neox);
-            backend_->rope_inplace(k_buf, batch_m, hp_.n_kv_heads, hp_.head_dim, pos_ids, hp_.rope_theta, hp_.rope_neox);
+            backend_->rope_inplace(q_buf, batch_m, hp_.n_heads, hp_.head_dim, pos_ids, hp_.rope_theta, hp_.rope_neox,
+                                   hp_.rope_scaling_type, hp_.rope_scaling_factor, hp_.rope_orig_ctx);
+            backend_->rope_inplace(k_buf, batch_m, hp_.n_kv_heads, hp_.head_dim, pos_ids, hp_.rope_theta, hp_.rope_neox,
+                                   hp_.rope_scaling_type, hp_.rope_scaling_factor, hp_.rope_orig_ctx);
         }
 
         backend_->gqa_attention_q8kv(
@@ -996,7 +1033,8 @@ prt_status_t EngineImpl::forward_qwen35_hybrid(
     std::memcpy(x, input_embeds, size_t(M) * h * sizeof(float));
     // Interleaved MRoPE (IMROPE): sections [11, 11, 10, 0], section_order = zyxt for MiniCPM-V 4.7
     for (uint32_t i = 0; i < half_rot; ++i) {
-        inv_freq[i] = std::pow(hp_.rope_theta, -2.0f * float(i) / float(rope_dims));
+        inv_freq[i] = rope_inv_freq(i, rope_dims, hp_.rope_theta,
+                                    hp_.rope_scaling_type, hp_.rope_scaling_factor, hp_.rope_orig_ctx);
     }
 
     const uint32_t rope_base = kv.current_rope_pos();
@@ -1161,8 +1199,9 @@ prt_status_t EngineImpl::forward_qwen35_hybrid(
             rope_rows(core, nh);
             rope_rows(kbuf, nkv);
             float* attn_out = big; // q_full is consumed
+            const float q35_attn_scale = (hp_.rope_yarn_attn_factor * hp_.rope_yarn_attn_factor) / std::sqrt(float(hd));
             backend_->gqa_attention_q8kv(slot, core, kbuf, vbuf, attn_out, M, start_pos, nh, nkv, hd,
-                                         1.0f / std::sqrt(float(hd)), kv, arena);
+                                         q35_attn_scale, kv, arena);
             backend_->mul_sigmoid_inplace(attn_out, zbuf, M * q_dim);
             linear(lw.wo, attn_out, proj, h, q_dim);
         }
@@ -1459,7 +1498,7 @@ static void run_qsa_gqa_cpu(
     const uint32_t nh    = hp.n_heads;
     const uint32_t nkv   = hp.n_kv_heads;
     const uint32_t hd    = hp.head_dim;
-    const float attn_sc  = 1.0f / std::sqrt(static_cast<float>(hd));
+    const float attn_sc  = (hp.rope_yarn_attn_factor * hp.rope_yarn_attn_factor) / std::sqrt(static_cast<float>(hd));
     const uint32_t kpool = hp.indexer_kpool;
     const uint32_t idx_d = hp.indexer_head_size;
     const uint32_t idx_h = hp.indexer_n_head;
@@ -1761,7 +1800,8 @@ prt_status_t EngineImpl::forward_qwen4_moe(
     }
 
     for (uint32_t i = 0; i < half_rot; ++i) {
-        inv_freq[i] = std::pow(hp_.rope_theta, -2.0f * float(i) / float(rope_dims));
+        inv_freq[i] = rope_inv_freq(i, rope_dims, hp_.rope_theta,
+                                    hp_.rope_scaling_type, hp_.rope_scaling_factor, hp_.rope_orig_ctx);
     }
 
     const uint32_t rope_base = kv.current_rope_pos();
@@ -2263,7 +2303,10 @@ prt_status_t EngineImpl::forward_qwen4_mtp(
     linear(mw.eh_proj, eh_in, res_hc, M * hc, h, 2u * h);
 
     // 2. Full Attention (KV slot hp_.mtp_kv_slot + optional QSA)
-    for (uint32_t i = 0; i < half_rot; ++i) inv_freq[i] = std::pow(hp_.rope_theta, -2.0f * float(i) / float(rope_dims));
+    for (uint32_t i = 0; i < half_rot; ++i) {
+        inv_freq[i] = rope_inv_freq(i, rope_dims, hp_.rope_theta,
+                                    hp_.rope_scaling_type, hp_.rope_scaling_factor, hp_.rope_orig_ctx);
+    }
     run_hc_mix(res_hc, M, lw.hc_attn_norm, lw.hc_attn_down, lw.hc_attn_up, lw.hc_attn_inject, lw.hc_attn_down_inject, cur, inject);
     linear(lw.wq, cur, big, M, 2u * q_dim, h);
     linear(lw.wk, cur, kbuf, M, kv_dim, h);
@@ -2363,7 +2406,8 @@ prt_status_t EngineImpl::forward_lfm2_hybrid(
     const uint32_t kv_dim = nkv * hd;
     const uint32_t Kc = hp_.ssm_conv_kernel;
     const float eps = hp_.rms_eps;
-    const float attn_scale = 1.0f / std::sqrt(static_cast<float>(hd));
+    const float attn_scale = (hp_.rope_yarn_attn_factor * hp_.rope_yarn_attn_factor) /
+                             std::sqrt(static_cast<float>(hd));
 
     float* x        = arena.alloc_array<float>(static_cast<size_t>(M) * h);
     float* xn       = arena.alloc_array<float>(static_cast<size_t>(M) * h);
@@ -2429,8 +2473,10 @@ prt_status_t EngineImpl::forward_lfm2_hybrid(
             linear_pair(lw.wk, lw.wv, xn, k_buf, v_buf, kv_dim, kv_dim, h);
             backend_->rmsnorm(q_buf, static_cast<const float*>(lw.q_norm->data), q_buf, M * nh, hd, eps);
             backend_->rmsnorm(k_buf, static_cast<const float*>(lw.k_norm->data), k_buf, M * nkv, hd, eps);
-            backend_->rope_inplace(q_buf, M, nh, hd, pos_ids, hp_.rope_theta, true);
-            backend_->rope_inplace(k_buf, M, nkv, hd, pos_ids, hp_.rope_theta, true);
+            backend_->rope_inplace(q_buf, M, nh, hd, pos_ids, hp_.rope_theta, true,
+                                   hp_.rope_scaling_type, hp_.rope_scaling_factor, hp_.rope_orig_ctx);
+            backend_->rope_inplace(k_buf, M, nkv, hd, pos_ids, hp_.rope_theta, true,
+                                   hp_.rope_scaling_type, hp_.rope_scaling_factor, hp_.rope_orig_ctx);
             backend_->gqa_attention_q8kv(slot, q_buf, k_buf, v_buf, attn_out,
                                          M, start_pos, nh, nkv, hd, attn_scale, kv, arena);
             linear(lw.wo, attn_out, proj, h, q_dim);
@@ -2547,8 +2593,20 @@ prt_status_t SessionImpl::init() {
     const uint32_t max_chunk = (pol.tier == PRT_MEM_TIER_4GB_STRICT) ? 128u : 256u;
     prefill_chunk_limit_ = std::min<uint32_t>(ctx_tokens, max_chunk);
     const size_t arena_cap = engine_.recommended_session_arena_bytes(prefill_chunk_limit_);
-    // Worst-case full-context reservation + arena must fit inside the configured Dirty RAM ceiling.
-    if (kv_cache_.reserved_bytes() + arena_cap > pol.max_dirty_ram_bytes) {
+    // Auto-sized context must fit worst-case reservation + arena inside max_dirty_ram_bytes.
+    // Explicit long-context requests (up to 128K) with auto memory budget rely on demand-paged
+    // anonymous mmap (0 physical RAM until pages are faulted, reclaimed via madvise on reset),
+    // while always keeping the working arena strictly within max_dirty_ram_bytes.
+    if (arena_cap > pol.max_dirty_ram_bytes) {
+        return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+    }
+    const bool explicit_ctx_auto_budget = (engine_.config().max_context_tokens > 0 &&
+                                           engine_.config().max_dirty_ram_bytes == 0);
+    const uint64_t virtual_cap = explicit_ctx_auto_budget
+        ? std::max<uint64_t>(pol.max_dirty_ram_bytes,
+                             std::min<uint64_t>(2048ULL * 1024ULL * 1024ULL, query_total_physical_ram_bytes() / 2ULL))
+        : pol.max_dirty_ram_bytes;
+    if (kv_cache_.reserved_bytes() + arena_cap > virtual_cap) {
         return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
     }
     if (!arena_.init(arena_cap)) {

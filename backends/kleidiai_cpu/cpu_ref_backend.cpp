@@ -295,7 +295,10 @@ public:
         uint32_t head_dim,
         const uint32_t* pos_ids,
         float rope_theta,
-        bool neox_style
+        bool neox_style,
+        uint32_t rope_scaling_type = 0,
+        float rope_scaling_factor = 1.0f,
+        uint32_t rope_orig_ctx = 0
     ) override {
         const uint32_t half = head_dim / 2;
         for (uint32_t m = 0; m < batch_m; ++m) {
@@ -303,7 +306,8 @@ public:
             for (uint32_t h = 0; h < num_heads; ++h) {
                 float* vec = qk + (static_cast<size_t>(m) * num_heads + h) * head_dim;
                 for (uint32_t i = 0; i < half; ++i) {
-                    const float freq = 1.0f / std::pow(rope_theta, static_cast<float>(2 * i) / static_cast<float>(head_dim));
+                    const float freq = rope_inv_freq(i, head_dim, rope_theta,
+                                                     rope_scaling_type, rope_scaling_factor, rope_orig_ctx);
                     const float angle = pos * freq;
                     const float c = std::cos(angle);
                     const float s = std::sin(angle);

@@ -191,6 +191,7 @@ public final class MainActivity extends Activity {
     private ModelEntry loadedModel = null;
     private int loadedBackend = -1;
     private int loadedKvQuant = -1;
+    private int loadedMaxContext = -1;
 
     private final List<ModelEntry> models = new ArrayList<>();
     private int selectedModelIdx = 0;
@@ -204,7 +205,23 @@ public final class MainActivity extends Activity {
     private int profMaxTokensIdx = 1; // 0=32, 1=64, 2=128
     private int profPassesIdx = 0;    // 0=1x, 1=Soak 3x
     private int profKvQuant = 0;      // 0=Auto, 1=Q8_0, 2=Q4_0, 3=Turbo3
+    private int profMaxContextIdx = 0; // 0=Auto, 1=8K, 2=32K, 3=128K
     private boolean profSpecOn = true;
+
+    private int selectedMaxContextTokens() {
+        if (profMaxContextIdx == 1) return 8192;
+        if (profMaxContextIdx == 2) return 32768;
+        if (profMaxContextIdx == 3) return 131072;
+        return 0;
+    }
+
+    private static String formatTokCount(int n) {
+        if (n >= 1024) {
+            if ((n % 1024) == 0) return (n / 1024) + "K";
+            return String.format(Locale.US, "%.1fK", n / 1024.0);
+        }
+        return String.valueOf(n);
+    }
 
     private KernelRun lastKernelRun = null;
     private KernelRun baselineKernelRun = null;
@@ -689,6 +706,8 @@ public final class MainActivity extends Activity {
         cfgCard.addView(DesignSystem.optionRow(this, "Passes", new String[]{"1×", "Soak 3×"}, profPassesIdx, i -> profPassesIdx = i));
         cfgCard.addView(DesignSystem.divider(this));
         cfgCard.addView(DesignSystem.optionRow(this, "KV Quant", new String[]{"Auto", "Q8", "Q4", "T3"}, profKvQuant, i -> profKvQuant = i));
+        cfgCard.addView(DesignSystem.divider(this));
+        cfgCard.addView(DesignSystem.optionRow(this, "Context", new String[]{"Auto", "8K", "32K", "128K"}, profMaxContextIdx, i -> profMaxContextIdx = i));
         cfgCard.addView(DesignSystem.divider(this));
         cfgCard.addView(DesignSystem.optionRow(this, "Speculative", new String[]{"On", "Off"}, profSpecOn ? 0 : 1, i -> profSpecOn = (i == 0)));
         llConfigSection.addView(cfgCard);
@@ -2176,7 +2195,7 @@ public final class MainActivity extends Activity {
             return;
         }
         tvChatKvTag.setVisibility(View.VISIBLE);
-        tvChatKvTag.setText(String.format(Locale.US, "KV %d/%d", used, max));
+        tvChatKvTag.setText(String.format(Locale.US, "KV %s/%s", formatTokCount(used), formatTokCount(max)));
         boolean warn = (double) used / Math.max(1, max) > 0.85;
         tvChatKvTag.setTextColor(warn ? AppColors.WARNING : AppColors.ON_SURFACE_VARIANT);
         tvChatKvTag.setBackground(DesignSystem.box(this,
@@ -2782,16 +2801,19 @@ public final class MainActivity extends Activity {
         loadedModel = null;
         loadedBackend = -1;
         loadedKvQuant = -1;
+        loadedMaxContext = -1;
     }
 
     private boolean ensureEngineLoadedLocked(ModelEntry target, int reqBackend, int kvQuant) {
-        if (engineHandle != 0L && loadedModel == target && loadedBackend == reqBackend && loadedKvQuant == kvQuant) {
+        int reqMaxCtx = selectedMaxContextTokens();
+        if (engineHandle != 0L && loadedModel == target && loadedBackend == reqBackend &&
+            loadedKvQuant == kvQuant && loadedMaxContext == reqMaxCtx) {
             return true;
         }
         destroyEngineLocked();
         ui.post(() -> tvStatus.setText("Loading " + target.label + "..."));
         long t0 = System.nanoTime();
-        long eng = PocketNative.nativeCreateEngineEx(target.modelPath, target.mmprojPath, reqBackend, 0, 0, kvQuant, null);
+        long eng = PocketNative.nativeCreateEngineEx(target.modelPath, target.mmprojPath, reqBackend, 0, reqMaxCtx, kvQuant, null);
         if (eng == 0L) {
             ui.post(() -> tvStatus.setText("Failed to load " + target.label));
             return false;
@@ -2807,6 +2829,7 @@ public final class MainActivity extends Activity {
         loadedModel = target;
         loadedBackend = reqBackend;
         loadedKvQuant = kvQuant;
+        loadedMaxContext = reqMaxCtx;
         double loadMs = (System.nanoTime() - t0) / 1e6;
         int activeBe = PocketNative.nativeActiveBackend(eng);
         int restoredCtx = 0;

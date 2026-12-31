@@ -69,7 +69,7 @@ typedef enum prt_memory_tier_e {
 } prt_memory_tier_t;
 
 typedef enum prt_kv_quant_e {
-    PRT_KV_QUANT_AUTO          = 0, /* Auto: Q4_0 on 4GB strict for >=2B models, else Q8_0 */
+    PRT_KV_QUANT_AUTO          = 0, /* Auto: Turbo3 at >=64K/overflow, Q4_0 on 4GB >=2B, else Q8_0 */
     PRT_KV_QUANT_Q8_0          = 1, /* 8-bit symmetric KV cache (34B / 32 elems)  */
     PRT_KV_QUANT_Q4_0          = 2, /* 4-bit KV cache (18B / 32 elems, -47% RAM)  */
     PRT_KV_QUANT_TURBO3        = 3  /* Hadamard-rotated 3-bit Lloyd-Max KV (14B / 32 elems, -59% RAM) */

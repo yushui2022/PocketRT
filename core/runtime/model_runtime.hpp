@@ -70,6 +70,10 @@ struct ModelHyperparams {
     float rms_eps = 1e-5f;
     float rope_theta = 10000.0f;
     bool rope_neox = true;
+    uint32_t rope_scaling_type = 0;  // 0 = none, 1 = linear, 2 = yarn
+    float rope_scaling_factor = 1.0f;
+    uint32_t rope_orig_ctx = 0;
+    float rope_yarn_attn_factor = 1.0f;
     float scale_emb = 1.0f;
     float scale_depth_factor = 1.0f; // MiniCPM muP residual scale: scale_depth / sqrt(n_layers)
     float logit_scale = 1.0f;        // MiniCPM muP output scale: 1 / (hidden_dim / dim_model_base)

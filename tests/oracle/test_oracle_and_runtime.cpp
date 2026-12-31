@@ -91,7 +91,8 @@ bool build_test_multimodal_gguf(
     uint32_t hidden = 128,
     uint32_t ffn = 256,
     uint32_t n_layers = 2,
-    uint32_t head_dim = 32
+    uint32_t head_dim = 32,
+    uint32_t context_length = 0
 ) {
     GGUFBuilder b;
     b.add_string("general.architecture", arch_name);
@@ -122,6 +123,7 @@ bool build_test_multimodal_gguf(
     b.add_u32(arch_name + ".attention.head_count", hidden / head_dim);
     b.add_u32(arch_name + ".attention.head_count_kv", 2);
     b.add_u32(arch_name + ".attention.key_length", head_dim);
+    if (context_length > 0) b.add_u32(arch_name + ".context_length", context_length);
     b.add_f32(arch_name + ".attention.layer_norm_rms_epsilon", 1e-5f);
     b.add_f32(arch_name + ".rope.freq_base", 10000.0f);
 
@@ -2379,6 +2381,138 @@ void test_auto_lcp_prefix_cache_reuse() {
     ::unlink(snap_path.c_str());
 }
 
+// ── 15. 128K (131,072-tok) Demand-Paged Turbo3 KV & Auto-YaRN RoPE Oracle ──
+void test_128k_context_and_yarn_rope() {
+    std::printf("\n[Suite 15/15] 128K (131,072-tok) Context + Auto-Turbo3 + YaRN RoPE Oracle...\n");
+
+    // A. Analytical YaRN & Linear RoPE frequency checks
+    {
+        const uint32_t rdims = 64u;
+        const float theta = 10000.0f;
+        const float f0_base = rope_inv_freq(0u, rdims, theta, 0u, 1.0f, 0u);
+        const float f0_lin  = rope_inv_freq(0u, rdims, theta, 1u, 4.0f, 32768u);
+        const float f0_yarn = rope_inv_freq(0u, rdims, theta, 2u, 4.0f, 32768u);
+        const float fl_base = rope_inv_freq(rdims / 2u - 1u, rdims, theta, 0u, 1.0f, 0u);
+        const float fl_yarn = rope_inv_freq(rdims / 2u - 1u, rdims, theta, 2u, 4.0f, 32768u);
+        const float mscale  = rope_yarn_mscale(2u, 4.0f);
+        CHECK(std::fabs(f0_lin - f0_base / 4.0f) < 1e-6f, "Linear RoPE mismatch");
+        CHECK(std::fabs(f0_yarn - f0_base) < 1e-6f, "YaRN high-freq pair 0 should extrapolate unscaled");
+        CHECK(std::fabs(fl_yarn - fl_base / 4.0f) < 1e-6f, "YaRN low-freq pair should interpolate by factor");
+        CHECK(std::fabs(mscale - (1.0f + 0.1f * std::log(4.0f))) < 1e-6f, "YaRN mscale mismatch");
+        std::printf("  PASS YaRN RoPE Math : f0=%.4f (unscaled), f31=%.2e (4x scaled), mscale=%.4f\n",
+                    f0_yarn, fl_yarn, mscale);
+    }
+
+    // B. True 128K (131,072-tok) Demand-Paged Turbo3 KV Cache & pos=131,071 GQA Parity
+    {
+        const uint32_t layers = 6u, ctx = 131072u, n_heads = 2u, n_kv = 2u, hd = 64u;
+        QuantizedKVCache kv_ref, kv_neon;
+        CHECK(kv_ref.init(layers, ctx, n_kv, hd, PRT_KV_QUANT_TURBO3), "128K Turbo3 Ref KV init failed");
+        CHECK(kv_neon.init(layers, ctx, n_kv, hd, PRT_KV_QUANT_TURBO3), "128K Turbo3 NEON KV init failed");
+        CHECK(kv_ref.committed_bytes() == 0, "128K KV should commit 0 physical bytes before first write");
+
+        auto k_head = make_det_floats(size_t(16) * n_kv * hd, 0.8f, 1501);
+        auto v_head = make_det_floats(size_t(16) * n_kv * hd, 0.7f, 1502);
+        auto k_tail = make_det_floats(size_t(15) * n_kv * hd, 0.9f, 1503);
+        auto v_tail = make_det_floats(size_t(15) * n_kv * hd, 0.6f, 1504);
+        CHECK(kv_ref.write_kv_batch(0, 0, 16, k_head.data(), v_head.data()), "128K head write failed");
+        CHECK(kv_neon.write_kv_batch(0, 0, 16, k_head.data(), v_head.data()), "128K head write failed");
+        CHECK(kv_ref.write_kv_batch(0, ctx - 16u, 15, k_tail.data(), v_tail.data()), "128K tail write failed");
+        CHECK(kv_neon.write_kv_batch(0, ctx - 16u, 15, k_tail.data(), v_tail.data()), "128K tail write failed");
+        kv_ref.advance_seq_len(ctx - 1u);
+        kv_neon.advance_seq_len(ctx - 1u);
+
+        auto q_end = make_det_floats(size_t(n_heads) * hd, 0.75f, 1505);
+        auto k_end = make_det_floats(size_t(n_kv) * hd, 0.75f, 1506);
+        auto v_end = make_det_floats(size_t(n_kv) * hd, 0.65f, 1507);
+        std::vector<float> out_ref(size_t(n_heads) * hd, 0.0f);
+        std::vector<float> out_neon(size_t(n_heads) * hd, 0.0f);
+
+        StaticArena arena;
+        CHECK(arena.init(4ULL * 1024ULL * 1024ULL), "4MB 128K scratch arena init failed");
+        auto ref_b  = create_cpu_ref_backend();
+        auto neon_b = create_kleidiai_cpu_backend(0);
+        const float sc = 1.0f / std::sqrt(static_cast<float>(hd));
+
+        DecodeAllocationTracker::reset_violations();
+        {
+            DecodeNoMallocGuard guard;
+            ref_b->gqa_attention_q8kv(0, q_end.data(), k_end.data(), v_end.data(), out_ref.data(),
+                                      1u, ctx - 1u, n_heads, n_kv, hd, sc, kv_ref, arena);
+            neon_b->gqa_attention_q8kv(0, q_end.data(), k_end.data(), v_end.data(), out_neon.data(),
+                                       1u, ctx - 1u, n_heads, n_kv, hd, sc, kv_neon, arena);
+        }
+        const uint64_t allocs = DecodeAllocationTracker::violation_count();
+        double dot = 0.0, na = 0.0, nb = 0.0;
+        for (size_t i = 0; i < out_ref.size(); ++i) {
+            dot += double(out_ref[i]) * out_neon[i];
+            na  += double(out_ref[i]) * out_ref[i];
+            nb  += double(out_neon[i]) * out_neon[i];
+        }
+        const double cos_sim = dot / std::max(1e-12, std::sqrt(na * nb));
+        CHECK(allocs == 0, "128K decode GQA had %llu heap allocs", static_cast<unsigned long long>(allocs));
+        CHECK(cos_sim >= 0.999, "128K pos=131071 Ref vs NEON cos=%.6f < 0.999", cos_sim);
+
+        kv_ref.clear(false);
+        kv_ref.trim_unused_pages();
+        CHECK(kv_ref.committed_bytes() == 0, "128K trim_unused_pages did not reclaim to 0");
+        std::printf("  PASS 128K Turbo3 KV : reserved=%.1f MB | pos=131,071 Ref==NEON cos=%.6f | Allocs=0 | Reclaimed=0 B\n",
+                    double(kv_ref.reserved_bytes()) / (1024.0 * 1024.0), cos_sim);
+    }
+
+    // C. End-to-End 32K -> 128K Auto-YaRN + Auto-Turbo3 Parity (Ref == NEON == Metal, 4GB Strict Tier!)
+    {
+        const std::string gguf_path = "/tmp/pocketrt_test_128k_yarn.gguf";
+        CHECK(build_test_multimodal_gguf(gguf_path, "qwen3", 256, 512, 2, 64, 32768),
+              "Failed to build 32K-native test GGUF for 128K Auto-YaRN");
+        const std::string prompt = "<|im_start|>system\nPocketRT 128K YaRN context test.<|im_end|>\n"
+                                   "<|im_start|>user\nSummarize receipt FamilyMart 38.5 CNY.<|im_end|>\n"
+                                   "<|im_start|>assistant\n";
+
+        auto run_128k = [&](prt_backend_type_t be, const char* lbl) -> std::string {
+            prt_engine_config_t cfg = prt_default_engine_config();
+            cfg.backend = be;
+            cfg.memory_tier = PRT_MEM_TIER_4GB_STRICT; // Prove demand-paged 128K works even on 4GB Strict!
+            cfg.max_context_tokens = 131072;
+            cfg.kv_quant = PRT_KV_QUANT_AUTO;          // Must auto-upgrade >=64K -> Turbo3!
+            prt_engine_t* eng = nullptr;
+            prt_session_t* sess = nullptr;
+            CHECK(prt_engine_create(gguf_path.c_str(), &cfg, &eng) == PRT_OK, "%s 128K engine create failed", lbl);
+            CHECK(prt_session_create(eng, &sess) == PRT_OK, "%s 128K session create failed", lbl);
+            CHECK(prt_session_max_context_tokens(sess) == 131072u,
+                  "%s expected max_context=131072, got %u", lbl, prt_session_max_context_tokens(sess));
+            CHECK(prt_session_kv_quant(sess) == PRT_KV_QUANT_TURBO3,
+                  "%s expected Auto-KV to upgrade 128K -> Turbo3, got %d", lbl, static_cast<int>(prt_session_kv_quant(sess)));
+
+            prt_generation_options_t opts = prt_default_generation_options();
+            opts.max_new_tokens = 16;
+            opts.temperature = 0.0f;
+            opts.enable_speculative_decode = false;
+            char out[512] = {0};
+            prt_perf_metrics_t pm {};
+            DecodeAllocationTracker::reset_violations();
+            CHECK(prt_session_generate(sess, prompt.c_str(), nullptr, &opts, nullptr, nullptr, out, sizeof(out), nullptr, &pm) == PRT_OK,
+                  "%s 128K YaRN generate failed", lbl);
+            const uint64_t allocs = DecodeAllocationTracker::violation_count();
+            CHECK(allocs == 0, "%s 128K YaRN decode allocs=%llu", lbl, static_cast<unsigned long long>(allocs));
+            std::printf("  PASS %-10s : ctx=%u | Auto-KV=Turbo3 | YaRN 4x | Allocs=0 | out_len=%zu\n",
+                        lbl, prt_session_max_context_tokens(sess), std::strlen(out));
+            prt_session_destroy(sess);
+            prt_engine_destroy(eng);
+            return std::string(out);
+        };
+
+        const std::string out_ref  = run_128k(PRT_BACKEND_CPU_REF,      "Ref-128K");
+        const std::string out_neon = run_128k(PRT_BACKEND_KLEIDIAI_CPU, "NEON-128K");
+        CHECK(out_neon == out_ref, "128K YaRN NEON vs Ref diverged: [%s] vs [%s]", out_neon.c_str(), out_ref.c_str());
+#if defined(__APPLE__)
+        const std::string out_mtl = run_128k(PRT_BACKEND_METAL, "Metal-128K");
+        CHECK(out_mtl == out_ref, "128K YaRN Metal vs Ref diverged: [%s] vs [%s]", out_mtl.c_str(), out_ref.c_str());
+#endif
+        ::unlink(gguf_path.c_str());
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2397,9 +2531,10 @@ int main() {
     test_turbo3_hadamard_kv_cache();
     test_kvsnap_session_persistence();
     test_auto_lcp_prefix_cache_reuse();
+    test_128k_context_and_yarn_rope();
 
     if (g_failures == 0) {
-        std::printf("\nALL 14 POCKETRT ORACLE & RUNTIME SUITES PASSED (0 failures).\n");
+        std::printf("\nALL 15 POCKETRT ORACLE & RUNTIME SUITES PASSED (0 failures).\n");
         return 0;
     }
     std::fprintf(stderr, "\nFAILED with %d error(s).\n", g_failures);

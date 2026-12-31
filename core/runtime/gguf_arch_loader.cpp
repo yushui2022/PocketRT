@@ -69,6 +69,27 @@ prt_status_t EngineImpl::parse_hyperparams_and_bind_weights() {
     hp_.rope_theta = gguf_.get_f32(key("rope.freq_base"), 10000.0f);
     hp_.scale_emb  = gguf_.get_f32(key("embedding_scale"), 1.0f);
 
+    // Optional native GGUF RoPE context-scaling metadata (Linear PI / YaRN NTK-by-parts)
+    {
+        const std::string rs_type = gguf_.get_string(key("rope.scaling.type"), "");
+        const float rs_factor     = gguf_.get_f32(key("rope.scaling.factor"), 1.0f);
+        const uint32_t rs_orig    = static_cast<uint32_t>(gguf_.get_u64(key("rope.scaling.original_context_length"), 0));
+        const float rs_attn       = gguf_.get_f32(key("rope.scaling.attn_factor"), 0.0f);
+        if (rs_factor > 1.0f) {
+            if (rs_type == "yarn") {
+                hp_.rope_scaling_type     = 2u;
+                hp_.rope_scaling_factor   = rs_factor;
+                hp_.rope_orig_ctx         = (rs_orig > 0u) ? rs_orig : hp_.n_ctx_train;
+                hp_.rope_yarn_attn_factor = (rs_attn > 0.0f) ? rs_attn : rope_yarn_mscale(2u, rs_factor);
+            } else if (rs_type == "linear") {
+                hp_.rope_scaling_type     = 1u;
+                hp_.rope_scaling_factor   = rs_factor;
+                hp_.rope_orig_ctx         = (rs_orig > 0u) ? rs_orig : hp_.n_ctx_train;
+                hp_.rope_yarn_attn_factor = 1.0f;
+            }
+        }
+    }
+
     // llama.cpp converters permute Q/K for LLaMA-family & MiniCPM checkpoints -> interleaved (NORM) RoPE;
     // Qwen2 / Qwen2.5 / Qwen3 / Qwen3-VL / Qwen3.5 / LFM2 keep rotate-half (NEOX) RoPE.
     hp_.rope_neox = !(arch == "llama" || arch == "minicpm" || arch == "pocketrt_vlm");

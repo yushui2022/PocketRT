@@ -102,6 +102,10 @@ struct LlmModelGraphDesc {
     float rope_theta = 10000.0f;
     bool rope_neox = true;
     uint32_t rope_dims = 0;
+    uint32_t rope_scaling_type = 0;      // 0 = none, 1 = linear, 2 = yarn
+    float rope_scaling_factor = 1.0f;
+    uint32_t rope_orig_ctx = 0;
+    float rope_yarn_attn_factor = 1.0f;  // mscale (attn_scale *= mscale^2)
     bool use_imrope = false;
     int32_t mrope_sections[4] = {11, 11, 10, 0};
     float scale_depth_factor = 1.0f;
@@ -376,7 +380,10 @@ public:
         uint32_t head_dim,
         const uint32_t* pos_ids,
         float rope_theta,
-        bool neox_style
+        bool neox_style,
+        uint32_t rope_scaling_type = 0,
+        float rope_scaling_factor = 1.0f,
+        uint32_t rope_orig_ctx = 0
     ) = 0;
 
     // out[i] = silu(gate[i]) * up[i]
