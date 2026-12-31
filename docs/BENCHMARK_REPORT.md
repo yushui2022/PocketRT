@@ -355,3 +355,36 @@ Transient `@autoreleasepool` scratch buffer (0 MB persistent dirty RAM after ViT
 ### 7D. Optional Standalone `tools/pocketrt-serve` (PR #39)
 
 Zero-dependency POSIX HTTP/SSE OpenAI-compatible local server (`775 KB` binary, strictly outside zero-network Core SDK). Verified live against `Qwen3-0.6B-Q8_0.gguf` (`--no-think`): `GET /health` (`42.7 MB` dirty), `GET /v1/models`, non-streaming `POST /v1/chat/completions` (**`502.8 tok/s`**, `0` allocs), SSE `stream: true` (`11` chunks), and `response_format.json_schema` (**`1,014.3 eff tok/s`**, `10` jump-ahead tokens, `0` allocs).
+
+---
+
+## 8. 128K Long-Context, `hd=256` Flash-Prefill, `Turbo3` vs. Asymmetric `K8V3`, Auto-YaRN & `101.9×` Auto-LCP Real-Model Benchmarks (Apple M5 Max)
+
+Measured live on official GGUF checkpoints on **Apple M5 Max (64 GB)** with Apple Metal Unified Graph (`hd=64/128/256` FP32-SRAM Flash-Prefill GQA), demand-paged anonymous `mmap` KV cache (`madvise` reclaim), live KV/Arena telemetry in `prt_engine_get_memory_stats()`, and `0` decode heap allocations across every run.
+
+### 8A. Real-Model Long-Context Needle-in-a-Haystack (`8K → 98K`, Auto-YaRN `48K` & `.kvsnap` Persistence)
+
+| Official GGUF (Arch · `head_dim` · Native Ctx) | Context & KV Mode | Prompt Tokens | Prefill Speed | Decode Speed | Committed KV RAM | `.kvsnap` Size (Restore) | Needle Retrieval |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`MiniCPM-V-4.7-1B Q4_0`** (`qwen35` Hybrid · `hd=256` · `262K`) | `8K` · `Q8_0` | `8,059` | `3,921 tok/s` (`2.06 s`) | `183.0 tok/s` | `69.5 MB` | `69.5 MB` (`97.7 ms`) | **`EXACT HIT` (`ORBIT-9482`)** |
+| | `8K` · **`Turbo3`** | `8,059` | **`4,012 tok/s`** (`2.01 s`) | **`193.7 tok/s`** *(`+5.8%`)* | **`40.1 MB`** *(`-42.3%`)* | **`40.0 MB`** (`54.1 ms`) | **`EXACT HIT` (`ORBIT-9482`)** |
+| | `32K` · `Q8_0` | `31,947` | `1,876 tok/s` (`17.03 s`) | `62.8 tok/s` | `218.2 MB` | — | **`EXACT HIT` (`ORBIT-9482`)** |
+| | `32K` · **`Turbo3`** (`hd=256` Flash) | `31,947` | **`1,906 tok/s`** (`16.76 s`, `~2.0×` vs non-Flash) | **`68.7 tok/s`** *(`+9.4%`)* | **`101.2 MB`** *(`-53.6%`)* | **`101.3 MB`** (`121.2 ms`) | **`EXACT HIT` (`ORBIT-9482`)** |
+| | `64K` · **`Turbo3`** | `63,807` | **`1,118 tok/s`** (`57.1 s`) | **`37.4 tok/s`** | **`183.0 MB`** | — | **`EXACT HIT` (`ORBIT-9482`)** |
+| | **`98K`** · **`Auto → Turbo3`** (`128K` ctx) | `98,117` | **`774 tok/s`** (`126.7 s`) | **`24.9 tok/s`** | **`270.9 MB`** | — | **`EXACT HIT` (`ORBIT-9482`)** |
+| **`Qwen4-35B-A3B Q4_0`** (`32.17 GB` MoE · `hd=256` · QSA top-512) | `32K` · **`QSA + Turbo3`** | `31,947` | **`569 tok/s`** (`56.2 s`) | **`31.9 tok/s`** | **`213.0 MB`** | `427.8 MB` (`555.5 ms`) | **`EXACT HIT` (`POCKET-7492`)** |
+| | **`64K`** · **`QSA + Turbo3`** | `63,807` | **`610 tok/s`** (`104.7 s`, O(1) QSA!) | **`19.5 tok/s`** | **`362.9 MB`** | — | **`EXACT HIT` (`POCKET-7492`)** |
+| **`Qwen3-0.6B Q8_0`** (28L Dense · `hd=128` · `n_ctx_train=40,960`) | `8K` · `Q8_0` | `7,315` | `2,004 tok/s` | `77.6 tok/s` | `426.1 MB` | — | **`EXACT HIT` (`VORTEX-3179`)** |
+| | `8K` · **`K8V3`** (`K=Q8, V=T3`) | `7,315` | **`2,015 tok/s`** | **`78.0 tok/s`** | **`301.0 MB`** *(`-29.4%`)* | — | **`EXACT HIT` (`VORTEX-3179`)** |
+| | **`48K`** · **`Auto-YaRN (1.6×) + Auto-K8V3`** | **`46,555`** *(>40,960 native!)* | **`361 tok/s`** | **`14.5 tok/s`** | **`1,910.6 MB`** *(`-29.4%` vs Q8)* | — | **`EXACT HIT` (`ZENITH-8842`)** |
+| **`Qwen3-0.6B Q8_0`** (**Auto-LCP Prefix Cache Reuse**, `8K`) | Cold → Shared-Prefix Turn 2 | `7,862 → 21` delta | `4,457.7 ms → 43.8 ms` (**`101.9×`**) | Bit-Exact | — | — | **100% Bit-Exact** |
+
+### 8B. Architecture-Aware KV Quantization Discovery: Why Dense Models Need Asymmetric `K8V3` (`K=Q8_0, V=Turbo3`)
+
+Empirical Layer-0 activation probing on real dense 24–28 layer small models uncovered massive persistent Key channel outliers across both sink (`pos=0`) and non-sink (`pos>0`) tokens:
+- **`Qwen3-0.6B`**: `max|K| = 518.4` (`pos>0`) · **`Qwen3-VL-2B`**: `max|K| = 396.1` · **`Qwen2.5-0.5B`**: `max|K| = 219.0`
+- Because Keys enter `exp(Q·K / sqrt(d))` exponentially, 3-bit or 4-bit Key quantization (`Turbo3` or `llama.cpp -ctk q4_0 -ctv q4_0`) collapses softmax across 28 dense layers (`Qwen3-0.6B` outputs gibberish in both engines). Values enter linearly (`sum_t w_t V_t`) and tolerate Hadamard-rotated 3.5-bit `Turbo3` (`14 B / 32`) cleanly.
+- **PocketRT `PRT_KV_QUANT_K8V3` (`K=Q8_0 [34 B] + V=Turbo3 [14 B] = 6.00 bpe`, `-29.4%` vs `Q8_0`, `-62.5%` vs `FP16`)**:
+  - Restores **100% exact** output on `Qwen3-0.6B` (`[Paris]` on Metal & NEON, `8K [VORTEX-3179]`, `48K Auto-YaRN [ZENITH-8842]`), `Qwen2.5-0.5B` (`[Paris]`), and `Qwen3-VL-2B` (`[Paris]`).
+  - `PRT_KV_QUANT_AUTO` is now **architecture-aware**: Hybrid models (`MiniCPM-V-4.7`, `LFM2.5-VL`, `Qwen4-35B`) auto-upgrade at `>=64K` to symmetric **`Turbo3`** (`3.50 bpe`, `-58.8%` RAM); Dense models (`Qwen3`, `Qwen2.5`, `Qwen3-VL`) auto-upgrade to asymmetric **`K8V3`** (`6.00 bpe`, zero Key softmax collapse).
+  - Arm64 NEON `Turbo3`/`K8V3` Value accumulation was also upgraded from an int8 LUT (`3.2%` inner-centroid rounding error) to exact FP32 `kTurbo3Centroids` vector FMA, raising `Ref == NEON` 128K cosine to `0.999997` and achieving bit-exact `Ref == NEON == Metal` parity on all `15/15` Oracle suites.

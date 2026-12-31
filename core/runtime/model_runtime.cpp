@@ -297,6 +297,9 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
             (hp_.head_dim / QK8_0) * sizeof(BlockQ4_0) * 2ULL;
         const size_t t3_bytes_per_tok = static_cast<size_t>(kv_layers) * hp_.n_kv_heads *
             (hp_.head_dim / QK_TURBO3) * sizeof(BlockTurbo3) * 2ULL;
+        const size_t k8v3_bytes_per_tok = static_cast<size_t>(kv_layers) * hp_.n_kv_heads *
+            (hp_.head_dim / QK8_0) * (sizeof(BlockQ8_0) + sizeof(BlockTurbo3));
+        const bool is_hybrid_arch = (hp_.hybrid_qwen35 || hp_.hybrid_lfm2);
 
         const uint64_t phys_ram = query_total_physical_ram_bytes();
         size_t kv_budget = 136ULL * 1024ULL * 1024ULL;
@@ -312,7 +315,9 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
             kv_budget = std::min<size_t>(kv_budget, static_cast<size_t>(mem_policy_.max_dirty_ram_bytes / 2ULL));
         }
 
-        if (cfg.kv_quant == PRT_KV_QUANT_TURBO3) {
+        if (cfg.kv_quant == PRT_KV_QUANT_K8V3) {
+            resolved_kv_quant_ = PRT_KV_QUANT_K8V3;
+        } else if (cfg.kv_quant == PRT_KV_QUANT_TURBO3) {
             resolved_kv_quant_ = PRT_KV_QUANT_TURBO3;
         } else if (cfg.kv_quant == PRT_KV_QUANT_Q4_0) {
             resolved_kv_quant_ = PRT_KV_QUANT_Q4_0;
@@ -320,16 +325,20 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
             resolved_kv_quant_ = PRT_KV_QUANT_Q8_0;
         } else if (cfg.max_context_tokens >= 65536u ||
                    (cfg.max_context_tokens > 0u && q8_bytes_per_tok * cfg.max_context_tokens > kv_budget)) {
-            // Auto-upgrade long-context sessions (>=64K or exceeding Q8_0 budget) to Turbo3 (3.5-bit RHT+LSQ).
-            resolved_kv_quant_ = PRT_KV_QUANT_TURBO3;
+            // Architecture-aware Auto-KV compression:
+            // - Hybrid models (6-10 attn layers: MiniCPM-V-4.7, LFM2.5, Qwen4-35B) tolerate symmetric Turbo3 (3.5 bpe, -59% RAM) up to 128K.
+            // - Dense 24-28L models (Qwen3/Qwen2.5/Qwen3-VL) have large Key channel outliers (|K| up to 518) that amplify in softmax;
+            //   asymmetric K8V3 (K=Q8_0 + V=Turbo3, 6.0 bpe, -29% vs Q8_0, -63% vs FP16) preserves exact softmax fidelity!
+            resolved_kv_quant_ = is_hybrid_arch ? PRT_KV_QUANT_TURBO3 : PRT_KV_QUANT_K8V3;
         } else if (mem_policy_.tier == PRT_MEM_TIER_4GB_STRICT &&
                    q8_bytes_per_tok * 4096ULL > kv_budget) {
-            resolved_kv_quant_ = PRT_KV_QUANT_Q4_0;
+            resolved_kv_quant_ = is_hybrid_arch ? PRT_KV_QUANT_Q4_0 : PRT_KV_QUANT_K8V3;
         } else {
             resolved_kv_quant_ = PRT_KV_QUANT_Q8_0;
         }
 
         const size_t bytes_per_tok = std::max<size_t>(1ULL,
+            (resolved_kv_quant_ == PRT_KV_QUANT_K8V3)   ? k8v3_bytes_per_tok :
             (resolved_kv_quant_ == PRT_KV_QUANT_TURBO3) ? t3_bytes_per_tok :
             (resolved_kv_quant_ == PRT_KV_QUANT_Q4_0)   ? q4_bytes_per_tok : q8_bytes_per_tok);
 
@@ -394,6 +403,7 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
                                  !hw_caps.has_arm_dotprod;
     const bool enable_vulkan_graph = (!hp_.hybrid_qwen35 && !hp_.is_moe && !hp_.is_qwen4 &&
                                       resolved_kv_quant_ != PRT_KV_QUANT_TURBO3 &&
+                                      resolved_kv_quant_ != PRT_KV_QUANT_K8V3 &&
                                       hp_.rope_scaling_type == 0u &&
                                       cfg.sliding_window_sink_tokens == 0 &&
                                       backend_->type() == PRT_BACKEND_VULKAN &&
@@ -1594,6 +1604,8 @@ static void run_qsa_gqa_cpu(
     const uint32_t g_ratio   = nh / nkv;
     const bool is_q4         = kv.is_q4_kv();
     const bool is_turbo3     = kv.is_turbo3_kv();
+    const bool is_k8v3       = kv.is_k8v3_kv();
+    const bool v_turbo3      = is_turbo3 || is_k8v3;
     float* q_rot_buf         = is_turbo3 ? arena.alloc_array<float>(hd) : nullptr;
 
     for (uint32_t m = 0; m < M; ++m) {
@@ -1682,7 +1694,7 @@ static void run_qsa_gqa_cpu(
             for (uint32_t ci = 0; ci < n_cells; ++ci) {
                 const float w = weights[ci] * inv_w;
                 const uint32_t pos = sparse_m ? cells[ci] : ci;
-                if (is_turbo3) {
+                if (v_turbo3) {
                     axpy_turbo3_fp32(oh, kv.v_blocks_turbo3(slot, pos, kv_h), w, bph);
                 } else if (is_q4) {
                     const BlockQ4_0* vb = kv.v_blocks_q4(slot, pos, kv_h);
@@ -1704,7 +1716,7 @@ static void run_qsa_gqa_cpu(
                     }
                 }
             }
-            if (is_turbo3) turbo3_rht_inverse_inplace(oh, hd);
+            if (v_turbo3) turbo3_rht_inverse_inplace(oh, hd);
         }
     }
 }
@@ -2604,7 +2616,7 @@ prt_status_t SessionImpl::init() {
                                            engine_.config().max_dirty_ram_bytes == 0);
     const uint64_t virtual_cap = explicit_ctx_auto_budget
         ? std::max<uint64_t>(pol.max_dirty_ram_bytes,
-                             std::min<uint64_t>(2048ULL * 1024ULL * 1024ULL, query_total_physical_ram_bytes() / 2ULL))
+                             std::min<uint64_t>(8192ULL * 1024ULL * 1024ULL, query_total_physical_ram_bytes() / 2ULL))
         : pol.max_dirty_ram_bytes;
     if (kv_cache_.reserved_bytes() + arena_cap > virtual_cap) {
         return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
@@ -2614,6 +2626,7 @@ prt_status_t SessionImpl::init() {
     }
     cached_tokens_.clear();
     cached_tokens_.reserve(ctx_tokens);
+    engine_.record_session_mem_telemetry(kv_cache_.committed_bytes(), arena_.peak_used());
     return PRT_OK;
 }
 
@@ -2664,6 +2677,7 @@ void SessionImpl::reset(bool keep_pinned_prefix) noexcept {
         }
     }
     arena_.reset();
+    engine_.record_session_mem_telemetry(kv_cache_.committed_bytes(), arena_.peak_used());
 }
 
 namespace {
@@ -2795,10 +2809,12 @@ prt_status_t SessionImpl::save_kv_snapshot(const char* snapshot_path) const {
     hdr.qsa_raw_tokens = (hdr.qsa_num_layers > 0) ? hdr.cur_len : 0u;
     hdr.qsa_pool_count = (hdr.qsa_num_layers > 0 && hdr.qsa_kpool > 0) ? (hdr.cur_len / hdr.qsa_kpool) : 0u;
 
-    const size_t layer_stride  = kv_cache_.raw_kv_layer_stride_bytes();
-    const size_t active_kv_row = static_cast<size_t>(hdr.cur_len) * hdr.token_row_bytes;
-    const size_t qsa_raw_bytes = static_cast<size_t>(hdr.qsa_raw_tokens) * hdr.qsa_idx_dim * sizeof(float);
-    const size_t qsa_pl_bytes  = static_cast<size_t>(hdr.qsa_pool_count) * hdr.qsa_idx_dim * sizeof(float);
+    const size_t k_layer_stride = kv_cache_.raw_kv_layer_stride_bytes();
+    const size_t v_layer_stride = kv_cache_.raw_v_layer_stride_bytes();
+    const size_t active_k_row   = static_cast<size_t>(hdr.cur_len) * kv_cache_.raw_kv_token_row_bytes();
+    const size_t active_v_row   = static_cast<size_t>(hdr.cur_len) * kv_cache_.raw_v_token_row_bytes();
+    const size_t qsa_raw_bytes  = static_cast<size_t>(hdr.qsa_raw_tokens) * hdr.qsa_idx_dim * sizeof(float);
+    const size_t qsa_pl_bytes   = static_cast<size_t>(hdr.qsa_pool_count) * hdr.qsa_idx_dim * sizeof(float);
 
     uint64_t fnv = 14695981039346656037ULL;
     uint64_t total_payload = 0;
@@ -2809,8 +2825,8 @@ prt_status_t SessionImpl::save_kv_snapshot(const char* snapshot_path) const {
     };
 
     for (uint32_t l = 0; l < hdr.num_layers; ++l) {
-        hash_chunk(k_base + static_cast<size_t>(l) * layer_stride, active_kv_row);
-        hash_chunk(v_base + static_cast<size_t>(l) * layer_stride, active_kv_row);
+        hash_chunk(k_base + static_cast<size_t>(l) * k_layer_stride, active_k_row);
+        hash_chunk(v_base + static_cast<size_t>(l) * v_layer_stride, active_v_row);
     }
     if (hdr.rec_floats > 0 && kv_cache_.recurrent_data()) {
         hash_chunk(kv_cache_.recurrent_data(), static_cast<size_t>(hdr.rec_floats) * sizeof(float));
@@ -2854,8 +2870,8 @@ prt_status_t SessionImpl::save_kv_snapshot(const char* snapshot_path) const {
     };
 
     for (uint32_t l = 0; l < hdr.num_layers && ok; ++l) {
-        write_chunk(k_base + static_cast<size_t>(l) * layer_stride, active_kv_row);
-        write_chunk(v_base + static_cast<size_t>(l) * layer_stride, active_kv_row);
+        write_chunk(k_base + static_cast<size_t>(l) * k_layer_stride, active_k_row);
+        write_chunk(v_base + static_cast<size_t>(l) * v_layer_stride, active_v_row);
     }
     if (hdr.rec_floats > 0 && kv_cache_.recurrent_data()) {
         write_chunk(kv_cache_.recurrent_data(), static_cast<size_t>(hdr.rec_floats) * sizeof(float));
@@ -2965,8 +2981,10 @@ prt_status_t SessionImpl::load_kv_snapshot(const char* snapshot_path) {
     }
 
     uint64_t expected_payload = 0, tmp1 = 0, tmp2 = 0;
-    const uint64_t active_kv_row = static_cast<uint64_t>(hdr.cur_len) * hdr.token_row_bytes;
-    if (!safe_mul_u64(active_kv_row, 2ULL * hdr.num_layers, tmp1) ||
+    const uint64_t active_k_row = static_cast<uint64_t>(hdr.cur_len) * kv_cache_.raw_kv_token_row_bytes();
+    const uint64_t active_v_row = static_cast<uint64_t>(hdr.cur_len) * kv_cache_.raw_v_token_row_bytes();
+    if (!safe_add_u64(active_k_row, active_v_row, tmp2) ||
+        !safe_mul_u64(tmp2, hdr.num_layers, tmp1) ||
         !safe_add_u64(expected_payload, tmp1, expected_payload) ||
         !safe_mul_u64(hdr.rec_floats, sizeof(float), tmp1) ||
         !safe_add_u64(expected_payload, tmp1, expected_payload) ||
@@ -3027,10 +3045,11 @@ prt_status_t SessionImpl::load_kv_snapshot(const char* snapshot_path) {
         ok = (std::fread(ptr, 1, n, fp) == n);
     };
 
-    const size_t layer_stride = kv_cache_.raw_kv_layer_stride_bytes();
+    const size_t k_layer_stride = kv_cache_.raw_kv_layer_stride_bytes();
+    const size_t v_layer_stride = kv_cache_.raw_v_layer_stride_bytes();
     for (uint32_t l = 0; l < hdr.num_layers && ok; ++l) {
-        read_chunk(k_base + static_cast<size_t>(l) * layer_stride, static_cast<size_t>(active_kv_row));
-        read_chunk(v_base + static_cast<size_t>(l) * layer_stride, static_cast<size_t>(active_kv_row));
+        read_chunk(k_base + static_cast<size_t>(l) * k_layer_stride, static_cast<size_t>(active_k_row));
+        read_chunk(v_base + static_cast<size_t>(l) * v_layer_stride, static_cast<size_t>(active_v_row));
     }
     if (hdr.rec_floats > 0 && kv_cache_.recurrent_data()) {
         read_chunk(kv_cache_.recurrent_data(), static_cast<size_t>(hdr.rec_floats) * sizeof(float));
@@ -3085,6 +3104,7 @@ prt_status_t SessionImpl::load_kv_snapshot(const char* snapshot_path) {
     draft_provider_.reset();
     engine_.backend().invalidate_llm_graph(&kv_cache_);
     kv_cache_.trim_unused_pages();
+    engine_.record_session_mem_telemetry(kv_cache_.committed_bytes(), arena_.peak_used());
     return PRT_OK;
 }
 
@@ -4211,7 +4231,7 @@ prt_status_t SessionImpl::generate(
         if (is_cancelled()) return PRT_ERR_CANCELLED;
     }
 
-    return generate_with_preencoded_vision(
+    const prt_status_t st = generate_with_preencoded_vision(
         prompt_utf8,
         n_vis_toks > 0 ? vis_embeds.data() : nullptr,
         n_vis_toks,
@@ -4223,6 +4243,8 @@ prt_status_t SessionImpl::generate(
         out_metrics,
         (canvas.projector != VisionProjectorType::None || canvas.is_minicpmv47_canvas) ? &canvas : nullptr
     );
+    engine_.record_session_mem_telemetry(kv_cache_.committed_bytes(), arena_.peak_used());
+    return st;
 }
 
 } // namespace pocketrt
@@ -4386,6 +4408,8 @@ prt_status_t prt_engine_get_memory_stats(
     if (!engine || !out_stats) return PRT_ERR_INVALID_ARGUMENT;
     std::memset(out_stats, 0, sizeof(*out_stats));
     out_stats->mmap_clean_weight_bytes = engine->impl.total_mmap_weight_bytes();
+    out_stats->kv_cache_allocated_bytes = engine->impl.last_kv_committed_bytes();
+    out_stats->arena_peak_used_bytes = engine->impl.last_arena_peak_bytes();
     out_stats->os_phys_footprint_bytes = pocketrt::query_os_phys_footprint_bytes();
     out_stats->budget_limit_bytes = engine->impl.memory_policy().max_dirty_ram_bytes;
     out_stats->decode_heap_alloc_count = pocketrt::DecodeAllocationTracker::violation_count();

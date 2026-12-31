@@ -3738,20 +3738,6 @@ public:
             BlockQ8_0* q_q8_t3 = use_dotprod_ ? scratch.alloc_array<BlockQ8_0>(nb) : nullptr;
             float* q_d_t3 = use_dotprod_ ? scratch.alloc_array<float>(nb) : nullptr;
             if (scores && q_rot) {
-                static constexpr int8_t kT3LutArr[16] = {-127, -79, -45, -14, 14, 45, 79, 127, 0, 0, 0, 0, 0, 0, 0, 0};
-                constexpr float kT3LutScale = 2.1519927f / 127.0f;
-                const int8x16_t lut_i8 = vld1q_s8(kT3LutArr);
-                const int32x4_t sh0 = {0, -3, -6, -9};
-                const int32x4_t sh1 = {-12, -15, -18, -21};
-                const uint8x8_t m7  = vdup_n_u8(7);
-                auto unpack8_t3 = [&](const uint8_t* p) -> uint8x8_t {
-                    const uint32_t u24 = static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) | (static_cast<uint32_t>(p[2]) << 16);
-                    const uint32x4_t v = vdupq_n_u32(u24);
-                    const uint16x4_t lo = vmovn_u32(vshlq_u32(v, sh0));
-                    const uint16x4_t hi = vmovn_u32(vshlq_u32(v, sh1));
-                    return vand_u8(vmovn_u16(vcombine_u16(lo, hi)), m7);
-                };
-
                 for (uint32_t m = 0; m < batch_m; ++m) {
                     const uint32_t causal_len = start_pos + m + 1;
                     for (uint32_t h = 0; h < n_heads; ++h) {
@@ -3786,26 +3772,27 @@ public:
                         float* out_h = attn_out + (static_cast<size_t>(m) * n_heads + h) * head_dim;
                         std::memset(out_h, 0, head_dim * sizeof(float));
                         for (uint32_t t = 0; t < causal_len; ++t) {
-                            const float w = scores[t] * inv_sum * kT3LutScale;
+                            const float w = scores[t] * inv_sum;
                             const BlockTurbo3* vb = kv_cache.v_blocks_turbo3(layer_idx, t, kvh);
                             for (uint32_t b = 0; b < nb; ++b) {
                                 const float32x4_t vd = vdupq_n_f32(w * fp16_to_fp32(vb[b].d));
                                 const uint8_t* qs = vb[b].qs;
-                                const int8x16_t v0 = vqtbl1q_s8(lut_i8, vcombine_u8(unpack8_t3(qs + 0), unpack8_t3(qs + 3)));
-                                const int8x16_t v1 = vqtbl1q_s8(lut_i8, vcombine_u8(unpack8_t3(qs + 6), unpack8_t3(qs + 9)));
                                 float* dst_b = out_h + b * QK_TURBO3;
-                                const int16x8_t lo0 = vmovl_s8(vget_low_s8(v0));
-                                const int16x8_t lo1 = vmovl_s8(vget_high_s8(v0));
-                                const int16x8_t hi0 = vmovl_s8(vget_low_s8(v1));
-                                const int16x8_t hi1 = vmovl_s8(vget_high_s8(v1));
-                                vst1q_f32(dst_b + 0,  vfmaq_f32(vld1q_f32(dst_b + 0),  vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo0))),  vd));
-                                vst1q_f32(dst_b + 4,  vfmaq_f32(vld1q_f32(dst_b + 4),  vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo0))), vd));
-                                vst1q_f32(dst_b + 8,  vfmaq_f32(vld1q_f32(dst_b + 8),  vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo1))),  vd));
-                                vst1q_f32(dst_b + 12, vfmaq_f32(vld1q_f32(dst_b + 12), vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo1))), vd));
-                                vst1q_f32(dst_b + 16, vfmaq_f32(vld1q_f32(dst_b + 16), vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi0))),  vd));
-                                vst1q_f32(dst_b + 20, vfmaq_f32(vld1q_f32(dst_b + 20), vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi0))), vd));
-                                vst1q_f32(dst_b + 24, vfmaq_f32(vld1q_f32(dst_b + 24), vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi1))),  vd));
-                                vst1q_f32(dst_b + 28, vfmaq_f32(vld1q_f32(dst_b + 28), vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi1))), vd));
+                                for (uint32_t g = 0; g < 4; ++g) {
+                                    const uint32_t u24 = static_cast<uint32_t>(qs[g * 3]) |
+                                                         (static_cast<uint32_t>(qs[g * 3 + 1]) << 8) |
+                                                         (static_cast<uint32_t>(qs[g * 3 + 2]) << 16);
+                                    const float c0[4] = {
+                                        kTurbo3Centroids[u24 & 7u], kTurbo3Centroids[(u24 >> 3) & 7u],
+                                        kTurbo3Centroids[(u24 >> 6) & 7u], kTurbo3Centroids[(u24 >> 9) & 7u]
+                                    };
+                                    const float c1[4] = {
+                                        kTurbo3Centroids[(u24 >> 12) & 7u], kTurbo3Centroids[(u24 >> 15) & 7u],
+                                        kTurbo3Centroids[(u24 >> 18) & 7u], kTurbo3Centroids[(u24 >> 21) & 7u]
+                                    };
+                                    vst1q_f32(dst_b + g * 8 + 0, vfmaq_f32(vld1q_f32(dst_b + g * 8 + 0), vld1q_f32(c0), vd));
+                                    vst1q_f32(dst_b + g * 8 + 4, vfmaq_f32(vld1q_f32(dst_b + g * 8 + 4), vld1q_f32(c1), vd));
+                                }
                             }
                         }
                         turbo3_rht_inverse_inplace(out_h, head_dim);
@@ -3820,6 +3807,7 @@ public:
 
         if (scores && q_q8 && q_d) {
             const bool is_q4 = kv_cache.is_q4_kv();
+            const bool is_k8v3 = kv_cache.is_k8v3_kv();
             const uint8x16_t mask_lo = vdupq_n_u8(0x0F);
             const int8x16_t off_m8 = vdupq_n_s8(-8);
             for (uint32_t m = 0; m < batch_m; ++m) {
@@ -3857,7 +3845,33 @@ public:
 
                     float* out_h = attn_out + (static_cast<size_t>(m) * n_heads + h) * head_dim;
                     std::memset(out_h, 0, head_dim * sizeof(float));
-                    if (is_q4) {
+                    if (is_k8v3) {
+                        for (uint32_t t = 0; t < causal_len; ++t) {
+                            const float w = scores[t] * inv_sum;
+                            const BlockTurbo3* vb = kv_cache.v_blocks_turbo3(layer_idx, t, kvh);
+                            for (uint32_t b = 0; b < nb; ++b) {
+                                const float32x4_t vd = vdupq_n_f32(w * fp16_to_fp32(vb[b].d));
+                                const uint8_t* qs = vb[b].qs;
+                                float* dst_b = out_h + b * QK_TURBO3;
+                                for (uint32_t g = 0; g < 4; ++g) {
+                                    const uint32_t u24 = static_cast<uint32_t>(qs[g * 3]) |
+                                                         (static_cast<uint32_t>(qs[g * 3 + 1]) << 8) |
+                                                         (static_cast<uint32_t>(qs[g * 3 + 2]) << 16);
+                                    const float c0[4] = {
+                                        kTurbo3Centroids[u24 & 7u], kTurbo3Centroids[(u24 >> 3) & 7u],
+                                        kTurbo3Centroids[(u24 >> 6) & 7u], kTurbo3Centroids[(u24 >> 9) & 7u]
+                                    };
+                                    const float c1[4] = {
+                                        kTurbo3Centroids[(u24 >> 12) & 7u], kTurbo3Centroids[(u24 >> 15) & 7u],
+                                        kTurbo3Centroids[(u24 >> 18) & 7u], kTurbo3Centroids[(u24 >> 21) & 7u]
+                                    };
+                                    vst1q_f32(dst_b + g * 8 + 0, vfmaq_f32(vld1q_f32(dst_b + g * 8 + 0), vld1q_f32(c0), vd));
+                                    vst1q_f32(dst_b + g * 8 + 4, vfmaq_f32(vld1q_f32(dst_b + g * 8 + 4), vld1q_f32(c1), vd));
+                                }
+                            }
+                        }
+                        turbo3_rht_inverse_inplace(out_h, head_dim);
+                    } else if (is_q4) {
                         for (uint32_t t = 0; t < causal_len; ++t) {
                             const float32x4_t vw = vdupq_n_f32(scores[t] * inv_sum);
                             const BlockQ4_0* vb = kv_cache.v_blocks_q4(layer_idx, t, kvh);

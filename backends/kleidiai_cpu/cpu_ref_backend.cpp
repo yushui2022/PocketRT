@@ -360,7 +360,9 @@ public:
         float* scores = scratch.alloc_array<float>(max_seq);
         float* kv_tmp = scratch.alloc_array<float>(head_dim);
         const bool is_turbo3 = kv_cache.is_turbo3_kv();
+        const bool is_k8v3 = kv_cache.is_k8v3_kv();
         const bool is_q4 = kv_cache.is_q4_kv();
+        const bool v_turbo3 = is_turbo3 || is_k8v3;
         float* q_rot = is_turbo3 ? scratch.alloc_array<float>(head_dim) : nullptr;
         const uint32_t group_ratio = n_heads / n_kv_heads;
 
@@ -397,12 +399,12 @@ public:
                 std::memset(out_h, 0, head_dim * sizeof(float));
                 for (uint32_t t = 0; t < causal_len; ++t) {
                     const float w = scores[t] * inv_sum;
-                    if (is_turbo3)  dequantize_row_turbo3(kv_cache.v_blocks_turbo3(layer_idx, t, kvh), kv_tmp, head_dim);
+                    if (v_turbo3)   dequantize_row_turbo3(kv_cache.v_blocks_turbo3(layer_idx, t, kvh), kv_tmp, head_dim);
                     else if (is_q4) dequantize_row_q4_0(kv_cache.v_blocks_q4(layer_idx, t, kvh), kv_tmp, head_dim);
                     else            dequantize_row_q8_0(kv_cache.v_blocks(layer_idx, t, kvh), kv_tmp, head_dim);
                     for (uint32_t d = 0; d < head_dim; ++d) out_h[d] += w * kv_tmp[d];
                 }
-                if (is_turbo3) {
+                if (v_turbo3) {
                     turbo3_rht_inverse_inplace(out_h, head_dim);
                 }
             }

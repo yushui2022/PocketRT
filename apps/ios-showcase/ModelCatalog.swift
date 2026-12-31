@@ -135,7 +135,7 @@ final class EngineManager: ObservableObject {
             maxContextTokens = prt_session_max_context_tokens(s)
             currentContextTokens = prt_session_current_context_tokens(s)
             let q = prt_session_kv_quant(s)
-            activeKVLabel = (q == PRT_KV_QUANT_TURBO3) ? "Turbo3" : ((q == PRT_KV_QUANT_Q4_0) ? "Q4" : "Q8")
+            activeKVLabel = (q == PRT_KV_QUANT_K8V3) ? "K8V3" : ((q == PRT_KV_QUANT_TURBO3) ? "Turbo3" : ((q == PRT_KV_QUANT_Q4_0) ? "Q4" : "Q8"))
         }
         if let e = native.enginePtr {
             var st = prt_memory_stats_t()
@@ -152,7 +152,7 @@ final class EngineManager: ObservableObject {
             maxContextTokens = prt_session_max_context_tokens(s)
             currentContextTokens = prt_session_current_context_tokens(s)
             let q = prt_session_kv_quant(s)
-            activeKVLabel = (q == PRT_KV_QUANT_TURBO3) ? "Turbo3" : ((q == PRT_KV_QUANT_Q4_0) ? "Q4" : "Q8")
+            activeKVLabel = (q == PRT_KV_QUANT_K8V3) ? "K8V3" : ((q == PRT_KV_QUANT_TURBO3) ? "Turbo3" : ((q == PRT_KV_QUANT_Q4_0) ? "Q4" : "Q8"))
         }
         if let e = native.enginePtr { prt_engine_notify_app_foreground(e, fg) }
     }
