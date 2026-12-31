@@ -600,6 +600,7 @@ private:
     uint32_t prefill_chunk_limit_ = 128;
     bool has_pending_unfed_token_ = false;
     uint32_t pending_unfed_token_ = 0;
+    std::vector<uint32_t> cached_tokens_;   // Exact token IDs resident in kv_cache_[0..cur_len-1] for O(1) LCP reuse
     std::atomic<bool> cancel_requested_{false};
 };
 

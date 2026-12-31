@@ -1859,6 +1859,13 @@ inline void turbo3_rht_hbuf_32(threadgroup float* hbuf, uint hd, bool inverse, u
     simdgroup_barrier(mem_flags::mem_threadgroup);
 }
 
+inline uint turbo3_encode_scalar(float z) {
+    return uint(z >= kTurbo3Bounds[0]) + uint(z >= kTurbo3Bounds[1]) +
+           uint(z >= kTurbo3Bounds[2]) + uint(z >= kTurbo3Bounds[3]) +
+           uint(z >= kTurbo3Bounds[4]) + uint(z >= kTurbo3Bounds[5]) +
+           uint(z >= kTurbo3Bounds[6]);
+}
+
 inline float turbo3_unpack_elem(device const uchar* blk, uint tiisg) {
     const float d = float(*reinterpret_cast<device const half*>(blk));
     const uint g  = tiisg >> 3;
@@ -1907,15 +1914,16 @@ inline void quant_write_kv_head(
         if (kv_mode == 2u) {
             device uchar* dst = kv_mmap + layer_off + blk_idx * 14ul;
             const float ss = simd_sum(val * val);
-            const half dh = half(sqrt(ss * 0.03125f));
+            const float d0 = sqrt(ss * 0.03125f);
+            const float inv0 = (d0 > 0.0f) ? (1.0f / d0) : 0.0f;
+            const float c0 = kTurbo3Centroids[turbo3_encode_scalar(val * inv0)];
+            const float xc = simd_sum(val * c0);
+            const float cc = simd_sum(c0 * c0);
+            const float d_opt = (cc > 0.0f && xc > 0.0f) ? (xc / cc) : d0;
+            const half dh = half(d_opt);
             const float fd = float(dh);
             const float id = (fd > 0.0f) ? (1.0f / fd) : 0.0f;
-            const float z = val * id;
-            const uint code =
-                uint(z >= kTurbo3Bounds[0]) + uint(z >= kTurbo3Bounds[1]) +
-                uint(z >= kTurbo3Bounds[2]) + uint(z >= kTurbo3Bounds[3]) +
-                uint(z >= kTurbo3Bounds[4]) + uint(z >= kTurbo3Bounds[5]) +
-                uint(z >= kTurbo3Bounds[6]);
+            const uint code = turbo3_encode_scalar(val * id);
             uint pack = code << ((tiisg & 7u) * 3u);
             pack |= simd_shuffle_xor(pack, 1u);
             pack |= simd_shuffle_xor(pack, 2u);
