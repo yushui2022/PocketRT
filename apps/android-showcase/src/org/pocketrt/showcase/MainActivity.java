@@ -1995,7 +1995,9 @@ public final class MainActivity extends Activity {
             TextView t1 = DesignSystem.text(this, s.title, AppType.LABEL, active ? AppType.W_SEMIBOLD : AppType.W_MEDIUM,
                     active ? AppColors.PRIMARY : AppColors.ON_SURFACE, false);
             t1.setSingleLine(true);
-            String meta = s.messages.size() + " msgs" + (s.modelName.isEmpty() ? "" : " · " + s.modelName);
+            String meta = s.messages.size() + " msgs"
+                    + (s.modelName.isEmpty() ? "" : " · " + s.modelName)
+                    + (chatStore.hasSnapshot(s.id) ? " · KV" : "");
             txt.addView(t1);
             txt.addView(DesignSystem.text(this, meta, AppType.CAPTION, AppType.W_REGULAR, AppColors.ON_SURFACE_VARIANT, true));
             row.addView(txt, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
@@ -2013,8 +2015,18 @@ public final class MainActivity extends Activity {
                 chatStore.selectSession(s.id);
                 dlg.dismiss();
                 loadActiveChatSessionIntoUi();
+                final java.io.File snap = chatStore.snapshotFile(s.id);
                 worker.execute(() -> {
-                    if (sessionHandle != 0L) PocketNative.nativeResetSession(sessionHandle, false);
+                    if (sessionHandle != 0L) {
+                        boolean restored = snap.isFile() &&
+                                PocketNative.nativeLoadKvSnapshot(sessionHandle, snap.getAbsolutePath());
+                        if (!restored) {
+                            PocketNative.nativeResetSession(sessionHandle, false);
+                        }
+                        int used = PocketNative.nativeCurrentContextTokens(sessionHandle);
+                        int max = PocketNative.nativeMaxContextTokens(sessionHandle);
+                        ui.post(() -> updateChatKvTag(used, max));
+                    }
                 });
             });
             list.addView(row);
@@ -2797,15 +2809,23 @@ public final class MainActivity extends Activity {
         loadedKvQuant = kvQuant;
         double loadMs = (System.nanoTime() - t0) / 1e6;
         int activeBe = PocketNative.nativeActiveBackend(eng);
+        int restoredCtx = 0;
+        if (chatStore != null && !chatStore.getActiveSession().messages.isEmpty()) {
+            java.io.File snap = chatStore.snapshotFile(chatStore.getActiveId());
+            if (snap.isFile() && PocketNative.nativeLoadKvSnapshot(sess, snap.getAbsolutePath())) {
+                restoredCtx = PocketNative.nativeCurrentContextTokens(sess);
+            }
+        }
         int maxCtx = PocketNative.nativeMaxContextTokens(sess);
         long[] ms = PocketNative.nativeGetMemoryStats(eng);
         double dirtyMb = ms[1] / 1048576.0;
         double mmapMb = ms[0] / 1048576.0;
+        final int initUsedCtx = restoredCtx;
         ui.post(() -> {
             tvStatus.setText(String.format(Locale.US, "%s · %.0f ms · %s · %d ctx · %.0f MB mmap",
                     target.label, loadMs, backendLabel(activeBe), maxCtx, mmapMb));
             tvMemTag.setText(String.format(Locale.US, "%.1f MB", dirtyMb));
-            updateChatKvTag(0, maxCtx);
+            updateChatKvTag(initUsedCtx, maxCtx);
         });
         return true;
     }
@@ -2917,6 +2937,10 @@ public final class MainActivity extends Activity {
                 double dirtyMb = ms[1] / 1048576.0;
                 int ctxUsed = PocketNative.nativeCurrentContextTokens(sessionHandle);
                 int ctxMax = PocketNative.nativeMaxContextTokens(sessionHandle);
+                if (chatStore != null && ctxUsed > 0) {
+                    java.io.File snap = chatStore.snapshotFile(chatStore.getActiveId());
+                    PocketNative.nativeSaveKvSnapshot(sessionHandle, snap.getAbsolutePath());
+                }
 
                 String finalOut = (reply != null && !reply.trim().isEmpty())
                         ? reply.trim()

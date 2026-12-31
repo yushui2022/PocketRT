@@ -26,14 +26,17 @@ final class ChatStore: ObservableObject {
     @Published var activeSessionID: UUID
 
     private let storeURL: URL
+    private let kvSnapDir: URL
 
     init() {
         let fm = FileManager.default
         let base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let dir = base.appendingPathComponent("PocketRT", isDirectory: true)
-        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let snapDir = dir.appendingPathComponent("kvsnaps", isDirectory: true)
+        try? fm.createDirectory(at: snapDir, withIntermediateDirectories: true)
         self.storeURL = dir.appendingPathComponent("chat_sessions.json")
+        self.kvSnapDir = snapDir
 
         let loaded = Self.loadFromDisk(url: storeURL)
         if let first = loaded.first {
@@ -56,6 +59,14 @@ final class ChatStore: ObservableObject {
         sessions.first(where: { $0.id == activeSessionID }) ?? sessions[0]
     }
 
+    func snapshotURL(for id: UUID) -> URL {
+        kvSnapDir.appendingPathComponent("\(id.uuidString).kvsnap")
+    }
+
+    func hasSnapshot(for id: UUID) -> Bool {
+        FileManager.default.fileExists(atPath: snapshotURL(for: id).path)
+    }
+
     func createNewSession(modelName: String) -> ChatSessionRecord {
         // Reuse current session if it is already empty
         if let cur = sessions.first(where: { $0.id == activeSessionID }), cur.messages.isEmpty {
@@ -69,7 +80,10 @@ final class ChatStore: ObservableObject {
             messages: []
         )
         sessions.insert(fresh, at: 0)
-        if sessions.count > 40 { sessions.removeLast() }
+        if sessions.count > 40 {
+            let evicted = sessions.removeLast()
+            try? FileManager.default.removeItem(at: snapshotURL(for: evicted.id))
+        }
         activeSessionID = fresh.id
         persist()
         return fresh
@@ -82,6 +96,7 @@ final class ChatStore: ObservableObject {
     }
 
     func deleteSession(_ id: UUID) {
+        try? FileManager.default.removeItem(at: snapshotURL(for: id))
         sessions.removeAll(where: { $0.id == id })
         if sessions.isEmpty {
             let fresh = ChatSessionRecord(

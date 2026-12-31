@@ -556,6 +556,8 @@ public:
     const StaticArena& arena() const noexcept { return arena_; }
 
     prt_status_t pin_system_prefix(const char* system_prompt_utf8);
+    prt_status_t save_kv_snapshot(const char* snapshot_path) const;
+    prt_status_t load_kv_snapshot(const char* snapshot_path);
 
     prt_status_t generate_with_preencoded_vision(
         const char* prompt_utf8,

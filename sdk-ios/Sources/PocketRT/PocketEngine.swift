@@ -164,6 +164,48 @@ public final class PocketEngine: @unchecked Sendable {
         }
     }
 
+    /// Persist active quantized KV cache & recurrent/PLE/QSA state to a compact `.kvsnap` file.
+    public func saveKVSnapshot(to url: URL) async throws {
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            queue.async {
+                guard let s = self.sharedSession else {
+                    cont.resume(throwing: PocketRTError.status(PRT_ERR_INVALID_ARGUMENT, "No active session"))
+                    return
+                }
+                let st = url.path.withCString { prt_session_save_kv_snapshot(s, $0) }
+                if st == PRT_OK {
+                    cont.resume(returning: ())
+                } else {
+                    cont.resume(throwing: PocketRTError.status(st, String(cString: prt_status_message(st))))
+                }
+            }
+        }
+    }
+
+    /// Restore a saved `.kvsnap` file into the active conversation session (0 re-prefill on next turn).
+    public func loadKVSnapshot(from url: URL) async throws {
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            queue.async {
+                if self.sharedSession == nil {
+                    var s: OpaquePointer?
+                    let sc = prt_session_create(self.handle, &s)
+                    guard sc == PRT_OK, let valid = s else {
+                        cont.resume(throwing: PocketRTError.status(sc, String(cString: prt_status_message(sc))))
+                        return
+                    }
+                    self.sharedSession = valid
+                }
+                guard let s = self.sharedSession else { return }
+                let st = url.path.withCString { prt_session_load_kv_snapshot(s, $0) }
+                if st == PRT_OK {
+                    cont.resume(returning: ())
+                } else {
+                    cont.resume(throwing: PocketRTError.status(st, String(cString: prt_status_message(st))))
+                }
+            }
+        }
+    }
+
     /// Thread-safe atomic cancellation for an active `generate` call.
     public func cancelActive() {
         if let s = sharedSession {

@@ -180,6 +180,39 @@ final class EngineManager: ObservableObject {
         }
     }
 
+    func saveKVSnapshot(to url: URL) {
+        let holder = native
+        let path = url.path
+        worker.async {
+            if let s = holder.sessionPtr, prt_session_current_context_tokens(s) > 0 {
+                _ = path.withCString { prt_session_save_kv_snapshot(s, $0) }
+            }
+        }
+    }
+
+    func restoreKVSnapshot(from url: URL) {
+        let holder = native
+        let path = url.path
+        worker.async { [weak self] in
+            guard let s = holder.sessionPtr else { return }
+            let ok = FileManager.default.fileExists(atPath: path) &&
+                (path.withCString { prt_session_load_kv_snapshot(s, $0) } == PRT_OK)
+            if !ok {
+                prt_session_reset(s, false)
+            }
+            let restoredToks = prt_session_current_context_tokens(s)
+            Task { @MainActor [weak self] in
+                self?.streamedText = ""
+                self?.refreshMemory()
+                if ok && restoredToks > 0 {
+                    self?.statusLine = "Restored \(restoredToks) KV tokens from snapshot"
+                } else {
+                    self?.statusLine = "Session ready"
+                }
+            }
+        }
+    }
+
     var thermalStateLabel: String {
         switch ProcessInfo.processInfo.thermalState {
         case .nominal:  return "Nominal"

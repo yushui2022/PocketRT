@@ -2115,6 +2115,172 @@ void test_turbo3_hadamard_kv_cache() {
     }
 }
 
+void test_kvsnap_session_persistence() {
+    std::printf("\n[13/13] Persistent Compressed KV Snapshots (.kvsnap) & Instant Cross-Restart Resume...\n");
+
+    const std::string gguf_a = get_tmp_path("pocketrt_kvsnap_a.gguf");
+    const std::string gguf_b = get_tmp_path("pocketrt_kvsnap_b.gguf");
+    const std::string snap_q8 = get_tmp_path("pocketrt_sess_q8.kvsnap");
+    const std::string snap_t3 = get_tmp_path("pocketrt_sess_t3.kvsnap");
+    CHECK(build_test_multimodal_gguf(gguf_a, "minicpmv", 128, 256, 2, 32), "Failed to write kvsnap model A");
+    CHECK(build_test_multimodal_gguf(gguf_b, "qwen3vl",  256, 512, 2, 64), "Failed to write kvsnap model B");
+
+    const char* p1 = "User: Receipt FamilyMart Shanghai 38.50 CNY Coffee\nAssistant: ";
+    const char* p2 = "\nUser: Total amount?\nAssistant: ";
+
+    auto verify_roundtrip = [&](prt_backend_type_t be, prt_kv_quant_t kvq, const std::string& snap_path, const char* lbl) {
+        prt_engine_config_t cfg = prt_default_engine_config();
+        cfg.backend = be;
+        cfg.memory_tier = PRT_MEM_TIER_4GB_STRICT;
+        cfg.kv_quant = kvq;
+        cfg.max_context_tokens = 256;
+
+        prt_generation_options_t o1 = prt_default_generation_options();
+        o1.max_new_tokens = 12;
+        o1.temperature = 0.0f;
+        o1.enable_speculative_decode = false;
+        o1.continue_conversation = false;
+
+        prt_generation_options_t o2 = o1;
+        o2.continue_conversation = true;
+
+        // 1. Live reference: Turn 1 -> Turn 2 uninterrupted
+        std::string ref_t1, ref_t2;
+        uint32_t t1_kv_len = 0;
+        {
+            prt_engine_t* eng = nullptr;
+            prt_session_t* s_live = nullptr;
+            CHECK(prt_engine_create(gguf_a.c_str(), &cfg, &eng) == PRT_OK, "%s live engine create failed", lbl);
+            CHECK(prt_session_create(eng, &s_live) == PRT_OK, "%s live session create failed", lbl);
+
+            char b1[512] = {0}, b2[512] = {0};
+            prt_perf_metrics_t m1 {}, m2 {};
+            CHECK(prt_session_generate(s_live, p1, nullptr, &o1, nullptr, nullptr, b1, sizeof(b1), nullptr, &m1) == PRT_OK,
+                  "%s Turn 1 failed", lbl);
+            ref_t1 = b1;
+            t1_kv_len = prt_session_current_context_tokens(s_live);
+            CHECK(t1_kv_len > 0, "%s expected non-zero KV len after Turn 1", lbl);
+
+            // Save .kvsnap immediately after Turn 1!
+            CHECK(prt_session_save_kv_snapshot(s_live, snap_path.c_str()) == PRT_OK, "%s save .kvsnap failed", lbl);
+
+            // Continue Turn 2 live for ground-truth comparison
+            CHECK(prt_session_generate(s_live, p2, nullptr, &o2, nullptr, nullptr, b2, sizeof(b2), nullptr, &m2) == PRT_OK,
+                  "%s live Turn 2 failed", lbl);
+            ref_t2 = b2;
+
+            prt_session_destroy(s_live);
+            prt_engine_destroy(eng);
+        }
+
+        // 2. Cold restart: brand-new Engine + Session -> load .kvsnap -> continue Turn 2 with 0 Turn-1 re-prefill!
+        {
+            prt_engine_t* eng2 = nullptr;
+            prt_session_t* s_res = nullptr;
+            CHECK(prt_engine_create(gguf_a.c_str(), &cfg, &eng2) == PRT_OK, "%s resume engine create failed", lbl);
+            CHECK(prt_session_create(eng2, &s_res) == PRT_OK, "%s resume session create failed", lbl);
+            CHECK(prt_session_current_context_tokens(s_res) == 0, "fresh session KV must be 0");
+
+            CHECK(prt_session_load_kv_snapshot(s_res, snap_path.c_str()) == PRT_OK, "%s load .kvsnap failed", lbl);
+            CHECK(prt_session_current_context_tokens(s_res) == t1_kv_len,
+                  "%s restored KV len mismatch (%u vs %u)", lbl, prt_session_current_context_tokens(s_res), t1_kv_len);
+
+            DecodeAllocationTracker::reset_violations();
+            char b2[512] = {0};
+            prt_perf_metrics_t m2 {};
+            CHECK(prt_session_generate(s_res, p2, nullptr, &o2, nullptr, nullptr, b2, sizeof(b2), nullptr, &m2) == PRT_OK,
+                  "%s resumed Turn 2 failed", lbl);
+            CHECK(std::string(b2) == ref_t2, "%s resumed Turn 2 diverged: [%s] vs [%s]", lbl, b2, ref_t2.c_str());
+            CHECK(m2.prompt_tokens < t1_kv_len, "%s expected 0 Turn-1 re-prefill (prompt=%u vs kv=%u)", lbl, m2.prompt_tokens, t1_kv_len);
+            CHECK(DecodeAllocationTracker::violation_count() == 0, "%s decode allocs > 0 after .kvsnap restore", lbl);
+
+            // Inspect file size
+            FILE* f = std::fopen(snap_path.c_str(), "rb");
+            long fsz = 0;
+            if (f) { std::fseek(f, 0, SEEK_END); fsz = std::ftell(f); std::fclose(f); }
+            CHECK(fsz > 0 && fsz < 256 * 1024, "%s expected compact active-only .kvsnap, got %ld B", lbl, fsz);
+            std::printf("  PASS %-14s | Cold-Restart Turn 2 Bit-Exact | KV=%u tok | File=%.1f KB | Prefill=%u tok | Allocs=0\n",
+                        lbl, t1_kv_len, fsz / 1024.0, m2.prompt_tokens);
+
+            prt_session_destroy(s_res);
+            prt_engine_destroy(eng2);
+        }
+    };
+
+    verify_roundtrip(PRT_BACKEND_KLEIDIAI_CPU, PRT_KV_QUANT_Q8_0,   snap_q8, "NEON+Q8_0");
+    verify_roundtrip(PRT_BACKEND_KLEIDIAI_CPU, PRT_KV_QUANT_TURBO3, snap_t3, "NEON+Turbo3");
+#if defined(__APPLE__)
+    verify_roundtrip(PRT_BACKEND_METAL,        PRT_KV_QUANT_TURBO3, snap_t3, "Metal+Turbo3");
+#endif
+
+    // 13B. Strict Security & Compatibility Guards (checksum tamper, truncation, KV quant mismatch, model mismatch)
+    {
+        prt_engine_config_t cfg_q8 = prt_default_engine_config();
+        cfg_q8.backend = PRT_BACKEND_KLEIDIAI_CPU;
+        cfg_q8.kv_quant = PRT_KV_QUANT_Q8_0;
+        cfg_q8.max_context_tokens = 256;
+        prt_engine_t* eng_a = nullptr;
+        prt_session_t* sess_a = nullptr;
+        CHECK(prt_engine_create(gguf_a.c_str(), &cfg_q8, &eng_a) == PRT_OK, "guard eng_a create failed");
+        CHECK(prt_session_create(eng_a, &sess_a) == PRT_OK, "guard sess_a create failed");
+
+        // 1. KV quant mismatch (Turbo3 snapshot into Q8_0 session)
+        CHECK(prt_session_load_kv_snapshot(sess_a, snap_t3.c_str()) == PRT_ERR_CORRUPT_GGUF,
+              "Expected Turbo3 snapshot to be rejected by Q8_0 session");
+
+        // 2. Payload bit-flip tamper detection (checksum mismatch)
+        std::string tampered = get_tmp_path("pocketrt_tampered.kvsnap");
+        {
+            FILE* fi = std::fopen(snap_q8.c_str(), "rb");
+            std::fseek(fi, 0, SEEK_END);
+            long sz = std::ftell(fi);
+            std::rewind(fi);
+            std::vector<uint8_t> raw(static_cast<size_t>(sz));
+            CHECK(std::fread(raw.data(), 1, raw.size(), fi) == raw.size(), "read snap_q8 failed");
+            std::fclose(fi);
+            raw.back() ^= 0x5Au; // corrupt last payload byte!
+            FILE* fo = std::fopen(tampered.c_str(), "wb");
+            std::fwrite(raw.data(), 1, raw.size(), fo);
+            std::fclose(fo);
+        }
+        CHECK(prt_session_load_kv_snapshot(sess_a, tampered.c_str()) == PRT_ERR_CORRUPT_GGUF,
+              "Expected tampered .kvsnap checksum failure");
+
+        // 3. Truncated file rejection
+        std::string trunc = get_tmp_path("pocketrt_trunc.kvsnap");
+        {
+            FILE* fo = std::fopen(trunc.c_str(), "wb");
+            uint8_t stub[40] = {'P','K','V','S', 1, 0, 0, 0};
+            std::fwrite(stub, 1, sizeof(stub), fo);
+            std::fclose(fo);
+        }
+        CHECK(prt_session_load_kv_snapshot(sess_a, trunc.c_str()) == PRT_ERR_CORRUPT_GGUF,
+              "Expected truncated .kvsnap rejection");
+
+        // 4. Cross-model fingerprint mismatch (Model A snapshot into Model B)
+        prt_engine_t* eng_b = nullptr;
+        prt_session_t* sess_b = nullptr;
+        CHECK(prt_engine_create(gguf_b.c_str(), &cfg_q8, &eng_b) == PRT_OK, "guard eng_b create failed");
+        CHECK(prt_session_create(eng_b, &sess_b) == PRT_OK, "guard sess_b create failed");
+        CHECK(prt_session_load_kv_snapshot(sess_b, snap_q8.c_str()) == PRT_ERR_CORRUPT_GGUF,
+              "Expected cross-model .kvsnap fingerprint rejection");
+
+        std::printf("  PASS .kvsnap Guard | 4/4 mismatch/tamper/truncation payloads rejected cleanly\n");
+
+        prt_session_destroy(sess_b);
+        prt_engine_destroy(eng_b);
+        prt_session_destroy(sess_a);
+        prt_engine_destroy(eng_a);
+        ::unlink(tampered.c_str());
+        ::unlink(trunc.c_str());
+    }
+
+    ::unlink(gguf_a.c_str());
+    ::unlink(gguf_b.c_str());
+    ::unlink(snap_q8.c_str());
+    ::unlink(snap_t3.c_str());
+}
+
 } // namespace
 
 int main() {
@@ -2131,9 +2297,10 @@ int main() {
     test_sparse_moe_and_qwen4_oracle();
     test_corrupt_gguf_hardening();
     test_turbo3_hadamard_kv_cache();
+    test_kvsnap_session_persistence();
 
     if (g_failures == 0) {
-        std::printf("\nALL 12 POCKETRT ORACLE & RUNTIME SUITES PASSED (0 failures).\n");
+        std::printf("\nALL 13 POCKETRT ORACLE & RUNTIME SUITES PASSED (0 failures).\n");
         return 0;
     }
     std::fprintf(stderr, "\nFAILED with %d error(s).\n", g_failures);
