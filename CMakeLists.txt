@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(PocketRT VERSION 0.1.0 LANGUAGES C CXX)
+project(PocketRT VERSION 0.2.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -25,6 +25,9 @@ set(POCKETRT_CORE_SOURCES
     core/runtime/tokenizer.cpp
     core/runtime/vision_encoders.cpp
     core/runtime/model_runtime.cpp
+    core/runtime/forward_qwen4.cpp
+    core/runtime/session_kvsnap.cpp
+    core/runtime/c_api.cpp
     core/structured/json_schema_fsm.cpp
     core/vision/image_pipeline.cpp
 )

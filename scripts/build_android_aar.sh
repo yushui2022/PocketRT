@@ -63,6 +63,9 @@ CORE_SRCS=(
     "${ROOT_DIR}/core/runtime/tokenizer.cpp"
     "${ROOT_DIR}/core/runtime/vision_encoders.cpp"
     "${ROOT_DIR}/core/runtime/model_runtime.cpp"
+    "${ROOT_DIR}/core/runtime/forward_qwen4.cpp"
+    "${ROOT_DIR}/core/runtime/session_kvsnap.cpp"
+    "${ROOT_DIR}/core/runtime/c_api.cpp"
     "${ROOT_DIR}/core/structured/json_schema_fsm.cpp"
     "${ROOT_DIR}/core/vision/image_pipeline.cpp"
 )
