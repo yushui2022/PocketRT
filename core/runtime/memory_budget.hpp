@@ -200,6 +200,7 @@ public:
     uint64_t total_evicted_tokens() const noexcept { return total_evicted_tokens_; }
     prt_kv_quant_t kv_quant() const noexcept { return kv_quant_; }
     bool is_q4_kv() const noexcept { return kv_quant_ == PRT_KV_QUANT_Q4_0; }
+    bool is_turbo3_kv() const noexcept { return kv_quant_ == PRT_KV_QUANT_TURBO3; }
     size_t reserved_bytes() const noexcept { return total_reserved_bytes_ + recurrent_bytes(); }
     size_t committed_bytes() const noexcept;
     size_t allocated_bytes() const noexcept { return committed_bytes(); }
@@ -243,6 +244,18 @@ public:
         const uint8_t* base = v_mmap_ + static_cast<size_t>(layer_idx) * layer_stride_bytes_;
         const size_t blk_off = (static_cast<size_t>(pos) * num_kv_heads_ + kv_head) * blocks_per_head_;
         return reinterpret_cast<const BlockQ4_0*>(base) + blk_off;
+    }
+
+    const BlockTurbo3* k_blocks_turbo3(uint32_t layer_idx, uint32_t pos, uint32_t kv_head) const noexcept {
+        const uint8_t* base = k_mmap_ + static_cast<size_t>(layer_idx) * layer_stride_bytes_;
+        const size_t blk_off = (static_cast<size_t>(pos) * num_kv_heads_ + kv_head) * blocks_per_head_;
+        return reinterpret_cast<const BlockTurbo3*>(base) + blk_off;
+    }
+
+    const BlockTurbo3* v_blocks_turbo3(uint32_t layer_idx, uint32_t pos, uint32_t kv_head) const noexcept {
+        const uint8_t* base = v_mmap_ + static_cast<size_t>(layer_idx) * layer_stride_bytes_;
+        const size_t blk_off = (static_cast<size_t>(pos) * num_kv_heads_ + kv_head) * blocks_per_head_;
+        return reinterpret_cast<const BlockTurbo3*>(base) + blk_off;
     }
 
 private:

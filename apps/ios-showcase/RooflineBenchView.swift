@@ -390,7 +390,7 @@ struct RooflineBenchView: View {
                                     AppDivider()
                                     AppOptionRow(
                                         label: "KV Quant",
-                                        options: [("Auto", UInt32(0)), ("Q8", UInt32(1)), ("Q4", UInt32(2))],
+                                        options: [("Auto", UInt32(0)), ("Q8", UInt32(1)), ("Q4", UInt32(2)), ("T3", UInt32(3))],
                                         selection: $engine.kvQuantMode
                                     )
                                     AppDivider()

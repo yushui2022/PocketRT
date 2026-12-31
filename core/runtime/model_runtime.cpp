@@ -286,6 +286,8 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
             (hp_.head_dim / QK8_0) * sizeof(BlockQ8_0) * 2ULL;
         const size_t q4_bytes_per_tok = static_cast<size_t>(kv_layers) * hp_.n_kv_heads *
             (hp_.head_dim / QK8_0) * sizeof(BlockQ4_0) * 2ULL;
+        const size_t t3_bytes_per_tok = static_cast<size_t>(kv_layers) * hp_.n_kv_heads *
+            (hp_.head_dim / QK_TURBO3) * sizeof(BlockTurbo3) * 2ULL;
 
         size_t kv_budget = 136ULL * 1024ULL * 1024ULL;
         if (mem_policy_.tier == PRT_MEM_TIER_6GB_BALANCED) kv_budget = 256ULL * 1024ULL * 1024ULL;
@@ -294,7 +296,9 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
             kv_budget = std::min<size_t>(kv_budget, static_cast<size_t>(mem_policy_.max_dirty_ram_bytes / 2ULL));
         }
 
-        if (cfg.kv_quant == PRT_KV_QUANT_Q4_0) {
+        if (cfg.kv_quant == PRT_KV_QUANT_TURBO3) {
+            resolved_kv_quant_ = PRT_KV_QUANT_TURBO3;
+        } else if (cfg.kv_quant == PRT_KV_QUANT_Q4_0) {
             resolved_kv_quant_ = PRT_KV_QUANT_Q4_0;
         } else if (cfg.kv_quant == PRT_KV_QUANT_Q8_0) {
             resolved_kv_quant_ = PRT_KV_QUANT_Q8_0;
@@ -306,7 +310,8 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
         }
 
         const size_t bytes_per_tok = std::max<size_t>(1ULL,
-            (resolved_kv_quant_ == PRT_KV_QUANT_Q4_0) ? q4_bytes_per_tok : q8_bytes_per_tok);
+            (resolved_kv_quant_ == PRT_KV_QUANT_TURBO3) ? t3_bytes_per_tok :
+            (resolved_kv_quant_ == PRT_KV_QUANT_Q4_0)   ? q4_bytes_per_tok : q8_bytes_per_tok);
 
         if (cfg.max_context_tokens > 0) {
             resolved_max_context_tokens_ = cfg.max_context_tokens;
@@ -320,9 +325,9 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
         } else {
             uint32_t tier_cap = 16384u;
             if (mem_policy_.tier == PRT_MEM_TIER_4GB_STRICT) {
-                tier_cap = (resolved_kv_quant_ == PRT_KV_QUANT_Q4_0) ? 32768u : 16384u;
+                tier_cap = (resolved_kv_quant_ == PRT_KV_QUANT_Q4_0 || resolved_kv_quant_ == PRT_KV_QUANT_TURBO3) ? 32768u : 16384u;
             } else if (mem_policy_.tier == PRT_MEM_TIER_6GB_BALANCED) {
-                tier_cap = 32768u;
+                tier_cap = (resolved_kv_quant_ == PRT_KV_QUANT_TURBO3) ? 65536u : 32768u;
             } else {
                 tier_cap = 65536u;
             }
@@ -356,6 +361,7 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
                                  backend_->supports_zero_copy_weights() ||
                                  !hw_caps.has_arm_dotprod;
     const bool enable_vulkan_graph = (!hp_.hybrid_qwen35 && !hp_.is_moe && !hp_.is_qwen4 &&
+                                      resolved_kv_quant_ != PRT_KV_QUANT_TURBO3 &&
                                       cfg.sliding_window_sink_tokens == 0 &&
                                       backend_->type() == PRT_BACKEND_VULKAN &&
                                       prefer_vk_graph &&
@@ -449,6 +455,7 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
         gd.is_moe             = hp_.is_moe;
         gd.is_qwen4           = hp_.is_qwen4;
         gd.kv_is_q4           = (resolved_kv_quant_ == PRT_KV_QUANT_Q4_0);
+        gd.kv_quant           = resolved_kv_quant_;
         gd.n_deepstack_layers = hp_.n_deepstack_layers;
         gd.ssm_conv_kernel    = hp_.ssm_conv_kernel;
         gd.ssm_head_k_dim     = hp_.ssm_head_k_dim;
@@ -1541,6 +1548,8 @@ static void run_qsa_gqa_cpu(
     const uint32_t bph       = kv.blocks_per_head();
     const uint32_t g_ratio   = nh / nkv;
     const bool is_q4         = kv.is_q4_kv();
+    const bool is_turbo3     = kv.is_turbo3_kv();
+    float* q_rot_buf         = is_turbo3 ? arena.alloc_array<float>(hd) : nullptr;
 
     for (uint32_t m = 0; m < M; ++m) {
         const uint32_t causal_len = start_pos + m + 1u;
@@ -1579,12 +1588,19 @@ static void run_qsa_gqa_cpu(
         for (uint32_t hh = 0; hh < nh; ++hh) {
             const uint32_t kv_h = hh / g_ratio;
             const float* qh = q_buf + (size_t(m) * nh + hh) * hd;
+            if (is_turbo3 && q_rot_buf) {
+                std::memcpy(q_rot_buf, qh, size_t(hd) * sizeof(float));
+                turbo3_rht_forward_inplace(q_rot_buf, hd);
+                qh = q_rot_buf;
+            }
             float* oh       = attn_out + (size_t(m) * nh + hh) * hd;
             float max_s = -1e30f;
             for (uint32_t ci = 0; ci < n_cells; ++ci) {
                 const uint32_t pos = sparse_m ? cells[ci] : ci;
                 float dot = 0.0f;
-                if (is_q4) {
+                if (is_turbo3) {
+                    dot = dot_fp32_turbo3(qh, kv.k_blocks_turbo3(slot, pos, kv_h), bph);
+                } else if (is_q4) {
                     const BlockQ4_0* kb = kv.k_blocks_q4(slot, pos, kv_h);
                     for (uint32_t b = 0; b < bph; ++b) {
                         const float d = fp16_to_fp32(kb[b].d);
@@ -1621,7 +1637,9 @@ static void run_qsa_gqa_cpu(
             for (uint32_t ci = 0; ci < n_cells; ++ci) {
                 const float w = weights[ci] * inv_w;
                 const uint32_t pos = sparse_m ? cells[ci] : ci;
-                if (is_q4) {
+                if (is_turbo3) {
+                    axpy_turbo3_fp32(oh, kv.v_blocks_turbo3(slot, pos, kv_h), w, bph);
+                } else if (is_q4) {
                     const BlockQ4_0* vb = kv.v_blocks_q4(slot, pos, kv_h);
                     for (uint32_t b = 0; b < bph; ++b) {
                         const float d = fp16_to_fp32(vb[b].d) * w;
@@ -1641,6 +1659,7 @@ static void run_qsa_gqa_cpu(
                     }
                 }
             }
+            if (is_turbo3) turbo3_rht_inverse_inplace(oh, hd);
         }
     }
 }

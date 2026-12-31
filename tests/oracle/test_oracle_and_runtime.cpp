@@ -90,7 +90,8 @@ bool build_test_multimodal_gguf(
     const std::string& arch_name,
     uint32_t hidden = 128,
     uint32_t ffn = 256,
-    uint32_t n_layers = 2
+    uint32_t n_layers = 2,
+    uint32_t head_dim = 32
 ) {
     GGUFBuilder b;
     b.add_string("general.architecture", arch_name);
@@ -118,9 +119,9 @@ bool build_test_multimodal_gguf(
     b.add_u32(arch_name + ".embedding_length", hidden);
     b.add_u32(arch_name + ".block_count", n_layers);
     b.add_u32(arch_name + ".feed_forward_length", ffn);
-    b.add_u32(arch_name + ".attention.head_count", 4);
+    b.add_u32(arch_name + ".attention.head_count", hidden / head_dim);
     b.add_u32(arch_name + ".attention.head_count_kv", 2);
-    b.add_u32(arch_name + ".attention.key_length", 32);
+    b.add_u32(arch_name + ".attention.key_length", head_dim);
     b.add_f32(arch_name + ".attention.layer_norm_rms_epsilon", 1e-5f);
     b.add_f32(arch_name + ".rope.freq_base", 10000.0f);
 
@@ -189,9 +190,9 @@ bool build_test_multimodal_gguf(
     for (uint32_t l = 0; l < n_layers; ++l) {
         std::string p = "blk." + std::to_string(l) + ".";
         add_ones(p + "attn_norm.weight", hidden);
-        add_q4_matrix(p + "attn_q.weight", hidden, hidden, 0.05f, 10 + l * 10);
-        add_q4_matrix(p + "attn_k.weight", 64,     hidden, 0.05f, 11 + l * 10);
-        add_q4_matrix(p + "attn_v.weight", 64,     hidden, 0.05f, 12 + l * 10);
+        add_q4_matrix(p + "attn_q.weight", hidden,       hidden, 0.05f, 10 + l * 10);
+        add_q4_matrix(p + "attn_k.weight", 2 * head_dim, hidden, 0.05f, 11 + l * 10);
+        add_q4_matrix(p + "attn_v.weight", 2 * head_dim, hidden, 0.05f, 12 + l * 10);
         add_q4_matrix(p + "attn_output.weight", hidden, hidden, 0.05f, 13 + l * 10);
         add_ones(p + "ffn_norm.weight", hidden);
         add_q4_matrix(p + "ffn_gate.weight", ffn, hidden, 0.05f, 14 + l * 10);
@@ -1599,10 +1600,12 @@ void test_sparse_moe_and_qwen4_oracle() {
         CHECK(b.write_to_file(p, 16384), "Failed to write qwen4exp oracle GGUF");
 
         auto run_q4 = [&](prt_backend_type_t bt, bool use_mtp, uint32_t k_draft, const char* prompt_s,
-                          uint64_t* out_allocs, prt_perf_metrics_t* out_pm) -> std::string {
+                          uint64_t* out_allocs, prt_perf_metrics_t* out_pm,
+                          prt_kv_quant_t kv_q = PRT_KV_QUANT_Q8_0) -> std::string {
             prt_engine_config_t cfg = prt_default_engine_config();
             cfg.backend = bt;
             cfg.memory_tier = PRT_MEM_TIER_4GB_STRICT;
+            cfg.kv_quant = kv_q;
             cfg.max_context_tokens = 128;
             prt_engine_t* e = nullptr;
             prt_session_t* s = nullptr;
@@ -1662,6 +1665,24 @@ void test_sparse_moe_and_qwen4_oracle() {
 #else
             std::printf("  PASS qwen4exp MTP  | K=%u Bit-Exact (CPU == Standard) | Drafted=%u | Allocs=0\n",
                         k, pm_cpu.speculative_tokens_drafted);
+#endif
+        }
+
+        // 10G: Qwen4 QSA Sparse Attention + Turbo3 3.5-bit Hadamard KV (Ref == NEON == Metal bit-exact!)
+        {
+            uint64_t a_n = 999, a_m = 999;
+            std::string t3_ref  = run_q4(PRT_BACKEND_CPU_REF, false, 0, qsa_prompt, nullptr, nullptr, PRT_KV_QUANT_TURBO3);
+            std::string t3_neon = run_q4(PRT_BACKEND_KLEIDIAI_CPU, false, 0, qsa_prompt, &a_n, nullptr, PRT_KV_QUANT_TURBO3);
+            CHECK(t3_ref == t3_neon && !t3_ref.empty(), "qwen4exp QSA+Turbo3 Ref vs NEON diverged");
+            CHECK(a_n == 0, "qwen4exp QSA+Turbo3 NEON allocs=%llu", static_cast<unsigned long long>(a_n));
+#if defined(__APPLE__)
+            std::string t3_mtl = run_q4(PRT_BACKEND_METAL, false, 0, qsa_prompt, &a_m, nullptr, PRT_KV_QUANT_TURBO3);
+            CHECK(t3_ref == t3_mtl, "qwen4exp QSA+Turbo3 Ref vs Metal diverged: [%s] vs [%s]", t3_ref.c_str(), t3_mtl.c_str());
+            CHECK(a_m == 0, "qwen4exp QSA+Turbo3 Metal allocs=%llu", static_cast<unsigned long long>(a_m));
+            std::printf("  PASS qwen4+Turbo3  | Ref == NEON == Metal bit-exact (QSA top-k=16 + Turbo3 3.5b KV) | Allocs=0\n");
+#else
+            (void)a_m;
+            std::printf("  PASS qwen4+Turbo3  | Ref == NEON bit-exact (QSA top-k=16 + Turbo3 3.5b KV) | Allocs=0\n");
 #endif
         }
         ::unlink(p.c_str());
@@ -1870,6 +1891,230 @@ void test_corrupt_gguf_hardening() {
     std::printf("  PASS Corrupt GGUF  | 6/6 hostile GGUF payloads rejected cleanly (0 crashes, 0 OOM)\n");
 }
 
+void test_turbo3_hadamard_kv_cache() {
+    std::printf("\n[12/12] Turbo3 Hadamard-Rotated 3.5-bit Lloyd-Max KV Cache Oracle (RHT + Outlier Torture + Ref==NEON==Metal)...\n");
+
+    // 12A. RHT Exact Orthogonality & Exact Inverse across power-of-2 (64, 128, 256) and non-pow2 (96) head_dims
+    for (uint32_t hd : {64u, 96u, 128u, 256u}) {
+        auto q = make_det_floats(hd, 1.5f, 1200 + hd);
+        auto k = make_det_floats(hd, 1.5f, 1300 + hd);
+        float dot_orig = 0.0f;
+        for (uint32_t i = 0; i < hd; ++i) dot_orig += q[i] * k[i];
+
+        std::vector<float> qr = q, kr = k;
+        turbo3_rht_forward_inplace(qr.data(), hd);
+        turbo3_rht_forward_inplace(kr.data(), hd);
+
+        float dot_rot = 0.0f;
+        for (uint32_t i = 0; i < hd; ++i) dot_rot += qr[i] * kr[i];
+        CHECK(std::fabs(dot_orig - dot_rot) < 1e-4f,
+              "RHT hd=%u inner product drift: orig=%.6f rot=%.6f", hd, dot_orig, dot_rot);
+
+        turbo3_rht_inverse_inplace(qr.data(), hd);
+        const float inv_err = max_abs_diff(q.data(), qr.data(), hd);
+        CHECK(inv_err < 1e-5f, "RHT hd=%u inverse error=%.2e", hd, inv_err);
+    }
+    std::printf("  PASS RHT Orthog    | hd=64/96/128/256 inner-product & inverse exact (<1e-5)\n");
+
+    // 12B. Outlier-Heavy Attention Keys: Turbo3 (14B/blk = 3.5 bpe, -58.8% vs Q8, -22.2% vs Q4)
+    //      MUST outperform uniform Q4_0 (18B/blk = 4.5 bpe) on heavy-outlier keys!
+    {
+        const uint32_t hd = 128, n_vecs = 32;
+        auto q_mat = make_det_floats(n_vecs * hd, 1.0f, 1210);
+        auto k_mat = make_det_floats(n_vecs * hd, 1.0f, 1211);
+        // Inject realistic 25x channel outliers (mimicking Llama/Qwen/MiniCPM attention sink channels!)
+        for (uint32_t v = 0; v < n_vecs; ++v) {
+            k_mat[v * hd + 3]  = (v % 2 == 0 ? 25.0f : -25.0f);
+            k_mat[v * hd + 41] = (v % 3 == 0 ? -18.0f : 18.0f);
+            k_mat[v * hd + 97] = 22.0f;
+        }
+
+        double mse_q4 = 0.0, mse_t3 = 0.0, ref_energy = 0.0;
+        std::vector<float> q_rot(hd), k_rot(hd), k_dq4(hd), k_dt3(hd);
+        std::vector<BlockQ4_0> bq4(hd / QK4_0);
+        std::vector<BlockTurbo3> bt3(hd / QK_TURBO3);
+        for (uint32_t v = 0; v < n_vecs; ++v) {
+            const float* qv = q_mat.data() + v * hd;
+            const float* kv = k_mat.data() + v * hd;
+            float exact_dot = 0.0f;
+            for (uint32_t i = 0; i < hd; ++i) exact_dot += qv[i] * kv[i];
+
+            quantize_row_q4_0(kv, bq4.data(), hd);
+            dequantize_row_q4_0(bq4.data(), k_dq4.data(), hd);
+            float dot_q4 = 0.0f;
+            for (uint32_t i = 0; i < hd; ++i) dot_q4 += qv[i] * k_dq4[i];
+
+            std::memcpy(q_rot.data(), qv, hd * sizeof(float));
+            std::memcpy(k_rot.data(), kv, hd * sizeof(float));
+            turbo3_rht_forward_inplace(q_rot.data(), hd);
+            turbo3_rht_forward_inplace(k_rot.data(), hd);
+            quantize_row_turbo3(k_rot.data(), bt3.data(), hd);
+            const float dot_t3 = dot_fp32_turbo3(q_rot.data(), bt3.data(), hd / QK_TURBO3);
+
+            ref_energy += double(exact_dot) * double(exact_dot);
+            mse_q4 += double(dot_q4 - exact_dot) * double(dot_q4 - exact_dot);
+            mse_t3 += double(dot_t3 - exact_dot) * double(dot_t3 - exact_dot);
+        }
+        const double rel_rmse_q4 = std::sqrt(mse_q4 / ref_energy);
+        const double rel_rmse_t3 = std::sqrt(mse_t3 / ref_energy);
+        CHECK(rel_rmse_t3 < rel_rmse_q4,
+              "Expected Turbo3 (rel_rmse=%.4f) to beat Q4_0 (rel_rmse=%.4f) on outlier keys!",
+              rel_rmse_t3, rel_rmse_q4);
+        CHECK(rel_rmse_t3 < 0.25, "Turbo3 outlier relative RMSE too high: %.4f", rel_rmse_t3);
+        std::printf("  PASS Outlier Key   | 25x Outlier Dot RMSE: Q4_0=%.4f -> Turbo3=%.4f (%.2fx lower error at -22%% RAM!)\n",
+                    rel_rmse_q4, rel_rmse_t3, rel_rmse_q4 / std::max(1e-9, rel_rmse_t3));
+    }
+
+    // 12C. QuantizedKVCache RAM Reduction (-58.8% vs Q8_0, -22.2% vs Q4_0) & Ref == NEON GQA Parity
+    {
+        auto ref  = create_cpu_ref_backend();
+        auto neon = create_kleidiai_cpu_backend(2);
+        StaticArena arena;
+        CHECK(arena.init(8 * 1024 * 1024), "Turbo3 arena init failed");
+
+        const uint32_t layers = 4, seq = 2048, n_heads = 4, n_kv = 2, hd = 128, m_op = 4;
+        QuantizedKVCache kv_q8, kv_q4, kv_t3_ref, kv_t3_neon;
+        CHECK(kv_q8.init(layers, seq, n_kv, hd, PRT_KV_QUANT_Q8_0), "Q8 init failed");
+        CHECK(kv_q4.init(layers, seq, n_kv, hd, PRT_KV_QUANT_Q4_0), "Q4 init failed");
+        CHECK(kv_t3_ref.init(layers, seq, n_kv, hd, PRT_KV_QUANT_TURBO3), "Turbo3 ref init failed");
+        CHECK(kv_t3_neon.init(layers, seq, n_kv, hd, PRT_KV_QUANT_TURBO3), "Turbo3 neon init failed");
+
+        const double ratio_vs_q8 = double(kv_t3_ref.reserved_bytes()) / double(kv_q8.reserved_bytes());
+        const double ratio_vs_q4 = double(kv_t3_ref.reserved_bytes()) / double(kv_q4.reserved_bytes());
+        CHECK(ratio_vs_q8 < 0.44, "Expected Turbo3 < 44%% of Q8_0 RAM, got %.3f", ratio_vs_q8);
+        CHECK(ratio_vs_q4 < 0.80, "Expected Turbo3 < 80%% of Q4_0 RAM, got %.3f", ratio_vs_q4);
+
+        auto k_pre = make_det_floats(32 * n_kv * hd, 0.5f, 1221);
+        auto v_pre = make_det_floats(32 * n_kv * hd, 0.5f, 1222);
+        kv_q8.write_kv_batch(0, 0, 32, k_pre.data(), v_pre.data());
+        kv_t3_ref.write_kv_batch(0, 0, 32, k_pre.data(), v_pre.data());
+        kv_t3_neon.write_kv_batch(0, 0, 32, k_pre.data(), v_pre.data());
+
+        auto q_new = make_det_floats(m_op * n_heads * hd, 0.6f, 1223);
+        auto k_new = make_det_floats(m_op * n_kv * hd, 0.6f, 1224);
+        auto v_new = make_det_floats(m_op * n_kv * hd, 0.6f, 1225);
+        std::vector<float> o_q8(m_op * n_heads * hd), o_t3_ref(m_op * n_heads * hd), o_t3_neon(m_op * n_heads * hd);
+        const float attn_scale = 1.0f / std::sqrt(static_cast<float>(hd));
+
+        DecodeAllocationTracker::reset_violations();
+        {
+            DecodeNoMallocGuard guard;
+            ref->gqa_attention_q8kv(0, q_new.data(), k_new.data(), v_new.data(), o_q8.data(), m_op, 32, n_heads, n_kv, hd, attn_scale, kv_q8, arena);
+            ref->gqa_attention_q8kv(0, q_new.data(), k_new.data(), v_new.data(), o_t3_ref.data(), m_op, 32, n_heads, n_kv, hd, attn_scale, kv_t3_ref, arena);
+            neon->gqa_attention_q8kv(0, q_new.data(), k_new.data(), v_new.data(), o_t3_neon.data(), m_op, 32, n_heads, n_kv, hd, attn_scale, kv_t3_neon, arena);
+        }
+        CHECK(DecodeAllocationTracker::violation_count() == 0, "Turbo3 GQA decode allocs > 0!");
+
+        const double cos_ref_neon = cosine_similarity(o_t3_ref.data(), o_t3_neon.data(), o_t3_ref.size());
+        const double cos_t3_vs_q8 = cosine_similarity(o_q8.data(), o_t3_neon.data(), o_q8.size());
+        CHECK(cos_ref_neon > 0.99999, "Turbo3 Ref vs NEON cos=%.6f", cos_ref_neon);
+        CHECK(cos_t3_vs_q8 > 0.97,    "Turbo3 vs Q8_0 cos=%.6f", cos_t3_vs_q8);
+        std::printf("  PASS Turbo3 GQA    | RAM %.1f%% of Q8_0 (-%.1f%%) | Ref==NEON cos=%.6f | vs Q8 cos=%.6f | Allocs=0\n",
+                    ratio_vs_q8 * 100.0, (1.0 - ratio_vs_q8) * 100.0, cos_ref_neon, cos_t3_vs_q8);
+    }
+
+    // 12D. End-to-End Multi-Layer GGUF Parity (CPU-Ref == KleidiAI-NEON == Apple-Metal)
+    //      Tests BOTH decode (M=1 prt_gqa_attn) AND long prompt prefill (M>=16 prt_gqa_flash_prefill)!
+    {
+        const std::string gguf_path = get_tmp_path("pocketrt_turbo3_e2e.gguf");
+        CHECK(build_test_multimodal_gguf(gguf_path, "minicpmv"), "Failed to write Turbo3 E2E GGUF");
+
+        const char* long_prompt = "Turbo3 Hadamard KV Cache End-to-End Prefill + Decode Oracle Test: "
+                                  "FamilyMart Shanghai 38.50 CNY Coffee Latte Receipt Verification!";
+        auto run_e2e = [&](prt_backend_type_t be, uint64_t* out_allocs) -> std::string {
+            prt_engine_config_t cfg = prt_default_engine_config();
+            cfg.backend = be;
+            cfg.memory_tier = PRT_MEM_TIER_4GB_STRICT;
+            cfg.kv_quant = PRT_KV_QUANT_TURBO3;
+            cfg.max_context_tokens = 256;
+
+            prt_engine_t* eng = nullptr;
+            CHECK(prt_engine_create(gguf_path.c_str(), &cfg, &eng) == PRT_OK, "Turbo3 E2E engine create failed (be=%d)", int(be));
+            prt_session_t* sess = nullptr;
+            CHECK(prt_session_create(eng, &sess) == PRT_OK, "Turbo3 E2E session create failed");
+            CHECK(prt_session_kv_quant(sess) == PRT_KV_QUANT_TURBO3, "Expected PRT_KV_QUANT_TURBO3 active");
+
+            DecodeAllocationTracker::reset_violations();
+            prt_generation_options_t opts = prt_default_generation_options();
+            opts.max_new_tokens = 16;
+            opts.temperature = 0.0f;
+            opts.enable_speculative_decode = false;
+            char buf[1024] = {0};
+            size_t len = 0;
+            prt_perf_metrics_t pm {};
+            CHECK(prt_session_generate(sess, long_prompt, nullptr, &opts, nullptr, nullptr, buf, sizeof(buf), &len, &pm) == PRT_OK && len > 0,
+                  "Turbo3 E2E generate failed (be=%d)", int(be));
+            if (out_allocs) *out_allocs = DecodeAllocationTracker::violation_count();
+
+            prt_session_destroy(sess);
+            prt_engine_destroy(eng);
+            return std::string(buf);
+        };
+
+        uint64_t a_neon = 999, a_metal = 999;
+        std::string s_ref  = run_e2e(PRT_BACKEND_CPU_REF, nullptr);
+        std::string s_neon = run_e2e(PRT_BACKEND_KLEIDIAI_CPU, &a_neon);
+        CHECK(s_ref == s_neon && !s_ref.empty(), "Turbo3 E2E Ref vs NEON diverged: [%s] vs [%s]", s_ref.c_str(), s_neon.c_str());
+        CHECK(a_neon == 0, "Turbo3 E2E NEON decode allocs=%llu", static_cast<unsigned long long>(a_neon));
+#if defined(__APPLE__)
+        std::string s_mtl = run_e2e(PRT_BACKEND_METAL, &a_metal);
+        CHECK(s_ref == s_mtl, "Turbo3 E2E Ref vs Metal diverged: [%s] vs [%s]", s_ref.c_str(), s_mtl.c_str());
+        CHECK(a_metal == 0, "Turbo3 E2E Metal decode allocs=%llu", static_cast<unsigned long long>(a_metal));
+        std::printf("  PASS Turbo3 E2E    | Ref == NEON == Metal bit-exact (Prefill Flash + Decode) | Allocs: NEON=0 Metal=0\n");
+#else
+        (void)a_metal;
+        std::printf("  PASS Turbo3 E2E    | Ref == NEON bit-exact | Allocs: NEON=0\n");
+#endif
+        ::unlink(gguf_path.c_str());
+    }
+
+    // 12E. Qwen3-VL (hd=64 -> exercises Metal prt_gqa_flash_prefill M>=16!) + Turbo3 Parity (Ref == NEON == Metal)
+    {
+        const std::string p = get_tmp_path("pocketrt_qwen3vl_turbo3.gguf");
+        CHECK(build_test_multimodal_gguf(p, "qwen3vl", 256, 512, 2, 64), "Failed to build Qwen3-VL Turbo3 GGUF");
+        auto run_q3_t3 = [&](prt_backend_type_t be, uint64_t* out_allocs) -> std::string {
+            prt_engine_config_t cfg = prt_default_engine_config();
+            cfg.backend = be;
+            cfg.memory_tier = PRT_MEM_TIER_4GB_STRICT;
+            cfg.kv_quant = PRT_KV_QUANT_TURBO3;
+            cfg.max_context_tokens = 256;
+            prt_engine_t* eng = nullptr;
+            prt_session_t* sess = nullptr;
+            CHECK(prt_engine_create(p.c_str(), &cfg, &eng) == PRT_OK, "Qwen3-VL Turbo3 engine create failed");
+            CHECK(prt_session_create(eng, &sess) == PRT_OK, "Qwen3-VL Turbo3 session create failed");
+            DecodeAllocationTracker::reset_violations();
+            prt_generation_options_t opts = prt_default_generation_options();
+            opts.max_new_tokens = 12;
+            opts.temperature = 0.0f;
+            opts.enable_speculative_decode = false;
+            char buf[512] = {0};
+            prt_perf_metrics_t pm {};
+            const char* prompt = "Qwen3-VL QK-Norm + Turbo3 Hadamard KV Check: Alpha Beta Gamma Delta 12345 67890!";
+            CHECK(prt_session_generate(sess, prompt, nullptr, &opts, nullptr, nullptr, buf, sizeof(buf), nullptr, &pm) == PRT_OK,
+                  "Qwen3-VL Turbo3 generate failed");
+            if (out_allocs) *out_allocs = DecodeAllocationTracker::violation_count();
+            prt_session_destroy(sess);
+            prt_engine_destroy(eng);
+            return std::string(buf);
+        };
+        uint64_t a_neon = 999, a_mtl = 999;
+        std::string s_ref  = run_q3_t3(PRT_BACKEND_CPU_REF, nullptr);
+        std::string s_neon = run_q3_t3(PRT_BACKEND_KLEIDIAI_CPU, &a_neon);
+        CHECK(s_ref == s_neon && !s_ref.empty(), "Qwen3-VL Turbo3 Ref vs NEON diverged");
+        CHECK(a_neon == 0, "Qwen3-VL Turbo3 NEON allocs=%llu", static_cast<unsigned long long>(a_neon));
+#if defined(__APPLE__)
+        std::string s_mtl = run_q3_t3(PRT_BACKEND_METAL, &a_mtl);
+        CHECK(s_ref == s_mtl, "Qwen3-VL Turbo3 Ref vs Metal diverged: [%s] vs [%s]", s_ref.c_str(), s_mtl.c_str());
+        CHECK(a_mtl == 0, "Qwen3-VL Turbo3 Metal allocs=%llu", static_cast<unsigned long long>(a_mtl));
+        std::printf("  PASS Qwen3VL+T3    | Ref == NEON == Metal bit-exact (QK-Norm + Flash Prefill + Turbo3) | Allocs=0\n");
+#else
+        (void)a_mtl;
+        std::printf("  PASS Qwen3VL+T3    | Ref == NEON bit-exact (QK-Norm + Turbo3) | Allocs=0\n");
+#endif
+        ::unlink(p.c_str());
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1885,9 +2130,10 @@ int main() {
     test_incremental_multiturn_conversation();
     test_sparse_moe_and_qwen4_oracle();
     test_corrupt_gguf_hardening();
+    test_turbo3_hadamard_kv_cache();
 
     if (g_failures == 0) {
-        std::printf("\nALL 11 POCKETRT ORACLE & RUNTIME SUITES PASSED (0 failures).\n");
+        std::printf("\nALL 12 POCKETRT ORACLE & RUNTIME SUITES PASSED (0 failures).\n");
         return 0;
     }
     std::fprintf(stderr, "\nFAILED with %d error(s).\n", g_failures);

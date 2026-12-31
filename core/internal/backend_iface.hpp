@@ -111,6 +111,7 @@ struct LlmModelGraphDesc {
     bool is_moe = false;
     bool is_qwen4 = false;
     bool kv_is_q4 = false;
+    prt_kv_quant_t kv_quant = PRT_KV_QUANT_Q8_0;
     uint32_t n_deepstack_layers = 0;
     uint32_t ssm_conv_kernel = 4;
     uint32_t ssm_head_k_dim = 128;

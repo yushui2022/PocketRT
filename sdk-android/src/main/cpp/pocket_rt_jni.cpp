@@ -131,7 +131,7 @@ Java_org_pocketrt_PocketNative_nativeCreateEngineEx(
     cfg.backend = static_cast<prt_backend_type_t>(backendType);
     cfg.memory_tier = static_cast<prt_memory_tier_t>(memoryTier);
     cfg.max_context_tokens = static_cast<uint32_t>(maxContextTokens > 0 ? maxContextTokens : 0);
-    cfg.kv_quant = static_cast<prt_kv_quant_t>(kvQuant >= 0 && kvQuant <= 2 ? kvQuant : 0);
+    cfg.kv_quant = static_cast<prt_kv_quant_t>(kvQuant >= 0 && kvQuant <= 3 ? kvQuant : 0);
     cfg.mmproj_gguf_path = (mmproj_cstr && mmproj_cstr[0] != '\0') ? mmproj_cstr : nullptr;
     cfg.qnn_plugin_lib_path = (qnn_cstr && qnn_cstr[0] != '\0') ? qnn_cstr : nullptr;
     if (cfg.qnn_plugin_lib_path) {

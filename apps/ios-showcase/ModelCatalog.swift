@@ -51,7 +51,7 @@ final class EngineManager: ObservableObject {
     @Published var useJumpAhead: Bool = true
     @Published var skipThinking: Bool = true
     @Published var enableSpeculative: Bool = true
-    @Published var kvQuantMode: UInt32 = 0 // 0=AUTO, 1=Q8_0, 2=Q4_0
+    @Published var kvQuantMode: UInt32 = 0 // 0=AUTO, 1=Q8_0, 2=Q4_0, 3=TURBO3
     @Published var temperature: Float = 0.0
     @Published var systemPrompt: String = ""
     @Published var isLoadingModel: Bool = false
@@ -124,7 +124,8 @@ final class EngineManager: ObservableObject {
         if let s = native.sessionPtr {
             maxContextTokens = prt_session_max_context_tokens(s)
             currentContextTokens = prt_session_current_context_tokens(s)
-            activeKVLabel = (prt_session_kv_quant(s) == PRT_KV_QUANT_Q4_0) ? "Q4" : "Q8"
+            let q = prt_session_kv_quant(s)
+            activeKVLabel = (q == PRT_KV_QUANT_TURBO3) ? "Turbo3" : ((q == PRT_KV_QUANT_Q4_0) ? "Q4" : "Q8")
         }
         if let e = native.enginePtr {
             var st = prt_memory_stats_t()
@@ -140,7 +141,8 @@ final class EngineManager: ObservableObject {
         if let s = native.sessionPtr {
             maxContextTokens = prt_session_max_context_tokens(s)
             currentContextTokens = prt_session_current_context_tokens(s)
-            activeKVLabel = (prt_session_kv_quant(s) == PRT_KV_QUANT_Q4_0) ? "Q4" : "Q8"
+            let q = prt_session_kv_quant(s)
+            activeKVLabel = (q == PRT_KV_QUANT_TURBO3) ? "Turbo3" : ((q == PRT_KV_QUANT_Q4_0) ? "Q4" : "Q8")
         }
         if let e = native.enginePtr { prt_engine_notify_app_foreground(e, fg) }
     }

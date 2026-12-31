@@ -355,6 +355,9 @@ public:
         const uint32_t max_seq = start_pos + batch_m;
         float* scores = scratch.alloc_array<float>(max_seq);
         float* kv_tmp = scratch.alloc_array<float>(head_dim);
+        const bool is_turbo3 = kv_cache.is_turbo3_kv();
+        const bool is_q4 = kv_cache.is_q4_kv();
+        float* q_rot = is_turbo3 ? scratch.alloc_array<float>(head_dim) : nullptr;
         const uint32_t group_ratio = n_heads / n_kv_heads;
 
         for (uint32_t m = 0; m < batch_m; ++m) {
@@ -362,12 +365,17 @@ public:
             for (uint32_t h = 0; h < n_heads; ++h) {
                 const uint32_t kvh = h / group_ratio;
                 const float* qh = q + (static_cast<size_t>(m) * n_heads + h) * head_dim;
+                if (is_turbo3 && q_rot) {
+                    std::memcpy(q_rot, qh, head_dim * sizeof(float));
+                    turbo3_rht_forward_inplace(q_rot, head_dim);
+                    qh = q_rot;
+                }
                 float max_s = -1e30f;
 
-                const bool is_q4 = kv_cache.is_q4_kv();
                 for (uint32_t t = 0; t < causal_len; ++t) {
-                    if (is_q4) dequantize_row_q4_0(kv_cache.k_blocks_q4(layer_idx, t, kvh), kv_tmp, head_dim);
-                    else       dequantize_row_q8_0(kv_cache.k_blocks(layer_idx, t, kvh), kv_tmp, head_dim);
+                    if (is_turbo3)  dequantize_row_turbo3(kv_cache.k_blocks_turbo3(layer_idx, t, kvh), kv_tmp, head_dim);
+                    else if (is_q4) dequantize_row_q4_0(kv_cache.k_blocks_q4(layer_idx, t, kvh), kv_tmp, head_dim);
+                    else            dequantize_row_q8_0(kv_cache.k_blocks(layer_idx, t, kvh), kv_tmp, head_dim);
                     float dot = 0.0f;
                     for (uint32_t d = 0; d < head_dim; ++d) dot += qh[d] * kv_tmp[d];
                     scores[t] = dot * scale;
@@ -385,9 +393,13 @@ public:
                 std::memset(out_h, 0, head_dim * sizeof(float));
                 for (uint32_t t = 0; t < causal_len; ++t) {
                     const float w = scores[t] * inv_sum;
-                    if (is_q4) dequantize_row_q4_0(kv_cache.v_blocks_q4(layer_idx, t, kvh), kv_tmp, head_dim);
-                    else       dequantize_row_q8_0(kv_cache.v_blocks(layer_idx, t, kvh), kv_tmp, head_dim);
+                    if (is_turbo3)  dequantize_row_turbo3(kv_cache.v_blocks_turbo3(layer_idx, t, kvh), kv_tmp, head_dim);
+                    else if (is_q4) dequantize_row_q4_0(kv_cache.v_blocks_q4(layer_idx, t, kvh), kv_tmp, head_dim);
+                    else            dequantize_row_q8_0(kv_cache.v_blocks(layer_idx, t, kvh), kv_tmp, head_dim);
                     for (uint32_t d = 0; d < head_dim; ++d) out_h[d] += w * kv_tmp[d];
+                }
+                if (is_turbo3) {
+                    turbo3_rht_inverse_inplace(out_h, head_dim);
                 }
             }
         }
