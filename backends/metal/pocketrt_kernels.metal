@@ -2241,12 +2241,14 @@ kernel void prt_gqa_attn(
 }
 
 // Flash-Prefill GQA (BQ=8 queries/TG, BKV=8 keys/tile -> 8x less KV DRAM & dequant on VLM prefill!)
+// Uses full-precision FP32 threadgroup tile (4 KB for hd=64, 8 KB for hd=128) to avoid FP16 truncation
+// and eliminate half* -> float* type-punning on Turbo3 inverse RHT across all Apple GPU generations.
 kernel void prt_gqa_flash_prefill(
     device const float* q_buf   [[buffer(0)]],
     device const uchar* kv_mmap [[buffer(1)]],
     device float* attn_out      [[buffer(2)]],
     constant GqaParams& p       [[buffer(3)]],
-    threadgroup half* smem_kv   [[threadgroup(0)]], // 2 * 8 * hd halves
+    threadgroup float* smem_kv  [[threadgroup(0)]], // 2 * 8 * hd floats (4-8 KB)
     uint3 tgid                  [[threadgroup_position_in_grid]],
     uint tiisg                  [[thread_index_in_simdgroup]],
     uint sgitg                  [[simdgroup_index_in_threadgroup]]
@@ -2277,8 +2279,8 @@ kernel void prt_gqa_flash_prefill(
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     float m_i = -1e30f, l_i = 0.0f;
 
-    threadgroup half* sk = smem_kv;
-    threadgroup half* sv = smem_kv + 8u * hd;
+    threadgroup float* sk = smem_kv;
+    threadgroup float* sv = smem_kv + 8u * hd;
     device const uchar* kl = kv_mmap + p.k_layer_off;
     device const uchar* vl = kv_mmap + p.v_layer_off;
     const uint q4_idx = 2u + (tiisg & 15u);
@@ -2288,31 +2290,31 @@ kernel void prt_gqa_flash_prefill(
         const uint kpos = k0 + sgitg;
         if (kpos < max_kv) {
             const ulong bb = (ulong(kpos) * ulong(p.n_kv_heads) + ulong(kv_h)) * ulong(bph);
-            threadgroup half* kd = sk + sgitg * hd;
-            threadgroup half* vd = sv + sgitg * hd;
+            threadgroup float* kd = sk + sgitg * hd;
+            threadgroup float* vd = sv + sgitg * hd;
             if (p.kv_mode == 2u) {
                 for (uint c = 0; c < bph; ++c) {
                     device const uchar* kb = kl + (bb + ulong(c)) * 14ul;
                     device const uchar* vb = vl + (bb + ulong(c)) * 14ul;
-                    kd[c * 32u + tiisg] = half(turbo3_unpack_elem(kb, tiisg));
-                    vd[c * 32u + tiisg] = half(turbo3_unpack_elem(vb, tiisg));
+                    kd[c * 32u + tiisg] = turbo3_unpack_elem(kb, tiisg);
+                    vd[c * 32u + tiisg] = turbo3_unpack_elem(vb, tiisg);
                 }
             } else if (p.kv_mode == 1u) {
                 for (uint c = 0; c < bph; ++c) {
                     device const uchar* kb = kl + (bb + ulong(c)) * 18ul;
                     device const uchar* vb = vl + (bb + ulong(c)) * 18ul;
-                    const half dk = *reinterpret_cast<device const half*>(kb);
-                    const half dv = *reinterpret_cast<device const half*>(vb);
+                    const float dk = float(*reinterpret_cast<device const half*>(kb));
+                    const float dv = float(*reinterpret_cast<device const half*>(vb));
                     const uchar qk = kb[q4_idx], qv = vb[q4_idx];
-                    kd[c * 32u + tiisg] = dk * (half(is_lo ? (qk & 0xFu) : (qk >> 4)) - half(8.0h));
-                    vd[c * 32u + tiisg] = dv * (half(is_lo ? (qv & 0xFu) : (qv >> 4)) - half(8.0h));
+                    kd[c * 32u + tiisg] = dk * (float(is_lo ? (qk & 0xFu) : (qk >> 4)) - 8.0f);
+                    vd[c * 32u + tiisg] = dv * (float(is_lo ? (qv & 0xFu) : (qv >> 4)) - 8.0f);
                 }
             } else {
                 for (uint c = 0; c < bph; ++c) {
                     device const uchar* kb = kl + (bb + ulong(c)) * 34ul;
                     device const uchar* vb = vl + (bb + ulong(c)) * 34ul;
-                    kd[c * 32u + tiisg] = *reinterpret_cast<device const half*>(kb) * half(as_type<char>(kb[2u + tiisg]));
-                    vd[c * 32u + tiisg] = *reinterpret_cast<device const half*>(vb) * half(as_type<char>(vb[2u + tiisg]));
+                    kd[c * 32u + tiisg] = float(*reinterpret_cast<device const half*>(kb)) * float(as_type<char>(kb[2u + tiisg]));
+                    vd[c * 32u + tiisg] = float(*reinterpret_cast<device const half*>(vb)) * float(as_type<char>(vb[2u + tiisg]));
                 }
             }
         }
@@ -2320,21 +2322,21 @@ kernel void prt_gqa_flash_prefill(
         if (m_valid) {
             const uint kend = min(8u, (k0 < my_kv) ? (my_kv - k0) : 0u);
             for (uint j = 0; j < kend; ++j) {
-                threadgroup const half* kj = sk + j * hd;
-                float dl = fma(q0, float(kj[tiisg]), q1 * float(kj[32u + tiisg]));
-                if (bph == 4u) dl = fma(q2, float(kj[64u + tiisg]), fma(q3, float(kj[96u + tiisg]), dl));
+                threadgroup const float* kj = sk + j * hd;
+                float dl = fma(q0, kj[tiisg], q1 * kj[32u + tiisg]);
+                if (bph == 4u) dl = fma(q2, kj[64u + tiisg], fma(q3, kj[96u + tiisg], dl));
                 const float sc = simd_sum(dl);
                 const float mn = max(m_i, sc);
                 const float al = fast::exp2((m_i - mn) * kLog2E);
                 const float w  = fast::exp2((sc  - mn) * kLog2E);
                 l_i = fma(l_i, al, w);
                 m_i = mn;
-                threadgroup const half* vj = sv + j * hd;
-                a0 = fma(a0, al, w * float(vj[tiisg]));
-                a1 = fma(a1, al, w * float(vj[32u + tiisg]));
+                threadgroup const float* vj = sv + j * hd;
+                a0 = fma(a0, al, w * vj[tiisg]);
+                a1 = fma(a1, al, w * vj[32u + tiisg]);
                 if (bph == 4u) {
-                    a2 = fma(a2, al, w * float(vj[64u + tiisg]));
-                    a3 = fma(a3, al, w * float(vj[96u + tiisg]));
+                    a2 = fma(a2, al, w * vj[64u + tiisg]);
+                    a3 = fma(a3, al, w * vj[96u + tiisg]);
                 }
             }
         }
@@ -2344,7 +2346,7 @@ kernel void prt_gqa_flash_prefill(
         const float il = 1.0f / max(1e-30f, l_i);
         device float* oh = attn_out + (ulong(m) * ulong(p.n_heads) + ulong(h)) * ulong(hd);
         if (p.kv_mode == 2u) {
-            threadgroup float* s_out = reinterpret_cast<threadgroup float*>(smem_kv) + sgitg * hd;
+            threadgroup float* s_out = smem_kv + sgitg * hd;
             s_out[tiisg] = a0 * il;
             s_out[32u + tiisg] = a1 * il;
             if (bph == 4u) {
