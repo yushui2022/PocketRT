@@ -2313,8 +2313,34 @@ public:
         }
         return true;
 #else
-        (void)d; (void)x; (void)y_out; (void)scratch;
-        return false;
+        if (d.top_k == 0 || d.e_ffn == 0 || d.hidden_dim == 0 || !d.down_data) return false;
+        const bool merged = (d.gate_up_data != nullptr);
+        if (!merged && (!d.gate_data || !d.up_data)) return false;
+        StaticArena::Scope scope(scratch);
+        float* g_buf = scratch.alloc_array<float>(merged ? (2ULL * d.e_ffn) : d.e_ffn);
+        float* u_buf = merged ? nullptr : scratch.alloc_array<float>(d.e_ffn);
+        float* a_buf = scratch.alloc_array<float>(d.e_ffn);
+        float* o_buf = scratch.alloc_array<float>(d.hidden_dim);
+        if (!g_buf || (!merged && !u_buf) || !a_buf || !o_buf) return false;
+        for (uint32_t k = 0; k < d.top_k; ++k) {
+            const uint32_t eid = d.expert_ids[k];
+            const float ew = d.expert_weights[k];
+            if (merged) {
+                const auto* bp = static_cast<const uint8_t*>(d.gate_up_data) + static_cast<size_t>(eid) * d.gate_up_exp_stride;
+                ref_->matvec(d.gate_up_type, bp, x, g_buf, 2u * d.e_ffn, d.hidden_dim, scratch);
+                ref_->swiglu(g_buf, g_buf + d.e_ffn, a_buf, d.e_ffn);
+            } else {
+                const auto* bg = static_cast<const uint8_t*>(d.gate_data) + static_cast<size_t>(eid) * d.gate_exp_stride;
+                const auto* bu = static_cast<const uint8_t*>(d.up_data)   + static_cast<size_t>(eid) * d.up_exp_stride;
+                ref_->matvec(d.gate_type, bg, x, g_buf, d.e_ffn, d.hidden_dim, scratch);
+                ref_->matvec(d.up_type,   bu, x, u_buf, d.e_ffn, d.hidden_dim, scratch);
+                ref_->swiglu(g_buf, u_buf, a_buf, d.e_ffn);
+            }
+            const auto* bd = static_cast<const uint8_t*>(d.down_data) + static_cast<size_t>(eid) * d.down_exp_stride;
+            ref_->matvec(d.down_type, bd, a_buf, o_buf, d.hidden_dim, d.e_ffn, scratch);
+            for (uint32_t i = 0; i < d.hidden_dim; ++i) y_out[i] += ew * o_buf[i];
+        }
+        return true;
 #endif
     }
 

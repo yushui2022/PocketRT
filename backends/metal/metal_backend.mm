@@ -1237,7 +1237,7 @@ public:
                         [enc setBuffer:kv_buf         offset:0            atIndex:1];
                         [enc setBuffer:graph_scratch_ offset:attn_out_off atIndex:2];
                         [enc setBytes:&gqp length:sizeof(gqp) atIndex:3];
-                        [enc setThreadgroupMemoryLength:(16u * hd * sizeof(uint16_t)) atIndex:0];
+                        [enc setThreadgroupMemoryLength:(16u * hd * sizeof(float)) atIndex:0];
                         [enc dispatchThreadgroups:MTLSizeMake(nh, (M + 7u) / 8u, 1)
                             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                     } else {
@@ -1990,7 +1990,7 @@ public:
                     [enc setBuffer:kv_buf         offset:0      atIndex:1];
                     [enc setBuffer:graph_scratch_ offset:L.mid1 atIndex:2];
                     [enc setBytes:&gqp length:sizeof(gqp) atIndex:3];
-                    [enc setThreadgroupMemoryLength:(16u * hd * sizeof(uint16_t)) atIndex:0];
+                    [enc setThreadgroupMemoryLength:(16u * hd * sizeof(float)) atIndex:0];
                     [enc dispatchThreadgroups:MTLSizeMake(nh, (M + 7u) / 8u, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 } else {
                     [enc setComputePipelineState:gqa_pso];
