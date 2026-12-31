@@ -42,6 +42,8 @@ public final class PocketNative {
     public static native int nativeCurrentContextTokens(long sessionHandle);
     public static native void nativeTrimUnusedKv(long sessionHandle);
     public static native boolean nativePinSystemPrefix(long sessionHandle, String systemPrompt);
+    public static native boolean nativeSaveKvSnapshot(long sessionHandle, String path);
+    public static native boolean nativeLoadKvSnapshot(long sessionHandle, String path);
     public static native long[] nativeGetMemoryStats(long engineHandle);
     public interface TokenCallback {
         boolean onToken(String piece);

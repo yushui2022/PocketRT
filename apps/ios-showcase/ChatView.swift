@@ -94,9 +94,20 @@ struct ChatView: View {
         .background(AppColors.bg.ignoresSafeArea())
         .onAppear {
             loadActiveSessionIntoUI()
+            if !store.activeSession.messages.isEmpty &&
+                engine.currentContextTokens == 0 &&
+                store.hasSnapshot(for: store.activeSessionID) {
+                engine.restoreKVSnapshot(from: store.snapshotURL(for: store.activeSessionID))
+            }
         }
         .onChange(of: store.activeSessionID) { _ in
             loadActiveSessionIntoUI()
+        }
+        .onChange(of: engine.selectedModel?.id) { _ in
+            if !store.activeSession.messages.isEmpty &&
+                store.hasSnapshot(for: store.activeSessionID) {
+                engine.restoreKVSnapshot(from: store.snapshotURL(for: store.activeSessionID))
+            }
         }
         .onChange(of: selectedPhotoItem) { item in
             Task {
@@ -113,7 +124,7 @@ struct ChatView: View {
                 onCreateNew: { startNewChat() },
                 onSelect: { id in
                     store.selectSession(id)
-                    engine.resetSession()
+                    engine.restoreKVSnapshot(from: store.snapshotURL(for: id))
                 }
             )
         }
@@ -573,6 +584,9 @@ struct ChatView: View {
                 messages[idx].isStreaming = false
                 messages[idx].wasCancelled = engine.statusLine.contains("Cancelled")
                 persistCurrentMessages(modelName: model.displayName)
+                if !messages[idx].wasCancelled {
+                    engine.saveKVSnapshot(to: store.snapshotURL(for: store.activeSessionID))
+                }
             }
         }
     }
@@ -614,7 +628,9 @@ private struct SessionsSheet: View {
                                     .font(AppType.body)
                                     .foregroundColor(AppColors.onSurface)
                                     .lineLimit(1)
-                                Text("\(sess.messages.count) messages" + (sess.modelName.isEmpty ? "" : " · \(sess.modelName)"))
+                                Text("\(sess.messages.count) messages"
+                                     + (sess.modelName.isEmpty ? "" : " · \(sess.modelName)")
+                                     + (store.hasSnapshot(for: sess.id) ? " · KV" : ""))
                                     .font(AppType.caption)
                                     .foregroundColor(AppColors.onSurfaceVariant)
                             }

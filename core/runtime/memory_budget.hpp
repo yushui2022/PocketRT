@@ -150,6 +150,7 @@ public:
                static_cast<size_t>(pool_idx) * qsa_idx_dim_;
     }
     uint8_t* raw_qsa_mmap_base() noexcept { return qsa_mmap_; }
+    const uint8_t* raw_qsa_mmap_base() const noexcept { return qsa_mmap_; }
     size_t raw_qsa_total_bytes() const noexcept { return qsa_mmap_bytes_; }
     size_t raw_qsa_raw_layer_stride_bytes() const noexcept { return qsa_raw_layer_stride_; }
     size_t raw_qsa_pool_base_offset_bytes() const noexcept { return qsa_pool_base_off_; }
@@ -160,10 +161,17 @@ public:
     uint32_t mtp_kv_len() const noexcept { return mtp_kv_len_; }
     void set_mtp_kv_len(uint32_t len) noexcept { mtp_kv_len_ = len; }
     float* ple_conv_state() noexcept { return ple_mmap_; }
+    const float* ple_conv_state() const noexcept { return ple_mmap_; }
     size_t ple_conv_floats() const noexcept { return ple_floats_; }
     size_t ple_conv_mmap_bytes() const noexcept { return ple_mmap_bytes_; }
     int32_t* ple_prev_tokens() noexcept { return ple_prev_tokens_; }
     const int32_t* ple_prev_tokens() const noexcept { return ple_prev_tokens_; }
+    int32_t* ple_prev_snapshot_mut() noexcept { return ple_prev_snapshot_; }
+    const int32_t* ple_prev_snapshot() const noexcept { return ple_prev_snapshot_; }
+    std::vector<float>& rec_snapshot_mut() noexcept { return rec_snapshot_; }
+    const std::vector<float>& rec_snapshot() const noexcept { return rec_snapshot_; }
+    std::vector<float>& ple_conv_snapshot_mut() noexcept { return ple_conv_snapshot_; }
+    const std::vector<float>& ple_conv_snapshot() const noexcept { return ple_conv_snapshot_; }
     uint32_t ple_n_prev() const noexcept { return ple_n_prev_; }
     uint32_t ple_hist_len() const noexcept { return ple_hist_len_; }
     uint32_t ple_hc_dim() const noexcept { return ple_hc_dim_; }
@@ -184,6 +192,9 @@ public:
 
     // Raw zero-copy mmap accessors for Apple Silicon Unified Memory Metal binding (0 extra dirty RAM)
     uint8_t* raw_kv_mmap_base() noexcept { return k_mmap_; }
+    const uint8_t* raw_kv_mmap_base() const noexcept { return k_mmap_; }
+    uint8_t* raw_v_mmap_base() noexcept { return v_mmap_; }
+    const uint8_t* raw_v_mmap_base() const noexcept { return v_mmap_; }
     size_t raw_kv_total_bytes() const noexcept { return total_reserved_bytes_; }
     size_t raw_kv_half_bytes() const noexcept { return half_mmap_bytes_; }
     size_t raw_kv_layer_stride_bytes() const noexcept { return layer_stride_bytes_; }
@@ -192,7 +203,20 @@ public:
     uint32_t current_len() const noexcept { return cur_len_; }
     uint32_t high_water_len() const noexcept { return high_water_len_; }
     uint32_t pinned_len() const noexcept { return pinned_len_; }
+    uint32_t pinned_rope_pos() const noexcept { return pinned_rope_pos_; }
     uint32_t max_seq_len() const noexcept { return max_seq_len_; }
+    void restore_snapshot_cursors(
+        uint32_t cur_len, uint32_t pinned_len, uint32_t rope_pos,
+        uint32_t pinned_rope_pos, uint32_t mtp_kv_len, uint64_t total_evicted
+    ) noexcept {
+        cur_len_ = cur_len;
+        if (cur_len_ > high_water_len_) high_water_len_ = cur_len_;
+        pinned_len_ = pinned_len;
+        rope_pos_ = rope_pos;
+        pinned_rope_pos_ = pinned_rope_pos;
+        mtp_kv_len_ = mtp_kv_len;
+        total_evicted_tokens_ = total_evicted;
+    }
     uint32_t num_layers() const noexcept { return num_layers_; }
     uint32_t num_kv_heads() const noexcept { return num_kv_heads_; }
     uint32_t head_dim() const noexcept { return head_dim_; }

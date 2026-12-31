@@ -224,6 +224,26 @@ Java_org_pocketrt_PocketNative_nativePinSystemPrefix(JNIEnv* env, jclass, jlong 
     return (st == PRT_OK) ? JNI_TRUE : JNI_FALSE;
 }
 
+JNIEXPORT jboolean JNICALL
+Java_org_pocketrt_PocketNative_nativeSaveKvSnapshot(JNIEnv* env, jclass, jlong sessionHandle, jstring jPath) {
+    auto* session = reinterpret_cast<const prt_session_t*>(sessionHandle);
+    if (!session || !jPath) return JNI_FALSE;
+    const char* cstr = env->GetStringUTFChars(jPath, nullptr);
+    prt_status_t st = prt_session_save_kv_snapshot(session, cstr);
+    env->ReleaseStringUTFChars(jPath, cstr);
+    return (st == PRT_OK) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_org_pocketrt_PocketNative_nativeLoadKvSnapshot(JNIEnv* env, jclass, jlong sessionHandle, jstring jPath) {
+    auto* session = reinterpret_cast<prt_session_t*>(sessionHandle);
+    if (!session || !jPath) return JNI_FALSE;
+    const char* cstr = env->GetStringUTFChars(jPath, nullptr);
+    prt_status_t st = prt_session_load_kv_snapshot(session, cstr);
+    env->ReleaseStringUTFChars(jPath, cstr);
+    return (st == PRT_OK) ? JNI_TRUE : JNI_FALSE;
+}
+
 JNIEXPORT jlongArray JNICALL
 Java_org_pocketrt_PocketNative_nativeGetMemoryStats(JNIEnv* env, jclass, jlong engineHandle) {
     auto* engine = reinterpret_cast<prt_engine_t*>(engineHandle);

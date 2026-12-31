@@ -52,11 +52,14 @@ public final class ChatStore {
     }
 
     private final File file;
+    private final File kvSnapDir;
     private final List<Session> sessions = new ArrayList<>();
     private String activeId;
 
     public ChatStore(Context ctx) {
         this.file = new File(ctx.getFilesDir(), "chat_sessions.json");
+        this.kvSnapDir = new File(ctx.getFilesDir(), "kvsnaps");
+        this.kvSnapDir.mkdirs();
         loadFromDisk();
         if (sessions.isEmpty()) {
             Session s = new Session(UUID.randomUUID().toString(), "New Chat", System.currentTimeMillis(), "");
@@ -82,12 +85,25 @@ public final class ChatStore {
         return sessions.get(0);
     }
 
+    public File snapshotFile(String sessionId) {
+        String safe = (sessionId == null ? "default" : sessionId).replaceAll("[^A-Za-z0-9_-]", "_");
+        return new File(kvSnapDir, safe + ".kvsnap");
+    }
+
+    public boolean hasSnapshot(String sessionId) {
+        File f = snapshotFile(sessionId);
+        return f.isFile() && f.length() > 0;
+    }
+
     public Session createNewSession(String modelName) {
         Session cur = getActiveSession();
         if (cur.messages.isEmpty()) return cur;
         Session fresh = new Session(UUID.randomUUID().toString(), "New Chat", System.currentTimeMillis(), modelName);
         sessions.add(0, fresh);
-        while (sessions.size() > 40) sessions.remove(sessions.size() - 1);
+        while (sessions.size() > 40) {
+            Session evicted = sessions.remove(sessions.size() - 1);
+            snapshotFile(evicted.id).delete();
+        }
         activeId = fresh.id;
         saveToDisk();
         return fresh;
@@ -103,6 +119,7 @@ public final class ChatStore {
     }
 
     public void deleteSession(String id) {
+        snapshotFile(id).delete();
         for (int i = 0; i < sessions.size(); ++i) {
             if (sessions.get(i).id.equals(id)) {
                 sessions.remove(i);

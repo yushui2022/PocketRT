@@ -98,6 +98,8 @@ internal object PocketNative {
     @JvmStatic external fun nativeCurrentContextTokens(sessionHandle: Long): Int
     @JvmStatic external fun nativeTrimUnusedKv(sessionHandle: Long)
     @JvmStatic external fun nativePinSystemPrefix(sessionHandle: Long, systemPrompt: String): Boolean
+    @JvmStatic external fun nativeSaveKvSnapshot(sessionHandle: Long, path: String): Boolean
+    @JvmStatic external fun nativeLoadKvSnapshot(sessionHandle: Long, path: String): Boolean
     @JvmStatic external fun nativeGetMemoryStats(engineHandle: Long): LongArray
     @JvmStatic external fun nativeGenerateBitmap(
         engineHandle: Long,
@@ -240,6 +242,20 @@ class PocketEngine(
             if (!closed.get() && sessionHandle != 0L) {
                 PocketNative.nativeResetSession(sessionHandle, keepPinnedPrefix)
             }
+        }
+    }
+
+    /** Save active quantized KV cache & recurrent state atomically to a `.kvsnap` file. */
+    suspend fun saveKvSnapshot(path: String): Boolean = withContext(Dispatchers.IO) {
+        callMutex.withLock {
+            !closed.get() && sessionHandle != 0L && PocketNative.nativeSaveKvSnapshot(sessionHandle, path)
+        }
+    }
+
+    /** Restore a `.kvsnap` snapshot for instant 0-prefill session resume (~50ms TTFT). */
+    suspend fun loadKvSnapshot(path: String): Boolean = withContext(Dispatchers.IO) {
+        callMutex.withLock {
+            !closed.get() && sessionHandle != 0L && PocketNative.nativeLoadKvSnapshot(sessionHandle, path)
         }
     }
 

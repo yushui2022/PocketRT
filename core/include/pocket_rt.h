@@ -247,6 +247,21 @@ PRT_API prt_status_t prt_session_pin_system_prefix(
 );
 
 /*
+ * Save / restore active quantized KV cache & recurrent/PLE/QSA state to a compact .kvsnap file
+ * for instant cross-session switching and app relaunch resume (~50ms TTFT, 0 re-prefill).
+ * Validates model fingerprint, KV quantization mode, dimensions, and payload checksum on load.
+ */
+PRT_API prt_status_t prt_session_save_kv_snapshot(
+    const prt_session_t* session,
+    const char* snapshot_path
+);
+
+PRT_API prt_status_t prt_session_load_kv_snapshot(
+    prt_session_t* session,
+    const char* snapshot_path
+);
+
+/*
  * General multimodal / text generation (supports optional JSON Schema constraint).
  * Writes NUL-terminated UTF-8 output into out_text_buf.
  */
