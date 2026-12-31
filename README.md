@@ -12,7 +12,8 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-16a34a?style=flat-square" alt="MIT License"></a>
   <a href="https://github.com/yushui2022/PocketRT/releases/latest"><img src="https://img.shields.io/badge/Releases-v0.2.0_(APK_%7C_IPA_%7C_SDK)-2563eb?style=flat-square" alt="Releases"></a>
   <a href="docs/BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/iOS_arm64_Delta-+464.6_KB-b04322?style=flat-square" alt="iOS Binary Delta"></a>
-  <a href="docs/BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/Android_AAR-411.4_KB-0d9488?style=flat-square" alt="Android AAR Size"></a>
+  <a href="docs/BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/Android_AAR-423_KB-0d9488?style=flat-square" alt="Android AAR Size"></a>
+  <img src="https://img.shields.io/badge/Oracle_Suite-14%2F14_PASS-16a34a?style=flat-square" alt="14/14 Oracle PASS">
   <img src="https://img.shields.io/badge/Targets-iOS_16%2B_%7C_Android_8%2B_%7C_macOS_%7C_Linux-475569?style=flat-square" alt="Platforms">
 </p>
 
@@ -85,10 +86,13 @@ Measured live on the same physical **4GB iPhone 13 (`iPhone14,5`, Apple A15, iOS
 
 ## Key Capabilities
 
+- **3-Layer Mobile KV Cache Stack (`4 + 1 + 3` Orthogonal Architecture)**:
+  - **Layer 4 — Demand-Paged Memory Base**: 16KB page-aligned anonymous `mmap` KV pool (`16K–32K` virtual ctx) with OS page reclaim (`MADV_FREE_REUSABLE` / `MADV_DONTNEED`) wired to iOS memory warnings & Android `onTrimMemory`.
+  - **Layer 1 — `Turbo3` Hadamard-Rotated 3.5-bit Lloyd-Max KV (`PRT_KV_QUANT_TURBO3`)**: Deterministic Randomized Fast Walsh-Hadamard Transform (`RHT`) + closed-form Least-Squares optimal scale refit (`14 B / 32 elems` = **4.57×** smaller than FP16, **-58.8%** vs `Q8_0`, **-22.2%** vs `Q4_0`, and **2.52× lower dot-product RMSE** than `Q4_0` under `25×` attention channel outliers). Native SIMD-32 Metal shaders (`prt_qk_norm_rope_kv` / `prt_gqa_attn` / `prt_gqa_flash_prefill` / `prt_gqa_attn_qsa`) + Arm64 `vqtbl1q_s8` + `SDOT` hardware kernels (`Ref == NEON == Metal` bit-exact, `0` decode heap allocations).
+  - **Layer 3 — Persistent `.kvsnap` Snapshots + Automatic LCP Prefix Reuse**: Active-only atomic `.kvsnap` (`PKVS` v2 with 64-bit model fingerprint & FNV-1a integrity check; `0.97 ms` restore, `-58.4%` smaller in `Turbo3`) plus automatic Longest-Common-Prefix KV reuse (**`9.29×`** prefill speedup on shared system prompts & multi-turn OpenAI API calls), wired into both Android & iOS Showcase apps for instant session switching and cold-restart resume.
 - **Cross-Platform Vendor-Native Core**: Apple Metal, Accelerate AMX, CoreML 16-Core ANE, runtime `FEAT_DotProd` / `AT_HWCAP` Arm64 4-row `SDOT` + `AT_HWCAP2` `ARMv8.6/v9 8×8 BFMMLA` (`365 GFLOPS`), 24 embedded Vulkan 1.1+ SPIR-V shaders (with dynamic `dlopen` — zero hard `libvulkan.so` dependency — covering Dense, `LFM2.5`, and `Qwen3-VL` `Q4_K`/`Q6_K`/`Q4_0 KV`/`3D IMRoPE`), and an optional Qualcomm QNN Hexagon HTP plugin.
 - **Structured JSON & Tool Calling**: Jump-Ahead Compressed FSM skips deterministic JSON syntax tokens and evaluates only FSM-allowed rows in the LM head (`matvec_rows`), producing 100% schema-valid output (`Swift Codable` / `Kotlin Serializable`).
-- **4GB Mobile Hardening**: Demand-paged anonymous `mmap` KV cache (`16K–32K` ctx) with `MADV_FREE_REUSABLE` / `MADV_DONTNEED` reclaim, `Q4_0`/`Q8_0` KV quantization, incremental multi-turn reuse (`continue_conversation`), Attention-Sink sliding window, atomic `cancel()`, and oversized image downsampling.
-- **Zero-Network Runtime**: Official verified GGUF links and CN mirrors live in [docs/MODELS.md](docs/MODELS.md); the SDK never phones home or downloads weights on its own.
+- **Production Hardening & Zero-Network Core**: Crash-proof GGUF bounds/OOM/recursion validation, Attention-Sink sliding window, atomic `cancel()`, oversized image clamping, and strictly zero network access inside `core/` & `backends/`. Optional opt-in on-device OpenAI-compatible API server (`127.0.0.1:8080`, JSON + SSE) lives strictly in the Showcase app layer (`apps/`). Official verified GGUF links and CN mirrors live in [docs/MODELS.md](docs/MODELS.md).
 
 ---
 
@@ -129,7 +133,7 @@ PocketEngine(
 ## Build, Showcase App & Reproduce Benchmarks
 
 ```bash
-# 1. Run 10-part numerical oracle (including Qwen4-35B-A3B & Qwen3.5-MoE), roofline benchmark, and Swift XCTests:
+# 1. Run 14-part numerical oracle (including Turbo3 Hadamard KV, .kvsnap, Auto-LCP, Qwen4-35B-A3B & hostile GGUF fuzzing), 5-stage roofline benchmark, and Swift XCTests:
 ./scripts/run_tests_and_bench.sh
 
 # 2. Reproduce PocketRT vs. llama.cpp head-to-head on your Mac:

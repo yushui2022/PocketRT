@@ -5,6 +5,9 @@
 #include <cstring>
 #include <cmath>
 #include <algorithm>
+#if defined(__aarch64__) || defined(_M_ARM64)
+#  include <arm_neon.h>
+#endif
 
 namespace pocketrt {
 
@@ -307,13 +310,34 @@ inline float turbo3_rht_sign(uint32_t i) noexcept {
     return (h & 1u) ? -1.0f : 1.0f;
 }
 
-// In-place unnormalized Walsh-Hadamard butterfly over power-of-two chunk size.
+inline uint32_t turbo3_encode_scalar(float z) noexcept {
+    return static_cast<uint32_t>(z >= kTurbo3Bounds[0]) +
+           static_cast<uint32_t>(z >= kTurbo3Bounds[1]) +
+           static_cast<uint32_t>(z >= kTurbo3Bounds[2]) +
+           static_cast<uint32_t>(z >= kTurbo3Bounds[3]) +
+           static_cast<uint32_t>(z >= kTurbo3Bounds[4]) +
+           static_cast<uint32_t>(z >= kTurbo3Bounds[5]) +
+           static_cast<uint32_t>(z >= kTurbo3Bounds[6]);
+}
+
+// In-place unnormalized Walsh-Hadamard butterfly over power-of-two chunk size (Arm64 NEON vectorized for len >= 4).
 inline void turbo3_fwht_chunk(float* x, uint32_t chunk) noexcept {
     for (uint32_t len = 1u; len < chunk; len <<= 1u) {
         const uint32_t step = len << 1u;
         for (uint32_t base = 0u; base < chunk; base += step) {
             float* p0 = x + base;
             float* p1 = p0 + len;
+#if defined(__aarch64__) || defined(_M_ARM64)
+            if (len >= 4u) {
+                for (uint32_t j = 0u; j < len; j += 4u) {
+                    const float32x4_t va = vld1q_f32(p0 + j);
+                    const float32x4_t vb = vld1q_f32(p1 + j);
+                    vst1q_f32(p0 + j, vaddq_f32(va, vb));
+                    vst1q_f32(p1 + j, vsubq_f32(va, vb));
+                }
+                continue;
+            }
+#endif
             for (uint32_t j = 0u; j < len; ++j) {
                 const float a = p0[j];
                 const float b = p1[j];
@@ -353,23 +377,28 @@ inline void quantize_row_turbo3(const float* src, BlockTurbo3* dst, size_t n) no
         const float* x = src + i * QK_TURBO3;
         float ss = 0.0f;
         for (size_t j = 0; j < QK_TURBO3; ++j) ss += x[j] * x[j];
-        const float rms = std::sqrt(ss * (1.0f / 32.0f));
-        const uint16_t dh = fp32_to_fp16(rms);
+        const float d0 = std::sqrt(ss * (1.0f / 32.0f));
+        // Closed-form Least-Squares optimal scale refit: d* = sum(x_i * c_i) / sum(c_i^2)
+        // Eliminates finite-block radial shrinkage bias with zero extra bytes (14 B / 32 elems).
+        float d_opt = d0;
+        if (d0 > 0.0f) {
+            const float inv0 = 1.0f / d0;
+            float xc = 0.0f, cc = 0.0f;
+            for (size_t j = 0; j < QK_TURBO3; ++j) {
+                const float c = kTurbo3Centroids[turbo3_encode_scalar(x[j] * inv0)];
+                xc += x[j] * c;
+                cc += c * c;
+            }
+            if (cc > 0.0f && xc > 0.0f) d_opt = xc / cc;
+        }
+        const uint16_t dh = fp32_to_fp16(d_opt);
         dst[i].d = dh;
         const float fd = fp16_to_fp32(dh);
         const float id = (fd > 0.0f) ? (1.0f / fd) : 0.0f;
         for (size_t g = 0; g < 4; ++g) {
             uint32_t u24 = 0u;
             for (size_t j = 0; j < 8; ++j) {
-                const float z = x[g * 8 + j] * id;
-                const uint32_t code =
-                    static_cast<uint32_t>(z >= kTurbo3Bounds[0]) +
-                    static_cast<uint32_t>(z >= kTurbo3Bounds[1]) +
-                    static_cast<uint32_t>(z >= kTurbo3Bounds[2]) +
-                    static_cast<uint32_t>(z >= kTurbo3Bounds[3]) +
-                    static_cast<uint32_t>(z >= kTurbo3Bounds[4]) +
-                    static_cast<uint32_t>(z >= kTurbo3Bounds[5]) +
-                    static_cast<uint32_t>(z >= kTurbo3Bounds[6]);
+                const uint32_t code = turbo3_encode_scalar(x[g * 8 + j] * id);
                 u24 |= (code << (j * 3u));
             }
             dst[i].qs[g * 3 + 0] = static_cast<uint8_t>(u24 & 0xFFu);
@@ -405,6 +434,27 @@ inline float dot_fp32_turbo3(const float* q_rot, const BlockTurbo3* kb, uint32_t
     for (uint32_t b = 0; b < nb; ++b) {
         const float d = fp16_to_fp32(kb[b].d);
         const float* qb = q_rot + static_cast<size_t>(b) * QK_TURBO3;
+#if defined(__aarch64__) || defined(_M_ARM64)
+        float32x4_t vacc0 = vdupq_n_f32(0.0f);
+        float32x4_t vacc1 = vdupq_n_f32(0.0f);
+        for (uint32_t g = 0; g < 4u; ++g) {
+            const uint32_t u24 = static_cast<uint32_t>(kb[b].qs[g * 3u + 0u]) |
+                                (static_cast<uint32_t>(kb[b].qs[g * 3u + 1u]) << 8) |
+                                (static_cast<uint32_t>(kb[b].qs[g * 3u + 2u]) << 16);
+            const float c0[4] = {
+                kTurbo3Centroids[(u24 >>  0) & 7u], kTurbo3Centroids[(u24 >>  3) & 7u],
+                kTurbo3Centroids[(u24 >>  6) & 7u], kTurbo3Centroids[(u24 >>  9) & 7u]
+            };
+            const float c1[4] = {
+                kTurbo3Centroids[(u24 >> 12) & 7u], kTurbo3Centroids[(u24 >> 15) & 7u],
+                kTurbo3Centroids[(u24 >> 18) & 7u], kTurbo3Centroids[(u24 >> 21) & 7u]
+            };
+            const float* qg = qb + g * 8u;
+            vacc0 = vfmaq_f32(vacc0, vld1q_f32(qg + 0), vld1q_f32(c0));
+            vacc1 = vfmaq_f32(vacc1, vld1q_f32(qg + 4), vld1q_f32(c1));
+        }
+        total += d * vaddvq_f32(vaddq_f32(vacc0, vacc1));
+#else
         float acc = 0.0f;
         for (uint32_t g = 0; g < 4u; ++g) {
             const uint32_t u24 = static_cast<uint32_t>(kb[b].qs[g * 3u + 0u]) |
@@ -421,6 +471,7 @@ inline float dot_fp32_turbo3(const float* q_rot, const BlockTurbo3* kb, uint32_t
                  + qg[7] * kTurbo3Centroids[(u24 >> 21) & 7u];
         }
         total += d * acc;
+#endif
     }
     return total;
 }

@@ -180,6 +180,7 @@ final class LocalApiServer: ObservableObject {
                         maxTokens: maxTok,
                         streamToUI: false,
                         continueConversation: false,
+                        allowPrefixReuse: true,
                         temperatureOverride: temp,
                         onTokenStream: { piece in
                             let chunk = "data: {\"id\":\"\(reqId)\",\"object\":\"chat.completion.chunk\",\"created\":\(created),\"model\":\"\(Self.jsonEscape(modelName))\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\(Self.jsonEscape(piece))\"},\"finish_reason\":null}]}\n\n"
@@ -197,6 +198,7 @@ final class LocalApiServer: ObservableObject {
                         maxTokens: maxTok,
                         streamToUI: false,
                         continueConversation: false,
+                        allowPrefixReuse: true,
                         temperatureOverride: temp
                     )
                     let out = res.text.trimmingCharacters(in: .whitespacesAndNewlines)

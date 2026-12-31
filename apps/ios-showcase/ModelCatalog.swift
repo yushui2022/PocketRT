@@ -383,6 +383,7 @@ final class EngineManager: ObservableObject {
         maxTokens: UInt32 = 96,
         streamToUI: Bool = true,
         continueConversation: Bool = false,
+        allowPrefixReuse: Bool = false,
         temperatureOverride: Float? = nil,
         systemPromptOverride: String? = nil,
         onTokenStream: (@Sendable (String) -> Void)? = nil
@@ -469,7 +470,7 @@ final class EngineManager: ObservableObject {
                     return
                 }
                 prt_session_clear_cancel(sess)
-                if !continueConversation {
+                if !continueConversation && !allowPrefixReuse {
                     prt_session_reset(sess, false)
                 }
 

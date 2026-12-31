@@ -2554,6 +2554,8 @@ prt_status_t SessionImpl::init() {
     if (!arena_.init(arena_cap)) {
         return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
     }
+    cached_tokens_.clear();
+    cached_tokens_.reserve(ctx_tokens);
     return PRT_OK;
 }
 
@@ -2570,14 +2572,21 @@ bool SessionImpl::maybe_evict_sliding_window(uint32_t needed_slots) noexcept {
         ? (kv_cache_.current_len() - keep_prefix) : 0u;
     if (max_droppable < min_drop) return false;
     const uint32_t drop = std::min(batch_drop, max_droppable);
-    return kv_cache_.evict_middle(keep_prefix, drop);
+    const bool ok = kv_cache_.evict_middle(keep_prefix, drop);
+    if (ok) cached_tokens_.clear();
+    return ok;
 }
 
 void SessionImpl::reset(bool keep_pinned_prefix) noexcept {
     kv_cache_.clear(keep_pinned_prefix);
     has_pending_unfed_token_ = false;
     mtp_kv_synced_ = false;
-    if (!keep_pinned_prefix) {
+    if (keep_pinned_prefix) {
+        if (cached_tokens_.size() > kv_cache_.pinned_len()) {
+            cached_tokens_.resize(kv_cache_.pinned_len());
+        }
+    } else {
+        cached_tokens_.clear();
         engine_.backend().invalidate_llm_graph(&kv_cache_);
         draft_provider_.reset();
         mtp_pending_h_.clear();
@@ -2602,7 +2611,8 @@ void SessionImpl::reset(bool keep_pinned_prefix) noexcept {
 namespace {
 
 constexpr uint32_t kKvSnapMagic   = 0x53564B50u; // "PKVS"
-constexpr uint32_t kKvSnapVersion = 1u;
+constexpr uint32_t kKvSnapVersion = 2u;
+constexpr uint32_t kVisualTokenSentinel = UINT32_MAX;
 
 #pragma pack(push, 1)
 struct KvSnapHeader {
@@ -2624,6 +2634,7 @@ struct KvSnapHeader {
     uint32_t pending_unfed_token;
     uint32_t mtp_kv_synced;
     uint32_t mtp_pending_h_floats;
+    uint32_t cached_tokens_count;
     uint64_t rec_floats;
     uint64_t rec_snap_floats;
     uint64_t ple_floats;
@@ -2711,6 +2722,7 @@ prt_status_t SessionImpl::save_kv_snapshot(const char* snapshot_path) const {
     hdr.pending_unfed_token     = pending_unfed_token_;
     hdr.mtp_kv_synced           = mtp_kv_synced_ ? 1u : 0u;
     hdr.mtp_pending_h_floats    = static_cast<uint32_t>(mtp_pending_h_.size());
+    hdr.cached_tokens_count     = (cached_tokens_.size() == hdr.cur_len) ? static_cast<uint32_t>(cached_tokens_.size()) : 0u;
     hdr.rec_floats              = kv_cache_.recurrent_floats();
     hdr.rec_snap_floats         = kv_cache_.rec_snapshot().size();
     hdr.ple_floats              = kv_cache_.ple_conv_floats();
@@ -2767,6 +2779,9 @@ prt_status_t SessionImpl::save_kv_snapshot(const char* snapshot_path) const {
     if (hdr.mtp_pending_h_floats > 0) {
         hash_chunk(mtp_pending_h_.data(), static_cast<size_t>(hdr.mtp_pending_h_floats) * sizeof(float));
     }
+    if (hdr.cached_tokens_count > 0) {
+        hash_chunk(cached_tokens_.data(), static_cast<size_t>(hdr.cached_tokens_count) * sizeof(uint32_t));
+    }
     hdr.payload_bytes = total_payload;
     hdr.payload_fnv64 = fnv;
 
@@ -2808,6 +2823,9 @@ prt_status_t SessionImpl::save_kv_snapshot(const char* snapshot_path) const {
     }
     if (hdr.mtp_pending_h_floats > 0) {
         write_chunk(mtp_pending_h_.data(), static_cast<size_t>(hdr.mtp_pending_h_floats) * sizeof(float));
+    }
+    if (hdr.cached_tokens_count > 0) {
+        write_chunk(cached_tokens_.data(), static_cast<size_t>(hdr.cached_tokens_count) * sizeof(uint32_t));
     }
 
     if (ok) ok = (std::fflush(fp) == 0);
@@ -2880,7 +2898,8 @@ prt_status_t SessionImpl::load_kv_snapshot(const char* snapshot_path) {
         hdr.qsa_kpool == kv_cache_.qsa_kpool() &&
         hdr.qsa_raw_tokens == ((hdr.qsa_num_layers > 0) ? hdr.cur_len : 0u) &&
         hdr.qsa_pool_count == ((hdr.qsa_num_layers > 0 && hdr.qsa_kpool > 0) ? (hdr.cur_len / hdr.qsa_kpool) : 0u) &&
-        hdr.mtp_pending_h_floats <= static_cast<uint32_t>(std::max<uint32_t>(1u, engine_.hparams().hc_mult) * engine_.hparams().hidden_dim);
+        hdr.mtp_pending_h_floats <= static_cast<uint32_t>(std::max<uint32_t>(1u, engine_.hparams().hc_mult) * engine_.hparams().hidden_dim) &&
+        (hdr.cached_tokens_count == 0u || hdr.cached_tokens_count == hdr.cur_len);
 
     if (!header_ok) {
         std::fclose(fp);
@@ -2908,6 +2927,8 @@ prt_status_t SessionImpl::load_kv_snapshot(const char* snapshot_path) {
         !safe_mul_u64(tmp1, hdr.qsa_num_layers, tmp2) ||
         !safe_add_u64(expected_payload, tmp2, expected_payload) ||
         !safe_mul_u64(hdr.mtp_pending_h_floats, sizeof(float), tmp1) ||
+        !safe_add_u64(expected_payload, tmp1, expected_payload) ||
+        !safe_mul_u64(hdr.cached_tokens_count, sizeof(uint32_t), tmp1) ||
         !safe_add_u64(expected_payload, tmp1, expected_payload)) {
         std::fclose(fp);
         return PRT_ERR_CORRUPT_GGUF;
@@ -2981,6 +3002,10 @@ prt_status_t SessionImpl::load_kv_snapshot(const char* snapshot_path) {
     if (hdr.mtp_pending_h_floats > 0) {
         read_chunk(mtp_pending_h_.data(), static_cast<size_t>(hdr.mtp_pending_h_floats) * sizeof(float));
     }
+    cached_tokens_.resize(hdr.cached_tokens_count);
+    if (hdr.cached_tokens_count > 0) {
+        read_chunk(cached_tokens_.data(), static_cast<size_t>(hdr.cached_tokens_count) * sizeof(uint32_t));
+    }
     std::fclose(fp);
 
     if (!ok) {
@@ -3026,6 +3051,7 @@ prt_status_t SessionImpl::pin_system_prefix(const char* system_prompt_utf8) {
     );
     if (st == PRT_OK) {
         kv_cache_.pin_current_as_prefix();
+        cached_tokens_ = toks;
     }
     return st;
 }
@@ -3043,15 +3069,60 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
     const VisualCanvasInfo* optional_canvas
 ) {
     out_text.clear();
-    if (!opts.continue_conversation) {
-        kv_cache_.clear(true); // rewind to pinned prefix if present!
-        has_pending_unfed_token_ = false;
-    }
-
     const auto& hp = engine_.hparams();
     const auto& tok = engine_.tokenizer();
-    const bool add_bos = tok.should_add_bos() && (kv_cache_.current_len() == 0);
     const std::string prompt_str = prompt_utf8 ? std::string(prompt_utf8) : std::string();
+
+    // Automatic Longest-Common-Prefix (LCP) KV Cache Reuse for full-prompt calls (e.g. OpenAI /v1/chat/completions,
+    // Coding Agents with long System Prompts, edited-message retries, and restored .kvsnap sessions).
+    // - Pure attention Transformers: O(1) KV rewind to ANY common prefix length `lcp`.
+    // - Hybrid recurrent models (DeltaNet/ShortConv/PLE): exact-continuation reuse when `lcp == cached_tokens_.size()`.
+    bool lcp_reused = false;
+    std::vector<uint32_t> lcp_suffix_toks;
+    if (!opts.continue_conversation) {
+        const bool can_try_lcp =
+            (num_visual_tokens == 0) &&
+            (kv_cache_.pinned_len() == 0) &&
+            !cached_tokens_.empty() &&
+            (cached_tokens_.size() == kv_cache_.current_len()) &&
+            (kv_cache_.current_rope_pos() == kv_cache_.current_len()) &&
+            (kv_cache_.total_evicted_tokens() == 0);
+        if (can_try_lcp) {
+            std::vector<uint32_t> full_toks = tok.encode(prompt_str, tok.should_add_bos());
+            if (full_toks.empty()) full_toks.push_back(tok.bos_id());
+            size_t lcp = 0;
+            const size_t max_lcp = std::min(cached_tokens_.size(), full_toks.size() > 1 ? full_toks.size() - 1 : 0);
+            while (lcp < max_lcp && cached_tokens_[lcp] != kVisualTokenSentinel && cached_tokens_[lcp] == full_toks[lcp]) {
+                ++lcp;
+            }
+            const bool is_hybrid_rec = (hp.hybrid_qwen35 || hp.hybrid_lfm2 || hp.has_ple);
+            if (!is_hybrid_rec && lcp > 0) {
+                if (lcp < kv_cache_.current_len()) {
+                    kv_cache_.rewind_to(static_cast<uint32_t>(lcp), static_cast<uint32_t>(lcp));
+                    engine_.backend().invalidate_llm_graph(&kv_cache_);
+                }
+                cached_tokens_.resize(lcp);
+                has_pending_unfed_token_ = false;
+                lcp_suffix_toks.assign(full_toks.begin() + static_cast<ptrdiff_t>(lcp), full_toks.end());
+                lcp_reused = true;
+            } else if (is_hybrid_rec && lcp == cached_tokens_.size() && lcp > 0) {
+                has_pending_unfed_token_ = false;
+                lcp_suffix_toks.assign(full_toks.begin() + static_cast<ptrdiff_t>(lcp), full_toks.end());
+                lcp_reused = true;
+            }
+        }
+        if (!lcp_reused) {
+            kv_cache_.clear(true); // rewind to pinned prefix if present!
+            if (kv_cache_.pinned_len() == 0) {
+                cached_tokens_.clear();
+            } else if (cached_tokens_.size() > kv_cache_.pinned_len()) {
+                cached_tokens_.resize(kv_cache_.pinned_len());
+            }
+            has_pending_unfed_token_ = false;
+        }
+    }
+
+    const bool add_bos = tok.should_add_bos() && (kv_cache_.current_len() == 0);
     const VisionProjectorType vproj = (optional_canvas && num_visual_tokens > 0 && optional_visual_embeds != nullptr)
         ? optional_canvas->projector
         : VisionProjectorType::None;
@@ -3151,6 +3222,8 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
         const bool smol_bos = add_bos && (pre_s.compare(0, 12, "<|im_start|>") != 0);
         prefix_toks = tok.encode(pre_s, smol_bos);
         suffix_toks = tok.encode(suf_s, false);
+    } else if (lcp_reused) {
+        suffix_toks = std::move(lcp_suffix_toks);
     } else {
         suffix_toks = tok.encode(prompt_str, add_bos);
         if (suffix_toks.empty() && num_visual_tokens == 0) {
@@ -3407,6 +3480,19 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
         }
         kv_cache_.set_rope_pos(final_rope_pos);
 
+        // Record newly materialized prefill token IDs for O(1) LCP prefix reuse on future requests.
+        if (kv_cache_.total_evicted_tokens() == 0 &&
+            kv_cache_.current_rope_pos() == kv_cache_.current_len() &&
+            cached_tokens_.size() + full_len == kv_cache_.current_len() &&
+            cached_tokens_.size() + full_len <= cached_tokens_.capacity()) {
+            cached_tokens_.insert(cached_tokens_.end(), prefix_toks.begin(), prefix_toks.end());
+            cached_tokens_.insert(cached_tokens_.end(), num_visual_tokens, kVisualTokenSentinel);
+            cached_tokens_.insert(cached_tokens_.end(), suffix_toks.begin(), suffix_toks.end());
+            cached_tokens_.insert(cached_tokens_.end(), init_fast.begin(), init_fast.end());
+        } else {
+            cached_tokens_.clear();
+        }
+
         for (uint32_t fid : init_fast) {
             const std::string& piece = tok.decode_token(fid);
             out_text += piece;
@@ -3417,6 +3503,18 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
     }
     auto t_pre1 = Clock::now();
     metrics.prefill_ms = elapsed_ms(t_pre0, t_pre1);
+
+    auto sync_cached_tokens = [&](const uint32_t* ids, size_t n) {
+        if (n == 0) return;
+        if (kv_cache_.total_evicted_tokens() == 0 &&
+            kv_cache_.current_rope_pos() == kv_cache_.current_len() &&
+            cached_tokens_.size() + n == kv_cache_.current_len() &&
+            cached_tokens_.size() + n <= cached_tokens_.capacity()) {
+            cached_tokens_.insert(cached_tokens_.end(), ids, ids + n);
+        } else {
+            cached_tokens_.clear();
+        }
+    };
 
     // 2. Autoregressive Decode + Jump-Ahead Micro-Prefill + Lossless Speculative Verify Loop
     const uint32_t max_new = opts.max_new_tokens > 0 ? opts.max_new_tokens : 256u;
@@ -3568,6 +3666,7 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
                 );
                 if (st != PRT_OK) return st;
                 ++metrics.model_forward_steps;
+                sync_cached_tokens(fast_toks.data(), k);
 
                 for (uint32_t i = 0; i < k; ++i) {
                     const std::string& piece = tok.decode_token(fast_toks[i]);
@@ -3785,6 +3884,12 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
                 }
                 if (vst != PRT_OK) return vst;
                 has_pending_unfed_token_ = false;
+                {
+                    uint32_t committed_mtp[5];
+                    committed_mtp[0] = next_id;
+                    for (uint32_t i = 0; i < accepted; ++i) committed_mtp[i + 1u] = draft_ids[i];
+                    sync_cached_tokens(committed_mtp, accepted + 1u);
+                }
 
                 bool hit_eos = false;
                 for (uint32_t i = 0; i < accepted; ++i) {
@@ -3915,6 +4020,12 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
                     }
                     if (vst != PRT_OK) return vst;
                     has_pending_unfed_token_ = false;
+                    {
+                        uint32_t committed_spec[5];
+                        committed_spec[0] = next_id;
+                        for (uint32_t i = 0; i < accepted; ++i) committed_spec[i + 1u] = draft_ids[i];
+                        sync_cached_tokens(committed_spec, accepted + 1u);
+                    }
 
                     bool hit_eos = false;
                     for (uint32_t i = 0; i < accepted; ++i) {
@@ -3996,6 +4107,7 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
             has_pending_unfed_token_ = false;
             ++metrics.model_forward_steps;
         }
+        sync_cached_tokens(step_batch.data(), step_batch.size());
     }
 
     auto t_dec1 = Clock::now();

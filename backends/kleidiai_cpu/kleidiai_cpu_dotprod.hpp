@@ -47,6 +47,7 @@ float dot_q2_k_q8_0_1r_dp(const BlockQ2_K* w, const BlockQ8_0* x, const float* x
 void  dot_q2_k_q8_0_2r_dp(const BlockQ2_K* w0, const BlockQ2_K* w1, const BlockQ8_0* x, const float* xd, uint32_t nb256, float& out0, float& out1) noexcept;
 float dot_q3_k_q8_0_1r_dp(const BlockQ3_K* w, const BlockQ8_0* x, const float* xd, uint32_t nb256) noexcept;
 void  dot_q3_k_q8_0_2r_dp(const BlockQ3_K* w0, const BlockQ3_K* w1, const BlockQ8_0* x, const float* xd, uint32_t nb256, float& out0, float& out1) noexcept;
+float dot_turbo3_q8_0_1r_dp(const BlockTurbo3* w, const BlockQ8_0* x, const float* xd, uint32_t nb) noexcept;
 #endif
 
 } // namespace pocketrt

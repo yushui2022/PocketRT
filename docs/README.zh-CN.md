@@ -12,7 +12,8 @@
   <a href="../LICENSE"><img src="https://img.shields.io/badge/开源协议-MIT-16a34a?style=flat-square" alt="MIT"></a>
   <a href="https://github.com/yushui2022/PocketRT/releases/latest"><img src="https://img.shields.io/badge/Releases-v0.2.0_(APK_%7C_IPA_%7C_SDK)-2563eb?style=flat-square" alt="Releases"></a>
   <a href="BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/iOS_arm64_增量-+464.6_KB-b04322?style=flat-square" alt="iOS 增量"></a>
-  <a href="BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/Android_AAR-411.4_KB-0d9488?style=flat-square" alt="Android AAR"></a>
+  <a href="BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/Android_AAR-423_KB-0d9488?style=flat-square" alt="Android AAR"></a>
+  <img src="https://img.shields.io/badge/Oracle_校验-14%2F14_PASS-16a34a?style=flat-square" alt="14/14 PASS">
   <img src="https://img.shields.io/badge/平台-iOS_16%2B_%7C_Android_8%2B_%7C_macOS_%7C_Linux-475569?style=flat-square" alt="支持平台">
 </p>
 
@@ -86,17 +87,20 @@
 
 ## 核心能力
 
+- **移动端三层正交 KV Cache 架构（「4 + 1 + 3」黄金组合）**：
+  - **底座（路线 4：页式按需内存）**：16KB 页对齐匿名 `mmap` KV 池（虚存 16K–32K，物理页用多少占多少），接入 iOS 内存告警与 Android `onTrimMemory`，空闲通过 `MADV_FREE_REUSABLE` / `MADV_DONTNEED` 主动还页给系统。
+  - **压缩层（路线 1：`Turbo3` Hadamard 旋转 + 3.5-bit Lloyd-Max KV）**：写入前执行确定性随机 Walsh-Hadamard 正交旋转（RHT）+ 闭式最小二乘最优缩放因子重拟合（`14 B / 32 元素`，较 FP16 压缩 **4.57×**、较 `Q8_0` 省 **-58.8%**、较 `Q4_0` 再省 **-22.2%**，且在 `25×` 异常值 Key 下误差比 `Q4_0` **低 2.52×**）；全链路打通 Apple Metal SIMD-32 原生 Shader（含 Flash Prefill 与 QSA）与 Arm64 `vqtbl1q_s8` + `SDOT` 硬件加速核（`Ref == NEON == Metal` 逐比特一致，Decode 0 堆分配）。
+  - **复用层（路线 3：`.kvsnap` 持久化快照 + 自动最长公共前缀 LCP 复用）**：仅落盘有效区间的原子 `.kvsnap` 快照（`PKVS` v2，带 64-bit 模型指纹与 FNV-1a 防篡改校验；`0.97 ms` 恢复，`Turbo3` 体积再减 **58.4%**），结合自动 LCP 前缀缓存命中（共享长 System Prompt / OpenAI API 多轮请求 Prefill 提速 **`9.29×`**），双端 Showcase App 已接入切历史对话与杀进程重启无感秒恢复。
 - **芯片原厂异构底座**：Apple Metal、Accelerate AMX、CoreML 16 核 ANE、运行时 `FEAT_DotProd` / `AT_HWCAP` 4 行 Arm64 `SDOT` 与 `AT_HWCAP2` `ARMv8.6/v9 8×8 BFMMLA`（`365 GFLOPS`）、24 枚内嵌 Vulkan 1.1+ SPIR-V 着色器（`dlopen` 动态加载，无 `libvulkan.so` 硬依赖，覆盖 Dense / `LFM2.5` / `Qwen3-VL` `Q4_K`/`Q6_K`/`Q4_0 KV`/`3D IMRoPE`），以及可选高通 QNN Hexagon HTP 插件。
 - **强约束结构化 JSON 与工具调用**：Jump-Ahead 压缩状态机跳过确定性 JSON 语法字面量，并配合稀疏 LM Head（`matvec_rows`）仅计算合法候选词行，100% 输出合法 `Swift Codable` / `Kotlin Serializable` 结构。
-- **4GB 移动端生产级稳健性**：匿名 `mmap` 按需分页 KV（16K–32K）+ `MADV_FREE_REUSABLE`/`MADV_DONTNEED` 主动还页、`Q4_0`/`Q8_0` KV 量化、真增量多轮对话（`continue_conversation`）、Attention-Sink 滑动窗口、`cancel()` 原子中断与超大图片安全降采样。
-- **纯净零网络运行时**：官方校验模型直链与国内镜像统一维护在 [MODELS.md](MODELS.md)，SDK 内部零外网请求。
+- **生产级安全加固与零网络核心**：抗恶意畸形 GGUF 越界/OOM/递归栈溢出防护、Attention-Sink 滑动窗口、`cancel()` 原子中断、超大图片安全降采样；核心 SDK（`core/` 与 `backends/`）严格零网络请求，可选本地 OpenAI 兼容 API（`127.0.0.1:8080`，支持 JSON 与 SSE 流式）严格隔离在 Showcase App 层（`apps/`）。官方模型直链与镜像见 [MODELS.md](MODELS.md)。
 
 ---
 
 ## 本地构建、展示 App 与复现测试
 
 ```bash
-# 1. 运行十项数值对拍测试（含 Qwen4-35B-A3B & Qwen3.5-MoE）、硬件带宽跑分与 Swift XCTest：
+# 1. 运行 14 项数值对拍测试（含 Turbo3 Hadamard KV、.kvsnap、自动 LCP 复用、Qwen4-35B-A3B 与畸形 GGUF 加固）、五段式带宽跑分与 Swift XCTest：
 ./scripts/run_tests_and_bench.sh
 
 # 2. 在 Mac 上一键复现 PocketRT vs. llama.cpp 同模型同场对比：

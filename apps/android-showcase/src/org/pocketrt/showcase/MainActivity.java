@@ -2072,7 +2072,7 @@ public final class MainActivity extends Activity {
                             if (!ensureEngineLoadedLocked(entry, be, kvQ)) {
                                 box[0] = new LocalApiServer.CompletionResult("", 0, 0, 0, "Failed to load model");
                             } else {
-                                PocketNative.nativeResetSession(sessionHandle, false);
+                                // Keep KV live so core automatic LCP prefix reuse skips shared System Prompt & history!
                                 PocketNative.nativeClearCancelSession(sessionHandle);
                                 double[] m = new double[13];
                                 PocketNative.TokenCallback cb = (streamSink != null) ? piece -> {

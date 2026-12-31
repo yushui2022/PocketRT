@@ -2089,7 +2089,7 @@ void test_turbo3_hadamard_kv_cache() {
             opts.enable_speculative_decode = false;
             char buf[512] = {0};
             prt_perf_metrics_t pm {};
-            const char* prompt = "Qwen3-VL QK-Norm + Turbo3 Hadamard KV Check: Alpha Beta Gamma Delta 12345 67890!";
+            const char* prompt = "Receipt FamilyMart 38.50 CNY Coffee Latte Verification Check Alpha Beta Gamma Delta!";
             CHECK(prt_session_generate(sess, prompt, nullptr, &opts, nullptr, nullptr, buf, sizeof(buf), nullptr, &pm) == PRT_OK,
                   "Qwen3-VL Turbo3 generate failed");
             if (out_allocs) *out_allocs = DecodeAllocationTracker::violation_count();
@@ -2100,7 +2100,7 @@ void test_turbo3_hadamard_kv_cache() {
         uint64_t a_neon = 999, a_mtl = 999;
         std::string s_ref  = run_q3_t3(PRT_BACKEND_CPU_REF, nullptr);
         std::string s_neon = run_q3_t3(PRT_BACKEND_KLEIDIAI_CPU, &a_neon);
-        CHECK(s_ref == s_neon && !s_ref.empty(), "Qwen3-VL Turbo3 Ref vs NEON diverged");
+        CHECK(s_ref == s_neon && !s_ref.empty(), "Qwen3-VL Turbo3 Ref vs NEON diverged: [%s] vs [%s]", s_ref.c_str(), s_neon.c_str());
         CHECK(a_neon == 0, "Qwen3-VL Turbo3 NEON allocs=%llu", static_cast<unsigned long long>(a_neon));
 #if defined(__APPLE__)
         std::string s_mtl = run_q3_t3(PRT_BACKEND_METAL, &a_mtl);
@@ -2281,6 +2281,104 @@ void test_kvsnap_session_persistence() {
     ::unlink(snap_t3.c_str());
 }
 
+void test_auto_lcp_prefix_cache_reuse() {
+    std::printf("\n[14/14] Automatic Longest-Common-Prefix (LCP) KV Reuse + .kvsnap Combo Oracle...\n");
+
+    const std::string gguf_path = get_tmp_path("pocketrt_lcp_test.gguf");
+    const std::string snap_path = get_tmp_path("pocketrt_lcp.kvsnap");
+    CHECK(build_test_multimodal_gguf(gguf_path, "minicpmv", 128, 256, 2, 32), "Failed to write LCP GGUF");
+
+    const std::string sys_prompt =
+        "<|im_start|>system\nYou are PocketRT, an ultra-fast on-device engineering assistant running offline on mobile silicon with Turbo3 KV compression.<|im_end|>\n";
+    const std::string req1 = sys_prompt + "<|im_start|>user\nReceipt FamilyMart 38.50 CNY<|im_end|>\n<|im_start|>assistant\n";
+    const std::string req2 = sys_prompt + "<|im_start|>user\nReceipt Starbucks 42.00 USD<|im_end|>\n<|im_start|>assistant\n";
+
+    auto verify_lcp = [&](prt_backend_type_t be, prt_kv_quant_t kvq, const char* lbl) {
+        prt_engine_config_t cfg = prt_default_engine_config();
+        cfg.backend = be;
+        cfg.memory_tier = PRT_MEM_TIER_4GB_STRICT;
+        cfg.kv_quant = kvq;
+        cfg.max_context_tokens = 512;
+
+        prt_engine_t* eng = nullptr;
+        prt_session_t* s_lcp = nullptr;
+        prt_session_t* s_cold = nullptr;
+        CHECK(prt_engine_create(gguf_path.c_str(), &cfg, &eng) == PRT_OK, "%s engine create failed", lbl);
+        CHECK(prt_session_create(eng, &s_lcp) == PRT_OK && prt_session_create(eng, &s_cold) == PRT_OK,
+              "%s session create failed", lbl);
+
+        prt_generation_options_t opts = prt_default_generation_options();
+        opts.max_new_tokens = 12;
+        opts.temperature = 0.0f;
+        opts.enable_speculative_decode = false;
+        opts.continue_conversation = false;
+
+        // 1. Run Req 1 (cold), then immediately run Req 2 sharing the long system prompt (WITHOUT reset!)
+        char out1[512] = {0}, out2_lcp[512] = {0}, out2_cold[512] = {0};
+        prt_perf_metrics_t m1 {}, m2_lcp {}, m2_cold {};
+        CHECK(prt_session_generate(s_lcp, req1.c_str(), nullptr, &opts, nullptr, nullptr, out1, sizeof(out1), nullptr, &m1) == PRT_OK,
+              "%s req1 failed", lbl);
+
+        DecodeAllocationTracker::reset_violations();
+        CHECK(prt_session_generate(s_lcp, req2.c_str(), nullptr, &opts, nullptr, nullptr, out2_lcp, sizeof(out2_lcp), nullptr, &m2_lcp) == PRT_OK,
+              "%s req2 LCP failed", lbl);
+        const uint64_t lcp_allocs = DecodeAllocationTracker::violation_count();
+
+        // Ground truth: cold fresh session on Req 2
+        CHECK(prt_session_generate(s_cold, req2.c_str(), nullptr, &opts, nullptr, nullptr, out2_cold, sizeof(out2_cold), nullptr, &m2_cold) == PRT_OK,
+              "%s req2 cold failed", lbl);
+
+        CHECK(std::string(out2_lcp) == std::string(out2_cold),
+              "%s LCP Req 2 diverged: [%s] vs [%s]", lbl, out2_lcp, out2_cold);
+        CHECK(m2_lcp.prompt_tokens < m2_cold.prompt_tokens / 2u,
+              "%s expected LCP to skip >50%% of prompt (%u vs %u)", lbl, m2_lcp.prompt_tokens, m2_cold.prompt_tokens);
+        CHECK(lcp_allocs == 0, "%s decode allocs=%llu on LCP hit", lbl, static_cast<unsigned long long>(lcp_allocs));
+
+        // 2. OpenAI API Multi-Turn style: send full transcript `[req2 + out2 + follow-up]` with continue=false!
+        const std::string req3 = req2 + std::string(out2_lcp) + "<|im_end|>\n<|im_start|>user\nTotal in CNY?<|im_end|>\n<|im_start|>assistant\n";
+        char out3_lcp[512] = {0}, out3_cold[512] = {0};
+        prt_perf_metrics_t m3_lcp {}, m3_cold {};
+
+        // Also test .kvsnap v2 + LCP combo: save s_lcp -> reset -> reload .kvsnap -> send full req3!
+        CHECK(prt_session_save_kv_snapshot(s_lcp, snap_path.c_str()) == PRT_OK, "%s save .kvsnap v2 failed", lbl);
+        prt_session_reset(s_lcp, false);
+        CHECK(prt_session_load_kv_snapshot(s_lcp, snap_path.c_str()) == PRT_OK, "%s load .kvsnap v2 failed", lbl);
+
+        DecodeAllocationTracker::reset_violations();
+        CHECK(prt_session_generate(s_lcp, req3.c_str(), nullptr, &opts, nullptr, nullptr, out3_lcp, sizeof(out3_lcp), nullptr, &m3_lcp) == PRT_OK,
+              "%s req3 .kvsnap+LCP failed", lbl);
+        CHECK(DecodeAllocationTracker::violation_count() == 0, "%s decode allocs > 0 on .kvsnap+LCP", lbl);
+
+        prt_session_reset(s_cold, false);
+        CHECK(prt_session_generate(s_cold, req3.c_str(), nullptr, &opts, nullptr, nullptr, out3_cold, sizeof(out3_cold), nullptr, &m3_cold) == PRT_OK,
+              "%s req3 cold failed", lbl);
+
+        CHECK(std::string(out3_lcp) == std::string(out3_cold),
+              "%s .kvsnap+LCP Req 3 diverged: [%s] vs [%s]", lbl, out3_lcp, out3_cold);
+        CHECK(m3_lcp.prompt_tokens < m3_cold.prompt_tokens / 3u,
+              "%s expected .kvsnap+LCP to skip >66%% of multi-turn prompt (%u vs %u)", lbl, m3_lcp.prompt_tokens, m3_cold.prompt_tokens);
+
+        std::printf("  PASS %-14s | SysPfx: %u/%u tok | API+.kvsnap: %u/%u tok | Bit-Exact | Allocs=0\n",
+                    lbl, m2_lcp.prompt_tokens, m2_cold.prompt_tokens,
+                    m3_lcp.prompt_tokens, m3_cold.prompt_tokens);
+
+        prt_session_destroy(s_lcp);
+        prt_session_destroy(s_cold);
+        prt_engine_destroy(eng);
+    };
+
+    verify_lcp(PRT_BACKEND_CPU_REF,      PRT_KV_QUANT_Q8_0,   "Ref+Q8_0");
+    verify_lcp(PRT_BACKEND_KLEIDIAI_CPU, PRT_KV_QUANT_Q8_0,   "NEON+Q8_0");
+    verify_lcp(PRT_BACKEND_KLEIDIAI_CPU, PRT_KV_QUANT_TURBO3, "NEON+Turbo3");
+#if defined(__APPLE__)
+    verify_lcp(PRT_BACKEND_METAL,        PRT_KV_QUANT_Q8_0,   "Metal+Q8_0");
+    verify_lcp(PRT_BACKEND_METAL,        PRT_KV_QUANT_TURBO3, "Metal+Turbo3");
+#endif
+
+    ::unlink(gguf_path.c_str());
+    ::unlink(snap_path.c_str());
+}
+
 } // namespace
 
 int main() {
@@ -2298,9 +2396,10 @@ int main() {
     test_corrupt_gguf_hardening();
     test_turbo3_hadamard_kv_cache();
     test_kvsnap_session_persistence();
+    test_auto_lcp_prefix_cache_reuse();
 
     if (g_failures == 0) {
-        std::printf("\nALL 13 POCKETRT ORACLE & RUNTIME SUITES PASSED (0 failures).\n");
+        std::printf("\nALL 14 POCKETRT ORACLE & RUNTIME SUITES PASSED (0 failures).\n");
         return 0;
     }
     std::fprintf(stderr, "\nFAILED with %d error(s).\n", g_failures);

@@ -909,6 +909,37 @@ void dot_q3_k_q8_0_2r_dp(
     out0 = tot0; out1 = tot1;
 }
 
+float dot_turbo3_q8_0_1r_dp(const BlockTurbo3* __restrict w, const BlockQ8_0* __restrict x, const float* __restrict xd, uint32_t nb) noexcept {
+    // Scaled int8 Lloyd-Max codebook: round(kTurbo3Centroids[i] * 127 / 2.1519927) -> vqtbl1q_s8 + SDOT!
+    static constexpr int8_t kLutArr[16] = {-127, -79, -45, -14, 14, 45, 79, 127, 0, 0, 0, 0, 0, 0, 0, 0};
+    constexpr float kLutScale = 2.1519927f / 127.0f;
+    const int8x16_t lut = vld1q_s8(kLutArr);
+    const int32x4_t sh0 = {0, -3, -6, -9};
+    const int32x4_t sh1 = {-12, -15, -18, -21};
+    const uint8x8_t m7  = vdup_n_u8(7);
+
+    auto unpack8 = [&](const uint8_t* p) -> uint8x8_t {
+        const uint32_t u24 = static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) | (static_cast<uint32_t>(p[2]) << 16);
+        const uint32x4_t v = vdupq_n_u32(u24);
+        const uint16x4_t lo = vmovn_u32(vshlq_u32(v, sh0));
+        const uint16x4_t hi = vmovn_u32(vshlq_u32(v, sh1));
+        return vand_u8(vmovn_u16(vcombine_u16(lo, hi)), m7);
+    };
+
+    float total = 0.0f;
+    for (uint32_t b = 0; b < nb; ++b) {
+        const uint8_t* qs = w[b].qs;
+        const uint8x16_t idx0 = vcombine_u8(unpack8(qs + 0), unpack8(qs + 3));
+        const uint8x16_t idx1 = vcombine_u8(unpack8(qs + 6), unpack8(qs + 9));
+        const int8x16_t k0 = vqtbl1q_s8(lut, idx0);
+        const int8x16_t k1 = vqtbl1q_s8(lut, idx1);
+        const int32x4_t acc = vdotq_s32(vdotq_s32(vdupq_n_s32(0), k0, vld1q_s8(x[b].qs)),
+                                        k1, vld1q_s8(x[b].qs + 16));
+        total += fp16_to_fp32(w[b].d) * xd[b] * static_cast<float>(vaddvq_s32(acc));
+    }
+    return total * kLutScale;
+}
+
 #elif defined(__aarch64__) || defined(_M_ARM64)
 // Link-safe unreachable stubs when this TU is compiled without +dotprod (e.g. generic arm64 SwiftPM).
 // Guarded at runtime by has_runtime_arm_dotprod() returning false whenever __ARM_FEATURE_DOTPROD is absent.
@@ -938,6 +969,7 @@ float dot_q2_k_q8_0_1r_dp(const BlockQ2_K*, const BlockQ8_0*, const float*, uint
 void  dot_q2_k_q8_0_2r_dp(const BlockQ2_K*, const BlockQ2_K*, const BlockQ8_0*, const float*, uint32_t, float& o0, float& o1) noexcept { o0 = o1 = 0.0f; }
 float dot_q3_k_q8_0_1r_dp(const BlockQ3_K*, const BlockQ8_0*, const float*, uint32_t) noexcept { return 0.0f; }
 void  dot_q3_k_q8_0_2r_dp(const BlockQ3_K*, const BlockQ3_K*, const BlockQ8_0*, const float*, uint32_t, float& o0, float& o1) noexcept { o0 = o1 = 0.0f; }
+float dot_turbo3_q8_0_1r_dp(const BlockTurbo3*, const BlockQ8_0*, const float*, uint32_t) noexcept { return 0.0f; }
 
 #endif // __aarch64__ && __ARM_FEATURE_DOTPROD
 
