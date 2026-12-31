@@ -1467,7 +1467,7 @@ public final class MainActivity extends Activity {
                     sr.budgetMb = Math.max(1.0, j.optDouble("budget_mb", 350.0));
                     sr.mmapMb = j.optDouble("mmap_mb", sr.mmapMb);
                     int resolvedKv = j.optInt("kv_quant", 1);
-                    sr.kvLabel = (resolvedKv == 3) ? "Turbo3" : ((resolvedKv == 2) ? "Q4_0" : "Q8_0");
+                    sr.kvLabel = (resolvedKv == 4) ? "K8V3" : ((resolvedKv == 3) ? "Turbo3" : ((resolvedKv == 2) ? "Q4_0" : "Q8_0"));
                 }
                 sr.thermal = queryThermalLabel();
                 if (sr.points.size() >= 2 && sr.points.get(0).decodeTps > 0) {
@@ -1548,7 +1548,7 @@ public final class MainActivity extends Activity {
                 run.modelLabel = entry.label;
                 run.backendName = backendLabel(PocketNative.nativeActiveBackend(engineHandle));
                 int resolvedKv = lastJson.optInt("kv_quant", 1);
-                run.kvLabel = (resolvedKv == 3) ? "Turbo3" : ((resolvedKv == 2) ? "Q4_0" : "Q8_0");
+                run.kvLabel = (resolvedKv == 4) ? "K8V3" : ((resolvedKv == 3) ? "Turbo3" : ((resolvedKv == 2) ? "Q4_0" : "Q8_0"));
                 run.specOn = specOn;
                 run.promptTier = tier;
                 run.maxTokens = maxToks;

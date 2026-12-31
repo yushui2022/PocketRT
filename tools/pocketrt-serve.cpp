@@ -277,7 +277,9 @@ void handle_client(int fd, ServerState& st) {
         prt_engine_get_memory_stats(st.engine, &ms);
         const uint32_t max_ctx = prt_session_max_context_tokens(st.session);
         const prt_kv_quant_t kvq = prt_session_kv_quant(st.session);
-        const char* kv_str = (kvq == PRT_KV_QUANT_TURBO3) ? "Turbo3" : ((kvq == PRT_KV_QUANT_Q4_0) ? "Q4_0" : "Q8_0");
+        const char* kv_str = (kvq == PRT_KV_QUANT_K8V3)   ? "K8V3"
+                           : (kvq == PRT_KV_QUANT_TURBO3) ? "Turbo3"
+                           : (kvq == PRT_KV_QUANT_Q4_0)   ? "Q4_0" : "Q8_0";
         char body[512];
         std::snprintf(
             body, sizeof(body),
@@ -446,7 +448,7 @@ void print_usage(const char* argv0) {
         "  --host <ip>          Bind address (default: 127.0.0.1)\n"
         "  --port <port>        Listen port (default: 8080)\n"
         "  --ctx <tokens>       Context window up to 131072 / 128K (default: 0 = auto)\n"
-        "  --kv <auto|q8|q4|t3> KV cache quant: auto, q8, q4, turbo3/t3 (default: auto)\n"
+        "  --kv <auto|q8|q4|t3|k8v3> KV cache quant: auto, q8, q4, turbo3/t3, k8v3 (default: auto)\n"
         "  --backend <mode>     auto | metal | cpu | vulkan (default: auto)\n"
         "  --threads <n>        CPU thread count (default: 0 = auto)\n"
         "  --no-think           Default to skipping <think> reasoning tags\n"
@@ -490,6 +492,7 @@ int main(int argc, char** argv) {
             if (v == "q8" || v == "Q8_0") kv_quant = PRT_KV_QUANT_Q8_0;
             else if (v == "q4" || v == "Q4_0") kv_quant = PRT_KV_QUANT_Q4_0;
             else if (v == "t3" || v == "T3" || v == "turbo3" || v == "TURBO3") kv_quant = PRT_KV_QUANT_TURBO3;
+            else if (v == "k8v3" || v == "K8V3") kv_quant = PRT_KV_QUANT_K8V3;
             else kv_quant = PRT_KV_QUANT_AUTO;
         } else if (a == "--backend") {
             std::string v; if (!next_arg(v)) return 1;
@@ -572,7 +575,8 @@ int main(int argc, char** argv) {
     std::signal(SIGPIPE, SIG_IGN);
 
     const prt_kv_quant_t active_kv = prt_session_kv_quant(st.session);
-    const char* kv_name = (active_kv == PRT_KV_QUANT_TURBO3) ? "Turbo3"
+    const char* kv_name = (active_kv == PRT_KV_QUANT_K8V3)   ? "K8V3"
+                        : (active_kv == PRT_KV_QUANT_TURBO3) ? "Turbo3"
                         : (active_kv == PRT_KV_QUANT_Q4_0)   ? "Q4_0" : "Q8_0";
     std::printf(
         "PocketRT Serve v%s listening on http://%s:%d\n"

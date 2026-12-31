@@ -255,6 +255,7 @@ int main() {
         struct KvBenchMode { prt_kv_quant_t q; const char* name; };
         const KvBenchMode modes[] = {
             {PRT_KV_QUANT_Q8_0,   "Q8_0   (8.50 bpe)"},
+            {PRT_KV_QUANT_K8V3,   "K8V3   (6.00 bpe, K=Q8 V=T3)"},
             {PRT_KV_QUANT_Q4_0,   "Q4_0   (4.50 bpe)"},
             {PRT_KV_QUANT_TURBO3, "Turbo3 (3.50 bpe, RHT+LSQ)"}
         };

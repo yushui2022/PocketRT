@@ -196,9 +196,11 @@ public:
     uint8_t* raw_v_mmap_base() noexcept { return v_mmap_; }
     const uint8_t* raw_v_mmap_base() const noexcept { return v_mmap_; }
     size_t raw_kv_total_bytes() const noexcept { return total_reserved_bytes_; }
-    size_t raw_kv_half_bytes() const noexcept { return half_mmap_bytes_; }
+    size_t raw_kv_half_bytes() const noexcept { return half_mmap_bytes_; } // byte offset of V section from k_mmap_
     size_t raw_kv_layer_stride_bytes() const noexcept { return layer_stride_bytes_; }
+    size_t raw_v_layer_stride_bytes() const noexcept { return v_layer_stride_bytes_; }
     size_t raw_kv_token_row_bytes() const noexcept { return token_row_bytes_; }
+    size_t raw_v_token_row_bytes() const noexcept { return v_token_row_bytes_; }
 
     uint32_t current_len() const noexcept { return cur_len_; }
     uint32_t high_water_len() const noexcept { return high_water_len_; }
@@ -225,6 +227,7 @@ public:
     prt_kv_quant_t kv_quant() const noexcept { return kv_quant_; }
     bool is_q4_kv() const noexcept { return kv_quant_ == PRT_KV_QUANT_Q4_0; }
     bool is_turbo3_kv() const noexcept { return kv_quant_ == PRT_KV_QUANT_TURBO3; }
+    bool is_k8v3_kv() const noexcept { return kv_quant_ == PRT_KV_QUANT_K8V3; }
     size_t reserved_bytes() const noexcept { return total_reserved_bytes_ + recurrent_bytes(); }
     size_t committed_bytes() const noexcept;
     size_t allocated_bytes() const noexcept { return committed_bytes(); }
@@ -253,7 +256,7 @@ public:
     }
 
     const BlockQ8_0* v_blocks(uint32_t layer_idx, uint32_t pos, uint32_t kv_head) const noexcept {
-        const uint8_t* base = v_mmap_ + static_cast<size_t>(layer_idx) * layer_stride_bytes_;
+        const uint8_t* base = v_mmap_ + static_cast<size_t>(layer_idx) * v_layer_stride_bytes_;
         const size_t blk_off = (static_cast<size_t>(pos) * num_kv_heads_ + kv_head) * blocks_per_head_;
         return reinterpret_cast<const BlockQ8_0*>(base) + blk_off;
     }
@@ -265,7 +268,7 @@ public:
     }
 
     const BlockQ4_0* v_blocks_q4(uint32_t layer_idx, uint32_t pos, uint32_t kv_head) const noexcept {
-        const uint8_t* base = v_mmap_ + static_cast<size_t>(layer_idx) * layer_stride_bytes_;
+        const uint8_t* base = v_mmap_ + static_cast<size_t>(layer_idx) * v_layer_stride_bytes_;
         const size_t blk_off = (static_cast<size_t>(pos) * num_kv_heads_ + kv_head) * blocks_per_head_;
         return reinterpret_cast<const BlockQ4_0*>(base) + blk_off;
     }
@@ -277,7 +280,7 @@ public:
     }
 
     const BlockTurbo3* v_blocks_turbo3(uint32_t layer_idx, uint32_t pos, uint32_t kv_head) const noexcept {
-        const uint8_t* base = v_mmap_ + static_cast<size_t>(layer_idx) * layer_stride_bytes_;
+        const uint8_t* base = v_mmap_ + static_cast<size_t>(layer_idx) * v_layer_stride_bytes_;
         const size_t blk_off = (static_cast<size_t>(pos) * num_kv_heads_ + kv_head) * blocks_per_head_;
         return reinterpret_cast<const BlockTurbo3*>(base) + blk_off;
     }
@@ -302,9 +305,12 @@ private:
     prt_kv_quant_t kv_quant_ = PRT_KV_QUANT_Q8_0;
 
     size_t page_size_ = 16384;
-    size_t token_row_bytes_ = 0;     // bytes per token position within one layer (K or V)
-    size_t layer_stride_bytes_ = 0;  // page-aligned stride between layers (K or V)
-    size_t half_mmap_bytes_ = 0;     // num_layers_ * layer_stride_bytes_
+    size_t token_row_bytes_ = 0;       // bytes per token position within one K layer
+    size_t v_token_row_bytes_ = 0;     // bytes per token position within one V layer
+    size_t layer_stride_bytes_ = 0;    // page-aligned stride between K layers
+    size_t v_layer_stride_bytes_ = 0;  // page-aligned stride between V layers
+    size_t half_mmap_bytes_ = 0;       // total K section bytes (v_mmap_ = k_mmap_ + half_mmap_bytes_)
+    size_t v_mmap_bytes_ = 0;          // total V section bytes
     size_t total_reserved_bytes_ = 0;
     uint8_t* k_mmap_ = nullptr;
     uint8_t* v_mmap_ = nullptr;

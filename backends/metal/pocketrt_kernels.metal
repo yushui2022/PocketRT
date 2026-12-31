@@ -1829,34 +1829,43 @@ inline float turbo3_rht_sign(uint i) {
     return (h & 1u) != 0u ? -1.0f : 1.0f;
 }
 
-inline void turbo3_rht_hbuf_32(threadgroup float* hbuf, uint hd, bool inverse, uint tiisg) {
+// 100% Register-only Randomized Fast Walsh-Hadamard Transform across 32 SIMD lanes!
+// Zero threadgroup SRAM traffic and zero simdgroup_barrier(mem_threadgroup) (immune to
+// multi-simdgroup threadgroup fence quirks on Apple Paravirtual / M1-M5 GPUs & faster!).
+inline void turbo3_rht_regs_32(thread float* reg, uint bph, uint hd, bool inverse, uint tiisg) {
     if (!inverse) {
-        for (uint i = tiisg; i < hd; i += 32u) hbuf[i] *= turbo3_rht_sign(i);
+        for (uint c = 0u; c < bph; ++c) reg[c] *= turbo3_rht_sign(c * 32u + tiisg);
     }
-    const uint chunk = ((hd & (hd - 1u)) == 0u) ? hd : 32u;
-    const uint half_hd = hd >> 1;
-    for (uint stage = 0u, len = 1u; len < chunk; ++stage, len <<= 1u) {
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-        const uint mask = len - 1u;
-        for (uint pair = tiisg; pair < half_hd; pair += 32u) {
-            const uint blk = pair >> stage;
-            const uint off = pair & mask;
-            const uint i0  = (blk << (stage + 1u)) + off;
-            const uint i1  = i0 + len;
-            const float a  = hbuf[i0];
-            const float b  = hbuf[i1];
-            hbuf[i0] = a + b;
-            hbuf[i1] = a - b;
+    // Intra-32 FWHT stages (len = 1, 2, 4, 8, 16) via pure register simd_shuffle_xor
+    for (uint c = 0u; c < bph; ++c) {
+        float x = reg[c];
+        for (uint s = 1u; s < 32u; s <<= 1u) {
+            const float peer = simd_shuffle_xor(x, s);
+            x = ((tiisg & s) == 0u) ? (x + peer) : (peer - x);
+        }
+        reg[c] = x;
+    }
+    // Inter-32 FWHT stages (len = 32, 64, 128) strictly in-register when hd is a power of two
+    const bool pow2 = ((hd & (hd - 1u)) == 0u);
+    if (pow2 && bph > 1u) {
+        for (uint stride = 1u; stride < bph; stride <<= 1u) {
+            const uint step = stride << 1u;
+            for (uint base = 0u; base < bph; base += step) {
+                for (uint j = 0u; j < stride; ++j) {
+                    const float a = reg[base + j];
+                    const float b = reg[base + j + stride];
+                    reg[base + j]          = a + b;
+                    reg[base + j + stride] = a - b;
+                }
+            }
         }
     }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    const float inv_sqrt = rsqrt(float(chunk));
+    const float inv_sqrt = rsqrt(float(pow2 ? hd : 32u));
     if (inverse) {
-        for (uint i = tiisg; i < hd; i += 32u) hbuf[i] *= inv_sqrt * turbo3_rht_sign(i);
+        for (uint c = 0u; c < bph; ++c) reg[c] *= inv_sqrt * turbo3_rht_sign(c * 32u + tiisg);
     } else {
-        for (uint i = tiisg; i < hd; i += 32u) hbuf[i] *= inv_sqrt;
+        for (uint c = 0u; c < bph; ++c) reg[c] *= inv_sqrt;
     }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
 }
 
 inline uint turbo3_encode_scalar(float z) {
@@ -1887,7 +1896,7 @@ struct QkRopeKvParams {
     uint  hd;
     uint  rope_dims;
     uint  rope_base;
-    uint  flags; // bit0:neox, bit1:pos4d, bit2:qnorm, bit3:knorm, bit4:q4_kv, bit5:q_interleaved_gate, bit6:turbo3_kv
+    uint  flags; // bit0:neox, bit1:pos4d, bit2:qnorm, bit3:knorm, bit4:q4_kv, bit5:q_interleaved_gate, bit6:turbo3_kv, bit7:k8v3_kv
     int   sec0;
     int   sec1;
     int   sec2;
@@ -1900,20 +1909,19 @@ struct QkRopeKvParams {
     uint  _pad0;
 };
 
-inline void quant_write_kv_head(
-    threadgroup const float* hbuf,
+inline void quant_write_kv_head_regs(
+    thread const float* reg,
     device uchar* kv_mmap,
     ulong layer_off,
     uint pos,
     uint nkv,
     uint kh,
-    uint hd,
+    uint bph,
     uint kv_mode,
     uint tiisg
 ) {
-    const uint bph = hd >> 5;
     for (uint blk = 0; blk < bph; ++blk) {
-        const float val = hbuf[blk * 32u + tiisg];
+        const float val = reg[blk];
         const ulong blk_idx = (ulong(pos) * ulong(nkv) + ulong(kh)) * ulong(bph) + ulong(blk);
         if (kv_mode == 2u) {
             device uchar* dst = kv_mmap + layer_off + blk_idx * 14ul;
@@ -2035,8 +2043,11 @@ kernel void prt_qk_norm_rope_kv(
     if (m >= p.batch_m) return;
 
     const uint hd = p.hd;
-    const uint kv_mode = ((p.flags & 64u) != 0u) ? 2u : (((p.flags & 16u) != 0u) ? 1u : 0u);
+    const uint bph = hd >> 5;
+    const uint k_mode = ((p.flags & 64u) != 0u) ? 2u : (((p.flags & 16u) != 0u) ? 1u : 0u);
+    const uint v_mode = (((p.flags & 64u) != 0u) || ((p.flags & 128u) != 0u)) ? 2u : (((p.flags & 16u) != 0u) ? 1u : 0u);
     threadgroup float hbuf[256];
+    float reg[8];
 
     if (hid < p.nh) {
         const bool interleaved = (p.flags & 32u) != 0u;
@@ -2053,12 +2064,13 @@ kernel void prt_qk_norm_rope_kv(
             device const float* qnw = reinterpret_cast<device const float*>(w_raw + p.qn_off);
             for (uint i = tiisg; i < hd; i += 32u) hbuf[i] *= inv * qnw[i];
         }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         apply_rope_hbuf(hbuf, pos_4d, p, m, tiisg);
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-        if (kv_mode == 2u) turbo3_rht_hbuf_32(hbuf, hd, false, tiisg);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint c = 0u; c < bph; ++c) reg[c] = hbuf[c * 32u + tiisg];
+        if (k_mode == 2u) turbo3_rht_regs_32(reg, bph, hd, false, tiisg);
         device float* qd = q_dst + (ulong(m) * ulong(p.nh) + ulong(hid)) * ulong(hd);
-        for (uint i = tiisg; i < hd; i += 32u) qd[i] = hbuf[i];
+        for (uint c = 0u; c < bph; ++c) qd[c * 32u + tiisg] = reg[c];
     } else if (hid < p.nh + p.nkv) {
         const uint kh = hid - p.nh;
         device const float* ks = k_src + (ulong(m) * ulong(p.nkv) + ulong(kh)) * ulong(hd);
@@ -2073,18 +2085,18 @@ kernel void prt_qk_norm_rope_kv(
             device const float* knw = reinterpret_cast<device const float*>(w_raw + p.kn_off);
             for (uint i = tiisg; i < hd; i += 32u) hbuf[i] *= inv * knw[i];
         }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         apply_rope_hbuf(hbuf, pos_4d, p, m, tiisg);
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-        if (kv_mode == 2u) turbo3_rht_hbuf_32(hbuf, hd, false, tiisg);
-        quant_write_kv_head(hbuf, kv_mmap, p.k_layer_off, p.start_pos + m, p.nkv, kh, hd, kv_mode, tiisg);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint c = 0u; c < bph; ++c) reg[c] = hbuf[c * 32u + tiisg];
+        if (k_mode == 2u) turbo3_rht_regs_32(reg, bph, hd, false, tiisg);
+        quant_write_kv_head_regs(reg, kv_mmap, p.k_layer_off, p.start_pos + m, p.nkv, kh, bph, k_mode, tiisg);
     } else if (hid < p.nh + 2u * p.nkv) {
         const uint vh = hid - p.nh - p.nkv;
         device const float* vs = v_src + (ulong(m) * ulong(p.nkv) + ulong(vh)) * ulong(hd);
-        for (uint i = tiisg; i < hd; i += 32u) hbuf[i] = vs[i];
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-        if (kv_mode == 2u) turbo3_rht_hbuf_32(hbuf, hd, false, tiisg);
-        quant_write_kv_head(hbuf, kv_mmap, p.v_layer_off, p.start_pos + m, p.nkv, vh, hd, kv_mode, tiisg);
+        for (uint c = 0u; c < bph; ++c) reg[c] = vs[c * 32u + tiisg];
+        if (v_mode == 2u) turbo3_rht_regs_32(reg, bph, hd, false, tiisg);
+        quant_write_kv_head_regs(reg, kv_mmap, p.v_layer_off, p.start_pos + m, p.nkv, vh, bph, v_mode, tiisg);
     }
 }
 
@@ -2097,7 +2109,7 @@ struct GqaParams {
     uint  n_heads;
     uint  n_kv_heads;
     uint  head_dim;
-    uint  kv_mode; // 0: Q8_0, 1: Q4_0, 2: Turbo3
+    uint  kv_mode; // 0: Q8_0, 1: Q4_0, 2: Turbo3, 3: K8V3 (K=Q8_0, V=Turbo3)
     float scale;
 };
 kernel void prt_gqa_attn(
@@ -2133,7 +2145,27 @@ kernel void prt_gqa_attn(
     float m_i = -1e30f;
     float l_i = 0.0f;
 
-    if (p.kv_mode == 2u) {
+    if (p.kv_mode == 3u) {
+        for (uint pos = sgitg; pos < kv_len; pos += 8u) {
+            const ulong base_blk = (ulong(pos) * ulong(p.n_kv_heads) + ulong(kv_h)) * ulong(bph);
+            float dot_local = 0.0f;
+            for (uint c = 0; c < bph; ++c) {
+                device const uchar* kb = kl + (base_blk + ulong(c)) * 34ul;
+                const float dk = float(*reinterpret_cast<device const half*>(kb));
+                dot_local = fma(q_reg[c], dk * float(as_type<char>(kb[2u + tiisg])), dot_local);
+            }
+            const float score = simd_sum(dot_local);
+            const float m_new = max(m_i, score);
+            const float alpha = fast::exp2((m_i - m_new) * kLog2E);
+            const float w     = fast::exp2((score - m_new) * kLog2E);
+            l_i = fma(l_i, alpha, w);
+            m_i = m_new;
+            for (uint c = 0; c < bph; ++c) {
+                device const uchar* vb = vl + (base_blk + ulong(c)) * 14ul;
+                acc[c] = fma(acc[c], alpha, w * turbo3_unpack_elem(vb, tiisg));
+            }
+        }
+    } else if (p.kv_mode == 2u) {
         for (uint pos = sgitg; pos < kv_len; pos += 8u) {
             const ulong base_blk = (ulong(pos) * ulong(p.n_kv_heads) + ulong(kv_h)) * ulong(bph);
             float dot_local = 0.0f;
@@ -2217,38 +2249,32 @@ kernel void prt_gqa_attn(
         }
         const float inv_l = 1.0f / max(1e-30f, sum_l);
         device float* out_h = attn_out + (ulong(m) * ulong(p.n_heads) + ulong(h)) * ulong(hd);
-        if (p.kv_mode == 2u) {
-            for (uint c = 0; c < bph; ++c) {
-                const uint idx = c * 32u + tiisg;
-                float sum_v = 0.0f;
-                for (uint k = 0u; k < 8u; ++k) sum_v = fma(w_sg[k], sg_acc[k * hd + idx], sum_v);
-                sg_acc[idx] = sum_v * inv_l;
-            }
-            turbo3_rht_hbuf_32(sg_acc, hd, true, tiisg);
-            for (uint c = 0; c < bph; ++c) {
-                const uint idx = c * 32u + tiisg;
-                out_h[idx] = sg_acc[idx];
-            }
-        } else {
-            for (uint c = 0; c < bph; ++c) {
-                const uint idx = c * 32u + tiisg;
-                float sum_v = 0.0f;
-                for (uint k = 0u; k < 8u; ++k) sum_v = fma(w_sg[k], sg_acc[k * hd + idx], sum_v);
-                out_h[idx] = sum_v * inv_l;
-            }
+        float out_reg[8];
+        for (uint c = 0; c < bph; ++c) {
+            const uint idx = c * 32u + tiisg;
+            float sum_v = 0.0f;
+            for (uint k = 0u; k < 8u; ++k) sum_v = fma(w_sg[k], sg_acc[k * hd + idx], sum_v);
+            out_reg[c] = sum_v * inv_l;
+        }
+        if (p.kv_mode == 2u || p.kv_mode == 3u) {
+            turbo3_rht_regs_32(out_reg, bph, hd, true, tiisg);
+        }
+        for (uint c = 0; c < bph; ++c) {
+            out_h[c * 32u + tiisg] = out_reg[c];
         }
     }
 }
 
-// Flash-Prefill GQA (BQ=8 queries/TG, BKV=8 keys/tile -> 8x less KV DRAM & dequant on VLM prefill!)
-// Uses full-precision FP32 threadgroup tile (4 KB for hd=64, 8 KB for hd=128) to avoid FP16 truncation
+// Flash-Prefill GQA (BQ=8 queries/TG, BKV=8 keys/tile -> 8x less KV DRAM & dequant on VLM/long-ctx prefill!)
+// Supports compile-time specialized head_dim = 64, 128, and 256 (MiniCPM-V 4.7 & Qwen4-35B-A3B!).
+// Uses full-precision FP32 threadgroup tile (4/8/16 KB <= 32 KB Apple GPU SRAM) to avoid FP16 truncation
 // and eliminate half* -> float* type-punning on Turbo3 inverse RHT across all Apple GPU generations.
 kernel void prt_gqa_flash_prefill(
     device const float* q_buf   [[buffer(0)]],
     device const uchar* kv_mmap [[buffer(1)]],
     device float* attn_out      [[buffer(2)]],
     constant GqaParams& p       [[buffer(3)]],
-    threadgroup float* smem_kv  [[threadgroup(0)]], // 2 * 8 * hd floats (4-8 KB)
+    threadgroup float* smem_kv  [[threadgroup(0)]], // 2 * 8 * hd floats (4/8/16 KB)
     uint3 tgid                  [[threadgroup_position_in_grid]],
     uint tiisg                  [[thread_index_in_simdgroup]],
     uint sgitg                  [[simdgroup_index_in_threadgroup]]
@@ -2266,17 +2292,17 @@ kernel void prt_gqa_flash_prefill(
     const uint my_kv   = p.start_pos + m + 1u;
     constexpr float kLog2E = 1.4426950408889634f;
 
-    float q0 = 0.0f, q1 = 0.0f, q2 = 0.0f, q3 = 0.0f;
+    float q_reg[8];
+    float acc[8];
     if (m_valid) {
         device const float* qh = q_buf + (ulong(m) * ulong(p.n_heads) + ulong(h)) * ulong(hd);
-        q0 = qh[tiisg] * p.scale;
-        q1 = qh[32u + tiisg] * p.scale;
-        if (bph == 4u) {
-            q2 = qh[64u + tiisg] * p.scale;
-            q3 = qh[96u + tiisg] * p.scale;
+        for (uint c = 0; c < bph; ++c) {
+            q_reg[c] = qh[c * 32u + tiisg] * p.scale;
+            acc[c]   = 0.0f;
         }
+    } else {
+        for (uint c = 0; c < bph; ++c) { q_reg[c] = 0.0f; acc[c] = 0.0f; }
     }
-    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     float m_i = -1e30f, l_i = 0.0f;
 
     threadgroup float* sk = smem_kv;
@@ -2292,7 +2318,14 @@ kernel void prt_gqa_flash_prefill(
             const ulong bb = (ulong(kpos) * ulong(p.n_kv_heads) + ulong(kv_h)) * ulong(bph);
             threadgroup float* kd = sk + sgitg * hd;
             threadgroup float* vd = sv + sgitg * hd;
-            if (p.kv_mode == 2u) {
+            if (p.kv_mode == 3u) {
+                for (uint c = 0; c < bph; ++c) {
+                    device const uchar* kb = kl + (bb + ulong(c)) * 34ul;
+                    device const uchar* vb = vl + (bb + ulong(c)) * 14ul;
+                    kd[c * 32u + tiisg] = float(*reinterpret_cast<device const half*>(kb)) * float(as_type<char>(kb[2u + tiisg]));
+                    vd[c * 32u + tiisg] = turbo3_unpack_elem(vb, tiisg);
+                }
+            } else if (p.kv_mode == 2u) {
                 for (uint c = 0; c < bph; ++c) {
                     device const uchar* kb = kl + (bb + ulong(c)) * 14ul;
                     device const uchar* vb = vl + (bb + ulong(c)) * 14ul;
@@ -2323,8 +2356,8 @@ kernel void prt_gqa_flash_prefill(
             const uint kend = min(8u, (k0 < my_kv) ? (my_kv - k0) : 0u);
             for (uint j = 0; j < kend; ++j) {
                 threadgroup const float* kj = sk + j * hd;
-                float dl = fma(q0, kj[tiisg], q1 * kj[32u + tiisg]);
-                if (bph == 4u) dl = fma(q2, kj[64u + tiisg], fma(q3, kj[96u + tiisg], dl));
+                float dl = 0.0f;
+                for (uint c = 0; c < bph; ++c) dl = fma(q_reg[c], kj[c * 32u + tiisg], dl);
                 const float sc = simd_sum(dl);
                 const float mn = max(m_i, sc);
                 const float al = fast::exp2((m_i - mn) * kLog2E);
@@ -2332,12 +2365,7 @@ kernel void prt_gqa_flash_prefill(
                 l_i = fma(l_i, al, w);
                 m_i = mn;
                 threadgroup const float* vj = sv + j * hd;
-                a0 = fma(a0, al, w * vj[tiisg]);
-                a1 = fma(a1, al, w * vj[32u + tiisg]);
-                if (bph == 4u) {
-                    a2 = fma(a2, al, w * vj[64u + tiisg]);
-                    a3 = fma(a3, al, w * vj[96u + tiisg]);
-                }
+                for (uint c = 0; c < bph; ++c) acc[c] = fma(acc[c], al, w * vj[c * 32u + tiisg]);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2345,29 +2373,11 @@ kernel void prt_gqa_flash_prefill(
     if (m_valid) {
         const float il = 1.0f / max(1e-30f, l_i);
         device float* oh = attn_out + (ulong(m) * ulong(p.n_heads) + ulong(h)) * ulong(hd);
-        if (p.kv_mode == 2u) {
-            threadgroup float* s_out = smem_kv + sgitg * hd;
-            s_out[tiisg] = a0 * il;
-            s_out[32u + tiisg] = a1 * il;
-            if (bph == 4u) {
-                s_out[64u + tiisg] = a2 * il;
-                s_out[96u + tiisg] = a3 * il;
-            }
-            turbo3_rht_hbuf_32(s_out, hd, true, tiisg);
-            oh[tiisg] = s_out[tiisg];
-            oh[32u + tiisg] = s_out[32u + tiisg];
-            if (bph == 4u) {
-                oh[64u + tiisg] = s_out[64u + tiisg];
-                oh[96u + tiisg] = s_out[96u + tiisg];
-            }
-        } else {
-            oh[tiisg] = a0 * il;
-            oh[32u + tiisg] = a1 * il;
-            if (bph == 4u) {
-                oh[64u + tiisg] = a2 * il;
-                oh[96u + tiisg] = a3 * il;
-            }
+        for (uint c = 0; c < bph; ++c) acc[c] *= il;
+        if (p.kv_mode == 2u || p.kv_mode == 3u) {
+            turbo3_rht_regs_32(acc, bph, hd, true, tiisg);
         }
+        for (uint c = 0; c < bph; ++c) oh[c * 32u + tiisg] = acc[c];
     }
 }
 
@@ -3401,7 +3411,29 @@ kernel void prt_gqa_attn_qsa(
     float l_i = 0.0f;
     const uint pooled_cells = n_sel * p.kpool;
 
-    if (p.kv_mode == 2u) {
+    if (p.kv_mode == 3u) {
+        for (uint idx = sgitg; idx < total_cells; idx += 8u) {
+            const uint pos = (n_sel == 0u) ? idx
+                : ((idx < pooled_cells) ? (sel_m[idx / p.kpool] * p.kpool + (idx % p.kpool)) : (tail_start + (idx - pooled_cells)));
+            const ulong base_blk = (ulong(pos) * ulong(p.n_kv_heads) + ulong(kv_h)) * ulong(bph);
+            float dot_local = 0.0f;
+            for (uint c = 0; c < bph; ++c) {
+                device const uchar* kb = kl + (base_blk + ulong(c)) * 34ul;
+                const float dk = float(*reinterpret_cast<device const half*>(kb));
+                dot_local = fma(q_reg[c], dk * float(as_type<char>(kb[2u + tiisg])), dot_local);
+            }
+            const float score = simd_sum(dot_local);
+            const float m_new = max(m_i, score);
+            const float alpha = fast::exp2((m_i - m_new) * kLog2E);
+            const float w     = fast::exp2((score - m_new) * kLog2E);
+            l_i = fma(l_i, alpha, w);
+            m_i = m_new;
+            for (uint c = 0; c < bph; ++c) {
+                device const uchar* vb = vl + (base_blk + ulong(c)) * 14ul;
+                acc[c] = fma(acc[c], alpha, w * turbo3_unpack_elem(vb, tiisg));
+            }
+        }
+    } else if (p.kv_mode == 2u) {
         for (uint idx = sgitg; idx < total_cells; idx += 8u) {
             const uint pos = (n_sel == 0u) ? idx
                 : ((idx < pooled_cells) ? (sel_m[idx / p.kpool] * p.kpool + (idx % p.kpool)) : (tail_start + (idx - pooled_cells)));
@@ -3491,25 +3523,18 @@ kernel void prt_gqa_attn_qsa(
         }
         const float inv_l = 1.0f / max(1e-30f, sum_l);
         device float* out_h = attn_out + (ulong(m) * ulong(p.n_heads) + ulong(h)) * ulong(hd);
-        if (p.kv_mode == 2u) {
-            for (uint c = 0; c < bph; ++c) {
-                const uint idx = c * 32u + tiisg;
-                float sum_v = 0.0f;
-                for (uint k = 0u; k < 8u; ++k) sum_v = fma(w_sg[k], sg_acc[k * hd + idx], sum_v);
-                sg_acc[idx] = sum_v * inv_l;
-            }
-            turbo3_rht_hbuf_32(sg_acc, hd, true, tiisg);
-            for (uint c = 0; c < bph; ++c) {
-                const uint idx = c * 32u + tiisg;
-                out_h[idx] = sg_acc[idx];
-            }
-        } else {
-            for (uint c = 0; c < bph; ++c) {
-                const uint idx = c * 32u + tiisg;
-                float sum_v = 0.0f;
-                for (uint k = 0u; k < 8u; ++k) sum_v = fma(w_sg[k], sg_acc[k * hd + idx], sum_v);
-                out_h[idx] = sum_v * inv_l;
-            }
+        float out_reg[8];
+        for (uint c = 0; c < bph; ++c) {
+            const uint idx = c * 32u + tiisg;
+            float sum_v = 0.0f;
+            for (uint k = 0u; k < 8u; ++k) sum_v = fma(w_sg[k], sg_acc[k * hd + idx], sum_v);
+            out_reg[c] = sum_v * inv_l;
+        }
+        if (p.kv_mode == 2u || p.kv_mode == 3u) {
+            turbo3_rht_regs_32(out_reg, bph, hd, true, tiisg);
+        }
+        for (uint c = 0; c < bph; ++c) {
+            out_h[c * 32u + tiisg] = out_reg[c];
         }
     }
 }

@@ -533,7 +533,7 @@ public:
         {
             std::lock_guard<std::mutex> lk(gpu_mu_);
             if (!get_gqa_pso(hd)) return false;
-            if (hd == 64u || hd == 128u) get_gqa_flash_pso(hd);
+            if (hd == 64u || hd == 128u || hd == 256u) get_gqa_flash_pso(hd);
             for (int sl = 0; sl < int(kNumSpecTypes); ++sl) {
                 if (!used_types[sl]) continue;
                 if (!get_gemm8x32_pso(sl) || !get_gemm32x32_pso(sl)) return false;
@@ -740,9 +740,11 @@ public:
         const uint32_t hc     = gd.is_qwen4 ? gd.hc_mult : 1u;
         const uint32_t hc_dim = hc * h;
         const uint32_t hc_lr  = gd.hc_low_rank;
-        const uint32_t kv_mode = rp.kv_cache->is_turbo3_kv() ? 2u : (rp.kv_cache->is_q4_kv() ? 1u : 0u);
-        const uint64_t kv_layer_stride = rp.kv_cache->raw_kv_layer_stride_bytes();
-        const uint64_t kv_half_bytes   = rp.kv_cache->raw_kv_half_bytes();
+        const uint32_t kv_mode = rp.kv_cache->is_k8v3_kv() ? 3u
+                               : (rp.kv_cache->is_turbo3_kv() ? 2u : (rp.kv_cache->is_q4_kv() ? 1u : 0u));
+        const uint64_t kv_layer_stride   = rp.kv_cache->raw_kv_layer_stride_bytes();
+        const uint64_t kv_v_layer_stride = rp.kv_cache->raw_v_layer_stride_bytes();
+        const uint64_t kv_half_bytes     = rp.kv_cache->raw_kv_half_bytes();
         const float attn_scale = (gd.rope_yarn_attn_factor * gd.rope_yarn_attn_factor) /
                                  std::sqrt(static_cast<float>(hd));
 
@@ -778,7 +780,7 @@ public:
         const bool need_logits = (rp.out_logits != nullptr) || do_gpu_argmax;
 
         id<MTLComputePipelineState> gqa_pso = get_gqa_pso(hd);
-        id<MTLComputePipelineState> gqa_flash_pso = (hd == 64u || hd == 128u) ? get_gqa_flash_pso(hd) : nil;
+        id<MTLComputePipelineState> gqa_flash_pso = (hd == 64u || hd == 128u || hd == 256u) ? get_gqa_flash_pso(hd) : nil;
         id<MTLComputePipelineState> gqa_qsa_pso = (qsa_buf != nil) ? get_gqa_qsa_pso(hd) : nil;
         if (!gqa_pso) return false;
 
@@ -1118,7 +1120,7 @@ public:
                                               const LlmLayerGraphDesc* qsa_lw = nullptr,
                                               bool qsa_need_sparse = false) {
                 const uint64_t kl_off = uint64_t(kv_slot) * kv_layer_stride;
-                const uint64_t vl_off = kv_half_bytes + kl_off;
+                const uint64_t vl_off = kv_half_bytes + uint64_t(kv_slot) * kv_v_layer_stride;
                 const uint32_t rdims = gd.rope_dims ? gd.rope_dims : hd;
                 const int32_t sect_d = std::max<int32_t>(1, gd.mrope_sections[0] + gd.mrope_sections[1] + gd.mrope_sections[2] + gd.mrope_sections[3]);
                 uint32_t flg = 0u;
@@ -1128,6 +1130,7 @@ public:
                 if (kn.data) flg |= 8u;
                 if (kv_mode == 1u) flg |= 16u;
                 else if (kv_mode == 2u) flg |= 64u;
+                else if (kv_mode == 3u) flg |= 128u;
                 if (q_interleaved_gate) flg |= 32u;
 
                 QkRopeKvParamsHost qkp {
@@ -1701,15 +1704,17 @@ public:
         const uint32_t q_dim  = nh * hd;
         const uint32_t kv_dim = nkv * hd;
         const uint32_t ffn    = gd.ffn_dim;
-        const uint32_t kv_mode = mp.kv_cache->is_turbo3_kv() ? 2u : (mp.kv_cache->is_q4_kv() ? 1u : 0u);
-        const uint64_t kv_layer_stride = mp.kv_cache->raw_kv_layer_stride_bytes();
-        const uint64_t kv_half_bytes   = mp.kv_cache->raw_kv_half_bytes();
+        const uint32_t kv_mode = mp.kv_cache->is_k8v3_kv() ? 3u
+                               : (mp.kv_cache->is_turbo3_kv() ? 2u : (mp.kv_cache->is_q4_kv() ? 1u : 0u));
+        const uint64_t kv_layer_stride   = mp.kv_cache->raw_kv_layer_stride_bytes();
+        const uint64_t kv_v_layer_stride = mp.kv_cache->raw_v_layer_stride_bytes();
+        const uint64_t kv_half_bytes     = mp.kv_cache->raw_kv_half_bytes();
         const float attn_scale = (gd.rope_yarn_attn_factor * gd.rope_yarn_attn_factor) /
                                  std::sqrt(static_cast<float>(hd));
         const int out_slot = tensor_type_to_slot(gd.output_weight.type);
 
         id<MTLComputePipelineState> gqa_pso       = get_gqa_pso(hd);
-        id<MTLComputePipelineState> gqa_flash_pso = (hd == 64u || hd == 128u) ? get_gqa_flash_pso(hd) : nil;
+        id<MTLComputePipelineState> gqa_flash_pso = (hd == 64u || hd == 128u || hd == 256u) ? get_gqa_flash_pso(hd) : nil;
         id<MTLComputePipelineState> gqa_qsa_pso   = (qsa_buf != nil) ? get_gqa_qsa_pso(hd) : nil;
         if (!gqa_pso || !pso_mtp_eh_concat_) return false;
 
@@ -1893,10 +1898,10 @@ public:
             barrier();
 
             const uint64_t kl_off = uint64_t(kv_slot) * kv_layer_stride;
-            const uint64_t vl_off = kv_half_bytes + kl_off;
+            const uint64_t vl_off = kv_half_bytes + uint64_t(kv_slot) * kv_v_layer_stride;
             const uint32_t rdims  = gd.rope_dims ? gd.rope_dims : hd;
             const uint32_t flg    = (gd.rope_neox ? 1u : 0u) | 4u | 8u |
-                                    (kv_mode == 1u ? 16u : (kv_mode == 2u ? 64u : 0u)) | 32u;
+                                    (kv_mode == 1u ? 16u : (kv_mode == 2u ? 64u : (kv_mode == 3u ? 128u : 0u))) | 32u;
             QkRopeKvParamsHost qkp {
                 woff(ml.q_norm), woff(ml.k_norm), kl_off, vl_off,
                 M, mp.start_pos, nh, nkv, hd, rdims, mp.rope_base, flg,
@@ -3034,7 +3039,7 @@ private:
         return pso_gqa_qsa_spec_[s];
     }
     id<MTLComputePipelineState> get_gqa_flash_pso(uint32_t hd) {
-        int s = (hd == 64u) ? 0 : ((hd == 128u) ? 1 : -1);
+        int s = (hd == 64u) ? 0 : ((hd == 128u) ? 1 : ((hd == 256u) ? 2 : -1));
         if (s < 0) return nil;
         if (!pso_gqa_flash_[s]) pso_gqa_flash_[s] = make_pso_fc(@"prt_gqa_flash_prefill", hd, 1);
         return pso_gqa_flash_[s];
@@ -3148,7 +3153,7 @@ private:
     id<MTLComputePipelineState> pso_moe_down_[kNumSpecTypes]      = { nil };
     id<MTLComputePipelineState> pso_gqa_spec_[4]                  = { nil };
     id<MTLComputePipelineState> pso_gqa_qsa_spec_[4]              = { nil };
-    id<MTLComputePipelineState> pso_gqa_flash_[2]                 = { nil };
+    id<MTLComputePipelineState> pso_gqa_flash_[3]                 = { nil };
     id<MTLComputePipelineState> pso_rmsnorm_          = nil;
     id<MTLComputePipelineState> pso_qk_rope_kv_       = nil;
     id<MTLComputePipelineState> pso_swiglu_           = nil;

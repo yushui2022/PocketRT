@@ -776,7 +776,7 @@ public:
     ) override {
         // In hybrid mode, never do a per-layer synchronous CPU->GPU KV memcpy + vkWaitForFences round-trip!
         // (Whole-model forward_llm_unified_graph runs GQA natively on GPU with zero copies!)
-        if (hybrid_dispatch_ || kv_cache.is_q4_kv() || kv_cache.is_turbo3_kv() || !gpu_usable() || pipe_gqa_ == VK_NULL_HANDLE || batch_m == 0 ||
+        if (hybrid_dispatch_ || kv_cache.is_q4_kv() || kv_cache.is_turbo3_kv() || kv_cache.is_k8v3_kv() || !gpu_usable() || pipe_gqa_ == VK_NULL_HANDLE || batch_m == 0 ||
             n_heads == 0 || n_kv_heads == 0 || head_dim == 0 || head_dim > 512 || (head_dim % 32u) != 0) {
             fallback_->gqa_attention_q8kv(
                 layer_idx, q, k_new, v_new, attn_out, batch_m, start_pos,
@@ -970,7 +970,7 @@ public:
             pipe_add_ == VK_NULL_HANDLE || pipe_kv_write_ == VK_NULL_HANDLE) {
             return false;
         }
-        if (desc.kv_quant == PRT_KV_QUANT_TURBO3) return false;
+        if (desc.kv_quant == PRT_KV_QUANT_TURBO3 || desc.kv_quant == PRT_KV_QUANT_K8V3) return false;
         if (desc.rope_scaling_type != 0u && desc.rope_scaling_factor > 1.0f) return false;
         if (desc.kv_is_q4 && (pipe_kv_write_q4_ == VK_NULL_HANDLE || pipe_gqa_sg_ == VK_NULL_HANDLE || desc.head_dim > 256u)) {
             return false;

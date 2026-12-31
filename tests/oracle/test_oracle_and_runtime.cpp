@@ -1686,6 +1686,19 @@ void test_sparse_moe_and_qwen4_oracle() {
             (void)a_m;
             std::printf("  PASS qwen4+Turbo3  | Ref == NEON bit-exact (QSA top-k=16 + Turbo3 3.5b KV) | Allocs=0\n");
 #endif
+            // 10H: Qwen4 QSA Sparse Attention + Asymmetric K8V3 (K=Q8_0, V=Turbo3) bit-exact Ref == NEON == Metal!
+            std::string k8v3_ref  = run_q4(PRT_BACKEND_CPU_REF, false, 0, qsa_prompt, nullptr, nullptr, PRT_KV_QUANT_K8V3);
+            std::string k8v3_neon = run_q4(PRT_BACKEND_KLEIDIAI_CPU, false, 0, qsa_prompt, &a_n, nullptr, PRT_KV_QUANT_K8V3);
+            CHECK(k8v3_ref == k8v3_neon && !k8v3_ref.empty(), "qwen4exp QSA+K8V3 Ref vs NEON diverged");
+            CHECK(a_n == 0, "qwen4exp QSA+K8V3 NEON allocs=%llu", static_cast<unsigned long long>(a_n));
+#if defined(__APPLE__)
+            std::string k8v3_mtl = run_q4(PRT_BACKEND_METAL, false, 0, qsa_prompt, &a_m, nullptr, PRT_KV_QUANT_K8V3);
+            CHECK(k8v3_ref == k8v3_mtl, "qwen4exp QSA+K8V3 Ref vs Metal diverged: [%s] vs [%s]", k8v3_ref.c_str(), k8v3_mtl.c_str());
+            CHECK(a_m == 0, "qwen4exp QSA+K8V3 Metal allocs=%llu", static_cast<unsigned long long>(a_m));
+            std::printf("  PASS qwen4+K8V3    | Ref == NEON == Metal bit-exact (QSA top-k=16 + K8V3 6.0b KV) | Allocs=0\n");
+#else
+            std::printf("  PASS qwen4+K8V3    | Ref == NEON bit-exact (QSA top-k=16 + K8V3 6.0b KV) | Allocs=0\n");
+#endif
         }
         ::unlink(p.c_str());
     }
@@ -2209,10 +2222,13 @@ void test_kvsnap_session_persistence() {
         }
     };
 
-    verify_roundtrip(PRT_BACKEND_KLEIDIAI_CPU, PRT_KV_QUANT_Q8_0,   snap_q8, "NEON+Q8_0");
-    verify_roundtrip(PRT_BACKEND_KLEIDIAI_CPU, PRT_KV_QUANT_TURBO3, snap_t3, "NEON+Turbo3");
+    const std::string snap_k8v3 = get_tmp_path("pocketrt_snap_k8v3.kvsnap");
+    verify_roundtrip(PRT_BACKEND_KLEIDIAI_CPU, PRT_KV_QUANT_Q8_0,   snap_q8,   "NEON+Q8_0");
+    verify_roundtrip(PRT_BACKEND_KLEIDIAI_CPU, PRT_KV_QUANT_TURBO3, snap_t3,   "NEON+Turbo3");
+    verify_roundtrip(PRT_BACKEND_KLEIDIAI_CPU, PRT_KV_QUANT_K8V3,   snap_k8v3, "NEON+K8V3");
 #if defined(__APPLE__)
-    verify_roundtrip(PRT_BACKEND_METAL,        PRT_KV_QUANT_TURBO3, snap_t3, "Metal+Turbo3");
+    verify_roundtrip(PRT_BACKEND_METAL,        PRT_KV_QUANT_TURBO3, snap_t3,   "Metal+Turbo3");
+    verify_roundtrip(PRT_BACKEND_METAL,        PRT_KV_QUANT_K8V3,   snap_k8v3, "Metal+K8V3");
 #endif
 
     // 13B. Strict Security & Compatibility Guards (checksum tamper, truncation, KV quant mismatch, model mismatch)
@@ -2469,20 +2485,20 @@ void test_128k_context_and_yarn_rope() {
                                    "<|im_start|>user\nSummarize receipt FamilyMart 38.5 CNY.<|im_end|>\n"
                                    "<|im_start|>assistant\n";
 
-        auto run_128k = [&](prt_backend_type_t be, const char* lbl) -> std::string {
+        auto run_128k = [&](prt_backend_type_t be, prt_kv_quant_t req_kv, prt_kv_quant_t expect_kv, const char* lbl) -> std::string {
             prt_engine_config_t cfg = prt_default_engine_config();
             cfg.backend = be;
             cfg.memory_tier = PRT_MEM_TIER_4GB_STRICT; // Prove demand-paged 128K works even on 4GB Strict!
             cfg.max_context_tokens = 131072;
-            cfg.kv_quant = PRT_KV_QUANT_AUTO;          // Must auto-upgrade >=64K -> Turbo3!
+            cfg.kv_quant = req_kv;
             prt_engine_t* eng = nullptr;
             prt_session_t* sess = nullptr;
             CHECK(prt_engine_create(gguf_path.c_str(), &cfg, &eng) == PRT_OK, "%s 128K engine create failed", lbl);
             CHECK(prt_session_create(eng, &sess) == PRT_OK, "%s 128K session create failed", lbl);
             CHECK(prt_session_max_context_tokens(sess) == 131072u,
                   "%s expected max_context=131072, got %u", lbl, prt_session_max_context_tokens(sess));
-            CHECK(prt_session_kv_quant(sess) == PRT_KV_QUANT_TURBO3,
-                  "%s expected Auto-KV to upgrade 128K -> Turbo3, got %d", lbl, static_cast<int>(prt_session_kv_quant(sess)));
+            CHECK(prt_session_kv_quant(sess) == expect_kv,
+                  "%s expected KV=%d, got %d", lbl, static_cast<int>(expect_kv), static_cast<int>(prt_session_kv_quant(sess)));
 
             prt_generation_options_t opts = prt_default_generation_options();
             opts.max_new_tokens = 16;
@@ -2495,19 +2511,29 @@ void test_128k_context_and_yarn_rope() {
                   "%s 128K YaRN generate failed", lbl);
             const uint64_t allocs = DecodeAllocationTracker::violation_count();
             CHECK(allocs == 0, "%s 128K YaRN decode allocs=%llu", lbl, static_cast<unsigned long long>(allocs));
-            std::printf("  PASS %-10s : ctx=%u | Auto-KV=Turbo3 | YaRN 4x | Allocs=0 | out_len=%zu\n",
-                        lbl, prt_session_max_context_tokens(sess), std::strlen(out));
+            std::printf("  PASS %-13s : ctx=%u | KV=%s | YaRN 4x | Allocs=0 | out_len=%zu\n",
+                        lbl, prt_session_max_context_tokens(sess),
+                        expect_kv == PRT_KV_QUANT_K8V3 ? "K8V3" : "Turbo3", std::strlen(out));
             prt_session_destroy(sess);
             prt_engine_destroy(eng);
             return std::string(out);
         };
 
-        const std::string out_ref  = run_128k(PRT_BACKEND_CPU_REF,      "Ref-128K");
-        const std::string out_neon = run_128k(PRT_BACKEND_KLEIDIAI_CPU, "NEON-128K");
-        CHECK(out_neon == out_ref, "128K YaRN NEON vs Ref diverged: [%s] vs [%s]", out_neon.c_str(), out_ref.c_str());
+        // Dense 128K Auto-KV must select K8V3 (K=Q8_0, V=Turbo3) to protect softmax Key outliers!
+        const std::string out_ref  = run_128k(PRT_BACKEND_CPU_REF,      PRT_KV_QUANT_AUTO, PRT_KV_QUANT_K8V3, "Ref-128K");
+        const std::string out_neon = run_128k(PRT_BACKEND_KLEIDIAI_CPU, PRT_KV_QUANT_AUTO, PRT_KV_QUANT_K8V3, "NEON-128K");
+        CHECK(out_neon == out_ref, "128K YaRN K8V3 NEON vs Ref diverged: [%s] vs [%s]", out_neon.c_str(), out_ref.c_str());
 #if defined(__APPLE__)
-        const std::string out_mtl = run_128k(PRT_BACKEND_METAL, "Metal-128K");
-        CHECK(out_mtl == out_ref, "128K YaRN Metal vs Ref diverged: [%s] vs [%s]", out_mtl.c_str(), out_ref.c_str());
+        const std::string out_mtl = run_128k(PRT_BACKEND_METAL, PRT_KV_QUANT_AUTO, PRT_KV_QUANT_K8V3, "Metal-128K");
+        CHECK(out_mtl == out_ref, "128K YaRN K8V3 Metal vs Ref diverged: [%s] vs [%s]", out_mtl.c_str(), out_ref.c_str());
+#endif
+        // Explicit 128K Turbo3 must also remain bit-exact across Ref == NEON == Metal!
+        const std::string t3_ref  = run_128k(PRT_BACKEND_CPU_REF,      PRT_KV_QUANT_TURBO3, PRT_KV_QUANT_TURBO3, "Ref-128K-T3");
+        const std::string t3_neon = run_128k(PRT_BACKEND_KLEIDIAI_CPU, PRT_KV_QUANT_TURBO3, PRT_KV_QUANT_TURBO3, "NEON-128K-T3");
+        CHECK(t3_neon == t3_ref, "128K YaRN Turbo3 NEON vs Ref diverged: [%s] vs [%s]", t3_neon.c_str(), t3_ref.c_str());
+#if defined(__APPLE__)
+        const std::string t3_mtl = run_128k(PRT_BACKEND_METAL, PRT_KV_QUANT_TURBO3, PRT_KV_QUANT_TURBO3, "Metal-128K-T3");
+        CHECK(t3_mtl == t3_ref, "128K YaRN Turbo3 Metal vs Ref diverged: [%s] vs [%s]", t3_mtl.c_str(), t3_ref.c_str());
 #endif
         ::unlink(gguf_path.c_str());
     }
