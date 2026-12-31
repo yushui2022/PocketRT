@@ -302,7 +302,13 @@ bool QuantizedKVCache::init(
     rope_pos_ = 0;
     pinned_rope_pos_ = 0;
     total_evicted_tokens_ = 0;
-    kv_quant_ = (kv_quant == PRT_KV_QUANT_Q4_0) ? PRT_KV_QUANT_Q4_0 : PRT_KV_QUANT_Q8_0;
+    if (kv_quant == PRT_KV_QUANT_TURBO3) {
+        kv_quant_ = PRT_KV_QUANT_TURBO3;
+    } else if (kv_quant == PRT_KV_QUANT_Q4_0) {
+        kv_quant_ = PRT_KV_QUANT_Q4_0;
+    } else {
+        kv_quant_ = PRT_KV_QUANT_Q8_0;
+    }
 
     long os_ps = 16384;
 #if defined(__APPLE__) || defined(__linux__) || defined(__ANDROID__)
@@ -311,7 +317,9 @@ bool QuantizedKVCache::init(
 #endif
     page_size_ = std::max<size_t>(static_cast<size_t>(os_ps), 16384ULL);
 
-    const size_t blk_size = (kv_quant_ == PRT_KV_QUANT_Q4_0) ? sizeof(BlockQ4_0) : sizeof(BlockQ8_0);
+    const size_t blk_size = (kv_quant_ == PRT_KV_QUANT_TURBO3) ? sizeof(BlockTurbo3)
+                          : (kv_quant_ == PRT_KV_QUANT_Q4_0)   ? sizeof(BlockQ4_0)
+                                                               : sizeof(BlockQ8_0);
     token_row_bytes_ = static_cast<size_t>(num_kv_heads_) * blocks_per_head_ * blk_size;
     const size_t raw_layer_bytes = static_cast<size_t>(max_seq_len_) * token_row_bytes_;
     layer_stride_bytes_ = (raw_layer_bytes + page_size_ - 1) & ~(page_size_ - 1);
@@ -554,13 +562,25 @@ bool QuantizedKVCache::write_kv_batch(
     uint8_t* kl = k_mmap_ + static_cast<size_t>(layer_idx) * layer_stride_bytes_;
     uint8_t* vl = v_mmap_ + static_cast<size_t>(layer_idx) * layer_stride_bytes_;
 
+    float rot_tmp[512];
+    const bool use_turbo3 = (kv_quant_ == PRT_KV_QUANT_TURBO3);
+    if (use_turbo3 && head_dim_ > 512u) return false;
+
     for (uint32_t m = 0; m < batch_m; ++m) {
         const uint32_t pos = start_pos + m;
         const float* k_row = k_fp32 + static_cast<size_t>(m) * kv_stride;
         const float* v_row = v_fp32 + static_cast<size_t>(m) * kv_stride;
         for (uint32_t h = 0; h < num_kv_heads_; ++h) {
             const size_t blk_off = (static_cast<size_t>(pos) * num_kv_heads_ + h) * blocks_per_head_;
-            if (kv_quant_ == PRT_KV_QUANT_Q4_0) {
+            if (use_turbo3) {
+                std::memcpy(rot_tmp, k_row + static_cast<size_t>(h) * head_dim_, head_dim_ * sizeof(float));
+                turbo3_rht_forward_inplace(rot_tmp, head_dim_);
+                quantize_row_turbo3(rot_tmp, reinterpret_cast<BlockTurbo3*>(kl) + blk_off, head_dim_);
+
+                std::memcpy(rot_tmp, v_row + static_cast<size_t>(h) * head_dim_, head_dim_ * sizeof(float));
+                turbo3_rht_forward_inplace(rot_tmp, head_dim_);
+                quantize_row_turbo3(rot_tmp, reinterpret_cast<BlockTurbo3*>(vl) + blk_off, head_dim_);
+            } else if (kv_quant_ == PRT_KV_QUANT_Q4_0) {
                 quantize_row_q4_0(k_row + static_cast<size_t>(h) * head_dim_, reinterpret_cast<BlockQ4_0*>(kl) + blk_off, head_dim_);
                 quantize_row_q4_0(v_row + static_cast<size_t>(h) * head_dim_, reinterpret_cast<BlockQ4_0*>(vl) + blk_off, head_dim_);
             } else {

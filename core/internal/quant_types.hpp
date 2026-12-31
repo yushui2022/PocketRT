@@ -28,6 +28,7 @@ constexpr uint32_t QK4_0 = 32;
 constexpr uint32_t QK4_1 = 32;
 constexpr uint32_t QK5_0 = 32;
 constexpr uint32_t QK8_0 = 32;
+constexpr uint32_t QK_TURBO3 = 32;
 constexpr uint32_t QK_K  = 256;
 constexpr uint32_t K_SCALE_SIZE = 12;
 
@@ -57,6 +58,15 @@ struct BlockQ8_0 {
     int8_t   qs[QK8_0];    // 32 x int8 signed quants
 };
 static_assert(sizeof(BlockQ8_0) == 34, "BlockQ8_0 must be 34 bytes");
+
+// Turbo3: Randomized Walsh-Hadamard rotated 3-bit Gaussian Lloyd-Max KV block
+// 32 x 3-bit codes packed as 4 groups of 8 x 3-bit (24 bits = 3 bytes/group) -> 14 bytes (3.50 bits/elem)
+// 4.57x smaller than FP16, -58.8% vs Q8_0, -22.2% vs Q4_0, outlier-immune via orthogonal RHT!
+struct BlockTurbo3 {
+    uint16_t d;            // IEEE-754 FP16 block RMS scale (sigma = sqrt(mean(x_i^2)))
+    uint8_t  qs[12];       // 4 groups x 3 bytes (each group = 8 x 3-bit Lloyd-Max codes)
+};
+static_assert(sizeof(BlockTurbo3) == 14, "BlockTurbo3 must be 14 bytes");
 
 struct BlockQ2_K {
     uint8_t  scales[QK_K / 16]; // 16 x (4-bit scale | 4-bit min)
@@ -273,6 +283,165 @@ inline void dequantize_row_q4_0(const BlockQ4_0* src, float* dst, size_t n) noex
             const int x1 = (src[i].qs[j] >> 4)   - 8;
             dst[i * QK4_0 + j]             = static_cast<float>(x0) * d;
             dst[i * QK4_0 + j + QK4_0 / 2] = static_cast<float>(x1) * d;
+        }
+    }
+}
+
+// ── Turbo3: Randomized Walsh-Hadamard Transform + 3-bit Gaussian Lloyd-Max ──
+// Optimal 8-level symmetric Lloyd-Max quantizer for standard normal N(0, 1) (Max 1960 / TurboQuant 2026).
+inline constexpr float kTurbo3Centroids[8] = {
+    -2.1519927f, -1.3439093f, -0.7560052f, -0.2450942f,
+     0.2450942f,  0.7560052f,  1.3439093f,  2.1519927f
+};
+inline constexpr float kTurbo3Bounds[7] = {
+    -1.7479510f, -1.0499573f, -0.5005497f, 0.0f,
+     0.5005497f,  1.0499573f,  1.7479510f
+};
+
+// Deterministic Rademacher sign s_i in {+1, -1} (identical across C++ and Metal GPU kernels).
+inline float turbo3_rht_sign(uint32_t i) noexcept {
+    uint32_t h = (i + 0x9E3779B9u) * 0x85EBCA6Bu;
+    h ^= h >> 13;
+    h *= 0xC2B2AE35u;
+    h ^= h >> 16;
+    return (h & 1u) ? -1.0f : 1.0f;
+}
+
+// In-place unnormalized Walsh-Hadamard butterfly over power-of-two chunk size.
+inline void turbo3_fwht_chunk(float* x, uint32_t chunk) noexcept {
+    for (uint32_t len = 1u; len < chunk; len <<= 1u) {
+        const uint32_t step = len << 1u;
+        for (uint32_t base = 0u; base < chunk; base += step) {
+            float* p0 = x + base;
+            float* p1 = p0 + len;
+            for (uint32_t j = 0u; j < len; ++j) {
+                const float a = p0[j];
+                const float b = p1[j];
+                p0[j] = a + b;
+                p1[j] = a - b;
+            }
+        }
+    }
+}
+
+// Forward Randomized Hadamard Transform: y = H_n (D x). Strictly orthogonal: (Rq).(Rk) == q.k.
+inline void turbo3_rht_forward_inplace(float* x, uint32_t n) noexcept {
+    if (n == 0u) return;
+    for (uint32_t i = 0u; i < n; ++i) x[i] *= turbo3_rht_sign(i);
+    const uint32_t chunk = ((n & (n - 1u)) == 0u) ? n : QK_TURBO3;
+    const float inv_sqrt = 1.0f / std::sqrt(static_cast<float>(chunk));
+    for (uint32_t off = 0u; off + chunk <= n; off += chunk) {
+        turbo3_fwht_chunk(x + off, chunk);
+    }
+    for (uint32_t i = 0u; i < n; ++i) x[i] *= inv_sqrt;
+}
+
+// Inverse Randomized Hadamard Transform: x = R^T(y) = D (H_n y). Exact inverse of forward RHT.
+inline void turbo3_rht_inverse_inplace(float* x, uint32_t n) noexcept {
+    if (n == 0u) return;
+    const uint32_t chunk = ((n & (n - 1u)) == 0u) ? n : QK_TURBO3;
+    const float inv_sqrt = 1.0f / std::sqrt(static_cast<float>(chunk));
+    for (uint32_t off = 0u; off + chunk <= n; off += chunk) {
+        turbo3_fwht_chunk(x + off, chunk);
+    }
+    for (uint32_t i = 0u; i < n; ++i) x[i] *= inv_sqrt * turbo3_rht_sign(i);
+}
+
+inline void quantize_row_turbo3(const float* src, BlockTurbo3* dst, size_t n) noexcept {
+    const size_t nb = n / QK_TURBO3;
+    for (size_t i = 0; i < nb; ++i) {
+        const float* x = src + i * QK_TURBO3;
+        float ss = 0.0f;
+        for (size_t j = 0; j < QK_TURBO3; ++j) ss += x[j] * x[j];
+        const float rms = std::sqrt(ss * (1.0f / 32.0f));
+        const uint16_t dh = fp32_to_fp16(rms);
+        dst[i].d = dh;
+        const float fd = fp16_to_fp32(dh);
+        const float id = (fd > 0.0f) ? (1.0f / fd) : 0.0f;
+        for (size_t g = 0; g < 4; ++g) {
+            uint32_t u24 = 0u;
+            for (size_t j = 0; j < 8; ++j) {
+                const float z = x[g * 8 + j] * id;
+                const uint32_t code =
+                    static_cast<uint32_t>(z >= kTurbo3Bounds[0]) +
+                    static_cast<uint32_t>(z >= kTurbo3Bounds[1]) +
+                    static_cast<uint32_t>(z >= kTurbo3Bounds[2]) +
+                    static_cast<uint32_t>(z >= kTurbo3Bounds[3]) +
+                    static_cast<uint32_t>(z >= kTurbo3Bounds[4]) +
+                    static_cast<uint32_t>(z >= kTurbo3Bounds[5]) +
+                    static_cast<uint32_t>(z >= kTurbo3Bounds[6]);
+                u24 |= (code << (j * 3u));
+            }
+            dst[i].qs[g * 3 + 0] = static_cast<uint8_t>(u24 & 0xFFu);
+            dst[i].qs[g * 3 + 1] = static_cast<uint8_t>((u24 >> 8) & 0xFFu);
+            dst[i].qs[g * 3 + 2] = static_cast<uint8_t>((u24 >> 16) & 0xFFu);
+        }
+    }
+}
+
+inline void dequantize_row_turbo3(const BlockTurbo3* src, float* dst, size_t n) noexcept {
+    const size_t nb = n / QK_TURBO3;
+    for (size_t i = 0; i < nb; ++i) {
+        const float d = fp16_to_fp32(src[i].d);
+        float* y = dst + i * QK_TURBO3;
+        for (size_t g = 0; g < 4; ++g) {
+            const uint32_t u24 = static_cast<uint32_t>(src[i].qs[g * 3 + 0]) |
+                                (static_cast<uint32_t>(src[i].qs[g * 3 + 1]) << 8) |
+                                (static_cast<uint32_t>(src[i].qs[g * 3 + 2]) << 16);
+            y[g * 8 + 0] = d * kTurbo3Centroids[(u24 >>  0) & 7u];
+            y[g * 8 + 1] = d * kTurbo3Centroids[(u24 >>  3) & 7u];
+            y[g * 8 + 2] = d * kTurbo3Centroids[(u24 >>  6) & 7u];
+            y[g * 8 + 3] = d * kTurbo3Centroids[(u24 >>  9) & 7u];
+            y[g * 8 + 4] = d * kTurbo3Centroids[(u24 >> 12) & 7u];
+            y[g * 8 + 5] = d * kTurbo3Centroids[(u24 >> 15) & 7u];
+            y[g * 8 + 6] = d * kTurbo3Centroids[(u24 >> 18) & 7u];
+            y[g * 8 + 7] = d * kTurbo3Centroids[(u24 >> 21) & 7u];
+        }
+    }
+}
+
+inline float dot_fp32_turbo3(const float* q_rot, const BlockTurbo3* kb, uint32_t nb) noexcept {
+    float total = 0.0f;
+    for (uint32_t b = 0; b < nb; ++b) {
+        const float d = fp16_to_fp32(kb[b].d);
+        const float* qb = q_rot + static_cast<size_t>(b) * QK_TURBO3;
+        float acc = 0.0f;
+        for (uint32_t g = 0; g < 4u; ++g) {
+            const uint32_t u24 = static_cast<uint32_t>(kb[b].qs[g * 3u + 0u]) |
+                                (static_cast<uint32_t>(kb[b].qs[g * 3u + 1u]) << 8) |
+                                (static_cast<uint32_t>(kb[b].qs[g * 3u + 2u]) << 16);
+            const float* qg = qb + g * 8u;
+            acc += qg[0] * kTurbo3Centroids[(u24 >>  0) & 7u]
+                 + qg[1] * kTurbo3Centroids[(u24 >>  3) & 7u]
+                 + qg[2] * kTurbo3Centroids[(u24 >>  6) & 7u]
+                 + qg[3] * kTurbo3Centroids[(u24 >>  9) & 7u]
+                 + qg[4] * kTurbo3Centroids[(u24 >> 12) & 7u]
+                 + qg[5] * kTurbo3Centroids[(u24 >> 15) & 7u]
+                 + qg[6] * kTurbo3Centroids[(u24 >> 18) & 7u]
+                 + qg[7] * kTurbo3Centroids[(u24 >> 21) & 7u];
+        }
+        total += d * acc;
+    }
+    return total;
+}
+
+inline void axpy_turbo3_fp32(float* out, const BlockTurbo3* vb, float weight, uint32_t nb) noexcept {
+    for (uint32_t b = 0; b < nb; ++b) {
+        const float wd = weight * fp16_to_fp32(vb[b].d);
+        float* ob = out + static_cast<size_t>(b) * QK_TURBO3;
+        for (uint32_t g = 0; g < 4u; ++g) {
+            const uint32_t u24 = static_cast<uint32_t>(vb[b].qs[g * 3u + 0u]) |
+                                (static_cast<uint32_t>(vb[b].qs[g * 3u + 1u]) << 8) |
+                                (static_cast<uint32_t>(vb[b].qs[g * 3u + 2u]) << 16);
+            float* og = ob + g * 8u;
+            og[0] += wd * kTurbo3Centroids[(u24 >>  0) & 7u];
+            og[1] += wd * kTurbo3Centroids[(u24 >>  3) & 7u];
+            og[2] += wd * kTurbo3Centroids[(u24 >>  6) & 7u];
+            og[3] += wd * kTurbo3Centroids[(u24 >>  9) & 7u];
+            og[4] += wd * kTurbo3Centroids[(u24 >> 12) & 7u];
+            og[5] += wd * kTurbo3Centroids[(u24 >> 15) & 7u];
+            og[6] += wd * kTurbo3Centroids[(u24 >> 18) & 7u];
+            og[7] += wd * kTurbo3Centroids[(u24 >> 21) & 7u];
         }
     }
 }

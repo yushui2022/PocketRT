@@ -732,7 +732,7 @@ public:
         const uint32_t hc     = gd.is_qwen4 ? gd.hc_mult : 1u;
         const uint32_t hc_dim = hc * h;
         const uint32_t hc_lr  = gd.hc_low_rank;
-        const uint32_t is_q4_kv = rp.kv_cache->is_q4_kv() ? 1u : 0u;
+        const uint32_t kv_mode = rp.kv_cache->is_turbo3_kv() ? 2u : (rp.kv_cache->is_q4_kv() ? 1u : 0u);
         const uint64_t kv_layer_stride = rp.kv_cache->raw_kv_layer_stride_bytes();
         const uint64_t kv_half_bytes   = rp.kv_cache->raw_kv_half_bytes();
         const float attn_scale = 1.0f / std::sqrt(static_cast<float>(hd));
@@ -1117,7 +1117,8 @@ public:
                 if (rp.pos_4d != nullptr && gd.use_imrope) flg |= 2u;
                 if (qn.data) flg |= 4u;
                 if (kn.data) flg |= 8u;
-                if (is_q4_kv) flg |= 16u;
+                if (kv_mode == 1u) flg |= 16u;
+                else if (kv_mode == 2u) flg |= 64u;
                 if (q_interleaved_gate) flg |= 32u;
 
                 QkRopeKvParamsHost qkp {
@@ -1203,7 +1204,7 @@ public:
                     barrier();
 
                     GqaQsaParamsHost gqp {
-                        kl_off, vl_off, M, rp.start_pos, nh, nkv, hd, is_q4_kv,
+                        kl_off, vl_off, M, rp.start_pos, nh, nkv, hd, kv_mode,
                         gd.indexer_kpool, n_top_pool, attn_scale
                     };
                     [enc setComputePipelineState:gqa_qsa_pso];
@@ -1217,7 +1218,7 @@ public:
                     [enc dispatchThreadgroups:MTLSizeMake(nh, M, 1)
                         threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 } else {
-                    GqaParamsHost gqp { kl_off, vl_off, M, rp.start_pos, nh, nkv, hd, is_q4_kv, attn_scale };
+                    GqaParamsHost gqp { kl_off, vl_off, M, rp.start_pos, nh, nkv, hd, kv_mode, attn_scale };
                     if (M >= 16u && gqa_flash_pso != nil) {
                         [enc setComputePipelineState:gqa_flash_pso];
                         [enc setBuffer:graph_scratch_ offset:q_dst_off    atIndex:0];
@@ -1688,7 +1689,7 @@ public:
         const uint32_t q_dim  = nh * hd;
         const uint32_t kv_dim = nkv * hd;
         const uint32_t ffn    = gd.ffn_dim;
-        const uint32_t is_q4_kv = mp.kv_cache->is_q4_kv() ? 1u : 0u;
+        const uint32_t kv_mode = mp.kv_cache->is_turbo3_kv() ? 2u : (mp.kv_cache->is_q4_kv() ? 1u : 0u);
         const uint64_t kv_layer_stride = mp.kv_cache->raw_kv_layer_stride_bytes();
         const uint64_t kv_half_bytes   = mp.kv_cache->raw_kv_half_bytes();
         const float attn_scale = 1.0f / std::sqrt(static_cast<float>(hd));
@@ -1881,7 +1882,8 @@ public:
             const uint64_t kl_off = uint64_t(kv_slot) * kv_layer_stride;
             const uint64_t vl_off = kv_half_bytes + kl_off;
             const uint32_t rdims  = gd.rope_dims ? gd.rope_dims : hd;
-            const uint32_t flg    = (gd.rope_neox ? 1u : 0u) | 4u | 8u | (is_q4_kv ? 16u : 0u) | 32u;
+            const uint32_t flg    = (gd.rope_neox ? 1u : 0u) | 4u | 8u |
+                                    (kv_mode == 1u ? 16u : (kv_mode == 2u ? 64u : 0u)) | 32u;
             QkRopeKvParamsHost qkp {
                 woff(ml.q_norm), woff(ml.k_norm), kl_off, vl_off,
                 M, mp.start_pos, nh, nkv, hd, rdims, mp.rope_base, flg,
@@ -1951,7 +1953,7 @@ public:
                 [enc setBytes:&tkp length:sizeof(tkp) atIndex:5];
                 [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 barrier();
-                GqaQsaParamsHost gqp { kl_off, vl_off, M, mp.start_pos, nh, nkv, hd, is_q4_kv, gd.indexer_kpool, n_top_pool, attn_scale };
+                GqaQsaParamsHost gqp { kl_off, vl_off, M, mp.start_pos, nh, nkv, hd, kv_mode, gd.indexer_kpool, n_top_pool, attn_scale };
                 [enc setComputePipelineState:gqa_qsa_pso];
                 [enc setBuffer:graph_scratch_ offset:L.mid2          atIndex:0];
                 [enc setBuffer:kv_buf         offset:0               atIndex:1];
@@ -1962,7 +1964,7 @@ public:
                 [enc setThreadgroupMemoryLength:(8u * hd * sizeof(float)) atIndex:0];
                 [enc dispatchThreadgroups:MTLSizeMake(nh, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             } else {
-                GqaParamsHost gqp { kl_off, vl_off, M, mp.start_pos, nh, nkv, hd, is_q4_kv, attn_scale };
+                GqaParamsHost gqp { kl_off, vl_off, M, mp.start_pos, nh, nkv, hd, kv_mode, attn_scale };
                 if (M >= 16u && gqa_flash_pso != nil) {
                     [enc setComputePipelineState:gqa_flash_pso];
                     [enc setBuffer:graph_scratch_ offset:L.mid2 atIndex:0];

@@ -39,9 +39,10 @@ public enum PocketMemoryTier: UInt32, Sendable {
 }
 
 public enum PocketKVQuant: UInt32, Sendable {
-    case auto = 0 // Auto: Q4_0 on 4GB Strict for >=2B models, Q8_0 otherwise
-    case q8_0 = 1
-    case q4_0 = 2
+    case auto   = 0 // Auto: Q4_0 on 4GB Strict for >=2B models, Q8_0 otherwise
+    case q8_0   = 1
+    case q4_0   = 2
+    case turbo3 = 3 // Hadamard-rotated 3.5-bit Lloyd-Max KV (-59% RAM vs Q8_0)
 }
 
 public struct PocketMemoryStats: Sendable {

@@ -203,7 +203,7 @@ public final class MainActivity extends Activity {
     private int profPromptTier = 0; // 0=32t, 1=256t, 2=1024t
     private int profMaxTokensIdx = 1; // 0=32, 1=64, 2=128
     private int profPassesIdx = 0;    // 0=1x, 1=Soak 3x
-    private int profKvQuant = 0;      // 0=Auto, 1=Q8_0, 2=Q4_0
+    private int profKvQuant = 0;      // 0=Auto, 1=Q8_0, 2=Q4_0, 3=Turbo3
     private boolean profSpecOn = true;
 
     private KernelRun lastKernelRun = null;
@@ -688,7 +688,7 @@ public final class MainActivity extends Activity {
         cfgCard.addView(DesignSystem.divider(this));
         cfgCard.addView(DesignSystem.optionRow(this, "Passes", new String[]{"1×", "Soak 3×"}, profPassesIdx, i -> profPassesIdx = i));
         cfgCard.addView(DesignSystem.divider(this));
-        cfgCard.addView(DesignSystem.optionRow(this, "KV Quant", new String[]{"Auto", "Q8", "Q4"}, profKvQuant, i -> profKvQuant = i));
+        cfgCard.addView(DesignSystem.optionRow(this, "KV Quant", new String[]{"Auto", "Q8", "Q4", "T3"}, profKvQuant, i -> profKvQuant = i));
         cfgCard.addView(DesignSystem.divider(this));
         cfgCard.addView(DesignSystem.optionRow(this, "Speculative", new String[]{"On", "Off"}, profSpecOn ? 0 : 1, i -> profSpecOn = (i == 0)));
         llConfigSection.addView(cfgCard);
@@ -1448,7 +1448,7 @@ public final class MainActivity extends Activity {
                     sr.budgetMb = Math.max(1.0, j.optDouble("budget_mb", 350.0));
                     sr.mmapMb = j.optDouble("mmap_mb", sr.mmapMb);
                     int resolvedKv = j.optInt("kv_quant", 1);
-                    sr.kvLabel = (resolvedKv == 2) ? "Q4_0" : "Q8_0";
+                    sr.kvLabel = (resolvedKv == 3) ? "Turbo3" : ((resolvedKv == 2) ? "Q4_0" : "Q8_0");
                 }
                 sr.thermal = queryThermalLabel();
                 if (sr.points.size() >= 2 && sr.points.get(0).decodeTps > 0) {
@@ -1529,7 +1529,7 @@ public final class MainActivity extends Activity {
                 run.modelLabel = entry.label;
                 run.backendName = backendLabel(PocketNative.nativeActiveBackend(engineHandle));
                 int resolvedKv = lastJson.optInt("kv_quant", 1);
-                run.kvLabel = (resolvedKv == 2) ? "Q4_0" : "Q8_0";
+                run.kvLabel = (resolvedKv == 3) ? "Turbo3" : ((resolvedKv == 2) ? "Q4_0" : "Q8_0");
                 run.specOn = specOn;
                 run.promptTier = tier;
                 run.maxTokens = maxToks;

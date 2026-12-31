@@ -27,6 +27,13 @@ enum class PocketMemoryTier(val code: Int) {
     PRO_8GB(3)
 }
 
+enum class PocketKVQuant(val code: Int) {
+    AUTO(0),
+    Q8_0(1),
+    Q4_0(2),
+    TURBO3(3)
+}
+
 data class PocketMemoryStats(
     val mmapCleanWeightBytes: Long,
     val osDirtyFootprintBytes: Long,
@@ -69,6 +76,15 @@ internal object PocketNative {
         backendType: Int,
         memoryTier: Int,
         maxContextTokens: Int,
+        qnnPluginPath: String?
+    ): Long
+    @JvmStatic external fun nativeCreateEngineEx(
+        modelPath: String,
+        mmprojPath: String?,
+        backendType: Int,
+        memoryTier: Int,
+        maxContextTokens: Int,
+        kvQuant: Int,
         qnnPluginPath: String?
     ): Long
     @JvmStatic external fun nativeDestroyEngine(engineHandle: Long)
@@ -137,12 +153,13 @@ class PocketEngine(
     memoryTier: PocketMemoryTier = PocketMemoryTier.AUTO,
     maxContextTokens: Int = 0,
     qnnPluginPath: String? = null,
+    kvQuant: PocketKVQuant = PocketKVQuant.AUTO,
     @PublishedApi internal val jsonSerializer: Json = Json { ignoreUnknownKeys = true }
 ) : Closeable {
 
     @PublishedApi
-    internal var handle: Long = PocketNative.nativeCreateEngine(
-        modelPath, mmprojPath, backend.code, memoryTier.code, maxContextTokens, qnnPluginPath
+    internal var handle: Long = PocketNative.nativeCreateEngineEx(
+        modelPath, mmprojPath, backend.code, memoryTier.code, maxContextTokens, kvQuant.code, qnnPluginPath
     )
 
     @PublishedApi
