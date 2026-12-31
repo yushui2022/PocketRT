@@ -160,11 +160,16 @@ ResolvedMemoryPolicy resolve_memory_policy(
             p.max_image_slices = 6;
             break;
         case PRT_MEM_TIER_8GB_PRO:
-        default:
-            p.max_dirty_ram_bytes = 1200ULL * MB;
+        default: {
+            const uint64_t phys_ram = query_total_physical_ram_bytes();
+            p.max_dirty_ram_bytes = std::max<uint64_t>(
+                1200ULL * MB,
+                std::min<uint64_t>(4096ULL * MB, phys_ram / 4ULL)
+            );
             p.default_context_tokens = 8192;
             p.max_image_slices = 9;
             break;
+        }
     }
 
     if (requested_max_dirty_bytes > 0) p.max_dirty_ram_bytes = requested_max_dirty_bytes;

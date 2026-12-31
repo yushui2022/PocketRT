@@ -13,7 +13,7 @@
   <a href="https://github.com/yushui2022/PocketRT/releases/latest"><img src="https://img.shields.io/badge/Releases-v0.2.0_(APK_%7C_IPA_%7C_SDK)-2563eb?style=flat-square" alt="Releases"></a>
   <a href="BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/iOS_arm64_增量-+464.6_KB-b04322?style=flat-square" alt="iOS 增量"></a>
   <a href="BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/Android_AAR-423_KB-0d9488?style=flat-square" alt="Android AAR"></a>
-  <img src="https://img.shields.io/badge/Oracle_校验-14%2F14_PASS-16a34a?style=flat-square" alt="14/14 PASS">
+  <img src="https://img.shields.io/badge/Oracle_校验-15%2F15_PASS-16a34a?style=flat-square" alt="15/15 PASS">
   <img src="https://img.shields.io/badge/平台-iOS_16%2B_%7C_Android_8%2B_%7C_macOS_%7C_Linux-475569?style=flat-square" alt="支持平台">
 </p>
 
@@ -36,7 +36,7 @@
 
 **PocketRT** 是一个独立编写（非 `llama.cpp` fork）、纯 MIT 协议的 C++20 跨平台推理运行时与原生 SDK（`Swift Package` + `Android AAR`），专门用于在生产级 iOS / macOS / Android App 内直接嵌入 **0.5B–2B 视觉语言与工具调用模型**（`Qwen3-VL`、`MiniCPM-V 4.7`、`LiquidAI LFM2.5-VL`、`SmolVLM2`、`Qwen2.5/3`）以及 **35B-A3B 稀疏 MoE 大模型**（`Qwen4-35B-A3B` `qwen4exp`、`Qwen3.5-35B-A3B` `qwen35moe`），并在 **4GB 内存老机型（如 iPhone 13）** 上稳定运行。
 
-全部能力收口在单一稳定 C ABI（[`core/include/pocket_rt.h`](../core/include/pocket_rt.h)）之后，融合了 **极小二进制净增量（zlib 压缩 MSL 后 iOS `+464.6 KB` / Android AAR `411.4 KB` / Android 完整 Showcase APK `993 KB`）**、**全模型并发 Apple Metal（LLM + 四家族整图 Metal ViT + Qwen4 `blk.40` 原生 MTP 投机解码 `+42.6%` 与 32K QSA 稀疏注意力）& Adreno/Mali Vulkan 统一计算图**、**运行时 `ARMv8.6/v9 8×8 BFMMLA`（`365 GFLOPS`）+ 4 行 `SDOT` + 2-Barrier `Q2_K`/`Q3_K` CPU MoE**（16GB 安卓手机真机实跑 35B-A3B！）、**零阻塞异步 16 核 ANE 视觉卸载**、以及 **Jump-Ahead 强约束 JSON 提取**，核心 SDK 运行时 100% 零网络请求。
+全部能力收口在单一稳定 C ABI（[`core/include/pocket_rt.h`](../core/include/pocket_rt.h)）之后，融合了 **极小二进制净增量（zlib 压缩 MSL 后 iOS `+464.6 KB` / Android AAR `425 KB` / Android 完整 Showcase APK `1.1 MB`）**、**全模型并发 Apple Metal（LLM + 四家族整图 Metal ViT + Qwen4 `blk.40` 原生 MTP 投机解码 `+42.6%` 与 128K QSA 稀疏注意力）& Adreno/Mali Vulkan 统一计算图**、**运行时 `ARMv8.6/v9 8×8 BFMMLA`（`365 GFLOPS`）+ 4 行 `SDOT` + 2-Barrier `Q2_K`/`Q3_K` CPU MoE**（16GB 安卓手机真机实跑 35B-A3B！）、**零阻塞异步 16 核 ANE 视觉卸载**、以及 **Jump-Ahead 强约束 JSON 提取**，核心 SDK 运行时 100% 零网络请求。
 
 ---
 
@@ -87,10 +87,10 @@
 
 ## 核心能力
 
-- **移动端三层正交 KV Cache 架构（「4 + 1 + 3」黄金组合）**：
-  - **底座（路线 4：页式按需内存）**：16KB 页对齐匿名 `mmap` KV 池（虚存 16K–32K，物理页用多少占多少），接入 iOS 内存告警与 Android `onTrimMemory`，空闲通过 `MADV_FREE_REUSABLE` / `MADV_DONTNEED` 主动还页给系统。
-  - **压缩层（路线 1：`Turbo3` Hadamard 旋转 + 3.5-bit Lloyd-Max KV）**：写入前执行确定性随机 Walsh-Hadamard 正交旋转（RHT）+ 闭式最小二乘最优缩放因子重拟合（`14 B / 32 元素`，较 FP16 压缩 **4.57×**、较 `Q8_0` 省 **-58.8%**、较 `Q4_0` 再省 **-22.2%**，且在 `25×` 异常值 Key 下误差比 `Q4_0` **低 2.52×**）；全链路打通 Apple Metal SIMD-32 原生 Shader（含 Flash Prefill 与 QSA）与 Arm64 `vqtbl1q_s8` + `SDOT` 硬件加速核（`Ref == NEON == Metal` 逐比特一致，Decode 0 堆分配）。
-  - **复用层（路线 3：`.kvsnap` 持久化快照 + 自动最长公共前缀 LCP 复用）**：仅落盘有效区间的原子 `.kvsnap` 快照（`PKVS` v2，带 64-bit 模型指纹与 FNV-1a 防篡改校验；`0.97 ms` 恢复，`Turbo3` 体积再减 **58.4%**），结合自动 LCP 前缀缓存命中（共享长 System Prompt / OpenAI API 多轮请求 Prefill 提速 **`9.29×`**），双端 Showcase App 已接入切历史对话与杀进程重启无感秒恢复。
+- **移动端三层正交 KV Cache 架构（「4 + 1 + 3」黄金组合）—— 全面迈入 128K（`131,072` tokens）长上下文**：
+  - **底座（路线 4：128K 按需分页内存 + 自动 YaRN RoPE）**：16KB 页对齐匿名 `mmap` KV 池（虚存直达 128K，写入前 0 物理内存缺页），原生解析 GGUF `rope.scaling.*` 并在超出原生训练长度时自动启用 **YaRN NTK-by-parts RoPE**（含 `mscale^2` 注意力温度校准，覆盖 Ref / NEON / Metal / Qwen4 QSA 128K），接入 iOS 内存告警与 Android `onTrimMemory` 主动 `madvise` 还页。
+  - **压缩层（路线 1：`Turbo3` Hadamard 旋转 + 3.5-bit Lloyd-Max KV，≥64K 自动启用）**：写入前执行确定性随机 Walsh-Hadamard 正交旋转（RHT）+ 闭式最小二乘最优缩放因子重拟合（`14 B / 32 元素`，较 FP16 压缩 **4.57×**、较 `Q8_0` 省 **-58.8%**、较 `Q4_0` 再省 **-22.2%**，6 注意力层 1B 级模型 128K 仅占 **168 MB**，且在 `25×` 异常值 Key 下误差比 `Q4_0` **低 2.52×**）；全链路打通 Apple Metal SIMD-32 原生 Shader（含 Flash Prefill 与 QSA）与 Arm64 `vqtbl1q_s8` + `SDOT` 硬件加速核（`Ref == NEON == Metal` 逐比特一致，Decode 0 堆分配）。
+  - **复用层（路线 3：`.kvsnap` 持久化快照 + 自动最长公共前缀 LCP 复用）**：仅落盘有效区间的原子 `.kvsnap` 快照（`PKVS` v2，带 64-bit 模型指纹与 FNV-1a 防篡改校验；`0.90 ms` 恢复，`Turbo3` 体积再减 **58.4%**），结合自动 LCP 前缀缓存命中（共享长 System Prompt / OpenAI API 多轮请求 Prefill 提速 **`9.22×–9.29×`**），已接入 `pocketrt-serve` 与双端 Showcase App（支持 `Context: Auto / 8K / 32K / 128K` 一键切换）。
 - **芯片原厂异构底座**：Apple Metal、Accelerate AMX、CoreML 16 核 ANE、运行时 `FEAT_DotProd` / `AT_HWCAP` 4 行 Arm64 `SDOT` 与 `AT_HWCAP2` `ARMv8.6/v9 8×8 BFMMLA`（`365 GFLOPS`）、24 枚内嵌 Vulkan 1.1+ SPIR-V 着色器（`dlopen` 动态加载，无 `libvulkan.so` 硬依赖，覆盖 Dense / `LFM2.5` / `Qwen3-VL` `Q4_K`/`Q6_K`/`Q4_0 KV`/`3D IMRoPE`），以及可选高通 QNN Hexagon HTP 插件。
 - **强约束结构化 JSON 与工具调用**：Jump-Ahead 压缩状态机跳过确定性 JSON 语法字面量，并配合稀疏 LM Head（`matvec_rows`）仅计算合法候选词行，100% 输出合法 `Swift Codable` / `Kotlin Serializable` 结构。
 - **生产级安全加固与零网络核心**：抗恶意畸形 GGUF 越界/OOM/递归栈溢出防护、Attention-Sink 滑动窗口、`cancel()` 原子中断、超大图片安全降采样；核心 SDK（`core/` 与 `backends/`）严格零网络请求，可选本地 OpenAI 兼容 API（`127.0.0.1:8080`，支持 JSON 与 SSE 流式）严格隔离在 Showcase App 层（`apps/`）。官方模型直链与镜像见 [MODELS.md](MODELS.md)。
@@ -100,7 +100,7 @@
 ## 本地构建、展示 App 与复现测试
 
 ```bash
-# 1. 运行 14 项数值对拍测试（含 Turbo3 Hadamard KV、.kvsnap、自动 LCP 复用、Qwen4-35B-A3B 与畸形 GGUF 加固）、五段式带宽跑分与 Swift XCTest：
+# 1. 运行 15 项数值对拍测试（含 128K 按需分页 Turbo3 + Auto-YaRN RoPE、.kvsnap、自动 LCP 复用、Qwen4-35B-A3B 与畸形 GGUF 加固）、五段式带宽跑分与 Swift XCTest：
 ./scripts/run_tests_and_bench.sh
 
 # 2. 在 Mac 上一键复现 PocketRT vs. llama.cpp 同模型同场对比：
@@ -119,9 +119,9 @@ python3 tools/export_coreml_ane.py --mmproj mmproj.gguf --out Vision_ANE.mlpacka
 # 6. 编译 Android arm64-v8a AAR（411.4 KB，16KB 页对齐）+ 993 KB 原生 Showcase APK 并跑真机 ADB 验证：
 ./scripts/build_android_aar.sh && ./scripts/build_android_showcase_apk.sh && ./scripts/run_on_android.sh --models-dir /path/to/ggufs
 
-# 7. 可选独立零依赖本地 OpenAI 兼容服务端（775 KB，严格位于零网络核心 SDK 之外）：
+# 7. 可选独立零依赖本地 OpenAI 兼容服务端（793 KB，支持 128K + Turbo3 + Auto-LCP，严格位于零网络核心 SDK 之外）：
 ./scripts/build_serve.sh
-./build-host/pocketrt-serve --model models/Qwen3-0.6B-Q8_0.gguf --port 8080 --no-think
+./build-host/pocketrt-serve --model models/Qwen3-0.6B-Q8_0.gguf --ctx 131072 --kv auto --port 8080 --no-think
 ```
 
 更多信息见 [MODELS.md](MODELS.md)（官方模型清单）、[BENCHMARK_REPORT.md](BENCHMARK_REPORT.md)（完整报告）、[../plan.md](../plan.md)（架构设计）与 [../CONTRIBUTING.md](../CONTRIBUTING.md)（协作规范）。

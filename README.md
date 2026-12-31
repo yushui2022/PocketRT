@@ -13,7 +13,7 @@
   <a href="https://github.com/yushui2022/PocketRT/releases/latest"><img src="https://img.shields.io/badge/Releases-v0.2.0_(APK_%7C_IPA_%7C_SDK)-2563eb?style=flat-square" alt="Releases"></a>
   <a href="docs/BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/iOS_arm64_Delta-+464.6_KB-b04322?style=flat-square" alt="iOS Binary Delta"></a>
   <a href="docs/BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/Android_AAR-423_KB-0d9488?style=flat-square" alt="Android AAR Size"></a>
-  <img src="https://img.shields.io/badge/Oracle_Suite-14%2F14_PASS-16a34a?style=flat-square" alt="14/14 Oracle PASS">
+  <img src="https://img.shields.io/badge/Oracle_Suite-15%2F15_PASS-16a34a?style=flat-square" alt="15/15 Oracle PASS">
   <img src="https://img.shields.io/badge/Targets-iOS_16%2B_%7C_Android_8%2B_%7C_macOS_%7C_Linux-475569?style=flat-square" alt="Platforms">
 </p>
 
@@ -35,7 +35,7 @@
 
 **PocketRT** is a standalone, MIT-licensed C++20 inference runtime and native SDK (`Swift Package` + `Android AAR`) for embedding **0.5B–2B Vision-Language & Tool-Calling models** (`Qwen3-VL`, `MiniCPM-V 4.7`, `LiquidAI LFM2.5-VL`, `SmolVLM2`, `Qwen2.5/3`) and **35B-A3B Sparse MoE models** (`Qwen4-35B-A3B` `qwen4exp`, `Qwen3.5-35B-A3B` `qwen35moe`) directly inside iOS, macOS, and Android apps — including **4GB RAM legacy devices like iPhone 13**.
 
-Built from scratch (not a `llama.cpp` fork) behind a single C ABI ([`core/include/pocket_rt.h`](core/include/pocket_rt.h)), PocketRT combines a **tiny binary delta (`+464.6 KB` iOS via zlib-packed MSL / `411.4 KB` Android AAR / `993 KB` Android Showcase APK)**, **whole-model concurrent Apple Metal LLM + 4-VLM Vision (`forward_vit_block_graph`) + Qwen4 `blk.40` native MTP (`+42.6%`) & 32K QSA sparse attention + Adreno/Mali Vulkan GPU graphs**, **runtime `ARMv8.6/v9 8×8 BFMMLA` (`365 GFLOPS`) + 4-row `SDOT` + 2-barrier `Q2_K`/`Q3_K` CPU MoE** (running 35B-A3B live on 16GB Android phones!), **zero-blocking async 16-Core CoreML ANE vision offload**, and **Jump-Ahead structured JSON extraction** with strictly zero network access inside the runtime.
+Built from scratch (not a `llama.cpp` fork) behind a single C ABI ([`core/include/pocket_rt.h`](core/include/pocket_rt.h)), PocketRT combines a **tiny binary delta (`+464.6 KB` iOS via zlib-packed MSL / `425 KB` Android AAR / `1.1 MB` Android Showcase APK)**, **whole-model concurrent Apple Metal LLM + 4-VLM Vision (`forward_vit_block_graph`) + Qwen4 `blk.40` native MTP (`+42.6%`) & 128K QSA sparse attention + Adreno/Mali Vulkan GPU graphs**, **runtime `ARMv8.6/v9 8×8 BFMMLA` (`365 GFLOPS`) + 4-row `SDOT` + 2-barrier `Q2_K`/`Q3_K` CPU MoE** (running 35B-A3B live on 16GB Android phones!), **zero-blocking async 16-Core CoreML ANE vision offload**, and **Jump-Ahead structured JSON extraction** with strictly zero network access inside the runtime.
 
 ---
 
@@ -86,10 +86,10 @@ Measured live on the same physical **4GB iPhone 13 (`iPhone14,5`, Apple A15, iOS
 
 ## Key Capabilities
 
-- **3-Layer Mobile KV Cache Stack (`4 + 1 + 3` Orthogonal Architecture)**:
-  - **Layer 4 — Demand-Paged Memory Base**: 16KB page-aligned anonymous `mmap` KV pool (`16K–32K` virtual ctx) with OS page reclaim (`MADV_FREE_REUSABLE` / `MADV_DONTNEED`) wired to iOS memory warnings & Android `onTrimMemory`.
-  - **Layer 1 — `Turbo3` Hadamard-Rotated 3.5-bit Lloyd-Max KV (`PRT_KV_QUANT_TURBO3`)**: Deterministic Randomized Fast Walsh-Hadamard Transform (`RHT`) + closed-form Least-Squares optimal scale refit (`14 B / 32 elems` = **4.57×** smaller than FP16, **-58.8%** vs `Q8_0`, **-22.2%** vs `Q4_0`, and **2.52× lower dot-product RMSE** than `Q4_0` under `25×` attention channel outliers). Native SIMD-32 Metal shaders (`prt_qk_norm_rope_kv` / `prt_gqa_attn` / `prt_gqa_flash_prefill` / `prt_gqa_attn_qsa`) + Arm64 `vqtbl1q_s8` + `SDOT` hardware kernels (`Ref == NEON == Metal` bit-exact, `0` decode heap allocations).
-  - **Layer 3 — Persistent `.kvsnap` Snapshots + Automatic LCP Prefix Reuse**: Active-only atomic `.kvsnap` (`PKVS` v2 with 64-bit model fingerprint & FNV-1a integrity check; `0.97 ms` restore, `-58.4%` smaller in `Turbo3`) plus automatic Longest-Common-Prefix KV reuse (**`9.29×`** prefill speedup on shared system prompts & multi-turn OpenAI API calls), wired into both Android & iOS Showcase apps for instant session switching and cold-restart resume.
+- **3-Layer Mobile KV Cache Stack (`4 + 1 + 3` Orthogonal Architecture) — Up to 128K (`131,072` tok) Context**:
+  - **Layer 4 — Demand-Paged 128K Memory Base + YaRN RoPE**: 16KB page-aligned anonymous `mmap` KV pool (`16K–128K` virtual ctx, faulting `0` physical RAM until written) with native GGUF `rope.scaling.*` & automatic **YaRN NTK-by-parts RoPE** (`mscale^2` attention scaling across Ref, NEON, Metal, and Qwen4 QSA 128K) + OS page reclaim (`MADV_FREE_REUSABLE` / `MADV_DONTNEED`) wired to iOS memory warnings & Android `onTrimMemory`.
+  - **Layer 1 — `Turbo3` Hadamard-Rotated 3.5-bit Lloyd-Max KV (`PRT_KV_QUANT_TURBO3`, Auto-Selected at ≥64K)**: Deterministic Randomized Fast Walsh-Hadamard Transform (`RHT`) + closed-form Least-Squares optimal scale refit (`14 B / 32 elems` = **4.57×** smaller than FP16, **-58.8%** vs `Q8_0`, **-22.2%** vs `Q4_0`, **168 MB at 128K** for 6-attn-layer 1B models, and **2.52× lower dot-product RMSE** than `Q4_0` under `25×` attention channel outliers). Native SIMD-32 Metal shaders (`prt_qk_norm_rope_kv` / `prt_gqa_attn` / `prt_gqa_flash_prefill` / `prt_gqa_attn_qsa`) + Arm64 `vqtbl1q_s8` + `SDOT` hardware kernels (`Ref == NEON == Metal` bit-exact, `0` decode heap allocations).
+  - **Layer 3 — Persistent `.kvsnap` Snapshots + Automatic LCP Prefix Reuse**: Active-only atomic `.kvsnap` (`PKVS` v2 with 64-bit model fingerprint & FNV-1a integrity check; `0.90 ms` restore, `-58.4%` smaller in `Turbo3`) plus automatic Longest-Common-Prefix KV reuse (**`9.22×–9.29×`** prefill speedup on shared system prompts & multi-turn OpenAI API calls), wired into `pocketrt-serve` and both Android & iOS Showcase apps (`Context: Auto / 8K / 32K / 128K`).
 - **Cross-Platform Vendor-Native Core**: Apple Metal, Accelerate AMX, CoreML 16-Core ANE, runtime `FEAT_DotProd` / `AT_HWCAP` Arm64 4-row `SDOT` + `AT_HWCAP2` `ARMv8.6/v9 8×8 BFMMLA` (`365 GFLOPS`), 24 embedded Vulkan 1.1+ SPIR-V shaders (with dynamic `dlopen` — zero hard `libvulkan.so` dependency — covering Dense, `LFM2.5`, and `Qwen3-VL` `Q4_K`/`Q6_K`/`Q4_0 KV`/`3D IMRoPE`), and an optional Qualcomm QNN Hexagon HTP plugin.
 - **Structured JSON & Tool Calling**: Jump-Ahead Compressed FSM skips deterministic JSON syntax tokens and evaluates only FSM-allowed rows in the LM head (`matvec_rows`), producing 100% schema-valid output (`Swift Codable` / `Kotlin Serializable`).
 - **Production Hardening & Zero-Network Core**: Crash-proof GGUF bounds/OOM/recursion validation, Attention-Sink sliding window, atomic `cancel()`, oversized image clamping, and strictly zero network access inside `core/` & `backends/`. Optional opt-in on-device OpenAI-compatible API server (`127.0.0.1:8080`, JSON + SSE) lives strictly in the Showcase app layer (`apps/`). Official verified GGUF links and CN mirrors live in [docs/MODELS.md](docs/MODELS.md).
@@ -133,7 +133,7 @@ PocketEngine(
 ## Build, Showcase App & Reproduce Benchmarks
 
 ```bash
-# 1. Run 14-part numerical oracle (including Turbo3 Hadamard KV, .kvsnap, Auto-LCP, Qwen4-35B-A3B & hostile GGUF fuzzing), 5-stage roofline benchmark, and Swift XCTests:
+# 1. Run 15-part numerical oracle (including 128K demand-paged Turbo3 + Auto-YaRN RoPE, .kvsnap, Auto-LCP, Qwen4-35B-A3B & hostile GGUF fuzzing), 5-stage roofline benchmark, and Swift XCTests:
 ./scripts/run_tests_and_bench.sh
 
 # 2. Reproduce PocketRT vs. llama.cpp head-to-head on your Mac:
@@ -152,9 +152,9 @@ python3 tools/export_coreml_ane.py --mmproj mmproj.gguf --out Vision_ANE.mlpacka
 # 6. Build Android arm64-v8a AAR (411.4 KB, 16KB aligned) + 993 KB native Android Showcase APK & run ADB verification:
 ./scripts/build_android_aar.sh && ./scripts/build_android_showcase_apk.sh && ./scripts/run_on_android.sh --models-dir /path/to/ggufs
 
-# 7. Optional standalone zero-dependency local OpenAI-compatible server (775 KB, strictly outside zero-network Core SDK):
+# 7. Optional standalone zero-dependency local OpenAI-compatible server (793 KB, 128K + Turbo3 + Auto-LCP, strictly outside zero-network Core SDK):
 ./scripts/build_serve.sh
-./build-host/pocketrt-serve --model models/Qwen3-0.6B-Q8_0.gguf --port 8080 --no-think
+./build-host/pocketrt-serve --model models/Qwen3-0.6B-Q8_0.gguf --ctx 131072 --kv auto --port 8080 --no-think
 ```
 
 See [docs/MODELS.md](docs/MODELS.md) for verified model downloads, [docs/BENCHMARK_REPORT.md](docs/BENCHMARK_REPORT.md) for full telemetry, [plan.md](plan.md) for architecture design, and [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines.

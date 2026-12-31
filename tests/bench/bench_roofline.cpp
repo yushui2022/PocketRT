@@ -277,8 +277,8 @@ int main() {
                                            a_out.data(), 1, ctx - 1u, n_heads, n_kv, hd, attn_scale, kv, arena);
             }
             const double ms = ms_between(t0, Clock::now()) / kIters;
-            std::printf("  %-28s : %5.2f MB/4K (%4.1f%%) | %6.3f ms/layer decode attn\n",
-                        bm.name, mb, (mb / q8_mb) * 100.0, ms);
+            std::printf("  %-28s : %5.2f MB/4K | %5.1f MB/128K (%4.1f%%) | %6.3f ms/layer decode attn\n",
+                        bm.name, mb, mb * 32.0, (mb / q8_mb) * 100.0, ms);
         }
     }
 

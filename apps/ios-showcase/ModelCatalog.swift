@@ -52,6 +52,7 @@ final class EngineManager: ObservableObject {
     @Published var skipThinking: Bool = true
     @Published var enableSpeculative: Bool = true
     @Published var kvQuantMode: UInt32 = 0 // 0=AUTO, 1=Q8_0, 2=Q4_0, 3=TURBO3
+    @Published var maxContextOverride: UInt32 = 0 // 0=Auto, 8192=8K, 32768=32K, 131072=128K
     @Published var temperature: Float = 0.0
     @Published var systemPrompt: String = ""
     @Published var isLoadingModel: Bool = false
@@ -75,6 +76,15 @@ final class EngineManager: ObservableObject {
         var sessionPtr: OpaquePointer?
         var loadedWithANE: Bool = false
         var loadedKVMode: UInt32 = 0
+        var loadedMaxContext: UInt32 = 0
+    }
+
+    static func formatTokCount(_ n: UInt32) -> String {
+        if n >= 1024 {
+            if n % 1024 == 0 { return "\(n / 1024)K" }
+            return String(format: "%.1fK", Double(n) / 1024.0)
+        }
+        return "\(n)"
     }
     private let worker = DispatchQueue(label: "org.pocketrt.showcase.worker", qos: .userInitiated)
     private let native = NativeHolder()
@@ -229,13 +239,13 @@ final class EngineManager: ObservableObject {
         let known: [(id: String, name: String, badge: String, gguf: String, mmproj: String?, ane: String?)] = [
             ("lfm25-vl", "LFM2.5-VL-450M", "450M · 110 tok/s", "LFM2.5-VL-450M-Q4_0.gguf", "mmproj-LFM2.5-VL-450m-F16.gguf", "LFM25_ViT_512_ANE.mlmodelc"),
             ("smolvlm2", "SmolVLM2-500M", "500M · 99 tok/s", "SmolVLM2-500M-Video-Instruct-Q8_0.gguf", "mmproj-SmolVLM2-500M-Video-Instruct-f16.gguf", "SmolVLM2_ViT_512_ANE.mlmodelc"),
-            ("minicpmv47", "MiniCPM-V-4.7-1B", "1B · 16K-32K OCR", "MiniCPM-V-4_7-1B-Q4_0.gguf", "mmproj-model-f16.gguf", "MiniCPMV47_ViT_448_ANE.mlmodelc"),
+            ("minicpmv47", "MiniCPM-V-4.7-1B", "1B · up to 128K OCR", "MiniCPM-V-4_7-1B-Q4_0.gguf", "mmproj-model-f16.gguf", "MiniCPMV47_ViT_448_ANE.mlmodelc"),
             ("qwen3vl2b", "Qwen3-VL-2B", "2B · Q4 KV 4K", "Qwen3VL-2B-Instruct-Q4_K_M.gguf", "mmproj-Qwen3VL-2B-Instruct-F16.gguf", "Qwen3VL_2B_ViT_448_ANE.mlmodelc"),
             ("qwen25-05b", "Qwen2.5-0.5B", "0.5B Text", "qwen2.5-0.5b-instruct-q4_0.gguf", nil, nil),
             ("qwen3-06b", "Qwen3-0.6B", "0.6B Text", "Qwen3-0.6B-Q8_0.gguf", nil, nil),
             ("minicpm5-1b", "MiniCPM5-1B", "1B Text", "MiniCPM5-1B-Q8_0.gguf", nil, nil),
             ("qwen35-35b-q2", "Qwen3.5-35B-A3B", "35B MoE · Q2_K", "Qwen3.5-35B-A3B-Q2_K.gguf", nil, nil),
-            ("qwen4-35b-q4", "Qwen4-35B-A3B", "35B MoE · QSA 32K + MTP", "Qwen4-35B-A3B-Q4_0.gguf", nil, nil)
+            ("qwen4-35b-q4", "Qwen4-35B-A3B", "35B MoE · QSA 128K + MTP", "Qwen4-35B-A3B-Q4_0.gguf", nil, nil)
         ]
 
         var found: [LocalModelEntry] = []
@@ -308,12 +318,14 @@ final class EngineManager: ObservableObject {
     func ensureLoaded(_ model: LocalModelEntry) async -> Bool {
         let wantANE = useANE && model.hasANE
         if loadedModelID == model.id && native.enginePtr != nil && native.sessionPtr != nil &&
-            native.loadedWithANE == wantANE && native.loadedKVMode == kvQuantMode {
+            native.loadedWithANE == wantANE && native.loadedKVMode == kvQuantMode &&
+            native.loadedMaxContext == maxContextOverride {
             return true
         }
         isLoadingModel = true
         statusLine = "Loading \(model.displayName)\(wantANE ? " + 16-Core ANE" : "")..."
         let kvMode = kvQuantMode
+        let ctxOverride = maxContextOverride
         let holder = native
 
         let ok: Bool = await withCheckedContinuation { cont in
@@ -323,7 +335,8 @@ final class EngineManager: ObservableObject {
 
                 var cfg = prt_default_engine_config()
                 cfg.backend = PRT_BACKEND_AUTO
-                cfg.memory_tier = PRT_MEM_TIER_4GB_STRICT
+                cfg.memory_tier = PRT_MEM_TIER_AUTO
+                cfg.max_context_tokens = ctxOverride
                 cfg.kv_quant = prt_kv_quant_t(rawValue: kvMode)
                 cfg.vision_accel = wantANE ? PRT_VISION_ACCEL_COREML_ANE : PRT_VISION_ACCEL_AUTO
 
@@ -359,6 +372,7 @@ final class EngineManager: ObservableObject {
                 holder.sessionPtr = rawS
                 holder.loadedWithANE = wantANE
                 holder.loadedKVMode = kvMode
+                holder.loadedMaxContext = ctxOverride
                 cont.resume(returning: true)
             }
         }

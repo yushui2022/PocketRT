@@ -875,4 +875,37 @@ inline void quantize_row_q3_K(const float* src, BlockQ3_K* dst, size_t n) noexce
     }
 }
 
+// ── RoPE Frequency Scaling (Linear PI & YaRN NTK-by-parts, bit-exact with Metal MSL) ──
+// scaling_type: 0 = none, 1 = linear, 2 = yarn (Peng et al. 2023 / HF / llama.cpp).
+inline float rope_yarn_mscale(uint32_t scaling_type, float factor) noexcept {
+    if (scaling_type == 2u && factor > 1.0f) {
+        return 1.0f + 0.1f * std::log(factor);
+    }
+    return 1.0f;
+}
+
+inline float rope_inv_freq(
+    uint32_t i,
+    uint32_t rope_dims,
+    float theta,
+    uint32_t scaling_type,
+    float factor,
+    uint32_t orig_ctx
+) noexcept {
+    const float base = std::pow(theta, -2.0f * static_cast<float>(i) / static_cast<float>(rope_dims));
+    if (scaling_type == 0u || factor <= 1.0f) return base;
+    if (scaling_type == 1u) return base / factor;
+    // YaRN NTK-by-parts ramp between beta_fast = 32 and beta_slow = 1 rotations over orig_ctx.
+    constexpr float kTwoPi    = 6.28318530717958647692f;
+    constexpr float kBetaFast = 32.0f;
+    constexpr float kBetaSlow = 1.0f;
+    const float l_orig   = static_cast<float>(orig_ctx > 0u ? orig_ctx : 4096u);
+    const float log_base = 2.0f * std::log(theta);
+    const float d_f      = static_cast<float>(rope_dims);
+    const float low  = std::max(0.0f, std::floor(d_f * std::log(l_orig / (kBetaFast * kTwoPi)) / log_base));
+    const float high = std::min(d_f - 1.0f, std::ceil(d_f * std::log(l_orig / (kBetaSlow * kTwoPi)) / log_base));
+    const float ramp = std::clamp((static_cast<float>(i) - low) / std::max(high - low, 1e-3f), 0.0f, 1.0f);
+    return base * (1.0f - ramp) + (base / factor) * ramp;
+}
+
 } // namespace pocketrt

@@ -49,6 +49,9 @@ struct QkRopeKvParamsHost {
     uint32_t batch_m, start_pos, nh, nkv, hd, rope_dims, rope_base, flags;
     int32_t sec0, sec1, sec2, sect_dims;
     float theta, eps;
+    uint32_t rope_scaling_type, rope_orig_ctx;
+    float rope_scaling_factor;
+    uint32_t _pad0;
 };
 struct GqaParamsHost {
     uint64_t k_layer_off, v_layer_off;
@@ -101,11 +104,16 @@ struct QsaKpoolParamsHost {
     uint32_t p_first, n_new, kpool, idx_dim, rope_dims;
     int32_t  rope_delta;
     float theta, eps;
+    uint32_t rope_scaling_type, rope_orig_ctx;
+    float rope_scaling_factor;
+    uint32_t _pad0;
 };
 struct QsaQnormParamsHost {
     uint64_t qn_off;
     uint32_t batch_m, idx_nh, idx_dim, rope_dims, rope_base;
     float theta, eps;
+    uint32_t rope_scaling_type, rope_orig_ctx;
+    float rope_scaling_factor;
 };
 struct QsaTopkParamsHost {
     uint64_t pool_layer_off;
@@ -735,7 +743,8 @@ public:
         const uint32_t kv_mode = rp.kv_cache->is_turbo3_kv() ? 2u : (rp.kv_cache->is_q4_kv() ? 1u : 0u);
         const uint64_t kv_layer_stride = rp.kv_cache->raw_kv_layer_stride_bytes();
         const uint64_t kv_half_bytes   = rp.kv_cache->raw_kv_half_bytes();
-        const float attn_scale = 1.0f / std::sqrt(static_cast<float>(hd));
+        const float attn_scale = (gd.rope_yarn_attn_factor * gd.rope_yarn_attn_factor) /
+                                 std::sqrt(static_cast<float>(hd));
 
         auto* sb_bytes = static_cast<uint8_t*>([graph_scratch_ contents]);
         std::memcpy(sb_bytes + L.x, rp.input_embeds, size_t(M) * h * sizeof(float));
@@ -1125,7 +1134,8 @@ public:
                     woff(qn), woff(kn), kl_off, vl_off,
                     M, rp.start_pos, nh, nkv, hd, rdims, rp.rope_base, flg,
                     gd.mrope_sections[0], gd.mrope_sections[1], gd.mrope_sections[2], sect_d,
-                    gd.rope_theta, gd.rms_eps
+                    gd.rope_theta, gd.rms_eps,
+                    gd.rope_scaling_type, gd.rope_orig_ctx, gd.rope_scaling_factor, 0u
                 };
                 [enc setComputePipelineState:pso_qk_rope_kv_];
                 [enc setBuffer:graph_scratch_ offset:q_src_off atIndex:0];
@@ -1154,7 +1164,8 @@ public:
                     if (qsa_need_sparse) {
                         QsaQnormParamsHost qnp {
                             woff(qsa_lw->index_q_norm), M, gd.indexer_n_head, gd.indexer_head_size,
-                            rdims, rp.rope_base, gd.rope_theta, gd.rms_eps
+                            rdims, rp.rope_base, gd.rope_theta, gd.rms_eps,
+                            gd.rope_scaling_type, gd.rope_orig_ctx, gd.rope_scaling_factor
                         };
                         [enc setComputePipelineState:pso_qsa_qnorm_];
                         [enc setBuffer:graph_scratch_ offset:L.qsa_q atIndex:0];
@@ -1171,7 +1182,8 @@ public:
                         QsaKpoolParamsHost kpp {
                             qsa_raw_off, qsa_pool_off, woff(qsa_lw->index_k_norm),
                             p_first, p_end - p_first, gd.indexer_kpool, gd.indexer_head_size,
-                            rdims, rope_delta, gd.rope_theta, gd.rms_eps
+                            rdims, rope_delta, gd.rope_theta, gd.rms_eps,
+                            gd.rope_scaling_type, gd.rope_orig_ctx, gd.rope_scaling_factor, 0u
                         };
                         [enc setComputePipelineState:pso_qsa_kpool_];
                         [enc setBuffer:qsa_buf     offset:0 atIndex:0];
@@ -1692,7 +1704,8 @@ public:
         const uint32_t kv_mode = mp.kv_cache->is_turbo3_kv() ? 2u : (mp.kv_cache->is_q4_kv() ? 1u : 0u);
         const uint64_t kv_layer_stride = mp.kv_cache->raw_kv_layer_stride_bytes();
         const uint64_t kv_half_bytes   = mp.kv_cache->raw_kv_half_bytes();
-        const float attn_scale = 1.0f / std::sqrt(static_cast<float>(hd));
+        const float attn_scale = (gd.rope_yarn_attn_factor * gd.rope_yarn_attn_factor) /
+                                 std::sqrt(static_cast<float>(hd));
         const int out_slot = tensor_type_to_slot(gd.output_weight.type);
 
         id<MTLComputePipelineState> gqa_pso       = get_gqa_pso(hd);
@@ -1888,7 +1901,8 @@ public:
                 woff(ml.q_norm), woff(ml.k_norm), kl_off, vl_off,
                 M, mp.start_pos, nh, nkv, hd, rdims, mp.rope_base, flg,
                 gd.mrope_sections[0], gd.mrope_sections[1], gd.mrope_sections[2], 32,
-                gd.rope_theta, gd.rms_eps
+                gd.rope_theta, gd.rms_eps,
+                gd.rope_scaling_type, gd.rope_orig_ctx, gd.rope_scaling_factor, 0u
             };
             [enc setComputePipelineState:pso_qk_rope_kv_];
             [enc setBuffer:graph_scratch_ offset:L.big   atIndex:0];
@@ -1911,7 +1925,11 @@ public:
                 [enc setBytes:&krp length:sizeof(krp) atIndex:2];
                 [enc dispatchThreadgroups:MTLSizeMake((M * gd.indexer_head_size + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 if (need_qsa_sparse) {
-                    QsaQnormParamsHost qnp { woff(ml.index_q_norm), M, gd.indexer_n_head, gd.indexer_head_size, rdims, mp.rope_base, gd.rope_theta, gd.rms_eps };
+                    QsaQnormParamsHost qnp {
+                        woff(ml.index_q_norm), M, gd.indexer_n_head, gd.indexer_head_size,
+                        rdims, mp.rope_base, gd.rope_theta, gd.rms_eps,
+                        gd.rope_scaling_type, gd.rope_orig_ctx, gd.rope_scaling_factor
+                    };
                     [enc setComputePipelineState:pso_qsa_qnorm_];
                     [enc setBuffer:graph_scratch_ offset:L.qsa_q atIndex:0];
                     [enc setBuffer:graph_wbuf_    offset:0       atIndex:1];
@@ -1926,7 +1944,8 @@ public:
                         qsa_raw_off, qsa_pool_off, woff(ml.index_k_norm),
                         p_first, p_end - p_first, gd.indexer_kpool, gd.indexer_head_size,
                         rdims, static_cast<int32_t>(mp.rope_base) - static_cast<int32_t>(mp.start_pos),
-                        gd.rope_theta, gd.rms_eps
+                        gd.rope_theta, gd.rms_eps,
+                        gd.rope_scaling_type, gd.rope_orig_ctx, gd.rope_scaling_factor, 0u
                     };
                     [enc setComputePipelineState:pso_qsa_kpool_];
                     [enc setBuffer:qsa_buf     offset:0 atIndex:0];
@@ -2714,8 +2733,10 @@ public:
     void layernorm(const float* x, const float* weight, const float* bias, float* y, uint32_t batch_m, uint32_t dim, float eps) override {
         fallback_->layernorm(x, weight, bias, y, batch_m, dim, eps);
     }
-    void rope_inplace(float* qk, uint32_t batch_m, uint32_t num_heads, uint32_t head_dim, const uint32_t* pos_ids, float rope_theta, bool neox_style) override {
-        fallback_->rope_inplace(qk, batch_m, num_heads, head_dim, pos_ids, rope_theta, neox_style);
+    void rope_inplace(float* qk, uint32_t batch_m, uint32_t num_heads, uint32_t head_dim, const uint32_t* pos_ids, float rope_theta, bool neox_style,
+                      uint32_t rope_scaling_type = 0, float rope_scaling_factor = 1.0f, uint32_t rope_orig_ctx = 0) override {
+        fallback_->rope_inplace(qk, batch_m, num_heads, head_dim, pos_ids, rope_theta, neox_style,
+                                rope_scaling_type, rope_scaling_factor, rope_orig_ctx);
     }
     void swiglu(const float* gate, const float* up, float* out, uint32_t n) override {
         fallback_->swiglu(gate, up, out, n);
@@ -3075,6 +3096,7 @@ private:
 
     id<MTLBuffer> bind_nocopy_cached(void* ptr, size_t byte_len) {
         if (!ptr || byte_len == 0 || !device_) return nil;
+        if (byte_len > static_cast<size_t>([device_ maxBufferLength])) return nil;
         for (const auto& e : nocopy_cache_) {
             if (e.ptr == ptr && e.len == byte_len) return e.buf;
         }
