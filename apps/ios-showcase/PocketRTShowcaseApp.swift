@@ -4,6 +4,8 @@ import UniformTypeIdentifiers
 @main
 struct PocketRTShowcaseApp: App {
     @StateObject private var engine = EngineManager()
+    @StateObject private var chatStore = ChatStore()
+    @StateObject private var apiServer = LocalApiServer()
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @State private var showModelsSheet = false
@@ -74,6 +76,11 @@ struct PocketRTShowcaseApp: App {
             .background(AppColors.bg.ignoresSafeArea())
             .preferredColorScheme(.light)
             .environmentObject(engine)
+            .environmentObject(chatStore)
+            .environmentObject(apiServer)
+            .onAppear {
+                apiServer.attach(engine: engine)
+            }
             .sheet(isPresented: $showModelsSheet) {
                 ModelPickerSheet()
                     .environmentObject(engine)

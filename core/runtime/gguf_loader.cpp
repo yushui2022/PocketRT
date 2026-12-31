@@ -39,7 +39,8 @@ struct ByteCursor {
     }
 };
 
-bool skip_or_parse_value(ByteCursor& cur, GGUFMetaType vtype, GGUFScalarOrVec* out_val) {
+bool skip_or_parse_value(ByteCursor& cur, GGUFMetaType vtype, GGUFScalarOrVec* out_val, int depth = 0) {
+    if (depth > 8) return false;
     switch (vtype) {
         case GGUFMetaType::UINT8: {
             uint8_t v = 0;
@@ -118,7 +119,17 @@ bool skip_or_parse_value(ByteCursor& cur, GGUFMetaType vtype, GGUFScalarOrVec* o
             uint64_t count = 0;
             if (!cur.read(elem_type_raw) || !cur.read(count)) return false;
             auto elem_type = static_cast<GGUFMetaType>(elem_type_raw);
-            if (count > (1ULL << 26)) return false;
+            const uint64_t rem = static_cast<uint64_t>(cur.end - cur.ptr);
+            uint64_t min_elem_bytes = 1;
+            switch (elem_type) {
+                case GGUFMetaType::UINT8: case GGUFMetaType::INT8: case GGUFMetaType::BOOL: min_elem_bytes = 1; break;
+                case GGUFMetaType::UINT16: case GGUFMetaType::INT16: min_elem_bytes = 2; break;
+                case GGUFMetaType::UINT32: case GGUFMetaType::INT32: case GGUFMetaType::FLOAT32: min_elem_bytes = 4; break;
+                case GGUFMetaType::UINT64: case GGUFMetaType::INT64: case GGUFMetaType::FLOAT64: case GGUFMetaType::STRING: min_elem_bytes = 8; break;
+                case GGUFMetaType::ARRAY: min_elem_bytes = 12; break;
+                default: return false;
+            }
+            if (count > (1ULL << 26) || count > rem / min_elem_bytes) return false;
 
             if (elem_type == GGUFMetaType::STRING && out_val) {
                 std::vector<std::string> arr;
@@ -136,7 +147,7 @@ bool skip_or_parse_value(ByteCursor& cur, GGUFMetaType vtype, GGUFScalarOrVec* o
                 arr.reserve(static_cast<size_t>(count));
                 for (uint64_t i = 0; i < count; ++i) {
                     GGUFScalarOrVec item;
-                    if (!skip_or_parse_value(cur, elem_type, &item)) return false;
+                    if (!skip_or_parse_value(cur, elem_type, &item, depth + 1)) return false;
                     arr.push_back(static_cast<float>(std::get<double>(item)));
                 }
                 *out_val = std::move(arr);
@@ -151,7 +162,7 @@ bool skip_or_parse_value(ByteCursor& cur, GGUFMetaType vtype, GGUFScalarOrVec* o
                 arr.reserve(static_cast<size_t>(count));
                 for (uint64_t i = 0; i < count; ++i) {
                     GGUFScalarOrVec item;
-                    if (!skip_or_parse_value(cur, elem_type, &item)) return false;
+                    if (!skip_or_parse_value(cur, elem_type, &item, depth + 1)) return false;
                     if (auto* u = std::get_if<uint64_t>(&item)) arr.push_back(static_cast<int64_t>(*u));
                     else if (auto* s = std::get_if<int64_t>(&item)) arr.push_back(*s);
                     else if (auto* b = std::get_if<bool>(&item)) arr.push_back(*b ? 1 : 0);
@@ -160,7 +171,7 @@ bool skip_or_parse_value(ByteCursor& cur, GGUFMetaType vtype, GGUFScalarOrVec* o
                 return true;
             }
             for (uint64_t i = 0; i < count; ++i) {
-                if (!skip_or_parse_value(cur, elem_type, nullptr)) return false;
+                if (!skip_or_parse_value(cur, elem_type, nullptr, depth + 1)) return false;
             }
             return true;
         }
@@ -238,6 +249,12 @@ prt_status_t GGUFModelFile::open_mmap(const char* path) {
         close();
         return PRT_ERR_CORRUPT_GGUF;
     }
+    const uint64_t header_rem = static_cast<uint64_t>(cur.end - cur.ptr);
+    if (n_tensors > 1000000ULL || n_kv > 1000000ULL ||
+        n_tensors > header_rem / 16 || n_kv > header_rem / 12) {
+        close();
+        return PRT_ERR_CORRUPT_GGUF;
+    }
     version_ = version;
     alignment_ = 32;
 
@@ -249,13 +266,13 @@ prt_status_t GGUFModelFile::open_mmap(const char* path) {
             return PRT_ERR_CORRUPT_GGUF;
         }
         GGUFScalarOrVec val;
-        if (!skip_or_parse_value(cur, static_cast<GGUFMetaType>(vtype_raw), &val)) {
+        if (!skip_or_parse_value(cur, static_cast<GGUFMetaType>(vtype_raw), &val, 0)) {
             close();
             return PRT_ERR_CORRUPT_GGUF;
         }
         if (key == "general.alignment") {
             if (auto* u = std::get_if<uint64_t>(&val)) {
-                if (*u > 0 && ((*u & (*u - 1)) == 0)) alignment_ = *u;
+                if (*u > 0 && *u <= (1ULL << 20) && ((*u & (*u - 1)) == 0)) alignment_ = *u;
             }
         }
         metadata_.emplace(std::move(key), std::move(val));
@@ -265,15 +282,21 @@ prt_status_t GGUFModelFile::open_mmap(const char* path) {
     parsed_tensors.reserve(static_cast<size_t>(n_tensors));
     for (uint64_t i = 0; i < n_tensors; ++i) {
         TensorView tv;
-        if (!cur.read_string(tv.name) || !cur.read(tv.n_dims) || tv.n_dims > 4) {
+        if (!cur.read_string(tv.name) || !cur.read(tv.n_dims) || tv.n_dims == 0 || tv.n_dims > 4) {
             close();
             return PRT_ERR_CORRUPT_GGUF;
         }
+        uint64_t ne = 1;
         for (uint32_t d = 0; d < tv.n_dims; ++d) {
             if (!cur.read(tv.dims[d]) || tv.dims[d] == 0) {
                 close();
                 return PRT_ERR_CORRUPT_GGUF;
             }
+            if (tv.dims[d] > UINT64_MAX / ne) {
+                close();
+                return PRT_ERR_CORRUPT_GGUF;
+            }
+            ne *= tv.dims[d];
         }
         uint32_t ttype_raw = 0;
         if (!cur.read(ttype_raw) || !cur.read(tv.offset_from_data)) {
@@ -299,9 +322,8 @@ prt_status_t GGUFModelFile::open_mmap(const char* path) {
                 close();
                 return PRT_ERR_UNSUPPORTED_QUANT;
         }
-        const uint64_t ne = tv.num_elements();
         const size_t blk_elems = tensor_type_block_elements(tv.type);
-        if (ne % blk_elems != 0) {
+        if (ne == 0 || ne > (1ULL << 40) || (ne % blk_elems) != 0) {
             close();
             return PRT_ERR_CORRUPT_GGUF;
         }
@@ -311,7 +333,17 @@ prt_status_t GGUFModelFile::open_mmap(const char* path) {
 
     const size_t header_end = static_cast<size_t>(cur.ptr - base_u8);
     const size_t align = static_cast<size_t>(alignment_);
-    const size_t data_offset = (header_end + align - 1) & ~(align - 1);
+    if (header_end > fsize || align == 0 || header_end > fsize - (align - 1)) {
+        // Compute aligned offset safely without wraparound
+        const size_t rem_align = header_end % align;
+        const size_t pad = rem_align == 0 ? 0 : (align - rem_align);
+        if (pad > fsize - header_end) {
+            close();
+            return PRT_ERR_CORRUPT_GGUF;
+        }
+    }
+    const size_t rem_align = header_end % align;
+    const size_t data_offset = header_end + (rem_align == 0 ? 0 : (align - rem_align));
     if (data_offset > fsize) {
         close();
         return PRT_ERR_CORRUPT_GGUF;
@@ -321,7 +353,8 @@ prt_status_t GGUFModelFile::open_mmap(const char* path) {
     tensor_data_bytes_ = fsize - data_offset;
 
     for (auto& tv : parsed_tensors) {
-        if (tv.offset_from_data + tv.byte_size > tensor_data_bytes_) {
+        if (tv.offset_from_data > tensor_data_bytes_ ||
+            tv.byte_size > tensor_data_bytes_ - tv.offset_from_data) {
             close();
             return PRT_ERR_CORRUPT_GGUF;
         }

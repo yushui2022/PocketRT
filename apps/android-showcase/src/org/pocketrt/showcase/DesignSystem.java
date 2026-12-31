@@ -15,6 +15,11 @@ import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
+import android.text.SpannableStringBuilder;
+import android.text.Spanned;
+import android.text.style.BackgroundColorSpan;
+import android.text.style.StyleSpan;
+import android.text.style.TypefaceSpan;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.MotionEvent;
@@ -23,10 +28,12 @@ import android.view.ViewGroup;
 import android.view.Window;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 
@@ -155,6 +162,221 @@ public final class DesignSystem {
                 cm.setPrimaryClip(ClipData.newPlainText(label, text));
             }
         } catch (Throwable ignored) {}
+    }
+
+    /** Lightweight native Markdown + fenced code block renderer (zero external deps). */
+    public static void renderMarkdownInto(Context ctx, LinearLayout container, String raw) {
+        if (raw == null || raw.isEmpty()) return;
+        String[] lines = raw.split("\n", -1);
+        boolean inCode = false;
+        String codeLang = "code";
+        StringBuilder codeBuf = new StringBuilder();
+        List<String> proseLines = new ArrayList<>();
+
+        for (String line : lines) {
+            String trimmed = line.trim();
+            if (trimmed.startsWith("```")) {
+                if (!inCode) {
+                    flushProseBlock(ctx, container, proseLines);
+                    proseLines.clear();
+                    inCode = true;
+                    String l = trimmed.substring(3).trim();
+                    codeLang = l.isEmpty() ? "code" : l;
+                    codeBuf.setLength(0);
+                } else {
+                    addCodeCard(ctx, container, codeLang, codeBuf.toString());
+                    inCode = false;
+                    codeLang = "code";
+                    codeBuf.setLength(0);
+                }
+            } else if (inCode) {
+                if (codeBuf.length() > 0) codeBuf.append('\n');
+                codeBuf.append(line);
+            } else {
+                proseLines.add(line);
+            }
+        }
+        if (inCode) {
+            addCodeCard(ctx, container, codeLang, codeBuf.toString());
+        } else {
+            flushProseBlock(ctx, container, proseLines);
+        }
+    }
+
+    private static void flushProseBlock(Context ctx, LinearLayout container, List<String> lines) {
+        if (lines.isEmpty()) return;
+        SpannableStringBuilder out = new SpannableStringBuilder();
+        boolean first = true;
+        for (String rawLine : lines) {
+            if (!first) out.append('\n');
+            first = false;
+            String t = rawLine.trim();
+            if (t.isEmpty()) continue;
+            if (t.startsWith("### ") || t.startsWith("## ") || t.startsWith("# ")) {
+                int cut = t.indexOf(' ') + 1;
+                int start = out.length();
+                appendInlineMarkdown(out, t.substring(cut));
+                out.setSpan(new StyleSpan(Typeface.BOLD), start, out.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            } else if (t.startsWith("- ") || t.startsWith("* ")) {
+                out.append("• ");
+                appendInlineMarkdown(out, t.substring(2));
+            } else {
+                appendInlineMarkdown(out, rawLine);
+            }
+        }
+        if (out.length() == 0) return;
+        TextView tv = text(ctx, "", AppType.BODY, AppType.W_REGULAR, AppColors.ON_SURFACE, false);
+        tv.setText(out);
+        tv.setLineSpacing(0f, 1.3f);
+        tv.setTextIsSelectable(true);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(0, 0, 0, dp(ctx, AppSpacing.S8));
+        container.addView(tv, lp);
+    }
+
+    private static void appendInlineMarkdown(SpannableStringBuilder sb, String s) {
+        int i = 0, n = s.length();
+        while (i < n) {
+            if (i + 1 < n && s.charAt(i) == '*' && s.charAt(i + 1) == '*') {
+                int end = s.indexOf("**", i + 2);
+                if (end > i + 2) {
+                    int start = sb.length();
+                    sb.append(s, i + 2, end);
+                    sb.setSpan(new StyleSpan(Typeface.BOLD), start, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                    i = end + 2;
+                    continue;
+                }
+            }
+            if (s.charAt(i) == '`') {
+                int end = s.indexOf('`', i + 1);
+                if (end > i + 1) {
+                    int start = sb.length();
+                    sb.append(s, i + 1, end);
+                    sb.setSpan(new TypefaceSpan("monospace"), start, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                    sb.setSpan(new BackgroundColorSpan(AppColors.SURFACE_HIGH), start, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                    i = end + 1;
+                    continue;
+                }
+            }
+            sb.append(s.charAt(i));
+            i++;
+        }
+    }
+
+    private static void addCodeCard(Context ctx, LinearLayout container, String lang, String code) {
+        LinearLayout box = new LinearLayout(ctx);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackground(box(ctx, AppColors.BG, AppColors.OUTLINE, AppRadius.CONTROL));
+
+        LinearLayout hdr = new LinearLayout(ctx);
+        hdr.setOrientation(LinearLayout.HORIZONTAL);
+        hdr.setGravity(Gravity.CENTER_VERTICAL);
+        hdr.setBackgroundColor(AppColors.SURFACE_HIGH);
+        hdr.setPadding(dp(ctx, AppSpacing.S12), dp(ctx, AppSpacing.S8), dp(ctx, AppSpacing.S12), dp(ctx, AppSpacing.S8));
+
+        TextView tvLang = text(ctx, lang, AppType.CAPTION, AppType.W_MEDIUM, AppColors.ON_SURFACE_VARIANT, false);
+        tvLang.setTypeface(Typeface.MONOSPACE);
+        TextView tvCopy = text(ctx, "Copy", AppType.CAPTION, AppType.W_MEDIUM, AppColors.ON_SURFACE_VARIANT, false);
+        tvCopy.setPadding(dp(ctx, AppSpacing.S8), 0, 0, 0);
+        tvCopy.setOnClickListener(v -> {
+            copyToClipboard(ctx, "Code Snippet", code);
+            tvCopy.setText("Copied");
+            tvCopy.setTextColor(AppColors.SUCCESS);
+            v.postDelayed(() -> {
+                tvCopy.setText("Copy");
+                tvCopy.setTextColor(AppColors.ON_SURFACE_VARIANT);
+            }, 1400);
+        });
+        hdr.addView(tvLang, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        hdr.addView(tvCopy);
+        box.addView(hdr);
+        box.addView(divider(ctx));
+
+        HorizontalScrollView hsv = new HorizontalScrollView(ctx);
+        hsv.setHorizontalScrollBarEnabled(false);
+        TextView tvCode = text(ctx, code, AppType.CAPTION, AppType.W_REGULAR, AppColors.ON_SURFACE, true);
+        tvCode.setTypeface(Typeface.MONOSPACE);
+        tvCode.setTextIsSelectable(true);
+        tvCode.setPadding(dp(ctx, AppSpacing.S12), dp(ctx, AppSpacing.S12), dp(ctx, AppSpacing.S12), dp(ctx, AppSpacing.S12));
+        hsv.addView(tvCode);
+        box.addView(hsv);
+
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(0, 0, 0, dp(ctx, AppSpacing.S12));
+        container.addView(box, lp);
+    }
+
+    public interface OnParamsSubmitListener {
+        void onSubmit(String systemPrompt, float temperature, int maxTokens);
+    }
+
+    /** Enterprise Light modal for Chat Generation Settings (System Prompt, Temperature, Max Tokens). */
+    public static void showChatParamsDialog(
+            Context ctx,
+            String curSystemPrompt,
+            float curTemp,
+            int curMaxTokens,
+            OnParamsSubmitListener onSubmit
+    ) {
+        Dialog dlg = new Dialog(ctx);
+        dlg.requestWindowFeature(Window.FEATURE_NO_TITLE);
+
+        LinearLayout sheet = new LinearLayout(ctx);
+        sheet.setOrientation(LinearLayout.VERTICAL);
+        sheet.setBackground(box(ctx, AppColors.SURFACE, AppColors.OUTLINE_STRONG, AppRadius.DIALOG));
+        sheet.setElevation(dp(ctx, AppSpacing.S8));
+        int p = dp(ctx, AppSpacing.S16);
+        sheet.setPadding(p, dp(ctx, AppSpacing.S24), p, p);
+
+        sheet.addView(text(ctx, "Generation Settings", AppType.TITLE, AppType.W_SEMIBOLD, AppColors.ON_SURFACE, false));
+        TextView lblSys = text(ctx, "System Prompt", AppType.LABEL, AppType.W_MEDIUM, AppColors.ON_SURFACE, false);
+        lblSys.setPadding(0, dp(ctx, AppSpacing.S16), 0, dp(ctx, AppSpacing.S8));
+        sheet.addView(lblSys);
+
+        EditText etSys = new EditText(ctx);
+        etSys.setText(curSystemPrompt != null ? curSystemPrompt : "");
+        etSys.setHint("Optional persona or system instruction...");
+        etSys.setTextColor(AppColors.ON_SURFACE);
+        etSys.setHintTextColor(AppColors.ON_SURFACE_VARIANT);
+        etSys.setTextSize(TypedValue.COMPLEX_UNIT_SP, AppType.BODY);
+        etSys.setTypeface(font(AppType.W_REGULAR));
+        etSys.setBackground(box(ctx, AppColors.BG, AppColors.OUTLINE_STRONG, AppRadius.CONTROL));
+        etSys.setPadding(dp(ctx, AppSpacing.S12), dp(ctx, AppSpacing.S12), dp(ctx, AppSpacing.S12), dp(ctx, AppSpacing.S12));
+        etSys.setMinLines(2);
+        etSys.setMaxLines(4);
+        sheet.addView(etSys, new LinearLayout.LayoutParams(dp(ctx, 304), ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        final float[] temps = {0.0f, 0.3f, 0.7f};
+        final int[] tempIdx = {curTemp < 0.15f ? 0 : (curTemp < 0.5f ? 1 : 2)};
+        final int[] maxOpts = {128, 256, 512, 1024};
+        final int[] maxIdx = {curMaxTokens <= 128 ? 0 : (curMaxTokens <= 256 ? 1 : (curMaxTokens <= 512 ? 2 : 3))};
+
+        sheet.addView(optionRow(ctx, "Temp", new String[]{"0.0", "0.3", "0.7"}, tempIdx[0], i -> tempIdx[0] = i));
+        sheet.addView(divider(ctx));
+        sheet.addView(optionRow(ctx, "Max Tok", new String[]{"128", "256", "512", "1K"}, maxIdx[0], i -> maxIdx[0] = i));
+
+        LinearLayout btnRow = new LinearLayout(ctx);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+        btnRow.setGravity(Gravity.END);
+        btnRow.setPadding(0, dp(ctx, AppSpacing.S16), 0, 0);
+        Button btnCancel = button(ctx, "Cancel", ButtonVariant.TEXT);
+        btnCancel.setOnClickListener(v -> dlg.dismiss());
+        Button btnSave = button(ctx, "Apply", ButtonVariant.FILLED);
+        btnSave.setOnClickListener(v -> {
+            dlg.dismiss();
+            if (onSubmit != null) onSubmit.onSubmit(etSys.getText().toString().trim(), temps[tempIdx[0]], maxOpts[maxIdx[0]]);
+        });
+        btnRow.addView(btnCancel);
+        LinearLayout.LayoutParams lpS = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(ctx, 48));
+        lpS.setMargins(dp(ctx, AppSpacing.S8), 0, 0, 0);
+        btnRow.addView(btnSave, lpS);
+        sheet.addView(btnRow);
+
+        dlg.setContentView(sheet);
+        if (dlg.getWindow() != null) dlg.getWindow().setBackgroundDrawable(new ColorDrawable(AppColors.TRANSPARENT));
+        dlg.show();
     }
 
     public static void attachPressFeedback(View v) {

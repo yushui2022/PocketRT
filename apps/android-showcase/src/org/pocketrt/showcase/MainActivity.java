@@ -1,11 +1,13 @@
 package org.pocketrt.showcase;
 
 import android.app.Activity;
+import android.app.Dialog;
 import android.content.Intent;
 import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -213,9 +215,13 @@ public final class MainActivity extends Activity {
     private ImportedRef importedRef = null;
 
     // Chat state
+    private ChatStore chatStore;
+    private LocalApiServer localApiServer;
     private final List<ChatMsg> chatMessages = new ArrayList<>();
     private boolean chatSkipThink = true;
     private int chatMaxTokens = 256;
+    private float chatTemperature = 0.0f;
+    private String chatSystemPrompt = "";
     private Bitmap chatPendingBitmap = null;
 
     // Extract state
@@ -262,8 +268,9 @@ public final class MainActivity extends Activity {
     private LinearLayout llHistoryCard;
 
     // Chat views
-    private TextView tvChatModelTitle;
+    private Button btnChatHistory;
     private TextView tvChatKvTag;
+    private TextView tvChatApiTag;
     private Button btnNewChat;
     private ScrollView svChat;
     private LinearLayout llChatWelcome;
@@ -274,7 +281,7 @@ public final class MainActivity extends Activity {
     private ImageView ivChatAttachThumb;
     private Button btnChatAttach;
     private Button btnToggleThink;
-    private Button btnChatMaxTok;
+    private Button btnChatParams;
     private EditText etPrompt;
     private Button btnSend;
     private Button btnStopChat;
@@ -303,7 +310,10 @@ public final class MainActivity extends Activity {
         }
 
         discoverModels();
+        chatStore = new ChatStore(this);
+        initLocalApiServer();
         setContentView(buildRootView());
+        loadActiveChatSessionIntoUi();
         if (Build.VERSION.SDK_INT >= 30) {
             WindowInsetsController wic = getWindow().getInsetsController();
             if (wic != null) {
@@ -339,8 +349,19 @@ public final class MainActivity extends Activity {
     }
 
     @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (level >= TRIM_MEMORY_UI_HIDDEN && sessionHandle != 0L && !busy.get()) {
+            worker.execute(() -> {
+                if (sessionHandle != 0L) PocketNative.nativeTrimUnusedKv(sessionHandle);
+            });
+        }
+    }
+
+    @Override
     protected void onDestroy() {
         super.onDestroy();
+        if (localApiServer != null) localApiServer.stop();
         long s = sessionHandle;
         if (s != 0L) PocketNative.nativeCancelSession(s);
         worker.execute(this::destroyEngineLocked);
@@ -1676,25 +1697,34 @@ public final class MainActivity extends Activity {
         col.setOrientation(LinearLayout.VERTICAL);
         col.setBackgroundColor(AppColors.BG);
 
-        // Session Strip: active model + live KV tag + New Chat
+        // Session Strip: History + live KV tag + Local API badge + New
         LinearLayout strip = new LinearLayout(this);
         strip.setOrientation(LinearLayout.HORIZONTAL);
         strip.setGravity(Gravity.CENTER_VERTICAL);
         strip.setBackgroundColor(AppColors.SURFACE);
         strip.setPadding(dp(AppSpacing.S16), dp(AppSpacing.S4), dp(AppSpacing.S12), dp(AppSpacing.S4));
 
-        tvChatModelTitle = DesignSystem.text(this, currentModelTitle(), AppType.LABEL, AppType.W_MEDIUM, AppColors.ON_SURFACE, false);
-        tvChatModelTitle.setSingleLine(true);
+        btnChatHistory = makeToggleChip("History", false);
+        btnChatHistory.setTextColor(AppColors.ON_SURFACE);
+        btnChatHistory.setOnClickListener(v -> openSessionsDialog());
+
         tvChatKvTag = DesignSystem.tag(this, "KV 0", AppColors.ON_SURFACE_VARIANT, AppColors.SURFACE_HIGH);
         tvChatKvTag.setVisibility(View.GONE);
-        btnNewChat = DesignSystem.button(this, "New Chat", ButtonVariant.TEXT);
+
+        tvChatApiTag = DesignSystem.tag(this, "Local API", AppColors.ON_SURFACE_VARIANT, AppColors.BG);
+        tvChatApiTag.setOnClickListener(v -> openLocalApiDialog());
+
+        btnNewChat = DesignSystem.button(this, "New", ButtonVariant.TEXT);
         btnNewChat.setOnClickListener(v -> startNewChat());
 
-        strip.addView(tvChatModelTitle);
+        strip.addView(btnChatHistory, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)));
         LinearLayout.LayoutParams lpKv = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lpKv.setMargins(dp(AppSpacing.S8), 0, 0, 0);
         strip.addView(tvChatKvTag, lpKv);
         strip.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
+        LinearLayout.LayoutParams lpApi = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lpApi.setMargins(0, 0, dp(AppSpacing.S4), 0);
+        strip.addView(tvChatApiTag, lpApi);
         strip.addView(btnNewChat);
         col.addView(strip);
         col.addView(DesignSystem.divider(this));
@@ -1819,11 +1849,15 @@ public final class MainActivity extends Activity {
             styleToggleChip(btnToggleThink, !chatSkipThink);
         });
 
-        btnChatMaxTok = makeToggleChip(chatMaxTokens + " max", false);
-        btnChatMaxTok.setOnClickListener(v -> {
-            chatMaxTokens = (chatMaxTokens == 128) ? 256 : ((chatMaxTokens == 256) ? 512 : 128);
-            btnChatMaxTok.setText(chatMaxTokens + " max");
-        });
+        btnChatParams = makeToggleChip(formatChatParamsChip(), false);
+        btnChatParams.setOnClickListener(v -> DesignSystem.showChatParamsDialog(
+                this, chatSystemPrompt, chatTemperature, chatMaxTokens, (sys, temp, maxT) -> {
+                    chatSystemPrompt = sys;
+                    chatTemperature = temp;
+                    chatMaxTokens = maxT;
+                    btnChatParams.setText(formatChatParamsChip());
+                    styleToggleChip(btnChatParams, !chatSystemPrompt.isEmpty());
+                }));
 
         LinearLayout.LayoutParams lpC1 = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32));
         lpC1.setMargins(0, 0, dp(AppSpacing.S8), 0);
@@ -1831,7 +1865,7 @@ public final class MainActivity extends Activity {
         lpC2.setMargins(0, 0, dp(AppSpacing.S8), 0);
         optRow.addView(btnChatAttach, lpC1);
         optRow.addView(btnToggleThink, lpC2);
-        optRow.addView(btnChatMaxTok, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)));
+        optRow.addView(btnChatParams, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)));
         dock.addView(optRow);
 
         // Input + Send / Stop row
@@ -1871,17 +1905,256 @@ public final class MainActivity extends Activity {
         return col;
     }
 
+    private String formatChatParamsChip() {
+        return String.format(Locale.US, "T=%.1f · %d", chatTemperature, chatMaxTokens);
+    }
+
     private void refreshChatHeader() {
-        if (tvChatModelTitle == null) return;
-        tvChatModelTitle.setText(models.isEmpty() ? "No local model" : currentModelTitle());
         if (tvChatWelcomeSub != null) {
             tvChatWelcomeSub.setText(models.isEmpty()
                     ? "Import a local .gguf model from the top bar to start chatting on-device."
-                    : "Running " + currentModelTitle() + " directly on device with zero network calls.");
+                    : "Running " + currentModelTitle() + " on-device with Markdown, saved history, and optional local OpenAI API.");
         }
         if (llChatStarters != null) {
             llChatStarters.setVisibility(models.isEmpty() ? View.GONE : View.VISIBLE);
         }
+    }
+
+    private void loadActiveChatSessionIntoUi() {
+        if (chatStore == null) return;
+        chatMessages.clear();
+        ChatStore.Session s = chatStore.getActiveSession();
+        for (ChatStore.StoredMessage sm : s.messages) {
+            ChatMsg cm = new ChatMsg(sm.isUser, sm.text, sm.modelName, null, false);
+            cm.tokPerSec = sm.tokPerSec;
+            cm.genTokens = sm.genTokens;
+            cm.ttftMs = sm.ttftMs;
+            cm.cancelled = sm.cancelled;
+            chatMessages.add(cm);
+        }
+        renderChatMessages();
+    }
+
+    private void persistActiveChatSession(String modelName) {
+        if (chatStore == null) return;
+        List<ChatStore.StoredMessage> out = new ArrayList<>();
+        for (ChatMsg cm : chatMessages) {
+            ChatStore.StoredMessage sm = new ChatStore.StoredMessage(cm.isUser, cm.text, cm.modelName);
+            sm.tokPerSec = cm.tokPerSec;
+            sm.genTokens = cm.genTokens;
+            sm.ttftMs = cm.ttftMs;
+            sm.cancelled = cm.cancelled;
+            out.add(sm);
+        }
+        chatStore.updateActive(out, modelName);
+    }
+
+    private void openSessionsDialog() {
+        if (chatStore == null || busy.get()) return;
+        Dialog dlg = new Dialog(this);
+        dlg.requestWindowFeature(Window.FEATURE_NO_TITLE);
+
+        LinearLayout sheet = new LinearLayout(this);
+        sheet.setOrientation(LinearLayout.VERTICAL);
+        sheet.setBackground(DesignSystem.box(this, AppColors.SURFACE, AppColors.OUTLINE_STRONG, AppRadius.DIALOG));
+        sheet.setElevation(dp(AppSpacing.S8));
+        int p = dp(AppSpacing.S16);
+        sheet.setPadding(p, dp(AppSpacing.S24), p, p);
+
+        LinearLayout hdr = new LinearLayout(this);
+        hdr.setOrientation(LinearLayout.HORIZONTAL);
+        hdr.setGravity(Gravity.CENTER_VERTICAL);
+        hdr.addView(DesignSystem.text(this, "Chat History", AppType.TITLE, AppType.W_SEMIBOLD, AppColors.ON_SURFACE, false),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        Button btnNew = DesignSystem.button(this, "New Chat", ButtonVariant.TEXT);
+        btnNew.setTextColor(AppColors.PRIMARY);
+        btnNew.setOnClickListener(v -> {
+            dlg.dismiss();
+            startNewChat();
+        });
+        hdr.addView(btnNew);
+        sheet.addView(hdr);
+        sheet.addView(DesignSystem.divider(this));
+
+        ScrollView sv = new ScrollView(this);
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        List<ChatStore.Session> all = chatStore.getSessions();
+        for (int i = 0; i < all.size(); ++i) {
+            final ChatStore.Session s = all.get(i);
+            boolean active = s.id.equals(chatStore.getActiveId());
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setMinimumHeight(dp(56));
+            row.setPadding(dp(AppSpacing.S8), dp(AppSpacing.S8), dp(AppSpacing.S8), dp(AppSpacing.S8));
+            if (active) row.setBackground(DesignSystem.box(this, AppColors.PRIMARY_CONTAINER, 0, AppRadius.CONTROL));
+
+            LinearLayout txt = new LinearLayout(this);
+            txt.setOrientation(LinearLayout.VERTICAL);
+            TextView t1 = DesignSystem.text(this, s.title, AppType.LABEL, active ? AppType.W_SEMIBOLD : AppType.W_MEDIUM,
+                    active ? AppColors.PRIMARY : AppColors.ON_SURFACE, false);
+            t1.setSingleLine(true);
+            String meta = s.messages.size() + " msgs" + (s.modelName.isEmpty() ? "" : " · " + s.modelName);
+            txt.addView(t1);
+            txt.addView(DesignSystem.text(this, meta, AppType.CAPTION, AppType.W_REGULAR, AppColors.ON_SURFACE_VARIANT, true));
+            row.addView(txt, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            Button btnDel = DesignSystem.button(this, "Del", ButtonVariant.TEXT);
+            btnDel.setTextColor(AppColors.ERROR);
+            btnDel.setOnClickListener(v -> {
+                chatStore.deleteSession(s.id);
+                dlg.dismiss();
+                loadActiveChatSessionIntoUi();
+            });
+            row.addView(btnDel);
+
+            row.setOnClickListener(v -> {
+                chatStore.selectSession(s.id);
+                dlg.dismiss();
+                loadActiveChatSessionIntoUi();
+                worker.execute(() -> {
+                    if (sessionHandle != 0L) PocketNative.nativeResetSession(sessionHandle, false);
+                });
+            });
+            list.addView(row);
+            if (i < all.size() - 1) list.addView(DesignSystem.divider(this));
+        }
+        sv.addView(list);
+        sheet.addView(sv, new LinearLayout.LayoutParams(dp(304), ViewGroup.LayoutParams.WRAP_CONTENT));
+        dlg.setContentView(sheet);
+        if (dlg.getWindow() != null) dlg.getWindow().setBackgroundDrawable(new ColorDrawable(AppColors.TRANSPARENT));
+        dlg.show();
+    }
+
+    private void initLocalApiServer() {
+        localApiServer = new LocalApiServer(new LocalApiServer.Delegate() {
+            @Override public String getVersion() { return PocketNative.nativeVersion(); }
+            @Override public String getActiveModelName() { return currentModelTitle(); }
+            @Override public List<String> getAvailableModelNames() {
+                List<String> out = new ArrayList<>();
+                for (ModelEntry m : models) out.add(m.label);
+                return out;
+            }
+            @Override public boolean isSkipThinking() { return chatSkipThink; }
+            @Override public float getDefaultTemperature() { return chatTemperature; }
+
+            @Override
+            public LocalApiServer.CompletionResult runChatCompletion(
+                    String formattedPrompt, int maxTokens, float temperature, LocalApiServer.StreamSink streamSink
+            ) {
+                if (models.isEmpty()) {
+                    return new LocalApiServer.CompletionResult("", 0, 0, 0, "No local GGUF model imported");
+                }
+                if (!busy.compareAndSet(false, true)) {
+                    return new LocalApiServer.CompletionResult("", 0, 0, 0, "Engine busy");
+                }
+                final ModelEntry entry = models.get(selectedModelIdx);
+                final int be = selectedBackendCode();
+                final int kvQ = profKvQuant;
+                try {
+                    final Object lock = new Object();
+                    final LocalApiServer.CompletionResult[] box = new LocalApiServer.CompletionResult[1];
+                    worker.execute(() -> {
+                        try {
+                            if (!ensureEngineLoadedLocked(entry, be, kvQ)) {
+                                box[0] = new LocalApiServer.CompletionResult("", 0, 0, 0, "Failed to load model");
+                            } else {
+                                PocketNative.nativeResetSession(sessionHandle, false);
+                                PocketNative.nativeClearCancelSession(sessionHandle);
+                                double[] m = new double[13];
+                                PocketNative.TokenCallback cb = (streamSink != null) ? piece -> {
+                                    streamSink.onToken(piece);
+                                    return true;
+                                } : null;
+                                String out = PocketNative.nativeGenerateStreamBitmap(
+                                        engineHandle, sessionHandle, null, formattedPrompt, maxTokens, temperature, false, cb, m);
+                                box[0] = new LocalApiServer.CompletionResult(
+                                        out != null ? out.trim() : "", (int) m[3], (int) m[4], m[6], null);
+                            }
+                        } catch (Throwable t) {
+                            box[0] = new LocalApiServer.CompletionResult("", 0, 0, 0, t.getMessage());
+                        } finally {
+                            synchronized (lock) { lock.notifyAll(); }
+                        }
+                    });
+                    synchronized (lock) {
+                        while (box[0] == null) lock.wait(100);
+                    }
+                    return box[0];
+                } catch (Throwable t) {
+                    return new LocalApiServer.CompletionResult("", 0, 0, 0, t.getMessage());
+                } finally {
+                    busy.set(false);
+                }
+            }
+
+            @Override
+            public void onServerStateChanged(boolean running, String endpointUrl, int requestCount, String statusLine) {
+                ui.post(() -> {
+                    if (tvChatApiTag != null) {
+                        tvChatApiTag.setText(running ? ("API :" + localApiServer.getPort()) : "Local API");
+                        tvChatApiTag.setTextColor(running ? AppColors.SUCCESS : AppColors.ON_SURFACE_VARIANT);
+                        tvChatApiTag.setBackground(DesignSystem.box(MainActivity.this,
+                                running ? AppColors.SUCCESS_CONTAINER : AppColors.BG, AppColors.OUTLINE, AppRadius.TAG));
+                    }
+                });
+            }
+        });
+    }
+
+    private void openLocalApiDialog() {
+        if (localApiServer == null) return;
+        Dialog dlg = new Dialog(this);
+        dlg.requestWindowFeature(Window.FEATURE_NO_TITLE);
+
+        LinearLayout sheet = new LinearLayout(this);
+        sheet.setOrientation(LinearLayout.VERTICAL);
+        sheet.setBackground(DesignSystem.box(this, AppColors.SURFACE, AppColors.OUTLINE_STRONG, AppRadius.DIALOG));
+        sheet.setElevation(dp(AppSpacing.S8));
+        int p = dp(AppSpacing.S16);
+        sheet.setPadding(p, dp(AppSpacing.S24), p, p);
+
+        sheet.addView(DesignSystem.text(this, "On-Device OpenAI API", AppType.TITLE, AppType.W_SEMIBOLD, AppColors.ON_SURFACE, false));
+        TextView tvSub = DesignSystem.text(this, localApiServer.getLastStatus(), AppType.CAPTION, AppType.W_REGULAR, AppColors.ON_SURFACE_VARIANT, true);
+        tvSub.setPadding(0, dp(AppSpacing.S4), 0, dp(AppSpacing.S12));
+        sheet.addView(tvSub);
+
+        final boolean[] lanMode = {localApiServer.isAllowLan()};
+        sheet.addView(DesignSystem.optionRow(this, "Bind Scope", new String[]{"127.0.0.1", "LAN 0.0.0.0"}, lanMode[0] ? 1 : 0, i -> lanMode[0] = (i == 1)));
+        sheet.addView(DesignSystem.divider(this));
+        sheet.addView(DesignSystem.metricRow(this, "Base URL", localApiServer.getEndpointUrl(), AppColors.ON_SURFACE, 0f, false, true));
+        sheet.addView(DesignSystem.metricRow(this, "Requests Served", String.valueOf(localApiServer.getRequestCount()), AppColors.ON_SURFACE, 0f, false, false));
+
+        LinearLayout btnRow = new LinearLayout(this);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+        btnRow.setPadding(0, dp(AppSpacing.S12), 0, 0);
+
+        Button btnCurl = DesignSystem.button(this, "Copy curl", ButtonVariant.OUTLINED);
+        btnCurl.setOnClickListener(v -> {
+            DesignSystem.copyToClipboard(this, "PocketRT curl", localApiServer.getCurlExample());
+            btnCurl.setText("Copied");
+        });
+
+        Button btnToggle = DesignSystem.button(this, localApiServer.isRunning() ? "Stop API" : "Start API", ButtonVariant.FILLED);
+        btnToggle.setOnClickListener(v -> {
+            if (localApiServer.isRunning()) {
+                localApiServer.stop();
+            } else {
+                localApiServer.start(lanMode[0]);
+            }
+            dlg.dismiss();
+        });
+
+        LinearLayout.LayoutParams lpC = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(48));
+        lpC.setMargins(0, 0, dp(AppSpacing.S8), 0);
+        btnRow.addView(btnCurl, lpC);
+        btnRow.addView(btnToggle, new LinearLayout.LayoutParams(0, dp(48), 1f));
+        sheet.addView(btnRow, new LinearLayout.LayoutParams(dp(304), ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        dlg.setContentView(sheet);
+        if (dlg.getWindow() != null) dlg.getWindow().setBackgroundDrawable(new ColorDrawable(AppColors.TRANSPARENT));
+        dlg.show();
     }
 
     private void updateChatKvTag(int used, int max) {
@@ -1900,6 +2173,7 @@ public final class MainActivity extends Activity {
 
     private void startNewChat() {
         if (busy.get()) return;
+        if (chatStore != null) chatStore.createNewSession(currentModelTitle());
         chatMessages.clear();
         chatPendingBitmap = null;
         if (ivChatAttachThumb != null) ivChatAttachThumb.setImageDrawable(null);
@@ -2052,11 +2326,14 @@ public final class MainActivity extends Activity {
         if (msg.streaming && answer.isEmpty() && thought.isEmpty()) {
             card.addView(DesignSystem.text(this, "Generating response...", AppType.LABEL, AppType.W_REGULAR, AppColors.ON_SURFACE_VARIANT, false));
         } else if (!answer.isEmpty()) {
-            TextView tvAns = DesignSystem.text(this, msg.streaming ? (answer + " ▍") : answer,
-                    AppType.BODY, AppType.W_REGULAR, AppColors.ON_SURFACE, false);
-            tvAns.setLineSpacing(0f, 1.3f);
-            tvAns.setTextIsSelectable(true);
-            card.addView(tvAns);
+            if (msg.streaming) {
+                TextView tvAns = DesignSystem.text(this, answer + " ▍",
+                        AppType.BODY, AppType.W_REGULAR, AppColors.ON_SURFACE, false);
+                tvAns.setLineSpacing(0f, 1.3f);
+                card.addView(tvAns);
+            } else {
+                DesignSystem.renderMarkdownInto(this, card, answer);
+            }
         }
         wrap.addView(card, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
@@ -2571,6 +2848,8 @@ public final class MainActivity extends Activity {
         final boolean continueTurn = !chatMessages.isEmpty() && bmp == null;
         final boolean skipThink = chatSkipThink;
         final int maxToks = chatMaxTokens;
+        final float temp = chatTemperature;
+        final String sysPrompt = chatSystemPrompt != null ? chatSystemPrompt.trim() : "";
 
         etPrompt.setText("");
         chatPendingBitmap = null;
@@ -2602,15 +2881,20 @@ public final class MainActivity extends Activity {
                     });
                     return;
                 }
-                if (!continueTurn) {
+                int curKv = PocketNative.nativeCurrentContextTokens(sessionHandle);
+                int maxKv = PocketNative.nativeMaxContextTokens(sessionHandle);
+                boolean safeContinue = continueTurn && curKv > 0 && (maxKv <= 0 || curKv + 192 < maxKv);
+                if (!safeContinue) {
                     PocketNative.nativeResetSession(sessionHandle, false);
                 }
                 PocketNative.nativeClearCancelSession(sessionHandle);
                 double[] m = new double[13];
                 String thinkSuf = skipThink ? "<think>\n\n</think>\n\n" : "";
+                String sysPrefix = (!safeContinue && !sysPrompt.isEmpty())
+                        ? ("<|im_start|>system\n" + sysPrompt + "<|im_end|>\n") : "";
                 String formatted = (bmp != null)
                         ? userText
-                        : "<|im_start|>user\n" + userText + "<|im_end|>\n<|im_start|>assistant\n" + thinkSuf;
+                        : sysPrefix + "<|im_start|>user\n" + userText + "<|im_end|>\n<|im_start|>assistant\n" + thinkSuf;
 
                 PocketNative.TokenCallback streamCb = piece -> {
                     long now = System.nanoTime();
@@ -2628,7 +2912,7 @@ public final class MainActivity extends Activity {
                 };
 
                 String reply = PocketNative.nativeGenerateStreamBitmap(
-                        engineHandle, sessionHandle, bmp, formatted, maxToks, 0.0f, continueTurn, streamCb, m);
+                        engineHandle, sessionHandle, bmp, formatted, maxToks, temp, safeContinue, streamCb, m);
                 long[] ms = PocketNative.nativeGetMemoryStats(engineHandle);
                 double dirtyMb = ms[1] / 1048576.0;
                 int ctxUsed = PocketNative.nativeCurrentContextTokens(sessionHandle);
@@ -2646,6 +2930,7 @@ public final class MainActivity extends Activity {
                     assistantMsg.streaming = false;
                     tvMemTag.setText(String.format(Locale.US, "%.1f MB", dirtyMb));
                     updateChatKvTag(ctxUsed, ctxMax);
+                    persistActiveChatSession(entry.label);
                     renderChatMessages();
                 });
             } finally {
@@ -2752,6 +3037,7 @@ public final class MainActivity extends Activity {
         btnRunBench.setEnabled(!running); btnRunBench.setAlpha(a);
         btnSend.setEnabled(!running); btnSend.setAlpha(a);
         btnNewChat.setEnabled(!running); btnNewChat.setAlpha(a);
+        btnChatHistory.setEnabled(!running); btnChatHistory.setAlpha(a);
         btnExtract.setEnabled(!running); btnExtract.setAlpha(a);
     }
 

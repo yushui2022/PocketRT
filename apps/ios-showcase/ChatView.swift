@@ -29,12 +29,18 @@ private struct ChatMessageItem: Identifiable, Equatable {
 
 struct ChatView: View {
     @EnvironmentObject var engine: EngineManager
+    @EnvironmentObject var store: ChatStore
+    @EnvironmentObject var apiServer: LocalApiServer
+
     @State private var messages: [ChatMessageItem] = []
     @State private var draftText: String = ""
     @State private var selectedPhotoItem: PhotosPickerItem?
     @State private var pendingImage: UIImage?
     @State private var maxReplyTokens: UInt32 = 256
     @State private var copiedMessageID: UUID?
+    @State private var showSessionsSheet = false
+    @State private var showParamsSheet = false
+    @State private var showApiSheet = false
     @FocusState private var composerFocused: Bool
 
     private let starterPrompts: [String] = [
@@ -86,6 +92,12 @@ struct ChatView: View {
             composerDock
         }
         .background(AppColors.bg.ignoresSafeArea())
+        .onAppear {
+            loadActiveSessionIntoUI()
+        }
+        .onChange(of: store.activeSessionID) { _ in
+            loadActiveSessionIntoUI()
+        }
         .onChange(of: selectedPhotoItem) { item in
             Task {
                 if let data = try? await item?.loadTransferable(type: Data.self),
@@ -95,6 +107,26 @@ struct ChatView: View {
                 selectedPhotoItem = nil
             }
         }
+        .sheet(isPresented: $showSessionsSheet) {
+            SessionsSheet(
+                store: store,
+                onCreateNew: { startNewChat() },
+                onSelect: { id in
+                    store.selectSession(id)
+                    engine.resetSession()
+                }
+            )
+        }
+        .sheet(isPresented: $showParamsSheet) {
+            ChatParamsSheet(
+                systemPrompt: $engine.systemPrompt,
+                temperature: $engine.temperature,
+                maxTokens: $maxReplyTokens
+            )
+        }
+        .sheet(isPresented: $showApiSheet) {
+            LocalApiSheet(server: apiServer)
+        }
     }
 
     private var chatSessionStrip: some View {
@@ -103,10 +135,26 @@ struct ChatView: View {
         let kvColor: Color = kvPct > 0.85 ? AppColors.warning : AppColors.onSurfaceVariant
 
         return HStack(spacing: AppSpacing.s8) {
-            Text(engine.selectedModel?.displayName ?? "No model loaded")
-                .font(AppType.label)
+            Button {
+                showSessionsSheet = true
+            } label: {
+                HStack(spacing: AppSpacing.s4) {
+                    Image(systemName: "clock.arrow.circlepath")
+                        .font(.system(size: 12, weight: .medium))
+                    Text("History")
+                        .font(AppType.caption)
+                }
                 .foregroundColor(AppColors.onSurface)
-                .lineLimit(1)
+                .padding(.horizontal, AppSpacing.s8)
+                .frame(height: 32)
+                .background(AppColors.bg)
+                .clipShape(RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous)
+                        .stroke(AppColors.outline, lineWidth: 1)
+                )
+            }
+            .disabled(engine.isRunning)
 
             if engine.maxContextTokens > 0 {
                 AppTag(
@@ -116,9 +164,19 @@ struct ChatView: View {
                 )
             }
 
-            Spacer(minLength: AppSpacing.s8)
+            Spacer(minLength: AppSpacing.s4)
 
-            Button("New Chat") {
+            Button {
+                showApiSheet = true
+            } label: {
+                AppTag(
+                    text: apiServer.isRunning ? "API :\(apiServer.port)" : "Local API",
+                    fg: apiServer.isRunning ? AppColors.success : AppColors.onSurfaceVariant,
+                    bg: apiServer.isRunning ? AppColors.successContainer : AppColors.bg
+                )
+            }
+
+            Button("New") {
                 startNewChat()
             }
             .buttonStyle(AppButtonStyle(.text))
@@ -140,7 +198,7 @@ struct ChatView: View {
                     .font(AppType.headline)
                     .foregroundColor(AppColors.onSurface)
                 Text(engine.selectedModel != nil
-                     ? "Running \(engine.selectedModel?.displayName ?? "") directly on device with zero network calls."
+                     ? "Running \(engine.selectedModel?.displayName ?? "") on-device with Markdown, saved history, and optional local OpenAI API."
                      : "Import a local .gguf model from Models in the top bar to start chatting.")
                     .font(AppType.body)
                     .foregroundColor(AppColors.onSurfaceVariant)
@@ -267,12 +325,15 @@ struct ChatView: View {
                                 .foregroundColor(AppColors.onSurfaceVariant)
                         }
                     } else if !parsed.answer.isEmpty {
-                        Text(msg.isStreaming ? (parsed.answer + " ▍") : parsed.answer)
-                            .font(AppType.body)
-                            .foregroundColor(AppColors.onSurface)
-                            .lineSpacing(4)
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                        if msg.isStreaming {
+                            Text(parsed.answer + " ▍")
+                                .font(AppType.body)
+                                .foregroundColor(AppColors.onSurface)
+                                .lineSpacing(4)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        } else {
+                            AppMarkdownView(text: parsed.answer)
+                        }
                     }
                 }
                 .padding(AppSpacing.s16)
@@ -363,18 +424,18 @@ struct ChatView: View {
                 }
 
                 Button {
-                    maxReplyTokens = (maxReplyTokens == 128) ? 256 : ((maxReplyTokens == 256) ? 512 : 128)
+                    showParamsSheet = true
                 } label: {
-                    Text("\(maxReplyTokens) max")
+                    Text(String(format: "T=%.1f · %u", engine.temperature, maxReplyTokens))
                         .font(Font.system(size: 12, weight: .medium).monospacedDigit())
-                        .foregroundColor(AppColors.onSurfaceVariant)
+                        .foregroundColor(!engine.systemPrompt.isEmpty ? AppColors.primary : AppColors.onSurfaceVariant)
                         .padding(.horizontal, AppSpacing.s12)
                         .frame(height: 32)
-                        .background(AppColors.bg)
+                        .background(!engine.systemPrompt.isEmpty ? AppColors.primaryContainer : AppColors.bg)
                         .clipShape(RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous))
                         .overlay(
                             RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous)
-                                .stroke(AppColors.outline, lineWidth: 1)
+                                .stroke(!engine.systemPrompt.isEmpty ? AppColors.primary : AppColors.outline, lineWidth: 1)
                         )
                 }
 
@@ -420,7 +481,42 @@ struct ChatView: View {
         .background(AppColors.surface)
     }
 
+    private func loadActiveSessionIntoUI() {
+        let sess = store.activeSession
+        messages = sess.messages.map { pm in
+            ChatMessageItem(
+                id: pm.id,
+                isUser: pm.isUser,
+                text: pm.text,
+                modelName: pm.modelName,
+                attachedImage: nil,
+                tokPerSec: pm.tokPerSec,
+                generatedTokens: pm.generatedTokens,
+                ttftMs: pm.ttftMs,
+                isStreaming: false,
+                wasCancelled: pm.wasCancelled
+            )
+        }
+    }
+
+    private func persistCurrentMessages(modelName: String) {
+        let persisted = messages.map { m in
+            PersistedChatMessage(
+                id: m.id,
+                isUser: m.isUser,
+                text: m.text,
+                modelName: m.modelName,
+                tokPerSec: m.tokPerSec,
+                generatedTokens: m.generatedTokens,
+                ttftMs: m.ttftMs,
+                wasCancelled: m.wasCancelled
+            )
+        }
+        store.updateActive(messages: persisted, modelName: modelName)
+    }
+
     private func startNewChat() {
+        _ = store.createNewSession(modelName: engine.selectedModel?.displayName ?? "")
         messages.removeAll()
         pendingImage = nil
         engine.resetSession()
@@ -433,7 +529,8 @@ struct ChatView: View {
 
         let userText = trimmed.isEmpty ? "Describe this image." : trimmed
         let img = pendingImage
-        let continueTurn = !messages.isEmpty && img == nil
+        let nearCtxLimit = engine.maxContextTokens > 0 && engine.currentContextTokens + 192 >= engine.maxContextTokens
+        let continueTurn = !messages.isEmpty && img == nil && engine.currentContextTokens > 0 && !nearCtxLimit
         draftText = ""
         pendingImage = nil
         composerFocused = false
@@ -475,6 +572,7 @@ struct ChatView: View {
                 messages[idx].ttftMs = res.telemetry.ttftMs
                 messages[idx].isStreaming = false
                 messages[idx].wasCancelled = engine.statusLine.contains("Cancelled")
+                persistCurrentMessages(modelName: model.displayName)
             }
         }
     }
@@ -493,5 +591,221 @@ struct ChatView: View {
             let thought = String(afterOpen).trimmingCharacters(in: .whitespacesAndNewlines)
             return (thought, "")
         }
+    }
+}
+
+private struct SessionsSheet: View {
+    @ObservedObject var store: ChatStore
+    let onCreateNew: () -> Void
+    let onSelect: (UUID) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                ForEach(store.sessions) { sess in
+                    Button {
+                        onSelect(sess.id)
+                        dismiss()
+                    } label: {
+                        HStack(spacing: AppSpacing.s12) {
+                            VStack(alignment: .leading, spacing: AppSpacing.s4) {
+                                Text(sess.title)
+                                    .font(AppType.body)
+                                    .foregroundColor(AppColors.onSurface)
+                                    .lineLimit(1)
+                                Text("\(sess.messages.count) messages" + (sess.modelName.isEmpty ? "" : " · \(sess.modelName)"))
+                                    .font(AppType.caption)
+                                    .foregroundColor(AppColors.onSurfaceVariant)
+                            }
+                            Spacer()
+                            if sess.id == store.activeSessionID {
+                                Image(systemName: "checkmark")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundColor(AppColors.primary)
+                            }
+                        }
+                        .frame(minHeight: 48)
+                    }
+                    .listRowBackground(AppColors.surface)
+                }
+                .onDelete { idxs in
+                    for i in idxs {
+                        if i < store.sessions.count {
+                            store.deleteSession(store.sessions[i].id)
+                        }
+                    }
+                }
+            }
+            .scrollContentBackground(.hidden)
+            .background(AppColors.bg)
+            .navigationTitle("Chat History")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Close") { dismiss() }
+                        .foregroundColor(AppColors.onSurfaceVariant)
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    Button("New Chat") {
+                        onCreateNew()
+                        dismiss()
+                    }
+                    .foregroundColor(AppColors.primary)
+                }
+            }
+        }
+        .preferredColorScheme(.light)
+    }
+}
+
+private struct ChatParamsSheet: View {
+    @Binding var systemPrompt: String
+    @Binding var temperature: Float
+    @Binding var maxTokens: UInt32
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: AppSpacing.s16) {
+                    AppCard {
+                        VStack(alignment: .leading, spacing: AppSpacing.s12) {
+                            Text("System Prompt")
+                                .font(AppType.label)
+                                .foregroundColor(AppColors.onSurface)
+                            TextField("Optional persona or system instruction...", text: $systemPrompt, axis: .vertical)
+                                .font(AppType.body)
+                                .foregroundColor(AppColors.onSurface)
+                                .lineLimit(2...5)
+                                .padding(AppSpacing.s12)
+                                .background(AppColors.bg)
+                                .clipShape(RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
+                                        .stroke(AppColors.outlineStrong, lineWidth: 1)
+                                )
+                        }
+                    }
+
+                    AppCard(padding: AppSpacing.s8) {
+                        VStack(spacing: 0) {
+                            AppOptionRow(
+                                label: "Temperature",
+                                options: [("0.0", Float(0.0)), ("0.3", Float(0.3)), ("0.7", Float(0.7))],
+                                selection: $temperature
+                            )
+                            AppDivider()
+                            AppOptionRow(
+                                label: "Max Tokens",
+                                options: [("128", UInt32(128)), ("256", UInt32(256)), ("512", UInt32(512)), ("1024", UInt32(1024))],
+                                selection: $maxTokens
+                            )
+                        }
+                        .padding(.horizontal, AppSpacing.s8)
+                    }
+                }
+                .padding(AppSpacing.s16)
+            }
+            .background(AppColors.bg.ignoresSafeArea())
+            .navigationTitle("Generation Settings")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                        .foregroundColor(AppColors.primary)
+                }
+            }
+        }
+        .preferredColorScheme(.light)
+    }
+}
+
+private struct LocalApiSheet: View {
+    @ObservedObject var server: LocalApiServer
+    @Environment(\.dismiss) private var dismiss
+    @State private var copiedCurl = false
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: AppSpacing.s16) {
+                    AppCard {
+                        VStack(alignment: .leading, spacing: AppSpacing.s12) {
+                            HStack {
+                                VStack(alignment: .leading, spacing: AppSpacing.s4) {
+                                    Text("Local OpenAI API")
+                                        .font(AppType.title)
+                                        .foregroundColor(AppColors.onSurface)
+                                    Text(server.lastStatus)
+                                        .font(AppType.caption)
+                                        .foregroundColor(AppColors.onSurfaceVariant)
+                                }
+                                Spacer()
+                                AppTag(
+                                    text: server.isRunning ? "Online" : "Stopped",
+                                    fg: server.isRunning ? AppColors.success : AppColors.onSurfaceVariant,
+                                    bg: server.isRunning ? AppColors.successContainer : AppColors.surfaceHigh
+                                )
+                            }
+
+                            AppDivider()
+
+                            Toggle("Allow LAN Clients (0.0.0.0)", isOn: $server.allowLAN)
+                                .font(AppType.body)
+                                .foregroundColor(AppColors.onSurface)
+                                .tint(AppColors.primary)
+                                .disabled(server.isRunning)
+
+                            AppDivider()
+
+                            AppMetricRow(label: "Base URL", value: server.endpointURL)
+                            AppMetricRow(label: "Requests Served", value: "\(server.requestCount)", showDivider: false)
+                        }
+                    }
+
+                    Button(server.isRunning ? "Stop Local API" : "Start Local API") {
+                        if server.isRunning { server.stop() } else { server.start() }
+                    }
+                    .buttonStyle(AppButtonStyle(.filled, fullWidth: true))
+
+                    AppCard {
+                        VStack(alignment: .leading, spacing: AppSpacing.s8) {
+                            HStack {
+                                Text("Quick Test (curl)")
+                                    .font(AppType.label)
+                                    .foregroundColor(AppColors.onSurface)
+                                Spacer()
+                                Button(copiedCurl ? "Copied" : "Copy") {
+                                    UIPasteboard.general.string = server.curlExample
+                                    copiedCurl = true
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { copiedCurl = false }
+                                }
+                                .buttonStyle(AppButtonStyle(.text))
+                            }
+                            Text(server.curlExample)
+                                .font(.system(size: 12, weight: .regular, design: .monospaced))
+                                .foregroundColor(AppColors.onSurface)
+                                .textSelection(.enabled)
+                                .padding(AppSpacing.s12)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(AppColors.bg)
+                                .clipShape(RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous))
+                        }
+                    }
+                }
+                .padding(AppSpacing.s16)
+            }
+            .background(AppColors.bg.ignoresSafeArea())
+            .navigationTitle("On-Device API Server")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                        .foregroundColor(AppColors.primary)
+                }
+            }
+        }
+        .preferredColorScheme(.light)
     }
 }

@@ -94,6 +94,8 @@ echo "==> [2/5] Compiling Java sources (JDK -> bytecode)..."
 javac -source 11 -target 11 -cp "$PLATFORM_JAR" -d "$OUT_DIR/classes" \
   "$APP_DIR/src/org/pocketrt/PocketNative.java" \
   "$APP_DIR/src/org/pocketrt/showcase/DesignSystem.java" \
+  "$APP_DIR/src/org/pocketrt/showcase/ChatStore.java" \
+  "$APP_DIR/src/org/pocketrt/showcase/LocalApiServer.java" \
   "$APP_DIR/src/org/pocketrt/showcase/MainActivity.java" \
   "$OUT_DIR/gen/org/pocketrt/showcase/R.java"
 
