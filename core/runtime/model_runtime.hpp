@@ -649,6 +649,10 @@ public:
         engine_.backend().notify_host_kv_mutated(&kv_cache_);
     }
     uint32_t pinned_span_count() const noexcept { return kv_cache_.pinned_span_count(); }
+    void set_quest_page_budget(uint32_t max_far_pages) noexcept {
+        kv_cache_.set_quest_far_page_budget(max_far_pages);
+    }
+    uint32_t quest_page_budget() const noexcept { return kv_cache_.quest_far_page_budget(); }
     QuantizedKVCache& kv_cache_mut() noexcept { return kv_cache_; }
     prt_status_t prefill_context_suffix(const char* text_utf8);
     void ensure_compaction_headroom(uint32_t needed_tokens) noexcept;

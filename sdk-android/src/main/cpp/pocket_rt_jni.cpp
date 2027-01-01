@@ -151,7 +151,7 @@ Java_org_pocketrt_PocketNative_nativeCreateEngineEx(
     cfg.backend = static_cast<prt_backend_type_t>(backendType);
     cfg.memory_tier = static_cast<prt_memory_tier_t>(memoryTier);
     cfg.max_context_tokens = static_cast<uint32_t>(maxContextTokens > 0 ? maxContextTokens : 0);
-    cfg.kv_quant = static_cast<prt_kv_quant_t>(kvQuant >= 0 && kvQuant <= 4 ? kvQuant : 0);
+    cfg.kv_quant = static_cast<prt_kv_quant_t>(kvQuant >= 0 && kvQuant <= 5 ? kvQuant : 0);
     cfg.mmproj_gguf_path = (mmproj_cstr && mmproj_cstr[0] != '\0') ? mmproj_cstr : nullptr;
     cfg.qnn_plugin_lib_path = (qnn_cstr && qnn_cstr[0] != '\0') ? qnn_cstr : nullptr;
     if (cfg.qnn_plugin_lib_path) {
@@ -350,6 +350,36 @@ Java_org_pocketrt_PocketNative_nativePinSystemPrefix(JNIEnv* env, jclass, jlong 
     prt_status_t st = prt_session_pin_system_prefix(session, cstr);
     env->ReleaseStringUTFChars(jSystemPrompt, cstr);
     return (st == PRT_OK) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_org_pocketrt_PocketNative_nativePinSpan(JNIEnv*, jclass, jlong sessionHandle, jint startToken, jint endToken) {
+    auto* session = reinterpret_cast<prt_session_t*>(sessionHandle);
+    if (!session || startToken < 0 || endToken <= startToken) return JNI_FALSE;
+    prt_status_t st = prt_session_pin_span(
+        session, static_cast<uint32_t>(startToken), static_cast<uint32_t>(endToken)
+    );
+    return (st == PRT_OK) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL
+Java_org_pocketrt_PocketNative_nativeClearPinnedSpans(JNIEnv*, jclass, jlong sessionHandle) {
+    auto* session = reinterpret_cast<prt_session_t*>(sessionHandle);
+    if (session) prt_session_clear_pinned_spans(session);
+}
+
+JNIEXPORT jint JNICALL
+Java_org_pocketrt_PocketNative_nativePinnedSpanCount(JNIEnv*, jclass, jlong sessionHandle) {
+    auto* session = reinterpret_cast<const prt_session_t*>(sessionHandle);
+    return session ? static_cast<jint>(prt_session_pinned_span_count(session)) : 0;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_org_pocketrt_PocketNative_nativeSetQuestPageBudget(JNIEnv*, jclass, jlong sessionHandle, jint maxFarPages) {
+    auto* session = reinterpret_cast<prt_session_t*>(sessionHandle);
+    if (!session || maxFarPages < 0) return JNI_FALSE;
+    return prt_session_set_quest_page_budget(session, static_cast<uint32_t>(maxFarPages)) == PRT_OK
+        ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT jboolean JNICALL

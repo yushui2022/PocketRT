@@ -13,7 +13,9 @@ struct SampleReceipt: Codable, Equatable {
 final class PocketRTTests: XCTestCase {
 
     func testCapabilitiesProbeAndVersion() {
-        XCTAssertEqual(PocketEngine.version, "0.2.0")
+        XCTAssertEqual(PocketEngine.version, "0.3.0")
+        XCTAssertEqual(PocketEngine.abiVersion, UInt32((0 << 16) | (3 << 8) | 0))
+        XCTAssertEqual(PocketBackend.armNeon, .kleidiAICPU)
         var caps = prt_capabilities_t()
         XCTAssertEqual(prt_probe_capabilities(&caps), PRT_OK)
         XCTAssertGreaterThan(caps.total_physical_ram_bytes, 0)
@@ -168,6 +170,24 @@ final class PocketRTTests: XCTestCase {
         let normSq = e1.reduce(Float(0)) { $0 + $1 * $1 }
         XCTAssertEqual(normSq, 1.0, accuracy: 1e-4)
         XCTAssertEqual(try engine.memoryStats().decodeHeapAllocCount, 0)
+
+        // Two-Zone TURBO3_2ZONE + Pinned Span + Quest Page Budget API parity
+        let twoZoneEngine = try PocketEngine(
+            modelURL: tmpPath,
+            backend: .armNeon,
+            memoryTier: .strict4GB,
+            maxContextTokens: 256,
+            kvQuant: .turbo3TwoZone
+        )
+        XCTAssertEqual(twoZoneEngine.activeKVQuant, .turbo3TwoZone)
+        try await twoZoneEngine.setQuestPageBudget(4)
+        XCTAssertEqual(twoZoneEngine.questPageBudget, 4)
+        let (tzOut, _) = try await twoZoneEngine.generate(prompt: "<tools>{\"name\":\"ping\"}</tools>\nHello", maxNewTokens: 4)
+        XCTAssertFalse(tzOut.isEmpty)
+        XCTAssertGreaterThanOrEqual(twoZoneEngine.pinnedSpanCount, 1)
+        try await twoZoneEngine.pinSpan(startToken: 0, endToken: 2)
+        twoZoneEngine.clearPinnedSpans()
+        XCTAssertEqual(twoZoneEngine.pinnedSpanCount, 0)
     }
 
     // MARK: - Minimal Pure-Swift GGUF v3 Fixture Writer (Zero External Dependencies)

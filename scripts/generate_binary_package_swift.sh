@@ -8,7 +8,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_ROOT="${ROOT_DIR}/build-apple"
-VERSION="${POCKETRT_VERSION:-0.2.0}"
+VERSION="${POCKETRT_VERSION:-0.3.0}"
 REPO_URL="${POCKETRT_REPO_URL:-https://github.com/yushui2022/PocketRT}"
 ZIP_PATH="${OUT_ROOT}/PocketRT.xcframework.zip"
 MANIFEST_OUT="${OUT_ROOT}/Package.binary.swift"
@@ -18,10 +18,15 @@ if [[ ! -d "${OUT_ROOT}/PocketRT.xcframework" ]]; then
 fi
 
 rm -f "${ZIP_PATH}"
+find "${OUT_ROOT}/PocketRT.xcframework" -name ".DS_Store" -delete
 (
     cd "${OUT_ROOT}"
-    zip -qr -9 "${ZIP_PATH}" PocketRT.xcframework
+    COPYFILE_DISABLE=1 zip -qr -9 -X "${ZIP_PATH}" PocketRT.xcframework -x "*.DS_Store" -x "*__MACOSX*" -x "*/._*"
 )
+if unzip -l "${ZIP_PATH}" | grep -qE "(__MACOSX|\.DS_Store|/\._)"; then
+    echo "ERROR: ${ZIP_PATH} contains macOS AppleDouble / __MACOSX metadata!" >&2
+    exit 1
+fi
 
 CHECKSUM="$(env -u SDKROOT swift package compute-checksum "${ZIP_PATH}")"
 DOWNLOAD_URL="${REPO_URL}/releases/download/v${VERSION}/PocketRT.xcframework.zip"

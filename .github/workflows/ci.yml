@@ -22,6 +22,15 @@ jobs:
       - name: Enforce <6.0 MB iOS arm64 App Binary Delta Gate
         run: ./scripts/audit_binary_size.sh
 
+      - name: Cache Official HuggingFace GGUF Checkpoint for Real-Model E2E Gate
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pocketrt
+          key: pocketrt-real-gguf-qwen25-05b-q4-v1
+
+      - name: Run Real-Model Official GGUF E2E Quality, JSON Latency & TURBO3_2ZONE Gate
+        run: python3 ./scripts/run_real_model_e2e_ci.py --auto-download --lib build-host/libpocketrt.dylib
+
   linux-cmake-and-oracle:
     name: Linux C++20 CMake & Oracle Suite
     runs-on: ubuntu-24.04
@@ -41,7 +50,7 @@ jobs:
           cmake -B build-shared -DCMAKE_BUILD_TYPE=Release -DPOCKETRT_SLIM=ON -DPOCKETRT_BUILD_SHARED=ON -DPOCKETRT_BUILD_TESTS=OFF
           cmake --build build-shared -j$(nproc)
           ! nm -D build-shared/libpocketrt.so | grep -E " (socket|connect|getaddrinfo)(@|$)"
-          python3 -c 'import sys; sys.path.insert(0, "sdk-python"); import pocketrt; assert pocketrt.version("build-shared/libpocketrt.so") == "0.2.0"; caps = pocketrt.probe_capabilities("build-shared/libpocketrt.so"); print("Linux Python SDK probe OK:", caps)'
+          python3 -c 'import sys; sys.path.insert(0, "sdk-python"); import pocketrt; assert pocketrt.version("build-shared/libpocketrt.so") == "0.3.0"; assert pocketrt.abi_version("build-shared/libpocketrt.so") == 0x000300; caps = pocketrt.probe_capabilities("build-shared/libpocketrt.so"); print("Linux Python SDK probe OK:", caps)'
 
   android-ndk-arm64-size-gate:
     name: Android NDK arm64-v8a (Vulkan + dotprod + 16KB Align + <6MB Gate)
@@ -80,7 +89,7 @@ jobs:
           test "$SIZE" -lt 6291456
           ! "$READELF" -d build-android-arm64/libpocketrt_jni.stripped.so | grep -q "libvulkan.so"
           ! "$READELF" --dyn-syms build-android-arm64/libpocketrt_jni.stripped.so | grep -E "\b(socket|connect|getaddrinfo)\b"
-          test "$("$READELF" --dyn-syms build-android-arm64/libpocketrt_jni.stripped.so | grep -c "Java_org_pocketrt_PocketNative_")" -eq 34
+          test "$("$READELF" --dyn-syms build-android-arm64/libpocketrt_jni.stripped.so | grep -c "Java_org_pocketrt_PocketNative_")" -eq 38
           "$READELF" -l build-android-arm64/libpocketrt_jni.stripped.so | grep -q "LOAD"
           ! "$READELF" -l build-android-arm64/libpocketrt_jni.stripped.so | grep "LOAD" | awk '{print $NF}' | grep -qv "0x4000"
 

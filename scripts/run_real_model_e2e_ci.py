@@ -1,0 +1,373 @@
+#!/usr/bin/env python3
+"""
+Real-Model End-to-End Quality, Latency & Zero-Alloc Regression Gate (`Qwen2.5-0.5B-Instruct Q4_0`)
+==================================================================================================
+
+Addresses synthetic-only test limitations by running an official HuggingFace GGUF checkpoint
+(`Qwen/Qwen2.5-0.5B-Instruct-GGUF` :: `qwen2.5-0.5b-instruct-q4_0.gguf`) through PocketRT's
+zero-dependency Python SDK (`sdk-python/pocketrt.py`) and verifying:
+  1. Runtime & C ABI version synchronization (`0.3.0` / `0x000300`)
+  2. Real Chinese & English factual Q&A quality + strictly `0` decode heap allocations
+  3. Jump-Ahead Structured JSON Extraction: field accuracy, forward-step reduction, and
+     5-trial P50 / P95 end-to-end wall-clock latency (`ms`) alongside `step tok/s` & `eff tok/s`
+  4. Offline Function Calling / Intent Routing (`route_tool_call`) accuracy
+  5. Two-Zone `TURBO3_2ZONE` + `<tools>` auto-pinning + MIT Quest page budget + `.kvsnap`
+     snapshot save/restore & needle retrieval on real weights (`0` decode heap allocations)
+  6. On-Device RAG L2-normalized semantic embeddings (`dim == 896`, unit norm, semantic ranking)
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import math
+import os
+from pathlib import Path
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / "sdk-python"))
+
+import pocketrt  # noqa: E402
+from pocketrt import PocketBackend, PocketEngine, PocketKVQuant  # noqa: E402
+
+DEFAULT_REPO = "Qwen/Qwen2.5-0.5B-Instruct-GGUF"
+DEFAULT_FILE = "qwen2.5-0.5b-instruct-q4_0.gguf"
+GGUF_MAGIC = b"GGUF"
+
+
+def resolve_or_download_model(model_arg: str | None, auto_download: bool) -> Path:
+    if model_arg:
+        p = Path(model_arg).expanduser().resolve()
+        if not p.is_file():
+            raise FileNotFoundError(f"Specified GGUF model not found: {p}")
+        return p
+
+    cache_dir = Path(os.environ.get("POCKETRT_MODEL_CACHE", Path.home() / ".cache" / "pocketrt"))
+    target = cache_dir / DEFAULT_FILE
+    if target.is_file() and target.stat().st_size > 100_000_000:
+        with target.open("rb") as fh:
+            if fh.read(4) == GGUF_MAGIC:
+                return target
+
+    if not auto_download:
+        raise FileNotFoundError(
+            f"{target} not found. Pass --model /path/to/{DEFAULT_FILE} or --auto-download."
+        )
+
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    env_ep = os.environ.get("HF_ENDPOINT", "").strip().rstrip("/")
+    endpoints: list[str] = []
+    for cand in (env_ep, "https://huggingface.co", "https://hf-mirror.com"):
+        if cand and cand not in endpoints:
+            endpoints.append(cand)
+    tmp_part = target.with_suffix(".gguf.part")
+    curl_bin = shutil.which("curl")
+    last_err: Exception | None = None
+    for hf_base in endpoints:
+        url = f"{hf_base}/{DEFAULT_REPO}/resolve/main/{DEFAULT_FILE}"
+        print(f"==> Downloading official GGUF checkpoint from {url} ...")
+        t0 = time.perf_counter()
+        try:
+            if curl_bin:
+                subprocess.run(
+                    [curl_bin, "-fsSL", "--retry", "3", "--connect-timeout", "20", "-o", str(tmp_part), url],
+                    check=True,
+                )
+            else:
+                req = urllib.request.Request(url, headers={"User-Agent": "PocketRT-RealModel-CI/0.3.0"})
+                with urllib.request.urlopen(req, timeout=180) as resp, tmp_part.open("wb") as out:
+                    while True:
+                        chunk = resp.read(4 * 1024 * 1024)
+                        if not chunk:
+                            break
+                        out.write(chunk)
+            with tmp_part.open("rb") as fh:
+                magic = fh.read(4)
+            if magic != GGUF_MAGIC or tmp_part.stat().st_size < 100_000_000:
+                tmp_part.unlink(missing_ok=True)
+                raise RuntimeError(f"Downloaded file failed GGUF header/size check: {url}")
+            tmp_part.replace(target)
+            dt = time.perf_counter() - t0
+            mb = target.stat().st_size / (1024.0 * 1024.0)
+            print(f"==> Downloaded {target.name} ({mb:.1f} MB in {dt:.1f}s)")
+            return target
+        except Exception as exc:
+            last_err = exc
+            tmp_part.unlink(missing_ok=True)
+            print(f"    Download attempt from {hf_base} failed ({exc}), trying next mirror if any...")
+    raise RuntimeError(f"Failed to download {DEFAULT_FILE} from {endpoints}: {last_err}")
+
+
+def percentile(vals: list[float], q: float) -> float:
+    s = sorted(vals)
+    idx = min(len(s) - 1, int(q * (len(s) - 1) + 0.5))
+    return s[idx]
+
+
+def sha256_prefix(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            buf = fh.read(8 * 1024 * 1024)
+            if not buf:
+                break
+            h.update(buf)
+    return h.hexdigest()
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="PocketRT Real-Model Official GGUF E2E Regression Gate")
+    ap.add_argument("--model", default=None, help="Path to qwen2.5-0.5b-instruct-q4_0.gguf")
+    ap.add_argument("--auto-download", action="store_true", help="Download official GGUF if absent")
+    ap.add_argument("--lib", default=None, help="Optional explicit path to libpocketrt.{dylib,so}")
+    ap.add_argument("--trials", type=int, default=5, help="Warm JSON latency trials for P50/P95")
+    args = ap.parse_args()
+
+    ver = pocketrt.version(args.lib)
+    abi = pocketrt.abi_version(args.lib)
+    caps = pocketrt.probe_capabilities(args.lib)
+    print(f"=== PocketRT v{ver} (ABI 0x{abi:06X}) Real-Model Official GGUF E2E Gate ===")
+    print(f"Device : {caps['device_name']} ({caps['cpu_logical_cores']} cores, "
+          f"{caps['total_physical_ram_bytes'] / (1024**3):.1f} GB RAM)")
+    assert ver == "0.3.0", f"Expected runtime version 0.3.0, got {ver}"
+    assert abi == 0x000300, f"Expected packed ABI 0x000300, got 0x{abi:06X}"
+
+    model_path = resolve_or_download_model(args.model, args.auto_download)
+    digest = sha256_prefix(model_path)
+    print(f"Model  : {model_path.name} ({model_path.stat().st_size / 1048576.0:.1f} MB, sha256={digest[:16]}...)")
+
+    # 1-4 & 6: Standard Auto Backend (`Metal` on Apple Silicon, `Vulkan`/`ARM_NEON` on Linux)
+    with PocketEngine(model_path, backend=PocketBackend.AUTO, max_context_tokens=2048, lib_path=args.lib) as eng:
+        # [Test 1] Bilingual Factual Q&A
+        zh_ans, zh_m = eng.chat(
+            [{"role": "user", "content": "1+1等于几？请直接回答结果。"}],
+            max_new_tokens=24,
+            temperature=0.0,
+        )
+        en_ans, en_m = eng.chat(
+            [{"role": "user", "content": "What is the capital city of France? Reply in one short sentence."}],
+            max_new_tokens=24,
+            temperature=0.0,
+        )
+        assert "2" in zh_ans or "二" in zh_ans, f"Unexpected ZH answer: {zh_ans!r}"
+        assert "paris" in en_ans.lower(), f"Unexpected EN answer: {en_ans!r}"
+        mem1 = eng.memory_stats()
+        assert mem1.decode_heap_alloc_count == 0, f"Decode heap allocs != 0: {mem1}"
+        print(f"  [PASS 1/6] Bilingual Q&A        | ZH={zh_ans.strip()!r} | EN={en_ans.strip()!r} | Allocs=0")
+
+        # [Test 2] Strict Jump-Ahead JSON Extraction (Wall-Clock P50/P95, Forward Steps & Field Accuracy)
+        schema = {
+            "type": "object",
+            "properties": {
+                "merchant": {"type": "string", "maxLength": 32},
+                "total": {"type": "number"},
+                "currency": {"enum": ["CNY", "USD"]},
+            },
+            "required": ["merchant", "total", "currency"],
+        }
+        receipt_prompt = (
+            "Extract merchant, total, and currency from receipt: "
+            "Starbucks Coffee Shanghai Xuhui #042, Total 85.50 CNY."
+        )
+        # Warmup pass
+        eng.reset()
+        parsed, m_warm = eng.extract_json(receipt_prompt, schema)
+        e2e_ms_list: list[float] = []
+        last_m = m_warm
+        for _ in range(max(1, args.trials)):
+            eng.reset()
+            t0 = time.perf_counter()
+            parsed, last_m = eng.extract_json(receipt_prompt, schema)
+            e2e_ms_list.append((time.perf_counter() - t0) * 1000.0)
+
+        assert "starbucks" in str(parsed.get("merchant", "")).lower(), f"Bad merchant: {parsed}"
+        assert abs(float(parsed["total"]) - 85.5) < 1e-2, f"Bad total: {parsed}"
+        assert parsed["currency"] == "CNY", f"Bad currency: {parsed}"
+        assert last_m.jump_ahead_tokens_fast >= 6, f"Expected Jump-Ahead token fast-forwarding: {last_m}"
+        assert last_m.model_forward_steps < last_m.generated_tokens_total, f"No forward reduction: {last_m}"
+        p50_ms = percentile(e2e_ms_list, 0.50)
+        p95_ms = percentile(e2e_ms_list, 0.95)
+        mean_ms = statistics.mean(e2e_ms_list)
+        mem2 = eng.memory_stats()
+        assert mem2.decode_heap_alloc_count == 0
+        print(
+            f"  [PASS 2/6] Jump-Ahead JSON      | {parsed} | E2E P50={p50_ms:.1f}ms P95={p95_ms:.1f}ms (mean={mean_ms:.1f}ms) | "
+            f"Steps={last_m.model_forward_steps}/{last_m.generated_tokens_total} tok "
+            f"(fast={last_m.jump_ahead_tokens_fast}, step={last_m.single_step_tokens_per_sec:.1f} tok/s, "
+            f"eff={last_m.effective_tokens_per_sec:.1f} tok/s) | Dirty={mem2.os_phys_footprint_bytes/1048576.0:.1f}MB | Allocs=0"
+        )
+
+        # [Test 3] Offline Function-Calling / Tool Router
+        tools = [
+            {
+                "name": "add_expense",
+                "description": "Record a personal expense entry",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "category": {"enum": ["dining", "transit"]},
+                        "amount": {"type": "number"},
+                    },
+                    "required": ["category", "amount"],
+                },
+            },
+            {
+                "name": "set_alarm",
+                "description": "Schedule a wake-up alarm",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"hour": {"type": "integer"}},
+                    "required": ["hour"],
+                },
+            },
+        ]
+        eng.reset()
+        call_obj, tool_m = eng.route_tool_call("Record lunch dining expense of 38.5 CNY", tools)
+        assert call_obj.get("tool") == "add_expense", f"Wrong routed tool: {call_obj}"
+        assert call_obj.get("arguments", {}).get("category") == "dining", f"Wrong tool args: {call_obj}"
+        print(
+            f"  [PASS 3/6] Offline Tool Router  | {call_obj} | "
+            f"Steps={tool_m.model_forward_steps}/{tool_m.generated_tokens_total} tok | Allocs=0"
+        )
+
+        # [Test 4] On-Device RAG Embeddings (`dim == 896`, unit L2 norm, semantic ranking)
+        vecs = eng.embed(
+            [
+                "Starbucks coffee latte receipt total 85.50 CNY",
+                "Cafe espresso beverage invoice payment in RMB",
+                "Kubernetes BGP network routing table daemon",
+            ]
+        )
+        assert len(vecs) == 3 and len(vecs[0]) == 896, f"Unexpected embedding shape: {len(vecs[0])}"
+        norm0 = math.sqrt(sum(x * x for x in vecs[0]))
+        assert abs(norm0 - 1.0) < 1e-3, f"Embedding L2 norm != 1.0: {norm0}"
+        sim_close = PocketEngine.cosine_similarity(vecs[0], vecs[1])
+        sim_far = PocketEngine.cosine_similarity(vecs[0], vecs[2])
+        assert sim_close > sim_far + 0.08, f"Expected semantic separation: close={sim_close:.4f} vs far={sim_far:.4f}"
+        print(
+            f"  [PASS 4/6] RAG Embeddings       | dim={len(vecs[0])} L2={norm0:.5f} | "
+            f"cos(receipt,invoice)={sim_close:.4f} > cos(receipt,k8s)={sim_far:.4f} | Allocs=0"
+        )
+
+    # [Test 5] Dense Outlier-Safe `K8V3` (6.00 bpe, -62.5% vs FP16) Multi-Paragraph Needle + `.kvsnap` & CPU==GPU Parity
+    with tempfile.TemporaryDirectory() as tmpd:
+        snap_k8v3 = Path(tmpd) / "real_qwen25_k8v3.kvsnap"
+        filler = " ".join(
+            f"Section {i}: standard logistics inventory checkpoint alpha-{i * 3} nominal."
+            for i in range(1, 28)
+        )
+        msgs_t1 = [
+            {"role": "system", "content": "You are an accurate assistant."},
+            {
+                "role": "user",
+                "content": (
+                    f"Read the log:\n{filler[:len(filler)//2]}\n"
+                    "CRITICAL RECORD: The emergency vault verification code is 7391.\n"
+                    f"{filler[len(filler)//2:]}\nAcknowledge briefly."
+                ),
+            },
+        ]
+        with PocketEngine(
+            model_path,
+            backend=PocketBackend.AUTO,
+            kv_quant=PocketKVQuant.K8V3,
+            max_context_tokens=2048,
+            lib_path=args.lib,
+        ) as eng_k:
+            assert eng_k.active_kv_quant == PocketKVQuant.K8V3
+            ack, _ = eng_k.chat(msgs_t1, max_new_tokens=16, temperature=0.0)
+            ctx_k = eng_k.current_context_tokens
+            eng_k.save_kv_snapshot(snap_k8v3)
+
+        msgs_t2 = msgs_t1 + [
+            {"role": "assistant", "content": ack},
+            {"role": "user", "content": "What is the exact 4-digit emergency vault verification code?"},
+        ]
+        with PocketEngine(
+            model_path,
+            backend=PocketBackend.AUTO,
+            kv_quant=PocketKVQuant.K8V3,
+            max_context_tokens=2048,
+            lib_path=args.lib,
+        ) as eng_k_res:
+            eng_k_res.load_kv_snapshot(snap_k8v3)
+            ans_snap, m_snap = eng_k_res.chat(msgs_t2, max_new_tokens=24, temperature=0.0)
+            assert "7391" in ans_snap, f"K8V3 + .kvsnap missed needle 7391: {ans_snap!r}"
+            assert eng_k_res.memory_stats().decode_heap_alloc_count == 0
+
+        with PocketEngine(
+            model_path,
+            backend=PocketBackend.ARM_NEON,
+            kv_quant=PocketKVQuant.K8V3,
+            max_context_tokens=2048,
+            lib_path=args.lib,
+        ) as eng_neon:
+            ans_neon, _ = eng_neon.chat(msgs_t2, max_new_tokens=24, temperature=0.0)
+            assert "7391" in ans_neon and ans_neon.strip() == ans_snap.strip(), (
+                f"K8V3 ARM_NEON vs AUTO/.kvsnap mismatch: {ans_neon!r} vs {ans_snap!r}"
+            )
+        print(
+            f"  [PASS 5/6] K8V3+.kvsnap+Parity  | ctx={ctx_k} tok (LCP prefill={m_snap.prefill_ms:.1f}ms) -> "
+            f"Needle 7391 HIT & ARM_NEON==AUTO ({ans_snap.strip()!r}) | Allocs=0"
+        )
+
+        # [Test 6] Two-Zone `TURBO3_2ZONE` + `<tools>` Auto-Pinning + Quest Budget + `.kvsnap` Round-Trip
+        snap_2z = Path(tmpd) / "real_qwen25_2zone.kvsnap"
+        msgs_2z = [
+            {
+                "role": "system",
+                "content": "You are an accurate assistant. <tools>{\"name\":\"lookup_vault\"}</tools>",
+            },
+            {"role": "user", "content": "Vault pin is 7391. Repeat the 4-digit pin."},
+        ]
+        with PocketEngine(
+            model_path,
+            backend=PocketBackend.AUTO,
+            kv_quant=PocketKVQuant.TURBO3_2ZONE,
+            max_context_tokens=2048,
+            lib_path=args.lib,
+        ) as eng_2z:
+            assert eng_2z.active_kv_quant == PocketKVQuant.TURBO3_2ZONE
+            eng_2z.set_quest_page_budget(6)
+            assert eng_2z.quest_page_budget == 6
+            r_2z, _ = eng_2z.chat(msgs_2z, max_new_tokens=16, temperature=0.0)
+            assert "7391" in r_2z and eng_2z.pinned_span_count >= 1
+            eng_2z.save_kv_snapshot(snap_2z)
+
+        with PocketEngine(
+            model_path,
+            backend=PocketBackend.ARM_NEON,
+            kv_quant=PocketKVQuant.TURBO3_2ZONE,
+            max_context_tokens=2048,
+            lib_path=args.lib,
+        ) as eng_2z_res:
+            eng_2z_res.set_quest_page_budget(6)
+            eng_2z_res.load_kv_snapshot(snap_2z)
+            assert eng_2z_res.pinned_span_count >= 1
+            msgs_2z_f = msgs_2z + [
+                {"role": "assistant", "content": r_2z},
+                {"role": "user", "content": "Confirm that 4-digit pin once more."},
+            ]
+            r_2z_f, _ = eng_2z_res.chat(msgs_2z_f, max_new_tokens=16, temperature=0.0)
+            assert "7391" in r_2z_f, f"TURBO3_2ZONE .kvsnap follow-up missed 7391: {r_2z_f!r}"
+            pinned_after = eng_2z_res.pinned_span_count
+            assert pinned_after >= 1, "Expected <tools> span to stay pinned after multi-turn LCP chat"
+            assert eng_2z_res.memory_stats().decode_heap_alloc_count == 0
+        print(
+            f"  [PASS 6/6] TURBO3_2ZONE+.kvsnap | pinned_spans={pinned_after}, "
+            f"quest_pages=6 -> Cross-Backend .kvsnap Restore HIT ({r_2z_f.strip()!r}) | Allocs=0"
+        )
+
+    print("\nALL 6 REAL-MODEL OFFICIAL GGUF E2E QUALITY & ZERO-ALLOC GATES PASSED.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

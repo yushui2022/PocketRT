@@ -57,6 +57,7 @@ class PocketBackend(IntEnum):
     AUTO = 0
     CPU_REF = 1
     KLEIDIAI_CPU = 2
+    ARM_NEON = 2  # Unambiguous alias for PocketRT's clean-room Arm64 NEON/SDOT/BFMMLA CPU backend
     METAL = 3
     VULKAN = 4
 
@@ -74,6 +75,7 @@ class PocketKVQuant(IntEnum):
     Q4_0 = 2
     TURBO3 = 3
     K8V3 = 4
+    TURBO3_2ZONE = 5  # Lossless FP16 Hot-Ring + Pinned Spans + Turbo3 Far-Pool w/ MIT Quest page sparsity
 
 
 class PocketChatTemplate(IntEnum):
@@ -155,6 +157,7 @@ class _CPerfMetrics(Structure):
 
 class _CEngineConfig(Structure):
     _fields_ = [
+        ("struct_size", c_size_t),
         ("backend", c_int),
         ("vision_accel", c_int),
         ("memory_tier", c_int),
@@ -187,6 +190,7 @@ class _CImageView(Structure):
 
 class _CGenerationOptions(Structure):
     _fields_ = [
+        ("struct_size", c_size_t),
         ("max_new_tokens", c_uint32),
         ("temperature", c_float),
         ("seed", c_int32),
@@ -327,6 +331,9 @@ def _bind_cdll(lib_path: Optional[Union[str, Path]] = None) -> ctypes.CDLL:
     lib.prt_version_string.argtypes = []
     lib.prt_version_string.restype = c_char_p
 
+    lib.prt_abi_version.argtypes = []
+    lib.prt_abi_version.restype = c_uint32
+
     lib.prt_status_message.argtypes = [c_int]
     lib.prt_status_message.restype = c_char_p
 
@@ -386,6 +393,21 @@ def _bind_cdll(lib_path: Optional[Union[str, Path]] = None) -> ctypes.CDLL:
 
     lib.prt_session_pin_system_prefix.argtypes = [c_void_p, c_char_p]
     lib.prt_session_pin_system_prefix.restype = c_int
+
+    lib.prt_session_pin_span.argtypes = [c_void_p, c_uint32, c_uint32]
+    lib.prt_session_pin_span.restype = c_int
+
+    lib.prt_session_clear_pinned_spans.argtypes = [c_void_p]
+    lib.prt_session_clear_pinned_spans.restype = None
+
+    lib.prt_session_pinned_span_count.argtypes = [c_void_p]
+    lib.prt_session_pinned_span_count.restype = c_uint32
+
+    lib.prt_session_set_quest_page_budget.argtypes = [c_void_p, c_uint32]
+    lib.prt_session_set_quest_page_budget.restype = c_int
+
+    lib.prt_session_quest_page_budget.argtypes = [c_void_p]
+    lib.prt_session_quest_page_budget.restype = c_uint32
 
     lib.prt_session_compact_context.argtypes = [
         c_void_p,
@@ -527,6 +549,12 @@ def version(lib_path: Optional[Union[str, Path]] = None) -> str:
     return raw.decode("utf-8") if raw else ""
 
 
+def abi_version(lib_path: Optional[Union[str, Path]] = None) -> int:
+    """Query the packed 24-bit `(major << 16) | (minor << 8) | patch` C ABI version."""
+    lib = _bind_cdll(lib_path)
+    return int(lib.prt_abi_version())
+
+
 def probe_capabilities(lib_path: Optional[Union[str, Path]] = None) -> Dict[str, Any]:
     """Probe silicon capabilities (RAM, NEON/DotProd/I8MM, Metal/ANE, Vulkan, QNN) without a GGUF model."""
     lib = _bind_cdll(lib_path)
@@ -568,6 +596,8 @@ class PocketEngine:
         model_path: Union[str, Path],
         *,
         mmproj_path: Optional[Union[str, Path]] = None,
+        coreml_vit_bundle_path: Optional[Union[str, Path]] = None,
+        qnn_plugin_path: Optional[Union[str, Path]] = None,
         backend: PocketBackend = PocketBackend.AUTO,
         memory_tier: PocketMemoryTier = PocketMemoryTier.AUTO,
         max_context_tokens: int = 0,
@@ -581,6 +611,7 @@ class PocketEngine:
         self._session = c_void_p(0)
 
         cfg = self._lib.prt_default_engine_config()
+        cfg.struct_size = ctypes.sizeof(_CEngineConfig)
         cfg.backend = int(backend)
         cfg.memory_tier = int(memory_tier)
         cfg.max_context_tokens = int(max_context_tokens)
@@ -588,8 +619,12 @@ class PocketEngine:
         cfg.sliding_window_sink_tokens = int(sliding_window_sink_tokens)
         cfg.num_threads = int(num_threads)
 
-        mmproj_bytes = str(mmproj_path).encode("utf-8") if mmproj_path else None
+        mmproj_bytes = str(Path(mmproj_path).expanduser()).encode("utf-8") if mmproj_path else None
+        coreml_bytes = str(Path(coreml_vit_bundle_path).expanduser()).encode("utf-8") if coreml_vit_bundle_path else None
+        qnn_bytes = str(Path(qnn_plugin_path).expanduser()).encode("utf-8") if qnn_plugin_path else None
         cfg.mmproj_gguf_path = mmproj_bytes
+        cfg.coreml_vit_bundle_path = coreml_bytes
+        cfg.qnn_plugin_lib_path = qnn_bytes
 
         model_bytes = str(Path(model_path).expanduser()).encode("utf-8")
         st = self._lib.prt_engine_create(model_bytes, byref(cfg), byref(self._engine))
@@ -678,6 +713,25 @@ class PocketEngine:
 
     def pin_system_prefix(self, system_prompt: str) -> None:
         self._check(self._lib.prt_session_pin_system_prefix(self._session, system_prompt.encode("utf-8")))
+
+    def pin_span(self, start_token: int, end_token: int) -> None:
+        """Pin a non-contiguous token span `[start_token, end_token)` in lossless FP16 precision."""
+        self._check(self._lib.prt_session_pin_span(self._session, int(start_token), int(end_token)))
+
+    def clear_pinned_spans(self) -> None:
+        self._lib.prt_session_clear_pinned_spans(self._session)
+
+    @property
+    def pinned_span_count(self) -> int:
+        return int(self._lib.prt_session_pinned_span_count(self._session))
+
+    def set_quest_page_budget(self, max_far_pages: int) -> None:
+        """Configure MIT Quest 16-token page bounding-box Far-Zone budget (`0` = exact scan, `>0` = top-B pages)."""
+        self._check(self._lib.prt_session_set_quest_page_budget(self._session, int(max_far_pages)))
+
+    @property
+    def quest_page_budget(self) -> int:
+        return int(self._lib.prt_session_quest_page_budget(self._session))
 
     def compact_context(
         self,

@@ -175,7 +175,7 @@ cat > "${AAR_STAGE}/prefab/prefab.json" <<'EOF'
 {
   "schema_version": 2,
   "name": "PocketRT",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "dependencies": []
 }
 EOF
@@ -209,7 +209,8 @@ if [[ -n "${PLATFORM_JAR}" && -f "${PLATFORM_JAR}" ]] && command -v javac >/dev/
 else
     (cd "${AAR_STAGE}" && jar cf classes.jar -C "${AAR_STAGE}" R.txt)
 fi
-(cd "${AAR_STAGE}" && zip -qr "${OUT_ROOT}/PocketRT-arm64-v8a.aar" AndroidManifest.xml R.txt classes.jar jni prefab)
+find "${AAR_STAGE}" -name ".DS_Store" -delete
+(cd "${AAR_STAGE}" && COPYFILE_DISABLE=1 zip -qr -X "${OUT_ROOT}/PocketRT-arm64-v8a.aar" AndroidManifest.xml R.txt classes.jar jni prefab -x "*.DS_Store" -x "*__MACOSX*")
 
 SO_BYTES="$(stat -f%z "${JNI_SO}" 2>/dev/null || stat -c%s "${JNI_SO}")"
 AAR_BYTES="$(stat -f%z "${OUT_ROOT}/PocketRT-arm64-v8a.aar" 2>/dev/null || stat -c%s "${OUT_ROOT}/PocketRT-arm64-v8a.aar")"
