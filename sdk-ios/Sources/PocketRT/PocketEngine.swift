@@ -329,6 +329,45 @@ public final class PocketEngine: @unchecked Sendable {
         }
     }
 
+    /// Summarize the active resident KV context, rewind while preserving any pinned system prefix,
+    /// re-seed the compacted memory exchange, and reclaim unused physical KV RAM pages via `madvise`.
+    public func compactContext(
+        instruction: String? = nil,
+        maxSummaryTokens: UInt32 = 128
+    ) async throws -> (summary: String, metrics: PocketPerfMetrics) {
+        try await withCheckedThrowingContinuation { cont in
+            queue.async {
+                do {
+                    let sess = try self.ensureSharedSessionLocked()
+                    prt_session_clear_cancel(sess)
+                    let cap = max(16384, Int(maxSummaryTokens) * 16)
+                    var outBuf = [CChar](repeating: 0, count: cap)
+                    var outLen: Int = 0
+                    var cMetrics = prt_perf_metrics_t()
+                    let code: prt_status_t
+                    if let inst = instruction, !inst.isEmpty {
+                        code = inst.withCString { iCStr in
+                            prt_session_compact_context(
+                                sess, iCStr, maxSummaryTokens, &outBuf, outBuf.count, &outLen, &cMetrics
+                            )
+                        }
+                    } else {
+                        code = prt_session_compact_context(
+                            sess, nil, maxSummaryTokens, &outBuf, outBuf.count, &outLen, &cMetrics
+                        )
+                    }
+                    if code == PRT_OK {
+                        cont.resume(returning: (String(cString: outBuf), PocketPerfMetrics(cMetrics)))
+                    } else {
+                        cont.resume(throwing: PocketRTError.status(code, String(cString: prt_status_message(code))))
+                    }
+                } catch {
+                    cont.resume(throwing: error)
+                }
+            }
+        }
+    }
+
     /// Persist active quantized KV cache & recurrent/PLE/QSA state to a compact `.kvsnap` file.
     public func saveKVSnapshot(to url: URL) async throws {
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in

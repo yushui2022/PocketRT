@@ -277,6 +277,25 @@ PRT_API prt_status_t prt_session_pin_system_prefix(
 );
 
 /*
+ * Rolling Context Compaction for Long / Infinite On-Device Multi-Turn Sessions:
+ * Summarizes the active resident KV context incrementally (0 re-prefill of prior turns),
+ * rewinds the session while preserving any pinned system prefix, re-prefills the compacted
+ * memory exchange in the model's native chat template, and reclaims freed physical KV RAM
+ * pages via OS `madvise` — typically shrinking active KV tokens by 70%-95%.
+ * - summary_instruction_utf8: optional custom summary directive (NULL = default factual summary).
+ * - max_summary_tokens: summary token budget (0 = auto 128 tokens).
+ */
+PRT_API prt_status_t prt_session_compact_context(
+    prt_session_t* session,
+    const char* summary_instruction_utf8,
+    uint32_t max_summary_tokens,
+    char* out_summary_buf,
+    size_t out_summary_cap,
+    size_t* out_summary_len,
+    prt_perf_metrics_t* out_metrics
+);
+
+/*
  * Save / restore active quantized KV cache & recurrent/PLE/QSA state to a compact .kvsnap file
  * for instant cross-session switching and app relaunch resume (~50ms TTFT, 0 re-prefill).
  * Validates model fingerprint, KV quantization mode, dimensions, and payload checksum on load.

@@ -1040,4 +1040,34 @@ Java_org_pocketrt_PocketNative_nativeRouteToolCall(
     return env->NewStringUTF(out_buf.data());
 }
 
+JNIEXPORT jstring JNICALL
+Java_org_pocketrt_PocketNative_nativeCompactContext(
+    JNIEnv* env,
+    jclass,
+    jlong sessionHandle,
+    jstring jInstruction,
+    jint maxSummaryTokens,
+    jdoubleArray outMetricsArray
+) {
+    auto* session = reinterpret_cast<prt_session_t*>(sessionHandle);
+    if (!session) return nullptr;
+
+    const char* inst_cstr = jInstruction ? env->GetStringUTFChars(jInstruction, nullptr) : nullptr;
+    const uint32_t max_tok = maxSummaryTokens > 0 ? static_cast<uint32_t>(maxSummaryTokens) : 128u;
+    std::vector<char> out_buf(std::max<size_t>(16384, static_cast<size_t>(max_tok) * 16), '\0');
+    size_t out_len = 0;
+    prt_perf_metrics_t metrics {};
+
+    prt_status_t st = prt_session_compact_context(
+        session, inst_cstr, max_tok, out_buf.data(), out_buf.size(), &out_len, &metrics
+    );
+    if (jInstruction && inst_cstr) {
+        env->ReleaseStringUTFChars(jInstruction, inst_cstr);
+    }
+
+    write_metrics(env, outMetricsArray, metrics);
+    if (st != PRT_OK) return nullptr;
+    return env->NewStringUTF(out_buf.data());
+}
+
 } // extern "C"

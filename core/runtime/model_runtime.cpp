@@ -1619,6 +1619,64 @@ prt_status_t SessionImpl::pin_system_prefix(const char* system_prompt_utf8) {
     return st;
 }
 
+void SessionImpl::ensure_compaction_headroom(uint32_t needed_tokens) noexcept {
+    const uint32_t max_seq = kv_cache_.max_seq_len();
+    const uint32_t cur_len = kv_cache_.current_len();
+    if (max_seq == 0 || cur_len + needed_tokens <= max_seq) return;
+    const uint32_t keep_prefix = std::max(4u, kv_cache_.pinned_len());
+    if (cur_len <= keep_prefix + 8u) return;
+    const uint32_t excess = (cur_len + needed_tokens) - max_seq;
+    const uint32_t max_drop = cur_len - keep_prefix - 8u;
+    const uint32_t drop = std::min(excess, max_drop);
+    if (drop > 0 && kv_cache_.evict_middle(keep_prefix, drop)) {
+        cached_tokens_.clear();
+        has_pending_unfed_token_ = false;
+        mtp_kv_synced_ = false;
+    }
+}
+
+prt_status_t SessionImpl::prefill_context_suffix(const char* text_utf8) {
+    if (!text_utf8 || text_utf8[0] == '\0') return PRT_OK;
+    has_pending_unfed_token_ = false;
+    mtp_kv_synced_ = false;
+    if (kv_cache_.current_len() == 0) {
+        engine_.backend().invalidate_llm_graph(&kv_cache_);
+    }
+
+    const uint32_t base_pos = kv_cache_.current_len();
+    const bool add_bos = engine_.tokenizer().should_add_bos() && (base_pos == 0);
+    auto toks = engine_.tokenizer().encode(text_utf8, add_bos);
+    if (toks.empty()) return PRT_OK;
+    if (base_pos + toks.size() >= kv_cache_.max_seq_len()) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+
+    constexpr size_t kChunk = 128;
+    const uint32_t hdim = engine_.hparams().hidden_dim;
+    size_t offset = 0;
+    while (offset < toks.size()) {
+        const uint32_t chunk_m = static_cast<uint32_t>(std::min(kChunk, toks.size() - offset));
+        const uint32_t cur_pos = kv_cache_.current_len();
+        StaticArena::Scope scope(arena_);
+        float* embeds = arena_.alloc_array<float>(static_cast<size_t>(chunk_m) * hdim);
+        if (!embeds) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+        engine_.embed_tokens(toks.data() + offset, chunk_m, embeds);
+        prt_status_t st = engine_.forward_llm_embeddings(
+            embeds, chunk_m, cur_pos, kv_cache_, arena_, nullptr,
+            nullptr, nullptr, 0, nullptr, false, nullptr, nullptr, nullptr, toks.data() + offset
+        );
+        if (st != PRT_OK) return st;
+        offset += chunk_m;
+    }
+    if (kv_cache_.total_evicted_tokens() == 0 &&
+        kv_cache_.current_rope_pos() == kv_cache_.current_len() &&
+        cached_tokens_.size() + toks.size() == kv_cache_.current_len() &&
+        cached_tokens_.size() + toks.size() <= cached_tokens_.capacity()) {
+        cached_tokens_.insert(cached_tokens_.end(), toks.begin(), toks.end());
+    } else {
+        cached_tokens_.clear();
+    }
+    return PRT_OK;
+}
+
 prt_status_t SessionImpl::generate_with_preencoded_vision(
     const char* prompt_utf8,
     const float* optional_visual_embeds,

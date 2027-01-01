@@ -596,6 +596,8 @@ public:
     const StaticArena& arena() const noexcept { return arena_; }
 
     prt_status_t pin_system_prefix(const char* system_prompt_utf8);
+    prt_status_t prefill_context_suffix(const char* text_utf8);
+    void ensure_compaction_headroom(uint32_t needed_tokens) noexcept;
     prt_status_t save_kv_snapshot(const char* snapshot_path) const;
     prt_status_t load_kv_snapshot(const char* snapshot_path);
     prt_status_t embed_text(

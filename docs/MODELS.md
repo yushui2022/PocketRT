@@ -97,6 +97,17 @@ python3 tools/export_coreml_ane.py --mmproj models/mmproj-model-f16.gguf --out m
 python3 tools/export_coreml_ane.py --mmproj models/mmproj-Qwen3VL-2B-Instruct-F16.gguf --out models/Qwen3VL_2B_ViT_448_ANE.mlpackage --quant lut8 --compile
 ```
 
+### Optional Android Qualcomm Snapdragon Hexagon HTP (QNN) Vision Export
+
+For Snapdragon devices (`8 Gen 2` `v73`, `8 Gen 3` `v75`, `8 Elite` `v79`), export `mmproj` to a QNN HTP context binary (automatically selecting `W8A8` on `v68`/`v73` to prevent FP16 HMX probe failures and enforcing a `<= 900 MB` FastRPC guard on Xiaomi HyperOS):
+
+```bash
+python3 tools/export_qnn_htp.py --mmproj models/mmproj-LFM2.5-VL-450m-F16.gguf --out build-qnn --htp-arch v79
+./scripts/build_qnn_plugin.sh
+```
+
+> **Supported GGUF Quantizations**: `F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K` (`Q4_K_S` / `Q4_K_M`), `Q5_K`, `Q6_K`, **`IQ4_NL`** (`4.50 bpw`), and **`IQ4_XS`** (`4.25 bpw`) — including community `bartowski` / `unsloth` imatrix exports.
+
 ---
 
 ## 5. Production App Distribution Best Practices (Zero-Network SDK)
