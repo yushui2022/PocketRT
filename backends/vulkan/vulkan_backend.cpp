@@ -128,6 +128,10 @@ struct RopePushHost {
     uint32_t head_dim;
     float rope_theta;
     uint32_t neox_style;
+    uint32_t rope_dims;
+    uint32_t scaling_type;
+    float scaling_factor;
+    uint32_t orig_ctx;
 };
 
 struct ImRopePushHost {
@@ -252,9 +256,10 @@ struct OutWeightChunk {
 struct GraphLayerState {
     uint8_t is_recurrent = 0;
     uint32_t slot = 0;
-    SlabSlice attn_norm, wq, wk, wv, bq, bk, bv, q_norm, k_norm, wo;
+    float rope_theta = 0.0f;
+    SlabSlice attn_norm, wq, wk, wv, bq, bk, bv, q_norm, k_norm, wo, post_attn_norm;
     SlabSlice sc_in_proj, sc_conv, sc_out_proj;
-    SlabSlice ffn_norm, w_gate, w_up, w_down;
+    SlabSlice ffn_norm, w_gate, w_up, w_down, post_ffn_norm;
     VkDeviceSize kv_layer_off = 0;
     VkDeviceSize kv_layer_range = 0;
     VkDeviceSize sc_state_off = 0;
@@ -275,6 +280,7 @@ struct GraphLayerState {
     VkDescriptorSet ds_rope_k_kv_w = VK_NULL_HANDLE;
     VkDescriptorSet ds_gqa = VK_NULL_HANDLE;
     VkDescriptorSet ds_wo = VK_NULL_HANDLE;
+    VkDescriptorSet ds_post_attn_norm = VK_NULL_HANDLE;
     VkDescriptorSet ds_sc_in = VK_NULL_HANDLE;
     VkDescriptorSet ds_sc_conv = VK_NULL_HANDLE;
     VkDescriptorSet ds_sc_out = VK_NULL_HANDLE;
@@ -285,6 +291,7 @@ struct GraphLayerState {
     VkDescriptorSet ds_w_up = VK_NULL_HANDLE;
     VkDescriptorSet ds_swiglu = VK_NULL_HANDLE;
     VkDescriptorSet ds_w_down = VK_NULL_HANDLE;
+    VkDescriptorSet ds_post_ffn_norm = VK_NULL_HANDLE;
     VkDescriptorSet ds_res2 = VK_NULL_HANDLE;
     VkDescriptorSet ds_res2_next_rms = VK_NULL_HANDLE;
     VkDescriptorSet ds_deepstack = VK_NULL_HANDLE;
@@ -904,13 +911,13 @@ public:
                       const uint32_t* pos_ids, float rope_theta, bool neox_style,
                       uint32_t rope_scaling_type = 0, float rope_scaling_factor = 1.0f, uint32_t rope_orig_ctx = 0,
                       uint32_t rope_dims = 0) override {
-        const uint32_t half = head_dim >> 1;
+        const uint32_t rdims = (rope_dims > 0u && rope_dims <= head_dim) ? (rope_dims & ~1u) : head_dim;
+        const uint32_t half = rdims >> 1;
         const size_t total_pairs = static_cast<size_t>(batch_m) * num_heads * half;
         const VkDeviceSize qk_bytes = static_cast<VkDeviceSize>(batch_m) * num_heads * head_dim * sizeof(float);
         const VkDeviceSize pos_bytes = static_cast<VkDeviceSize>(batch_m) * sizeof(uint32_t);
-        if (hybrid_dispatch_ || !gpu_usable() || pipe_rope_ == VK_NULL_HANDLE || total_pairs == 0 || (head_dim & 1u) != 0 ||
-            (rope_dims > 0 && rope_dims < head_dim) ||
-            (rope_scaling_type != 0u && rope_scaling_factor > 1.0f)) {
+        if (hybrid_dispatch_ || !gpu_usable() || pipe_rope_ == VK_NULL_HANDLE || total_pairs == 0 ||
+            (head_dim & 1u) != 0u || (rope_dims > head_dim) || (rope_dims & 1u) != 0u) {
             fallback_->rope_inplace(qk, batch_m, num_heads, head_dim, pos_ids, rope_theta, neox_style,
                                     rope_scaling_type, rope_scaling_factor, rope_orig_ctx, rope_dims);
             return;
@@ -931,10 +938,11 @@ public:
             dummy_buf_.buf, 0, dummy_buf_.size,
             aux_buf_.buf, 0, align4_up(pos_bytes),
             out_buf_.buf, 0, align4_up(qk_bytes));
-        RopePushHost pc {batch_m, num_heads, head_dim, rope_theta, neox_style ? 1u : 0u};
+        RopePushHost pc {batch_m, num_heads, head_dim, rope_theta, neox_style ? 1u : 0u,
+                         rdims, rope_scaling_type, rope_scaling_factor, rope_orig_ctx};
         if (!submit_single(pipe_rope_, 0, &pc, sizeof(pc), gx, 1, 1)) {
             fallback_->rope_inplace(qk, batch_m, num_heads, head_dim, pos_ids, rope_theta, neox_style,
-                                    rope_scaling_type, rope_scaling_factor, rope_orig_ctx);
+                                    rope_scaling_type, rope_scaling_factor, rope_orig_ctx, rope_dims);
             return;
         }
         invalidate_buffer(out_buf_, 0, qk_bytes);
@@ -943,6 +951,10 @@ public:
 
     void swiglu(const float* gate, const float* up, float* out, uint32_t n) override {
         dispatch_elementwise(gate, up, out, n, 0u);
+    }
+
+    void geglu(const float* gate, const float* up, float* out, uint32_t n) override {
+        dispatch_elementwise(gate, up, out, n, 3u);
     }
 
     void gelu_inplace(float* x, uint32_t n) override {
@@ -1206,9 +1218,7 @@ public:
             return false;
         }
         if (desc.kv_quant == PRT_KV_QUANT_TURBO3 || desc.kv_quant == PRT_KV_QUANT_K8V3) return false;
-        if (desc.ffn_gelu || desc.final_logit_softcap > 0.0f || desc.attn_scale_override > 0.0f) return false;
-        if (desc.rope_dims > 0u && desc.rope_dims != desc.head_dim) return false;
-        if (desc.rope_scaling_type != 0u && desc.rope_scaling_factor > 1.0f) return false;
+        if (desc.rope_dims > desc.head_dim || (desc.rope_dims & 1u) != 0u) return false;
         if (desc.kv_is_q4 && (pipe_kv_write_q4_ == VK_NULL_HANDLE || pipe_gqa_sg_ == VK_NULL_HANDLE || desc.head_dim > 256u)) {
             return false;
         }
@@ -1223,11 +1233,12 @@ public:
         auto aup = [align](VkDeviceSize n) -> VkDeviceSize {
             return (n + align - 1u) & ~(align - 1u);
         };
-        auto supported_w = [](const GraphTensorRef& t) -> bool {
+        auto supported_w = [this](const GraphTensorRef& t) -> bool {
             if (!t.data) return false;
             return t.type == TensorType::F32 || t.type == TensorType::Q4_0 ||
                    t.type == TensorType::Q8_0 || t.type == TensorType::Q4_K ||
-                   t.type == TensorType::Q6_K;
+                   t.type == TensorType::Q6_K ||
+                   (t.type == TensorType::IQ4_NL && pipe_iq4_nl_ != VK_NULL_HANDLE);
         };
 
         const uint32_t h = desc.hidden_dim;
@@ -1245,9 +1256,13 @@ public:
         VkDeviceSize total_w = aup(tensor_bytes(desc.output_norm, 1, h)) + aup(tensor_bytes(desc.output_weight, desc.vocab_size, h));
         uint32_t n_attn_layers = 0;
         uint32_t n_rec_layers = 0;
+        bool has_any_post_norm = false;
         for (uint32_t l = 0; l < desc.n_layers; ++l) {
             const auto& lw = desc.layers[l];
-            if (lw.post_attn_norm.data || lw.post_ffn_norm.data || lw.rope_theta > 0.0f) return false;
+            if ((lw.post_attn_norm.data && lw.post_attn_norm.type != TensorType::F32) ||
+                (lw.post_ffn_norm.data && lw.post_ffn_norm.type != TensorType::F32)) {
+                return false;
+            }
             if (!lw.attn_norm.data || lw.attn_norm.type != TensorType::F32 ||
                 !lw.ffn_norm.data || lw.ffn_norm.type != TensorType::F32 ||
                 !supported_w(lw.w_gate) || !supported_w(lw.w_up) || !supported_w(lw.w_down)) {
@@ -1256,6 +1271,8 @@ public:
             total_w += aup(tensor_bytes(lw.attn_norm, 1, h)) + aup(tensor_bytes(lw.ffn_norm, 1, h)) +
                        aup(tensor_bytes(lw.w_gate, ffn, h)) + aup(tensor_bytes(lw.w_up, ffn, h)) +
                        aup(tensor_bytes(lw.w_down, h, ffn));
+            if (lw.post_attn_norm.data) { total_w += aup(tensor_bytes(lw.post_attn_norm, 1, h)); has_any_post_norm = true; }
+            if (lw.post_ffn_norm.data)  { total_w += aup(tensor_bytes(lw.post_ffn_norm, 1, h));  has_any_post_norm = true; }
             if (desc.hybrid_lfm2 && lw.is_recurrent) {
                 if (!supported_w(lw.sc_in_proj) || !supported_w(lw.sc_out_proj) ||
                     !lw.sc_conv.data || lw.sc_conv.type != TensorType::F32 || desc.ssm_conv_kernel < 1u || desc.ssm_conv_kernel > 8u) {
@@ -1303,6 +1320,7 @@ public:
         g_v_off_        = alloc_act(bm * kv_dim * sizeof(float));
         g_attn_out_off_ = alloc_act(bm * q_dim * sizeof(float));
         g_proj_out_off_ = alloc_act(bm * h * sizeof(float));
+        g_post_norm_off_= has_any_post_norm ? alloc_act(bm * h * sizeof(float)) : g_proj_out_off_;
         g_gate_off_     = alloc_act(bm * ffn * sizeof(float));
         g_up_off_       = alloc_act(bm * ffn * sizeof(float));
         g_act_off_      = alloc_act(bm * ffn * sizeof(float));
@@ -1399,7 +1417,7 @@ public:
         }
 
         // Pre-allocate descriptor pool for ALL layer ops + chunked LM head (+ optional fused dp4a sets) -> 0 updates during decode!
-        const uint32_t sets_per_layer = g_dp4a_ready_ ? 36u : 26u;
+        const uint32_t sets_per_layer = g_dp4a_ready_ ? 38u : 28u;
         const uint32_t total_sets = desc.n_layers * sets_per_layer + num_out_chunks * (g_dp4a_ready_ ? 2u : 1u) + 4u;
         VkDescriptorPoolSize psz {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, total_sets * 4u};
         VkDescriptorPoolCreateInfo dpci {};
@@ -1510,12 +1528,21 @@ public:
             auto& gl = graph_layers_[l];
             gl.is_recurrent = (desc.hybrid_lfm2 && lw.is_recurrent) ? 1u : 0u;
             gl.slot = desc.hybrid_lfm2 ? lw.slot : l;
+            gl.rope_theta = lw.rope_theta;
 
             if (!upload_tensor(lw.attn_norm, 1, h, gl.attn_norm) ||
                 !upload_tensor(lw.ffn_norm, 1, h, gl.ffn_norm) ||
                 !upload_tensor(lw.w_gate, ffn, h, gl.w_gate) ||
                 !upload_tensor(lw.w_up, ffn, h, gl.w_up) ||
                 !upload_tensor(lw.w_down, h, ffn, gl.w_down)) {
+                destroy_llm_graph();
+                return false;
+            }
+            if (lw.post_attn_norm.data && !upload_tensor(lw.post_attn_norm, 1, h, gl.post_attn_norm)) {
+                destroy_llm_graph();
+                return false;
+            }
+            if (lw.post_ffn_norm.data && !upload_tensor(lw.post_ffn_norm, 1, h, gl.post_ffn_norm)) {
                 destroy_llm_graph();
                 return false;
             }
@@ -1606,13 +1633,20 @@ public:
                 gl.ds_wo = next_ds();
                 write_ds(gl.ds_wo, slab_buf(gl.wo), gl.wo.offset, gl.wo.range, ab, g_attn_out_off_, q_sz, ab, g_proj_out_off_, x_sz, db, 0, ds_sz);
             }
+            if (gl.post_attn_norm.valid()) {
+                gl.ds_post_attn_norm = next_ds();
+                write_ds(gl.ds_post_attn_norm, ab, g_proj_out_off_, x_sz,
+                         slab_buf(gl.post_attn_norm), gl.post_attn_norm.offset, gl.post_attn_norm.range,
+                         db, 0, ds_sz, ab, g_post_norm_off_, x_sz);
+            }
+            const VkDeviceSize res1_src_off = gl.post_attn_norm.valid() ? g_post_norm_off_ : g_proj_out_off_;
             gl.ds_res1 = next_ds();
-            write_ds(gl.ds_res1, ab, g_proj_out_off_, x_sz, db, 0, ds_sz, db, 0, ds_sz, ab, g_x_off_, x_sz);
+            write_ds(gl.ds_res1, ab, res1_src_off, x_sz, db, 0, ds_sz, db, 0, ds_sz, ab, g_x_off_, x_sz);
             gl.ds_ffn_norm = next_ds();
             write_ds(gl.ds_ffn_norm, ab, g_x_off_, x_sz, slab_buf(gl.ffn_norm), gl.ffn_norm.offset, gl.ffn_norm.range,
                      db, 0, ds_sz, ab, g_x_norm_off_, x_sz);
             gl.ds_res1_rms2 = next_ds();
-            write_ds(gl.ds_res1_rms2, ab, g_proj_out_off_, x_sz, slab_buf(gl.ffn_norm), gl.ffn_norm.offset, gl.ffn_norm.range,
+            write_ds(gl.ds_res1_rms2, ab, res1_src_off, x_sz, slab_buf(gl.ffn_norm), gl.ffn_norm.offset, gl.ffn_norm.range,
                      ab, g_x_off_, x_sz, ab, g_x_norm_off_, x_sz);
             gl.ds_w_gate = next_ds();
             write_ds(gl.ds_w_gate, slab_buf(gl.w_gate), gl.w_gate.offset, gl.w_gate.range, ab, g_x_norm_off_, x_sz, ab, g_gate_off_, ffn_sz, db, 0, ds_sz);
@@ -1622,8 +1656,15 @@ public:
             write_ds(gl.ds_swiglu, ab, g_gate_off_, ffn_sz, ab, g_up_off_, ffn_sz, db, 0, ds_sz, ab, g_act_off_, ffn_sz);
             gl.ds_w_down = next_ds();
             write_ds(gl.ds_w_down, slab_buf(gl.w_down), gl.w_down.offset, gl.w_down.range, ab, g_act_off_, ffn_sz, ab, g_proj_out_off_, x_sz, db, 0, ds_sz);
+            if (gl.post_ffn_norm.valid()) {
+                gl.ds_post_ffn_norm = next_ds();
+                write_ds(gl.ds_post_ffn_norm, ab, g_proj_out_off_, x_sz,
+                         slab_buf(gl.post_ffn_norm), gl.post_ffn_norm.offset, gl.post_ffn_norm.range,
+                         db, 0, ds_sz, ab, g_post_norm_off_, x_sz);
+            }
+            const VkDeviceSize res2_src_off = gl.post_ffn_norm.valid() ? g_post_norm_off_ : g_proj_out_off_;
             gl.ds_res2 = next_ds();
-            write_ds(gl.ds_res2, ab, g_proj_out_off_, x_sz, db, 0, ds_sz, db, 0, ds_sz, ab, g_x_off_, x_sz);
+            write_ds(gl.ds_res2, ab, res2_src_off, x_sz, db, 0, ds_sz, db, 0, ds_sz, ab, g_x_off_, x_sz);
             gl.ds_res2_next_rms = next_ds();
             if (l < desc.n_deepstack_layers && graph_ds_buf_.buf != VK_NULL_HANDLE) {
                 gl.ds_deepstack = next_ds();
@@ -1648,10 +1689,10 @@ public:
                 }
                 gl.use_dp4a_gu = (dp4a_pipe_for(gl.w_gate.type) != VK_NULL_HANDLE &&
                                   dp4a_pipe_for(gl.w_up.type) != VK_NULL_HANDLE);
-                gl.use_dp4a_down = (dp4a_pipe_for(gl.w_down.type) != VK_NULL_HANDLE);
+                gl.use_dp4a_down = (!desc.ffn_gelu && dp4a_pipe_for(gl.w_down.type) != VK_NULL_HANDLE);
 
                 gl.ds_res1_rms2_q8 = next_ds();
-                write_ds(gl.ds_res1_rms2_q8, ab, g_proj_out_off_, x_sz, slab_buf(gl.ffn_norm), gl.ffn_norm.offset, gl.ffn_norm.range,
+                write_ds(gl.ds_res1_rms2_q8, ab, res1_src_off, x_sz, slab_buf(gl.ffn_norm), gl.ffn_norm.offset, gl.ffn_norm.range,
                          ab, g_x_off_, x_sz, ab, g_xq_off_, g_xq_total_sz_);
                 gl.ds_w_gate_dp4a = next_ds();
                 write_ds(gl.ds_w_gate_dp4a, slab_buf(gl.w_gate), gl.w_gate.offset, gl.w_gate.range, ab, g_xq_off_, xq_h_sz, ab, g_gate_off_, ffn_sz, ab, g_xm_off_, xm_h_sz);
@@ -1667,12 +1708,13 @@ public:
         // Wire each layer's fused res2 + next layer's attn_norm (or output_norm for final layer).
         for (uint32_t l = 0; l < desc.n_layers; ++l) {
             auto& gl = graph_layers_[l];
+            const VkDeviceSize res2_src_off = gl.post_ffn_norm.valid() ? g_post_norm_off_ : g_proj_out_off_;
             const SlabSlice& next_norm = (l + 1u < desc.n_layers) ? graph_layers_[l + 1u].attn_norm : g_out_norm_;
-            write_ds(gl.ds_res2_next_rms, ab, g_proj_out_off_, x_sz,
+            write_ds(gl.ds_res2_next_rms, ab, res2_src_off, x_sz,
                      slab_buf(next_norm), next_norm.offset, next_norm.range,
                      ab, g_x_off_, x_sz, ab, g_x_norm_off_, x_sz);
             if (g_dp4a_ready_) {
-                write_ds(gl.ds_res2_next_rms_q8, ab, g_proj_out_off_, x_sz,
+                write_ds(gl.ds_res2_next_rms_q8, ab, res2_src_off, x_sz,
                          slab_buf(next_norm), next_norm.offset, next_norm.range,
                          ab, g_x_off_, x_sz, ab, g_xq_off_, g_xq_total_sz_);
             }
@@ -1772,10 +1814,16 @@ public:
                 sparse_norm_buf_.data(), grp.out_logits,
                 grp.active_logit_rows, grp.num_active_logit_rows,
                 gd_.hidden_dim, sparse_arena_);
-            if (gd_.logit_scale != 1.0f) {
+            if (gd_.logit_scale != 1.0f || gd_.final_logit_softcap > 0.0f) {
+                const float cap = gd_.final_logit_softcap;
+                const float inv_cap = (cap > 0.0f) ? (1.0f / cap) : 0.0f;
                 for (uint32_t k = 0; k < grp.num_active_logit_rows; ++k) {
                     const uint32_t v = grp.active_logit_rows[k];
-                    if (v < gd_.vocab_size) grp.out_logits[v] *= gd_.logit_scale;
+                    if (v < gd_.vocab_size) {
+                        float lv = grp.out_logits[v] * gd_.logit_scale;
+                        if (cap > 0.0f) lv = cap * std::tanh(lv * inv_cap);
+                        grp.out_logits[v] = lv;
+                    }
                 }
             }
         }
@@ -1842,7 +1890,10 @@ public:
         const uint32_t kv_dim = gd_.n_kv_heads * gd_.head_dim;
         const uint32_t ffn = gd_.ffn_dim;
         const uint32_t bph = gd_.head_dim / 32u;
-        const float attn_scale = 1.0f / std::sqrt(static_cast<float>(gd_.head_dim));
+        const float base_attn_scale = (gd_.attn_scale_override > 0.0f)
+            ? gd_.attn_scale_override
+            : (1.0f / std::sqrt(static_cast<float>(gd_.head_dim)));
+        const float attn_scale = (gd_.rope_yarn_attn_factor * gd_.rope_yarn_attn_factor) * base_attn_scale;
 
         const VkDeviceSize x_bytes = static_cast<VkDeviceSize>(batch_m) * h * sizeof(float);
         auto* act_base = static_cast<uint8_t*>(graph_act_buf_.mapped);
@@ -1947,11 +1998,11 @@ public:
             fn_.cmd_push_consts(cmd_buf_, pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
             fn_.cmd_dispatch(cmd_buf_, (total + 127u) / 128u, 1, 1);
         };
-        auto emit_rope = [&](VkDescriptorSet ds, uint32_t n_heads_r) {
+        auto emit_rope = [&](VkDescriptorSet ds, uint32_t n_heads_r, float layer_theta) {
             if (gd_.use_imrope) {
                 const uint32_t rdims = gd_.rope_dims > 0u ? gd_.rope_dims : gd_.head_dim;
                 const uint32_t pairs = batch_m * n_heads_r * (rdims >> 1);
-                ImRopePushHost pc {batch_m, n_heads_r, gd_.head_dim, rdims, gd_.rope_theta,
+                ImRopePushHost pc {batch_m, n_heads_r, gd_.head_dim, rdims, layer_theta,
                                    pos_4d ? 1u : 0u, rope_base,
                                    gd_.mrope_sections[0], gd_.mrope_sections[1],
                                    gd_.mrope_sections[2], gd_.mrope_sections[3]};
@@ -1960,8 +2011,11 @@ public:
                 fn_.cmd_push_consts(cmd_buf_, pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
                 fn_.cmd_dispatch(cmd_buf_, (pairs + 127u) / 128u, 1, 1);
             } else {
-                const uint32_t pairs = batch_m * n_heads_r * (gd_.head_dim >> 1);
-                RopePushHost pc {batch_m, n_heads_r, gd_.head_dim, gd_.rope_theta, gd_.rope_neox ? 1u : 0u};
+                const uint32_t rdims = (gd_.rope_dims > 0u && gd_.rope_dims <= gd_.head_dim)
+                    ? (gd_.rope_dims & ~1u) : gd_.head_dim;
+                const uint32_t pairs = batch_m * n_heads_r * (rdims >> 1);
+                RopePushHost pc {batch_m, n_heads_r, gd_.head_dim, layer_theta, gd_.rope_neox ? 1u : 0u,
+                                 rdims, gd_.rope_scaling_type, gd_.rope_scaling_factor, gd_.rope_orig_ctx};
                 fn_.cmd_bind_pipe(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_rope_);
                 fn_.cmd_bind_ds(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 1, &ds, 0, nullptr);
                 fn_.cmd_push_consts(cmd_buf_, pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
@@ -1979,7 +2033,9 @@ public:
             }
         }
         const bool can_fuse_rope_kv = (contiguous_pos && !gd_.kv_is_q4 && pipe_rope_k_kv_w_ != VK_NULL_HANDLE &&
-                                       gd_.head_dim <= 256u && (bph & 1u) == 0u);
+                                       gd_.head_dim <= 256u && (bph & 1u) == 0u &&
+                                       (gd_.rope_dims == 0u || gd_.rope_dims == gd_.head_dim) &&
+                                       (gd_.rope_scaling_type == 0u || gd_.rope_scaling_factor <= 1.0f));
         const bool can_fuse_add_rms = (pipe_add_rms_sg_ != VK_NULL_HANDLE);
         const bool can_dp4a_m = (g_dp4a_ready_ && batch_m < 3u);
         const bool out_wants_dp4a = (can_dp4a_m && out_last_logits != nullptr && !out_last_norm &&
@@ -2044,18 +2100,19 @@ public:
                     emit_bar();
                 }
 
+                const float layer_theta = (gl.rope_theta > 0.0f) ? gl.rope_theta : gd_.rope_theta;
                 if (can_fuse_rope_kv) {
-                    emit_rope(gl.ds_rope_q, gd_.n_heads);
+                    emit_rope(gl.ds_rope_q, gd_.n_heads, layer_theta);
                     RopeKvPushHost rkp {batch_m, start_pos, gd_.n_kv_heads, gd_.head_dim, bph,
-                                        gd_.rope_theta, gd_.rope_neox ? 1u : 0u, 0u};
+                                        layer_theta, gd_.rope_neox ? 1u : 0u, 0u};
                     fn_.cmd_bind_pipe(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_rope_k_kv_w_);
                     fn_.cmd_bind_ds(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 1, &gl.ds_rope_k_kv_w, 0, nullptr);
                     fn_.cmd_push_consts(cmd_buf_, pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(rkp), &rkp);
                     fn_.cmd_dispatch(cmd_buf_, gd_.n_kv_heads, batch_m, 1);
                     emit_bar();
                 } else {
-                    emit_rope(gl.ds_rope_q, gd_.n_heads);
-                    emit_rope(gl.ds_rope_k, gd_.n_kv_heads);
+                    emit_rope(gl.ds_rope_q, gd_.n_heads, layer_theta);
+                    emit_rope(gl.ds_rope_k, gd_.n_kv_heads, layer_theta);
                     emit_bar();
 
                     {
@@ -2079,6 +2136,11 @@ public:
                 emit_bar();
 
                 emit_lin(gl.ds_wo, gl.wo.type, batch_m, h, q_dim, 0u);
+                emit_bar();
+            }
+
+            if (gl.post_attn_norm.valid()) {
+                emit_rms(gl.ds_post_attn_norm, batch_m, h);
                 emit_bar();
             }
 
@@ -2116,7 +2178,7 @@ public:
                 emit_bar();
             } else {
                 {
-                    ElemPushHost ep {batch_m * ffn, 0u};
+                    ElemPushHost ep {batch_m * ffn, gd_.ffn_gelu ? 3u : 0u};
                     fn_.cmd_bind_pipe(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_elem_);
                     fn_.cmd_bind_ds(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 1, &gl.ds_swiglu, 0, nullptr);
                     fn_.cmd_push_consts(cmd_buf_, pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ep), &ep);
@@ -2124,6 +2186,11 @@ public:
                 }
                 emit_bar();
                 emit_lin(gl.ds_w_down, gl.w_down.type, batch_m, h, ffn, 0u);
+                emit_bar();
+            }
+
+            if (gl.post_ffn_norm.valid()) {
+                emit_rms(gl.ds_post_ffn_norm, batch_m, h);
                 emit_bar();
             }
 
@@ -2195,6 +2262,13 @@ public:
             if (gd_.logit_scale != 1.0f) {
                 for (uint32_t v = 0; v < gd_.vocab_size; ++v) out_last_logits[v] *= gd_.logit_scale;
             }
+            if (gd_.final_logit_softcap > 0.0f) {
+                const float cap = gd_.final_logit_softcap;
+                const float inv_cap = 1.0f / cap;
+                for (uint32_t v = 0; v < gd_.vocab_size; ++v) {
+                    out_last_logits[v] = cap * std::tanh(out_last_logits[v] * inv_cap);
+                }
+            }
         }
         return true;
     }
@@ -2223,6 +2297,7 @@ private:
     void dispatch_elementwise(const float* a, const float* b, float* out, uint32_t n, uint32_t mode) {
         if (hybrid_dispatch_ || !gpu_usable() || pipe_elem_ == VK_NULL_HANDLE || n == 0) {
             if (mode == 0u) fallback_->swiglu(a, b, out, n);
+            else if (mode == 3u) fallback_->geglu(a, b, out, n);
             else if (mode == 1u) fallback_->gelu_inplace(out, n);
             else fallback_->gelu_erf_inplace(out, n);
             return;
@@ -2232,6 +2307,7 @@ private:
         std::lock_guard<std::mutex> lk(gpu_mu_);
         if (bytes > in_buf_.size || (b && bytes > in2_buf_.size) || bytes > out_buf_.size || gx > max_wg_count_[0]) {
             if (mode == 0u) fallback_->swiglu(a, b, out, n);
+            else if (mode == 3u) fallback_->geglu(a, b, out, n);
             else if (mode == 1u) fallback_->gelu_inplace(out, n);
             else fallback_->gelu_erf_inplace(out, n);
             return;
@@ -2250,6 +2326,7 @@ private:
         ElemPushHost pc {n, mode};
         if (!submit_single(pipe_elem_, 0, &pc, sizeof(pc), gx, 1, 1)) {
             if (mode == 0u) fallback_->swiglu(a, b, out, n);
+            else if (mode == 3u) fallback_->geglu(a, b, out, n);
             else if (mode == 1u) fallback_->gelu_inplace(out, n);
             else fallback_->gelu_erf_inplace(out, n);
             return;
@@ -2322,11 +2399,12 @@ private:
 
     VkPipeline select_matmul_pipeline(TensorType t, uint32_t in_dim, uint32_t) const noexcept {
         switch (t) {
-            case TensorType::Q4_0: return (in_dim % 32u == 0u)  ? pipe_q4_0_ : VK_NULL_HANDLE;
-            case TensorType::Q8_0: return (in_dim % 32u == 0u)  ? pipe_q8_0_ : VK_NULL_HANDLE;
-            case TensorType::Q4_K: return (in_dim % 256u == 0u) ? pipe_q4_k_ : VK_NULL_HANDLE;
-            case TensorType::Q6_K: return (in_dim % 256u == 0u) ? pipe_q6_k_ : VK_NULL_HANDLE;
-            case TensorType::F32:  return pipe_f32_;
+            case TensorType::Q4_0:   return (in_dim % 32u == 0u)  ? pipe_q4_0_   : VK_NULL_HANDLE;
+            case TensorType::IQ4_NL: return (in_dim % 32u == 0u)  ? pipe_iq4_nl_ : VK_NULL_HANDLE;
+            case TensorType::Q8_0:   return (in_dim % 32u == 0u)  ? pipe_q8_0_   : VK_NULL_HANDLE;
+            case TensorType::Q4_K:   return (in_dim % 256u == 0u) ? pipe_q4_k_   : VK_NULL_HANDLE;
+            case TensorType::Q6_K:   return (in_dim % 256u == 0u) ? pipe_q6_k_   : VK_NULL_HANDLE;
+            case TensorType::F32:    return pipe_f32_;
             default: return VK_NULL_HANDLE;
         }
     }
@@ -2390,6 +2468,11 @@ private:
             }
             out_pipe = (in_dim % 256u == 0u) ? pipe_q6_k_ : VK_NULL_HANDLE;
             out_rows_per_wg = 4u;
+            return;
+        }
+        if (t == TensorType::IQ4_NL) {
+            out_pipe = (in_dim % 32u == 0u) ? pipe_iq4_nl_ : VK_NULL_HANDLE;
+            out_rows_per_wg = 8u;
             return;
         }
         out_pipe = select_matmul_pipeline(t, in_dim, w_byte_off);
@@ -2975,6 +3058,7 @@ private:
         BUILD_PIPE(pipe_q8_0_,          k_q8_0_matmul)
         BUILD_PIPE(pipe_q4_k_,          k_q4_k_matmul)
         BUILD_PIPE(pipe_q6_k_,          k_q6_k_matmul)
+        BUILD_PIPE(pipe_iq4_nl_,        k_iq4_nl_matmul)
         BUILD_PIPE(pipe_f32_,           k_f32_matmul)
         BUILD_PIPE(pipe_rmsnorm_,       k_rmsnorm)
         BUILD_PIPE(pipe_layernorm_,     k_layernorm)
@@ -3704,6 +3788,7 @@ private:
             kill_pipe(pipe_q4_k_gemm_sg_);
             kill_pipe(pipe_q6_k_);
             kill_pipe(pipe_q6_k_fp16_);
+            kill_pipe(pipe_iq4_nl_);
             kill_pipe(pipe_quant_x_q8_);
             kill_pipe(pipe_f32_);
             kill_pipe(pipe_img_);
@@ -3799,6 +3884,7 @@ private:
     VkPipeline pipe_q4_k_gemm_sg_ = VK_NULL_HANDLE;
     VkPipeline pipe_q6_k_ = VK_NULL_HANDLE;
     VkPipeline pipe_q6_k_fp16_ = VK_NULL_HANDLE;
+    VkPipeline pipe_iq4_nl_ = VK_NULL_HANDLE;
     VkPipeline pipe_quant_x_q8_ = VK_NULL_HANDLE;
     VkPipeline pipe_f32_ = VK_NULL_HANDLE;
     VkPipeline pipe_img_ = VK_NULL_HANDLE;
@@ -3856,7 +3942,7 @@ private:
     GpuBuffer graph_sc_state_buf_ {};
     GpuBuffer graph_ds_buf_ {};
     VkDeviceSize g_x_off_ = 0, g_x_norm_off_ = 0, g_q_off_ = 0, g_k_off_ = 0, g_v_off_ = 0;
-    VkDeviceSize g_attn_out_off_ = 0, g_proj_out_off_ = 0, g_gate_off_ = 0, g_up_off_ = 0, g_act_off_ = 0;
+    VkDeviceSize g_attn_out_off_ = 0, g_proj_out_off_ = 0, g_post_norm_off_ = 0, g_gate_off_ = 0, g_up_off_ = 0, g_act_off_ = 0;
     VkDeviceSize g_pos_off_ = 0, g_logits_off_ = 0, g_bcx_off_ = 0, g_conv_y_off_ = 0;
     std::vector<float> sparse_norm_buf_;
     StaticArena sparse_arena_;

@@ -1,0 +1,120 @@
+#version 450
+
+// PocketRT Vulkan 1.0+ IQ4_NL Batched MatMul / GEMV (18B / 32-elem non-linear importance-matrix block)
+// Subgroup-agnostic 128-thread workgroup: 4 groups of 32 threads x 2 output rows = 8 rows/WG.
+// Zero 8bit/16bit storage extensions required -> portable across Adreno (wave=64) & Mali (wave=16).
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer WeightsBuf { uint w_words[]; };
+layout(std430, binding = 1) readonly buffer InputBuf   { float x_data[]; };
+layout(std430, binding = 2) writeonly buffer OutputBuf { float y_data[]; };
+
+layout(push_constant) uniform MatmulPush {
+    uint w_byte_off;
+    uint batch_m;
+    uint out_dim;
+    uint in_dim;
+    uint x_elem_off;
+    uint y_elem_off;
+} pc;
+
+const float kIQ4NL[16] = float[16](
+    -127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0,
+       1.0,   13.0,  25.0,  38.0,  53.0,  69.0,  89.0, 113.0
+);
+
+shared float s_sum0[128];
+shared float s_sum1[128];
+
+uint read_u16(uint byte_off) {
+    uint sh = (byte_off & 3u) * 8u;
+    uint w0 = w_words[byte_off >> 2];
+    if (sh == 0u) return w0 & 0xFFFFu;
+    if (sh == 16u) return w0 >> 16;
+    uint w1 = w_words[(byte_off >> 2) + 1u];
+    return ((w0 >> sh) | (w1 << (32u - sh))) & 0xFFFFu;
+}
+
+float read_f16(uint byte_off) {
+    return unpackHalf2x16(read_u16(byte_off)).x;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint grp = tid >> 5;            // 0..3 (4 row-pairs per workgroup)
+    uint lane = tid & 31u;          // 0..31
+    uint row_base = gl_WorkGroupID.x * 8u + grp * 2u;
+    uint m = gl_WorkGroupID.y;
+
+    bool has0 = (row_base < pc.out_dim) && (m < pc.batch_m);
+    bool has1 = (row_base + 1u < pc.out_dim) && (m < pc.batch_m);
+
+    float sum0 = 0.0;
+    float sum1 = 0.0;
+
+    if (has0) {
+        uint nb = pc.in_dim >> 5;
+        uint row_stride = nb * 18u;
+        uint r0 = pc.w_byte_off + row_base * row_stride;
+        uint r1 = r0 + row_stride;
+        uint x_base = pc.x_elem_off + m * pc.in_dim;
+
+        // 8 lanes cooperate on 1 BlockIQ4_NL (16B qs = eight 2-byte aligned u16 slices)
+        uint blk_lane = lane >> 3;  // 0..3 (4 blocks/iter)
+        uint sub_lane = lane & 7u;  // 0..7
+        uint q_off = sub_lane * 2u;
+
+        if (has1) {
+            for (uint b = blk_lane; b < nb; b += 4u) {
+                uint xb = x_base + (b << 5) + q_off;
+                vec2 x_lo = vec2(x_data[xb], x_data[xb + 1u]);
+                vec2 x_hi = vec2(x_data[xb + 16u], x_data[xb + 17u]);
+                uint boff = b * 18u;
+
+                float d0 = read_f16(r0 + boff);
+                uint u0 = read_u16(r0 + boff + 2u + q_off);
+                vec2 w0_lo = vec2(kIQ4NL[u0 & 0x0Fu], kIQ4NL[(u0 >> 8) & 0x0Fu]);
+                vec2 w0_hi = vec2(kIQ4NL[(u0 >> 4) & 0x0Fu], kIQ4NL[u0 >> 12]);
+                sum0 = fma(d0, dot(w0_lo, x_lo) + dot(w0_hi, x_hi), sum0);
+
+                float d1 = read_f16(r1 + boff);
+                uint u1 = read_u16(r1 + boff + 2u + q_off);
+                vec2 w1_lo = vec2(kIQ4NL[u1 & 0x0Fu], kIQ4NL[(u1 >> 8) & 0x0Fu]);
+                vec2 w1_hi = vec2(kIQ4NL[(u1 >> 4) & 0x0Fu], kIQ4NL[u1 >> 12]);
+                sum1 = fma(d1, dot(w1_lo, x_lo) + dot(w1_hi, x_hi), sum1);
+            }
+        } else {
+            for (uint b = blk_lane; b < nb; b += 4u) {
+                uint xb = x_base + (b << 5) + q_off;
+                vec2 x_lo = vec2(x_data[xb], x_data[xb + 1u]);
+                vec2 x_hi = vec2(x_data[xb + 16u], x_data[xb + 17u]);
+                uint boff = b * 18u;
+
+                float d0 = read_f16(r0 + boff);
+                uint u0 = read_u16(r0 + boff + 2u + q_off);
+                vec2 w0_lo = vec2(kIQ4NL[u0 & 0x0Fu], kIQ4NL[(u0 >> 8) & 0x0Fu]);
+                vec2 w0_hi = vec2(kIQ4NL[(u0 >> 4) & 0x0Fu], kIQ4NL[u0 >> 12]);
+                sum0 = fma(d0, dot(w0_lo, x_lo) + dot(w0_hi, x_hi), sum0);
+            }
+        }
+    }
+
+    s_sum0[tid] = sum0;
+    s_sum1[tid] = sum1;
+    barrier();
+
+    for (uint s = 16u; s > 0u; s >>= 1) {
+        if (lane < s) {
+            s_sum0[tid] += s_sum0[tid + s];
+            s_sum1[tid] += s_sum1[tid + s];
+        }
+        barrier();
+    }
+
+    if (lane == 0u && has0) {
+        uint y_base = pc.y_elem_off + m * pc.out_dim + row_base;
+        y_data[y_base] = s_sum0[tid];
+        if (has1) y_data[y_base + 1u] = s_sum1[tid];
+    }
+}
