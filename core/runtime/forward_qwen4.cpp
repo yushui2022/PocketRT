@@ -29,28 +29,46 @@ void EngineImpl::configure_moe_flash_streaming(bool enable, uint32_t resident_ex
         const auto& lw = llm_layers_[l];
         if (!lw.ffn_down_exps) continue;
         auto& g = geom[l];
-        const size_t dn_bytes = static_cast<size_t>(h) * tensor_row_bytes(lw.ffn_down_exps->type, e_ffn);
-        g.down_base   = static_cast<const uint8_t*>(lw.ffn_down_exps->data);
-        g.down_bytes  = dn_bytes;
-        g.down_stride = dn_bytes;
-        size_t exp_b  = dn_bytes;
+        size_t exp_b = 0;
+        if (lw.moe_expert_stride > 0 && lw.ffn_gate_exps) {
+            // Zero-copy `les.moe.layout` expert-major packed carrier: 1 contiguous madvise covers [gate | up | down]!
+            const uint8_t* p_min = static_cast<const uint8_t*>(lw.ffn_gate_exps->data);
+            if (lw.ffn_up_exps && static_cast<const uint8_t*>(lw.ffn_up_exps->data) < p_min) {
+                p_min = static_cast<const uint8_t*>(lw.ffn_up_exps->data);
+            }
+            if (static_cast<const uint8_t*>(lw.ffn_down_exps->data) < p_min) {
+                p_min = static_cast<const uint8_t*>(lw.ffn_down_exps->data);
+            }
+            g.gu_base   = p_min;
+            g.gu_bytes  = lw.moe_expert_stride;
+            g.gu_stride = lw.moe_expert_stride;
+            g.down_base = nullptr;
+            g.down_bytes = 0;
+            exp_b = lw.moe_expert_stride;
+        } else {
+            const size_t dn_bytes = static_cast<size_t>(h) * tensor_row_bytes(lw.ffn_down_exps->type, e_ffn);
+            g.down_base   = static_cast<const uint8_t*>(lw.ffn_down_exps->data);
+            g.down_bytes  = dn_bytes;
+            g.down_stride = dn_bytes;
+            exp_b         = dn_bytes;
 
-        if (lw.ffn_gate_up_exps) {
-            const size_t gu_bytes = static_cast<size_t>(2u * e_ffn) * tensor_row_bytes(lw.ffn_gate_up_exps->type, h);
-            g.gu_base   = static_cast<const uint8_t*>(lw.ffn_gate_up_exps->data);
-            g.gu_bytes  = gu_bytes;
-            g.gu_stride = gu_bytes;
-            exp_b += gu_bytes;
-        } else if (lw.ffn_gate_exps && lw.ffn_up_exps) {
-            const size_t gb = static_cast<size_t>(e_ffn) * tensor_row_bytes(lw.ffn_gate_exps->type, h);
-            const size_t ub = static_cast<size_t>(e_ffn) * tensor_row_bytes(lw.ffn_up_exps->type, h);
-            g.gate_base   = static_cast<const uint8_t*>(lw.ffn_gate_exps->data);
-            g.gate_bytes  = gb;
-            g.gate_stride = gb;
-            g.up_base     = static_cast<const uint8_t*>(lw.ffn_up_exps->data);
-            g.up_bytes    = ub;
-            g.up_stride   = ub;
-            exp_b += gb + ub;
+            if (lw.ffn_gate_up_exps) {
+                const size_t gu_bytes = static_cast<size_t>(2u * e_ffn) * tensor_row_bytes(lw.ffn_gate_up_exps->type, h);
+                g.gu_base   = static_cast<const uint8_t*>(lw.ffn_gate_up_exps->data);
+                g.gu_bytes  = gu_bytes;
+                g.gu_stride = gu_bytes;
+                exp_b += gu_bytes;
+            } else if (lw.ffn_gate_exps && lw.ffn_up_exps) {
+                const size_t gb = static_cast<size_t>(e_ffn) * tensor_row_bytes(lw.ffn_gate_exps->type, h);
+                const size_t ub = static_cast<size_t>(e_ffn) * tensor_row_bytes(lw.ffn_up_exps->type, h);
+                g.gate_base   = static_cast<const uint8_t*>(lw.ffn_gate_exps->data);
+                g.gate_bytes  = gb;
+                g.gate_stride = gb;
+                g.up_base     = static_cast<const uint8_t*>(lw.ffn_up_exps->data);
+                g.up_bytes    = ub;
+                g.up_stride   = ub;
+                exp_b += gb + ub;
+            }
         }
         avg_expert_bytes += exp_b;
         ++moe_layer_cnt;
@@ -201,13 +219,14 @@ void EngineImpl::run_moe_ffn(
         backend_->matmul(lw.ffn_gate_inp->type, lw.ffn_gate_inp->data, x_in, router_logits, M, n_exp, h, arena);
     }
 
-    const size_t gate_exp_stride = lw.ffn_gate_exps
-        ? static_cast<size_t>(e_ffn) * tensor_row_bytes(lw.ffn_gate_exps->type, h) : 0ULL;
-    const size_t up_exp_stride   = lw.ffn_up_exps
-        ? static_cast<size_t>(e_ffn) * tensor_row_bytes(lw.ffn_up_exps->type, h) : 0ULL;
-    const size_t gu_exp_stride   = lw.ffn_gate_up_exps
-        ? static_cast<size_t>(2u * e_ffn) * tensor_row_bytes(lw.ffn_gate_up_exps->type, h) : 0ULL;
-    const size_t down_exp_stride = static_cast<size_t>(h) * tensor_row_bytes(lw.ffn_down_exps->type, e_ffn);
+    const size_t gate_exp_stride = lw.moe_expert_stride ? lw.moe_expert_stride
+        : (lw.ffn_gate_exps ? static_cast<size_t>(e_ffn) * tensor_row_bytes(lw.ffn_gate_exps->type, h) : 0ULL);
+    const size_t up_exp_stride   = lw.moe_expert_stride ? lw.moe_expert_stride
+        : (lw.ffn_up_exps ? static_cast<size_t>(e_ffn) * tensor_row_bytes(lw.ffn_up_exps->type, h) : 0ULL);
+    const size_t gu_exp_stride   = lw.moe_expert_stride ? lw.moe_expert_stride
+        : (lw.ffn_gate_up_exps ? static_cast<size_t>(2u * e_ffn) * tensor_row_bytes(lw.ffn_gate_up_exps->type, h) : 0ULL);
+    const size_t down_exp_stride = lw.moe_expert_stride ? lw.moe_expert_stride
+        : (static_cast<size_t>(h) * tensor_row_bytes(lw.ffn_down_exps->type, e_ffn));
 
     // 1. Exact Router Softmax + Top-K Selection + F16-clamped Renormalization across all M tokens
     for (uint32_t m = 0; m < M; ++m) {

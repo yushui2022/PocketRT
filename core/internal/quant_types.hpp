@@ -26,6 +26,7 @@ enum class TensorType : uint32_t {
     Q6_K   = 14,
     IQ4_NL = 20,
     IQ4_XS = 23,
+    I8     = 24,
     BF16   = 30,
 };
 
@@ -197,7 +198,8 @@ inline size_t tensor_type_block_elements(TensorType t) noexcept {
     switch (t) {
         case TensorType::F32:
         case TensorType::F16:
-        case TensorType::BF16: return 1;
+        case TensorType::BF16:
+        case TensorType::I8: return 1;
         case TensorType::Q4_0: return QK4_0;
         case TensorType::Q4_1: return QK4_1;
         case TensorType::Q5_0: return QK5_0;
@@ -218,6 +220,7 @@ inline size_t tensor_type_block_bytes(TensorType t) noexcept {
         case TensorType::F32:  return 4;
         case TensorType::F16:
         case TensorType::BF16: return 2;
+        case TensorType::I8:   return 1;
         case TensorType::Q4_0: return sizeof(BlockQ4_0);
         case TensorType::Q4_1: return sizeof(BlockQ4_1);
         case TensorType::Q5_0: return sizeof(BlockQ5_0);

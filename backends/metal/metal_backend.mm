@@ -147,6 +147,7 @@ static int tensor_type_to_slot(TensorType t) noexcept {
         case TensorType::Q3_K:   return 11;
         case TensorType::IQ4_NL: return 12;
         case TensorType::IQ4_XS: return 13;
+        case TensorType::I8:     return -1;
     }
     return -1;
 }
@@ -1001,8 +1002,12 @@ public:
                 const uint64_t rsu = tensor_row_bytes(tu, h);
                 const uint64_t wg_off = merged_gu ? woff(lw.ffn_gate_up_exps) : woff(lw.ffn_gate_exps);
                 const uint64_t wu_off = merged_gu ? (woff(lw.ffn_gate_up_exps) + uint64_t(e_ffn) * rsg) : woff(lw.ffn_up_exps);
-                const uint64_t eg_str = uint64_t(merged_gu ? (2u * e_ffn) : e_ffn) * rsg;
-                const uint64_t eu_str = uint64_t(merged_gu ? (2u * e_ffn) : e_ffn) * rsu;
+                const uint64_t eg_str = lw.moe_expert_stride
+                    ? static_cast<uint64_t>(lw.moe_expert_stride)
+                    : (uint64_t(merged_gu ? (2u * e_ffn) : e_ffn) * rsg);
+                const uint64_t eu_str = lw.moe_expert_stride
+                    ? static_cast<uint64_t>(lw.moe_expert_stride)
+                    : (uint64_t(merged_gu ? (2u * e_ffn) : e_ffn) * rsu);
                 MoeGateUpParamsHost gup { wg_off, wu_off, eg_str, eu_str, rsg, rsu, M, top_k, e_ffn, h };
                 [enc setComputePipelineState:pso_moe_gu_[tensor_type_to_slot(tg)][tensor_type_to_slot(tu)]];
                 [enc setBuffer:graph_wbuf_    offset:0         atIndex:0];
@@ -1018,8 +1023,11 @@ public:
 
                 // Step 4: Routed Experts Down (NR=2!) + Fused Weighted Accum + Shared Expert Gate + Residual Add!
                 const uint64_t rsd = tensor_row_bytes(lw.ffn_down_exps.type, e_ffn);
+                const uint64_t ed_str = lw.moe_expert_stride
+                    ? static_cast<uint64_t>(lw.moe_expert_stride)
+                    : (uint64_t(h) * rsd);
                 MoeDownParamsHost mdp {
-                    woff(lw.ffn_down_exps), uint64_t(h) * rsd, rsd,
+                    woff(lw.ffn_down_exps), ed_str, rsd,
                     M, top_k, e_ffn, h,
                     has_sh ? 1u : 0u, has_sh_gate ? 1u : 0u, add_residual ? 1u : 0u, res_scale
                 };
@@ -2141,8 +2149,12 @@ public:
                 const uint64_t rsg = tensor_row_bytes(tg, h), rsu = tensor_row_bytes(tu, h);
                 const uint64_t wg_off = merged_gu ? woff(ml.ffn_gate_up_exps) : woff(ml.ffn_gate_exps);
                 const uint64_t wu_off = merged_gu ? (woff(ml.ffn_gate_up_exps) + uint64_t(e_ffn) * rsg) : woff(ml.ffn_up_exps);
-                const uint64_t eg_str = uint64_t(merged_gu ? (2u * e_ffn) : e_ffn) * rsg;
-                const uint64_t eu_str = uint64_t(merged_gu ? (2u * e_ffn) : e_ffn) * rsu;
+                const uint64_t eg_str = ml.moe_expert_stride
+                    ? static_cast<uint64_t>(ml.moe_expert_stride)
+                    : (uint64_t(merged_gu ? (2u * e_ffn) : e_ffn) * rsg);
+                const uint64_t eu_str = ml.moe_expert_stride
+                    ? static_cast<uint64_t>(ml.moe_expert_stride)
+                    : (uint64_t(merged_gu ? (2u * e_ffn) : e_ffn) * rsu);
                 MoeGateUpParamsHost gup { wg_off, wu_off, eg_str, eu_str, rsg, rsu, M, top_k, e_ffn, h };
                 [enc setComputePipelineState:pso_moe_gu_[tensor_type_to_slot(tg)][tensor_type_to_slot(tu)]];
                 [enc setBuffer:graph_wbuf_    offset:0         atIndex:0];
@@ -2154,7 +2166,10 @@ public:
                 if (has_sh && !fused_sh_gu) enc_linear(ml.ffn_down_shexp, L.act, L.moe_sh_out, M, h, s_ffn, 0u, 1.0f);
                 barrier();
                 const uint64_t rsd = tensor_row_bytes(ml.ffn_down_exps.type, e_ffn);
-                MoeDownParamsHost mdp { woff(ml.ffn_down_exps), uint64_t(h) * rsd, rsd, M, top_k, e_ffn, h, has_sh ? 1u : 0u, has_sh_gate ? 1u : 0u, 0u, 1.0f };
+                const uint64_t ed_str = ml.moe_expert_stride
+                    ? static_cast<uint64_t>(ml.moe_expert_stride)
+                    : (uint64_t(h) * rsd);
+                MoeDownParamsHost mdp { woff(ml.ffn_down_exps), ed_str, rsd, M, top_k, e_ffn, h, has_sh ? 1u : 0u, has_sh_gate ? 1u : 0u, 0u, 1.0f };
                 [enc setComputePipelineState:pso_moe_down_[tensor_type_to_slot(ml.ffn_down_exps.type)]];
                 [enc setBuffer:graph_wbuf_    offset:0             atIndex:0];
                 [enc setBuffer:graph_scratch_ offset:L.moe_act     atIndex:1];
@@ -2280,6 +2295,7 @@ public:
                 case TensorType::F16:
                 case TensorType::BF16:
                 case TensorType::F32:  return get_float_mv_pso(tensor_type_to_slot(t), false);
+                case TensorType::I8:   return nil;
             }
             return nil;
         };
@@ -3150,6 +3166,7 @@ private:
             case TensorType::F16:
             case TensorType::BF16:
             case TensorType::F32:  return true;
+            case TensorType::I8:   return false;
         }
         return false;
     }

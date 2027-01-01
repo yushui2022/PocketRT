@@ -57,6 +57,7 @@ struct LlmLayerGraphDesc {
     GraphTensorRef ffn_up_exps;
     GraphTensorRef ffn_gate_up_exps;
     GraphTensorRef ffn_down_exps;
+    size_t moe_expert_stride = 0; // >0 for zero-copy OpenBMB `les.moe.layout` expert-major packed carriers
     GraphTensorRef ffn_gate_inp_shexp;
     GraphTensorRef ffn_gate_shexp;
     GraphTensorRef ffn_up_shexp;

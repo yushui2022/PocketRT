@@ -28,6 +28,11 @@ float dot_row_ref(TensorType w_type, const uint8_t* row_ptr, const float* x, uin
             for (uint32_t i = 0; i < in_dim; ++i) acc += static_cast<double>(bf16_to_fp32(w[i])) * x[i];
             break;
         }
+        case TensorType::I8: {
+            const auto* w = reinterpret_cast<const int8_t*>(row_ptr);
+            for (uint32_t i = 0; i < in_dim; ++i) acc += static_cast<double>(w[i]) * x[i];
+            break;
+        }
         case TensorType::Q8_0: {
             const auto* blks = reinterpret_cast<const BlockQ8_0*>(row_ptr);
             const uint32_t nb = in_dim / QK8_0;
