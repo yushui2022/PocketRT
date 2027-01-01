@@ -1892,7 +1892,8 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
     if (!logits) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
 
     // 1. Prefill visual embeddings + text prompt embeddings (with chunked prefill & exact 4D IMRoPE)
-    const bool greedy_unconstrained = (!constrained && opts.temperature <= 1e-5f);
+    const bool has_repeat_penalty = (!constrained && opts.repeat_penalty > 1.0001f && opts.penalty_last_n > 0u);
+    const bool greedy_unconstrained = (!constrained && opts.temperature <= 1e-5f && !has_repeat_penalty);
     const bool use_qwen4_mtp = (!constrained && opts.enable_speculative_decode &&
                                 hp.is_qwen4 && hp.has_mtp &&
                                 (!hp.hybrid_qwen35 || rec_verify_save_mmap_ != nullptr) &&
@@ -2164,51 +2165,229 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
         if (!suffix_toks.empty()) draft_provider_.observe_tokens(suffix_toks.data(), suffix_toks.size());
     }
 
-    auto sample_logits_row = [&](const float* row, uint32_t tok_step) -> uint32_t {
-        if (opts.temperature <= 1e-5f) {
-            return static_cast<uint32_t>(std::max_element(row, row + hp.vocab_size) - row);
+    struct SampleCand {
+        float score;
+        uint32_t id;
+    };
+    SampleCand* sample_cands = (!constrained && opts.temperature > 1e-5f)
+        ? arena_.alloc_array<SampleCand>(hp.vocab_size)
+        : nullptr;
+
+    // Zero-malloc fixed-capacity ring buffer for recent prompt + output tokens (`repeat_penalty`).
+    const uint32_t pen_cap = has_repeat_penalty ? std::min<uint32_t>(opts.penalty_last_n, 256u) : 0u;
+    uint32_t penalty_ring[256] = {};
+    uint32_t penalty_len = 0u;
+    uint32_t penalty_head = 0u;
+    auto record_penalty_tok = [&](uint32_t tid) noexcept {
+        if (pen_cap == 0u || tid >= hp.vocab_size) return;
+        if (penalty_len < pen_cap) {
+            penalty_ring[penalty_len++] = tid;
+        } else {
+            penalty_ring[penalty_head] = tid;
+            penalty_head = (penalty_head + 1u) % pen_cap;
         }
-        const float max_l = *std::max_element(row, row + hp.vocab_size);
-        StaticArena::Scope s_scope(arena_);
-        float* probs = arena_.alloc_array<float>(hp.vocab_size);
-        if (!probs) return static_cast<uint32_t>(std::max_element(row, row + hp.vocab_size) - row);
+    };
+    if (pen_cap > 0u) {
+        if (!cached_tokens_.empty()) {
+            const size_t start_i = (cached_tokens_.size() > pen_cap) ? (cached_tokens_.size() - pen_cap) : 0u;
+            for (size_t i = start_i; i < cached_tokens_.size(); ++i) {
+                record_penalty_tok(cached_tokens_[i]);
+            }
+        } else {
+            for (uint32_t tid : prefix_toks) record_penalty_tok(tid);
+            for (uint32_t tid : suffix_toks) record_penalty_tok(tid);
+        }
+    }
+
+    auto apply_repeat_penalty_scoped = [&](float* mut_row,
+                                           const uint32_t* extra_recent,
+                                           uint32_t n_extra,
+                                           uint32_t (&uniq_ids)[256],
+                                           float (&saved_vals)[256]) noexcept -> uint32_t {
+        if (!has_repeat_penalty || pen_cap == 0u) return 0u;
+        uint32_t n_uniq = 0u;
+        const uint32_t take_extra = std::min<uint32_t>(pen_cap, n_extra);
+        const uint32_t take_ring  = std::min<uint32_t>(penalty_len, pen_cap - take_extra);
+        auto push_uniq = [&](uint32_t tid) noexcept {
+            if (tid >= hp.vocab_size) return;
+            for (uint32_t u = 0; u < n_uniq; ++u) {
+                if (uniq_ids[u] == tid) return;
+            }
+            uniq_ids[n_uniq] = tid;
+            saved_vals[n_uniq] = mut_row[tid];
+            const float lv = mut_row[tid];
+            mut_row[tid] = (lv <= 0.0f) ? (lv * opts.repeat_penalty) : (lv / opts.repeat_penalty);
+            ++n_uniq;
+        };
+        const uint32_t ring_skip = penalty_len - take_ring;
+        for (uint32_t r = 0; r < take_ring; ++r) {
+            const uint32_t idx = (penalty_len < pen_cap)
+                ? (ring_skip + r)
+                : ((penalty_head + ring_skip + r) % pen_cap);
+            push_uniq(penalty_ring[idx]);
+        }
+        for (uint32_t e = n_extra - take_extra; e < n_extra; ++e) {
+            push_uniq(extra_recent[e]);
+        }
+        return n_uniq;
+    };
+
+    auto restore_repeat_penalty_scoped = [](float* mut_row,
+                                            const uint32_t (&uniq_ids)[256],
+                                            const float (&saved_vals)[256],
+                                            uint32_t n_uniq) noexcept {
+        for (uint32_t u = 0; u < n_uniq; ++u) {
+            mut_row[uniq_ids[u]] = saved_vals[u];
+        }
+    };
+
+    // Builds filtered target distribution over `sample_cands[0..out_n-1]` applying:
+    // repeat_penalty -> min_p (log-domain threshold) -> top_k (O(N) nth_element) -> temperature softmax -> top_p nucleus.
+    auto build_filtered_dist = [&](float* mut_row,
+                                   const uint32_t* extra_recent,
+                                   uint32_t n_extra,
+                                   uint32_t& out_best_id,
+                                   uint32_t& out_n_cands) noexcept -> float {
+        uint32_t uniq_ids[256];
+        float saved_vals[256];
+        const uint32_t n_uniq = apply_repeat_penalty_scoped(mut_row, extra_recent, n_extra, uniq_ids, saved_vals);
+
+        uint32_t best_id = 0u;
+        float max_l = mut_row[0];
+        for (uint32_t v = 1u; v < hp.vocab_size; ++v) {
+            if (mut_row[v] > max_l) {
+                max_l = mut_row[v];
+                best_id = v;
+            }
+        }
+        out_best_id = best_id;
+        out_n_cands = 0u;
+
+        if (opts.temperature <= 1e-5f || !sample_cands || opts.top_k == 1u) {
+            restore_repeat_penalty_scoped(mut_row, uniq_ids, saved_vals, n_uniq);
+            if (sample_cands) {
+                sample_cands[0] = {1.0f, best_id};
+                out_n_cands = 1u;
+            }
+            return 1.0f;
+        }
+
+        const float eff_min_p = (opts.min_p > 0.0f && opts.min_p < 1.0f) ? opts.min_p : 0.0f;
+        const float min_logit = (eff_min_p > 0.0f)
+            ? (max_l + std::log(eff_min_p) * opts.temperature)
+            : -1e30f;
+
+        uint32_t n_cands = 0u;
+        for (uint32_t v = 0u; v < hp.vocab_size; ++v) {
+            const float lv = mut_row[v];
+            if (lv >= min_logit) {
+                sample_cands[n_cands++] = {lv, v};
+            }
+        }
+        restore_repeat_penalty_scoped(mut_row, uniq_ids, saved_vals, n_uniq);
+
+        if (n_cands == 0u) {
+            sample_cands[0] = {1.0f, best_id};
+            out_n_cands = 1u;
+            return 1.0f;
+        }
+
+        const bool did_top_k = (opts.top_k > 0u && n_cands > opts.top_k);
+        if (did_top_k) {
+            std::nth_element(
+                sample_cands, sample_cands + opts.top_k, sample_cands + n_cands,
+                [](const SampleCand& a, const SampleCand& b) {
+                    return (a.score != b.score) ? (a.score > b.score) : (a.id < b.id);
+                }
+            );
+            n_cands = opts.top_k;
+        }
+
+        const bool need_top_p = (opts.top_p > 0.0f && opts.top_p < 1.0f && n_cands > 1u);
+        if (need_top_p) {
+            std::sort(
+                sample_cands, sample_cands + n_cands,
+                [](const SampleCand& a, const SampleCand& b) {
+                    return (a.score != b.score) ? (a.score > b.score) : (a.id < b.id);
+                }
+            );
+        }
+
+        const float inv_temp = 1.0f / opts.temperature;
         float sum = 0.0f;
-        for (uint32_t v = 0; v < hp.vocab_size; ++v) {
-            probs[v] = std::exp((row[v] - max_l) / opts.temperature);
-            sum += probs[v];
+        for (uint32_t k = 0u; k < n_cands; ++k) {
+            const float p = std::exp((sample_cands[k].score - max_l) * inv_temp);
+            sample_cands[k].score = p;
+            sum += p;
+        }
+
+        if (need_top_p && sum > 0.0f) {
+            const float target_mass = opts.top_p * sum;
+            float cum = 0.0f;
+            for (uint32_t k = 0u; k < n_cands; ++k) {
+                cum += sample_cands[k].score;
+                if (cum >= target_mass) {
+                    n_cands = k + 1u;
+                    sum = cum;
+                    break;
+                }
+            }
+        }
+
+        // Restore canonical ascending token-ID CDF order for cross-backend (Ref/NEON/Metal/Vulkan) reproducibility.
+        if ((did_top_k || need_top_p) && n_cands > 1u) {
+            std::sort(
+                sample_cands, sample_cands + n_cands,
+                [](const SampleCand& a, const SampleCand& b) { return a.id < b.id; }
+            );
+        }
+
+        out_n_cands = n_cands;
+        return sum;
+    };
+
+    auto sample_logits_row = [&](float* row, uint32_t tok_step,
+                                 const uint32_t* extra_recent = nullptr,
+                                 uint32_t n_extra = 0u) -> uint32_t {
+        uint32_t best_id = 0u;
+        uint32_t n_cands = 0u;
+        const float sum = build_filtered_dist(row, extra_recent, n_extra, best_id, n_cands);
+        if (opts.temperature <= 1e-5f || n_cands <= 1u || sum <= 0.0f) {
+            return (n_cands == 1u && sample_cands) ? sample_cands[0].id : best_id;
         }
         uint32_t x = (tok_step + static_cast<uint32_t>(opts.seed) + 1u) * 2654435761u;
         x ^= x << 13; x ^= x >> 17; x ^= x << 5;
         const float r = (static_cast<float>(x & 0xFFFFFFu) / static_cast<float>(0x1000000u)) * sum;
         float acc = 0.0f;
-        for (uint32_t v = 0; v < hp.vocab_size; ++v) {
-            acc += probs[v];
-            if (r <= acc) return v;
+        for (uint32_t k = 0u; k < n_cands; ++k) {
+            acc += sample_cands[k].score;
+            if (r <= acc) return sample_cands[k].id;
         }
-        return hp.vocab_size - 1u;
+        return sample_cands[n_cands - 1u].id;
     };
 
-    // Lossless speculative rejection verify for deterministic draft q(d) = 1:
-    // Greedy: accept iff argmax(row) == draft_id.
-    // Stochastic: accept with prob p(draft_id), else resample from residual (p - q)_+ -> exact target distribution!
-    auto verify_draft_token = [&](const float* row, uint32_t draft_id, uint32_t tok_step, uint32_t& out_target) -> bool {
-        if (opts.temperature <= 1e-5f) {
-            out_target = static_cast<uint32_t>(std::max_element(row, row + hp.vocab_size) - row);
+    // Lossless speculative rejection verify for deterministic draft q(d) = 1 under filtered target distribution:
+    // Greedy / top_k=1: accept iff penalized argmax(row) == draft_id.
+    // Stochastic: accept with filtered prob p(draft_id), else resample from residual (p - q)_+ -> exact target distribution!
+    auto verify_draft_token = [&](float* row, uint32_t draft_id, uint32_t tok_step,
+                                  uint32_t& out_target,
+                                  const uint32_t* extra_recent = nullptr,
+                                  uint32_t n_extra = 0u) -> bool {
+        uint32_t best_id = 0u;
+        uint32_t n_cands = 0u;
+        const float sum = build_filtered_dist(row, extra_recent, n_extra, best_id, n_cands);
+        if (opts.temperature <= 1e-5f || n_cands <= 1u || sum <= 0.0f) {
+            out_target = (n_cands == 1u && sample_cands) ? sample_cands[0].id : best_id;
             return out_target == draft_id;
         }
-        const float max_l = *std::max_element(row, row + hp.vocab_size);
-        StaticArena::Scope s_scope(arena_);
-        float* probs = arena_.alloc_array<float>(hp.vocab_size);
-        if (!probs) {
-            out_target = static_cast<uint32_t>(std::max_element(row, row + hp.vocab_size) - row);
-            return out_target == draft_id;
+        float draft_mass = 0.0f;
+        for (uint32_t k = 0u; k < n_cands; ++k) {
+            if (sample_cands[k].id == draft_id) {
+                draft_mass = sample_cands[k].score;
+                break;
+            }
         }
-        float sum = 0.0f;
-        for (uint32_t v = 0; v < hp.vocab_size; ++v) {
-            probs[v] = std::exp((row[v] - max_l) / opts.temperature);
-            sum += probs[v];
-        }
-        const float p_draft = (draft_id < hp.vocab_size && sum > 0.0f) ? (probs[draft_id] / sum) : 0.0f;
+        const float p_draft = draft_mass / sum;
         uint32_t x = (tok_step + static_cast<uint32_t>(opts.seed) + 1u) * 2654435761u;
         x ^= x << 13; x ^= x >> 17; x ^= x << 5;
         const float u = static_cast<float>(x & 0xFFFFFFu) / static_cast<float>(0x1000000u);
@@ -2216,8 +2395,7 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
             out_target = draft_id;
             return true;
         }
-        // Sample residual distribution with draft_id zeroed out
-        const float rem_sum = sum - ((draft_id < hp.vocab_size) ? probs[draft_id] : 0.0f);
+        const float rem_sum = sum - draft_mass;
         if (rem_sum <= 1e-7f) {
             out_target = draft_id;
             return true;
@@ -2226,11 +2404,11 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
         x ^= x >> 15;
         const float r = (static_cast<float>(x & 0xFFFFFFu) / static_cast<float>(0x1000000u)) * rem_sum;
         float acc = 0.0f;
-        out_target = hp.vocab_size - 1u;
-        for (uint32_t v = 0; v < hp.vocab_size; ++v) {
-            if (v == draft_id) continue;
-            acc += probs[v];
-            if (r <= acc) { out_target = v; break; }
+        out_target = best_id;
+        for (uint32_t k = 0u; k < n_cands; ++k) {
+            if (sample_cands[k].id == draft_id) continue;
+            acc += sample_cands[k].score;
+            if (r <= acc) { out_target = sample_cands[k].id; break; }
         }
         return false;
     };
@@ -2330,6 +2508,7 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
         ++metrics.generated_tokens_total;
         has_pending_unfed_token_ = true;
         pending_unfed_token_ = next_id;
+        record_penalty_tok(next_id);
         if (callback && !callback(piece.c_str(), next_id, false, user_data)) {
             return PRT_ERR_CANCELLED;
         }
@@ -2426,7 +2605,7 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
 
                         uint32_t verify_argmax[4] = {};
                         bool verify_am_ok = false;
-                        const bool greedy_v = (opts.temperature <= 1e-5f);
+                        const bool greedy_v = (opts.temperature <= 1e-5f && !has_repeat_penalty);
                         vst = engine_.forward_llm_embeddings(
                             verify_embeds, vm, saved_len, kv_cache_, arena_, verify_logits,
                             nullptr, nullptr, 0, nullptr, /*compute_all_logits=*/true, nullptr,
@@ -2450,8 +2629,8 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
                                     target_id = verify_argmax[i];
                                     matched = (target_id == draft_ids[i]);
                                 } else {
-                                    const float* row = verify_logits + size_t(i) * hp.vocab_size;
-                                    matched = verify_draft_token(row, draft_ids[i], base_gen + i, target_id);
+                                    float* row = verify_logits + size_t(i) * hp.vocab_size;
+                                    matched = verify_draft_token(row, draft_ids[i], base_gen + i, target_id, draft_ids, i);
                                 }
                                 if (matched) {
                                     ++accepted;
@@ -2469,7 +2648,7 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
                             if (all_ok) {
                                 next_after_verify = verify_am_ok
                                     ? verify_argmax[k_draft]
-                                    : sample_logits_row(verify_logits + size_t(k_draft) * hp.vocab_size, base_gen + k_draft);
+                                    : sample_logits_row(verify_logits + size_t(k_draft) * hp.vocab_size, base_gen + k_draft, draft_ids, k_draft);
                             }
 
                             // 3. O(1) zero-replay rollback on accepted == 0 (or minimal replay if 0 < accepted < k_draft)
@@ -2533,6 +2712,7 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
                     out_text += dpiece;
                     ++metrics.generated_tokens_total;
                     ++metrics.speculative_tokens_accepted;
+                    record_penalty_tok(did);
                     if (callback && !callback(dpiece.c_str(), did, true, user_data)) {
                         mtp_kv_synced_ = false;
                         return PRT_ERR_CANCELLED;
@@ -2610,9 +2790,9 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
 
                             bool all_ok = true;
                             for (uint32_t i = 0; i < k_draft; ++i) {
-                                const float* row = verify_logits + static_cast<size_t>(i) * hp.vocab_size;
+                                float* row = verify_logits + static_cast<size_t>(i) * hp.vocab_size;
                                 uint32_t target_id = 0;
-                                if (verify_draft_token(row, draft_ids[i], base_gen + i, target_id)) {
+                                if (verify_draft_token(row, draft_ids[i], base_gen + i, target_id, draft_ids, i)) {
                                     ++accepted;
                                     if (tok.is_eos(draft_ids[i])) {
                                         all_ok = false;
@@ -2626,8 +2806,8 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
                                 }
                             }
                             if (all_ok) {
-                                const float* bonus_row = verify_logits + static_cast<size_t>(k_draft) * hp.vocab_size;
-                                next_after_verify = sample_logits_row(bonus_row, base_gen + k_draft);
+                                float* bonus_row = verify_logits + static_cast<size_t>(k_draft) * hp.vocab_size;
+                                next_after_verify = sample_logits_row(bonus_row, base_gen + k_draft, draft_ids, k_draft);
                             }
 
                             // Rewind rejected KV & recurrent states cleanly to exact position `saved_len + accepted + 1`
@@ -2669,6 +2849,7 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
                         out_text += dpiece;
                         ++metrics.generated_tokens_total;
                         ++metrics.speculative_tokens_accepted;
+                        record_penalty_tok(did);
                         draft_provider_.observe_tokens(&did, 1);
                         if (callback && !callback(dpiece.c_str(), did, true, user_data)) {
                             return PRT_ERR_CANCELLED;

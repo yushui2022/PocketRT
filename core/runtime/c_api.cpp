@@ -401,6 +401,11 @@ prt_generation_options_t prt_default_generation_options(void) {
     opts.enable_speculative_decode = true;
     opts.speculative_draft_tokens = 0; // auto: K=1 for Qwen4 single-layer MTP, K=3 for N-gram Prompt-Lookup
     opts.continue_conversation = false;
+    opts.top_k = 0;
+    opts.top_p = 1.0f;
+    opts.min_p = 0.0f;
+    opts.repeat_penalty = 1.0f;
+    opts.penalty_last_n = 64;
     return opts;
 }
 

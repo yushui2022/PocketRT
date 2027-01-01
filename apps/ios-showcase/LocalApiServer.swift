@@ -165,6 +165,10 @@ final class LocalApiServer: ObservableObject {
                 let stream = (obj["stream"] as? Bool) ?? false
                 let maxTok = UInt32(max(16, min(2048, (obj["max_tokens"] as? Int) ?? 256)))
                 let temp = (obj["temperature"] as? NSNumber)?.floatValue ?? eng.temperature
+                let topK = (obj["top_k"] as? NSNumber).map { UInt32(max(0, $0.intValue)) }
+                let topP = (obj["top_p"] as? NSNumber)?.floatValue
+                let minP = (obj["min_p"] as? NSNumber)?.floatValue
+                let repPen = ((obj["repetition_penalty"] as? NSNumber) ?? (obj["repeat_penalty"] as? NSNumber))?.floatValue
                 let chatMsgs = Self.parseOpenAIMessages(msgs)
                 let fallbackPrompt = chatMsgs.last?.content ?? ""
                 let reqId = "chatcmpl-\(UUID().uuidString.prefix(8))"
@@ -184,6 +188,10 @@ final class LocalApiServer: ObservableObject {
                         continueConversation: false,
                         allowPrefixReuse: true,
                         temperatureOverride: temp,
+                        topKOverride: topK,
+                        topPOverride: topP,
+                        minPOverride: minP,
+                        repeatPenaltyOverride: repPen,
                         onTokenStream: { piece in
                             let chunk = "data: {\"id\":\"\(reqId)\",\"object\":\"chat.completion.chunk\",\"created\":\(created),\"model\":\"\(Self.jsonEscape(modelName))\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\(Self.jsonEscape(piece))\"},\"finish_reason\":null}]}\n\n"
                             conn.send(content: Data(chunk.utf8), completion: .idempotent)
@@ -202,7 +210,11 @@ final class LocalApiServer: ObservableObject {
                         streamToUI: false,
                         continueConversation: false,
                         allowPrefixReuse: true,
-                        temperatureOverride: temp
+                        temperatureOverride: temp,
+                        topKOverride: topK,
+                        topPOverride: topP,
+                        minPOverride: minP,
+                        repeatPenaltyOverride: repPen
                     )
                     let out = res.text.trimmingCharacters(in: .whitespacesAndNewlines)
                     let json = "{\"id\":\"\(reqId)\",\"object\":\"chat.completion\",\"created\":\(created),\"model\":\"\(Self.jsonEscape(modelName))\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"\(Self.jsonEscape(out))\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":\(res.telemetry.promptTokens),\"completion_tokens\":\(res.telemetry.generatedTokens),\"total_tokens\":\(res.telemetry.promptTokens + res.telemetry.generatedTokens)}}"

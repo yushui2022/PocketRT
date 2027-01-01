@@ -65,7 +65,16 @@ public final class LocalApiServer {
         List<String> getAvailableModelNames();
         boolean isSkipThinking();
         float getDefaultTemperature();
-        CompletionResult runChatCompletion(String[] roles, String[] contents, int maxTokens, float temperature, StreamSink streamSink);
+        CompletionResult runChatCompletion(
+                String[] roles,
+                String[] contents,
+                int maxTokens,
+                float temperature,
+                int topK,
+                float topP,
+                float minP,
+                float repeatPenalty,
+                StreamSink streamSink);
         EmbeddingsResult runEmbeddings(List<String> inputs, int poolingCode);
         void onServerStateChanged(boolean running, String endpointUrl, int requestCount, String statusLine);
     }
@@ -248,6 +257,12 @@ public final class LocalApiServer {
                 boolean stream = req.optBoolean("stream", false);
                 int maxTok = Math.max(16, Math.min(2048, req.optInt("max_tokens", 256)));
                 float temp = (float) req.optDouble("temperature", delegate.getDefaultTemperature());
+                int topK = Math.max(0, req.optInt("top_k", 40));
+                float topP = (float) req.optDouble("top_p", 0.95);
+                float minP = (float) req.optDouble("min_p", 0.05);
+                float repPen = req.has("repetition_penalty")
+                        ? (float) req.optDouble("repetition_penalty", 1.10)
+                        : (float) req.optDouble("repeat_penalty", 1.10);
                 List<String> roleList = new ArrayList<>();
                 List<String> contentList = new ArrayList<>();
                 extractOpenAiMessages(msgs, roleList, contentList);
@@ -262,7 +277,8 @@ public final class LocalApiServer {
                             + "Access-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
                     out.write(sseHdr.getBytes(StandardCharsets.UTF_8));
                     out.flush();
-                    CompletionResult res = delegate.runChatCompletion(roles, contents, maxTok, temp, piece -> {
+                    CompletionResult res = delegate.runChatCompletion(
+                            roles, contents, maxTok, temp, topK, topP, minP, repPen, piece -> {
                         try {
                             JSONObject delta = new JSONObject().put("content", piece);
                             JSONObject ch = new JSONObject().put("index", 0).put("delta", delta).put("finish_reason", JSONObject.NULL);
@@ -286,7 +302,8 @@ public final class LocalApiServer {
                     lastStatus = (res.error != null) ? res.error : String.format(Locale.US, "200 SSE · %.1f tok/s", res.tokPerSec);
                     delegate.onServerStateChanged(true, endpointUrl, cnt, lastStatus);
                 } else {
-                    CompletionResult res = delegate.runChatCompletion(roles, contents, maxTok, temp, null);
+                    CompletionResult res = delegate.runChatCompletion(
+                            roles, contents, maxTok, temp, topK, topP, minP, repPen, null);
                     if (res.error != null) {
                         writeJson(out, "503 Service Unavailable", new JSONObject().put("error", res.error).toString());
                         lastStatus = res.error;

@@ -380,6 +380,25 @@ void handle_client(int fd, ServerState& st) {
         opts.max_new_tokens = max_toks;
         opts.temperature = temp;
         opts.seed = seed;
+        if (const auto* tk = body_json.find("top_k"); tk && tk->kind == pocketrt::JsonNode::Kind::NUMBER) {
+            opts.top_k = static_cast<uint32_t>(std::max<int64_t>(0, static_cast<int64_t>(tk->num_val)));
+        }
+        if (const auto* tp = body_json.find("top_p"); tp && tp->kind == pocketrt::JsonNode::Kind::NUMBER) {
+            opts.top_p = static_cast<float>(tp->num_val);
+        }
+        if (const auto* mp = body_json.find("min_p"); mp && mp->kind == pocketrt::JsonNode::Kind::NUMBER) {
+            opts.min_p = static_cast<float>(mp->num_val);
+        }
+        if (const auto* rp = body_json.find("repetition_penalty"); rp && rp->kind == pocketrt::JsonNode::Kind::NUMBER) {
+            opts.repeat_penalty = static_cast<float>(rp->num_val);
+        } else if (const auto* rp2 = body_json.find("repeat_penalty"); rp2 && rp2->kind == pocketrt::JsonNode::Kind::NUMBER) {
+            opts.repeat_penalty = static_cast<float>(rp2->num_val);
+        }
+        if (const auto* rn = body_json.find("penalty_last_n"); rn && rn->kind == pocketrt::JsonNode::Kind::NUMBER) {
+            opts.penalty_last_n = static_cast<uint32_t>(std::max<int64_t>(0, static_cast<int64_t>(rn->num_val)));
+        } else if (const auto* rn2 = body_json.find("repeat_last_n"); rn2 && rn2->kind == pocketrt::JsonNode::Kind::NUMBER) {
+            opts.penalty_last_n = static_cast<uint32_t>(std::max<int64_t>(0, static_cast<int64_t>(rn2->num_val)));
+        }
         opts.enable_speculative_decode = st.enable_spec && schema_str.empty();
         if (!schema_str.empty()) {
             opts.json_schema = schema_str.c_str();

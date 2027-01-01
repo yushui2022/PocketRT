@@ -211,6 +211,22 @@ internal object PocketNative {
         callback: TokenCallback?,
         outMetrics: DoubleArray
     ): String?
+    @JvmStatic external fun nativeGenerateBitmapsEx(
+        engineHandle: Long,
+        sessionHandle: Long,
+        bitmaps: Array<Bitmap>?,
+        prompt: String,
+        maxNewTokens: Int,
+        temperature: Float,
+        topK: Int,
+        topP: Float,
+        minP: Float,
+        repeatPenalty: Float,
+        penaltyLastN: Int,
+        continueConversation: Boolean,
+        callback: TokenCallback?,
+        outMetrics: DoubleArray
+    ): String?
     @JvmStatic external fun nativeExtractJsonBitmap(
         engineHandle: Long,
         sessionHandle: Long,
@@ -446,15 +462,25 @@ class PocketEngine(
         bitmap: Bitmap? = null,
         maxNewTokens: Int = 128,
         temperature: Float = 0.0f,
+        topK: Int = 40,
+        topP: Float = 0.95f,
+        minP: Float = 0.05f,
+        repeatPenalty: Float = 1.0f,
+        penaltyLastN: Int = 64,
         continueConversation: Boolean = false
     ): Pair<String, PocketPerfMetrics> = withContext(Dispatchers.Default) {
         callMutex.withLock {
             check(!closed.get() && handle != 0L && sessionHandle != 0L) { "PocketEngine is closed" }
             PocketNative.nativeClearCancelSession(sessionHandle)
             val rawMetrics = DoubleArray(13)
-            val text = PocketNative.nativeGenerateBitmap(
-                handle, sessionHandle, bitmap, prompt, maxNewTokens, temperature, continueConversation, rawMetrics
-            ) ?: error("PocketRT nativeGenerateBitmap failed")
+            val arr = bitmap?.let {
+                arrayOf(if (it.config == Bitmap.Config.ARGB_8888) it else it.copy(Bitmap.Config.ARGB_8888, false))
+            }
+            val text = PocketNative.nativeGenerateBitmapsEx(
+                handle, sessionHandle, arr, prompt, maxNewTokens, temperature,
+                topK, topP, minP, repeatPenalty, penaltyLastN,
+                continueConversation, null, rawMetrics
+            ) ?: error("PocketRT nativeGenerateBitmapsEx failed")
             text to parseMetrics(rawMetrics)
         }
     }
@@ -465,6 +491,11 @@ class PocketEngine(
         bitmaps: List<Bitmap>,
         maxNewTokens: Int = 256,
         temperature: Float = 0.0f,
+        topK: Int = 40,
+        topP: Float = 0.95f,
+        minP: Float = 0.05f,
+        repeatPenalty: Float = 1.0f,
+        penaltyLastN: Int = 64,
         continueConversation: Boolean = false
     ): Pair<String, PocketPerfMetrics> = withContext(Dispatchers.Default) {
         callMutex.withLock {
@@ -474,9 +505,11 @@ class PocketEngine(
             val arr = bitmaps.map {
                 if (it.config == Bitmap.Config.ARGB_8888) it else it.copy(Bitmap.Config.ARGB_8888, false)
             }.toTypedArray()
-            val text = PocketNative.nativeGenerateBitmaps(
-                handle, sessionHandle, arr, prompt, maxNewTokens, temperature, continueConversation, null, rawMetrics
-            ) ?: error("PocketRT nativeGenerateBitmaps failed")
+            val text = PocketNative.nativeGenerateBitmapsEx(
+                handle, sessionHandle, arr, prompt, maxNewTokens, temperature,
+                topK, topP, minP, repeatPenalty, penaltyLastN,
+                continueConversation, null, rawMetrics
+            ) ?: error("PocketRT nativeGenerateBitmapsEx failed")
             text to parseMetrics(rawMetrics)
         }
     }
@@ -487,6 +520,11 @@ class PocketEngine(
         bitmap: Bitmap? = null,
         maxNewTokens: Int = 256,
         temperature: Float = 0.0f,
+        topK: Int = 40,
+        topP: Float = 0.95f,
+        minP: Float = 0.05f,
+        repeatPenalty: Float = 1.0f,
+        penaltyLastN: Int = 64,
         continueConversation: Boolean = false,
         onToken: (String) -> Boolean
     ): Pair<String, PocketPerfMetrics> = withContext(Dispatchers.Default) {
@@ -494,11 +532,16 @@ class PocketEngine(
             check(!closed.get() && handle != 0L && sessionHandle != 0L) { "PocketEngine is closed" }
             PocketNative.nativeClearCancelSession(sessionHandle)
             val rawMetrics = DoubleArray(13)
-            val text = PocketNative.nativeGenerateStreamBitmap(
-                handle, sessionHandle, bitmap, prompt, maxNewTokens, temperature, continueConversation,
+            val arr = bitmap?.let {
+                arrayOf(if (it.config == Bitmap.Config.ARGB_8888) it else it.copy(Bitmap.Config.ARGB_8888, false))
+            }
+            val text = PocketNative.nativeGenerateBitmapsEx(
+                handle, sessionHandle, arr, prompt, maxNewTokens, temperature,
+                topK, topP, minP, repeatPenalty, penaltyLastN,
+                continueConversation,
                 PocketNative.TokenCallback { piece -> onToken(piece) },
                 rawMetrics
-            ) ?: error("PocketRT nativeGenerateStreamBitmap failed")
+            ) ?: error("PocketRT nativeGenerateBitmapsEx failed")
             text to parseMetrics(rawMetrics)
         }
     }
@@ -509,6 +552,11 @@ class PocketEngine(
         bitmap: Bitmap? = null,
         maxNewTokens: Int = 256,
         temperature: Float = 0.0f,
+        topK: Int = 40,
+        topP: Float = 0.95f,
+        minP: Float = 0.05f,
+        repeatPenalty: Float = 1.0f,
+        penaltyLastN: Int = 64,
         continueConversation: Boolean = false
     ): Flow<String> = channelFlow {
         invokeOnClose { cancel() }
@@ -517,8 +565,13 @@ class PocketEngine(
                 check(!closed.get() && handle != 0L && sessionHandle != 0L) { "PocketEngine is closed" }
                 PocketNative.nativeClearCancelSession(sessionHandle)
                 val rawMetrics = DoubleArray(13)
-                PocketNative.nativeGenerateStreamBitmap(
-                    handle, sessionHandle, bitmap, prompt, maxNewTokens, temperature, continueConversation,
+                val arr = bitmap?.let {
+                    arrayOf(if (it.config == Bitmap.Config.ARGB_8888) it else it.copy(Bitmap.Config.ARGB_8888, false))
+                }
+                PocketNative.nativeGenerateBitmapsEx(
+                    handle, sessionHandle, arr, prompt, maxNewTokens, temperature,
+                    topK, topP, minP, repeatPenalty, penaltyLastN,
+                    continueConversation,
                     PocketNative.TokenCallback { piece ->
                         if (!isActive) {
                             false
@@ -528,7 +581,7 @@ class PocketEngine(
                         }
                     },
                     rawMetrics
-                ) ?: if (isActive) error("PocketRT nativeGenerateStreamBitmap failed")
+                ) ?: if (isActive) error("PocketRT nativeGenerateBitmapsEx failed")
             }
         }
     }.buffer(Channel.UNLIMITED)
@@ -539,6 +592,11 @@ class PocketEngine(
         bitmap: Bitmap? = null,
         maxNewTokens: Int = 256,
         temperature: Float = 0.0f,
+        topK: Int = 40,
+        topP: Float = 0.95f,
+        minP: Float = 0.05f,
+        repeatPenalty: Float = 1.0f,
+        penaltyLastN: Int = 64,
         enableThinking: Boolean = false
     ): Pair<String, PocketPerfMetrics> {
         val formatted = formatChatPrompt(
@@ -552,6 +610,11 @@ class PocketEngine(
             bitmap = bitmap,
             maxNewTokens = maxNewTokens,
             temperature = temperature,
+            topK = topK,
+            topP = topP,
+            minP = minP,
+            repeatPenalty = repeatPenalty,
+            penaltyLastN = penaltyLastN,
             continueConversation = false
         )
     }
@@ -562,6 +625,11 @@ class PocketEngine(
         bitmap: Bitmap? = null,
         maxNewTokens: Int = 256,
         temperature: Float = 0.0f,
+        topK: Int = 40,
+        topP: Float = 0.95f,
+        minP: Float = 0.05f,
+        repeatPenalty: Float = 1.0f,
+        penaltyLastN: Int = 64,
         enableThinking: Boolean = false
     ): Flow<String> {
         val formatted = formatChatPrompt(
@@ -575,6 +643,11 @@ class PocketEngine(
             bitmap = bitmap,
             maxNewTokens = maxNewTokens,
             temperature = temperature,
+            topK = topK,
+            topP = topP,
+            minP = minP,
+            repeatPenalty = repeatPenalty,
+            penaltyLastN = penaltyLastN,
             continueConversation = false
         )
     }

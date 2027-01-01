@@ -132,6 +132,9 @@ struct ChatView: View {
             ChatParamsSheet(
                 systemPrompt: $engine.systemPrompt,
                 temperature: $engine.temperature,
+                minP: $engine.minP,
+                topP: $engine.topP,
+                repeatPenalty: $engine.repeatPenalty,
                 maxTokens: $maxReplyTokens
             )
         }
@@ -442,7 +445,7 @@ struct ChatView: View {
                 Button {
                     showParamsSheet = true
                 } label: {
-                    Text(String(format: "T=%.1f · %u", engine.temperature, maxReplyTokens))
+                    Text(String(format: "T=%.1f · R=%.2f · %u", engine.temperature, engine.repeatPenalty, maxReplyTokens))
                         .font(Font.system(size: 12, weight: .medium).monospacedDigit())
                         .foregroundColor(!engine.systemPrompt.isEmpty ? AppColors.primary : AppColors.onSurfaceVariant)
                         .padding(.horizontal, AppSpacing.s12)
@@ -703,6 +706,9 @@ private struct SessionsSheet: View {
 private struct ChatParamsSheet: View {
     @Binding var systemPrompt: String
     @Binding var temperature: Float
+    @Binding var minP: Float
+    @Binding var topP: Float
+    @Binding var repeatPenalty: Float
     @Binding var maxTokens: UInt32
     @Environment(\.dismiss) private var dismiss
 
@@ -735,6 +741,24 @@ private struct ChatParamsSheet: View {
                                 label: "Temperature",
                                 options: [("0.0", Float(0.0)), ("0.3", Float(0.3)), ("0.7", Float(0.7))],
                                 selection: $temperature
+                            )
+                            AppDivider()
+                            AppOptionRow(
+                                label: "Min-P",
+                                options: [("Off", Float(0.0)), ("0.05", Float(0.05)), ("0.10", Float(0.10))],
+                                selection: $minP
+                            )
+                            AppDivider()
+                            AppOptionRow(
+                                label: "Top-P",
+                                options: [("0.90", Float(0.90)), ("0.95", Float(0.95)), ("1.0", Float(1.0))],
+                                selection: $topP
+                            )
+                            AppDivider()
+                            AppOptionRow(
+                                label: "Repeat Pen",
+                                options: [("1.0", Float(1.0)), ("1.10", Float(1.10)), ("1.15", Float(1.15))],
+                                selection: $repeatPenalty
                             )
                             AppDivider()
                             AppOptionRow(

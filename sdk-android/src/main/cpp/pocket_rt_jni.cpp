@@ -570,7 +570,7 @@ Java_org_pocketrt_PocketNative_nativeGenerateStreamBitmap(
 }
 
 JNIEXPORT jstring JNICALL
-Java_org_pocketrt_PocketNative_nativeGenerateBitmaps(
+Java_org_pocketrt_PocketNative_nativeGenerateBitmapsEx(
     JNIEnv* env,
     jclass,
     jlong engineHandle,
@@ -579,6 +579,11 @@ Java_org_pocketrt_PocketNative_nativeGenerateBitmaps(
     jstring jPrompt,
     jint maxNewTokens,
     jfloat temperature,
+    jint topK,
+    jfloat topP,
+    jfloat minP,
+    jfloat repeatPenalty,
+    jint penaltyLastN,
     jboolean continueConversation,
     jobject jCallback,
     jdoubleArray outMetricsArray
@@ -625,6 +630,11 @@ Java_org_pocketrt_PocketNative_nativeGenerateBitmaps(
     prt_generation_options_t opts = prt_default_generation_options();
     opts.max_new_tokens = static_cast<uint32_t>(maxNewTokens > 0 ? maxNewTokens : 256);
     opts.temperature = temperature;
+    opts.top_k = static_cast<uint32_t>(topK >= 0 ? topK : 40);
+    opts.top_p = topP;
+    opts.min_p = minP;
+    opts.repeat_penalty = repeatPenalty;
+    opts.penalty_last_n = static_cast<uint32_t>(penaltyLastN >= 0 ? penaltyLastN : 64);
     opts.continue_conversation = (continueConversation == JNI_TRUE);
 
     JniStreamCallbackCtx cb_ctx {};
@@ -671,6 +681,27 @@ Java_org_pocketrt_PocketNative_nativeGenerateBitmaps(
 
     if (st != PRT_OK && st != PRT_ERR_CANCELLED) return nullptr;
     return env->NewStringUTF(out_buf.data());
+}
+
+JNIEXPORT jstring JNICALL
+Java_org_pocketrt_PocketNative_nativeGenerateBitmaps(
+    JNIEnv* env,
+    jclass cls,
+    jlong engineHandle,
+    jlong sessionHandle,
+    jobjectArray jBitmaps,
+    jstring jPrompt,
+    jint maxNewTokens,
+    jfloat temperature,
+    jboolean continueConversation,
+    jobject jCallback,
+    jdoubleArray outMetricsArray
+) {
+    return Java_org_pocketrt_PocketNative_nativeGenerateBitmapsEx(
+        env, cls, engineHandle, sessionHandle, jBitmaps, jPrompt,
+        maxNewTokens, temperature, 40, 0.95f, 0.05f, 1.0f, 64,
+        continueConversation, jCallback, outMetricsArray
+    );
 }
 
 JNIEXPORT jstring JNICALL
