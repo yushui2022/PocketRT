@@ -1144,8 +1144,8 @@ void test_qnn_htp_dynamic_plugin_rpcmem_and_graph_oracle() {
         return;
     }
 
-    char abs_plugin[1024] = {0};
-    char abs_fake[1024]   = {0};
+    char abs_plugin[4096] = {0};
+    char abs_fake[4096]   = {0};
     CHECK(::realpath(plugin_rel, abs_plugin) != nullptr && ::realpath(fake_rel, abs_fake) != nullptr, "s32 realpath");
 
     // Build a 3-layer `qwen35moe` GGUF with 12 experts/layer (`Q4_0` + `F16` shared expert down)
