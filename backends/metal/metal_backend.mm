@@ -58,6 +58,16 @@ struct GqaParamsHost {
     uint32_t batch_m, start_pos, n_heads, n_kv_heads, head_dim, is_q4;
     float scale;
 };
+struct TwoZoneWriteParamsHost {
+    uint64_t k_layer_off, hot_k_layer_off, hot_v_layer_off, pin_k_layer_off, pin_v_layer_off, pos_to_pin_off, quest_layer_off;
+    uint32_t batch_m, start_pos, n_kv_heads, head_dim, hot_ring_cap, first_page, num_pages;
+};
+struct Gqa2ZoneParamsHost {
+    uint64_t k_layer_off, v_layer_off, hot_k_layer_off, hot_v_layer_off, pin_k_layer_off, pin_v_layer_off, pos_to_pin_off, quest_layer_off;
+    uint32_t batch_m, start_pos, n_heads, n_kv_heads, head_dim, hot_window, hot_ring_cap, hot_valid_floor, hot_max_written_end, quest_far_page_budget;
+    float scale;
+    uint32_t _pad0;
+};
 struct MulSigGateParamsHost { uint32_t batch_m, nh, hd; };
 struct DeepStackParamsHost { uint32_t batch_offset, count, n_layers, layer_idx, hidden_dim; };
 struct Lfm2ConvParamsHost {
@@ -323,7 +333,7 @@ public:
             return false;
         }
         if (desc.hybrid_lfm2 && desc.ssm_conv_kernel > 5u) return false;
-        if (desc.kv_quant == PRT_KV_QUANT_TURBO3_2ZONE || desc.has_lastkv) return false;
+        if (desc.has_lastkv) return false;
         if (desc.is_moe && (desc.n_experts == 0 || desc.n_experts > 512u || desc.n_experts_used == 0 || desc.n_experts_used > 16u)) {
             return false;
         }
@@ -539,9 +549,14 @@ public:
             std::lock_guard<std::mutex> lk(gpu_mu_);
             if (!get_gqa_pso(hd)) return false;
             if (hd == 64u || hd == 128u || hd == 256u) get_gqa_flash_pso(hd);
+            if (desc.kv_quant == PRT_KV_QUANT_TURBO3_2ZONE) {
+                if (!pso_2zone_store_) pso_2zone_store_ = make_pso(@"prt_2zone_hot_fp16_store");
+                if (!pso_quest_upd_)   pso_quest_upd_   = make_pso(@"prt_quest_update_pages");
+                if (!pso_2zone_store_ || !pso_quest_upd_ || !get_gqa_2zone_pso(hd)) return false;
+            }
             for (int sl = 0; sl < int(kNumSpecTypes); ++sl) {
                 if (!used_types[sl]) continue;
-                if (!get_gemm8x32_pso(sl) || !get_gemm32x32_pso(sl)) return false;
+                if (!get_gemm8x32_pso(sl) || !get_gemm32x32_pso(sl) || !get_gemm64x32_pso(sl)) return false;
                 if (sl == 2) { get_q4_0_mv_rms(); get_q4_0_gu_rms(); }
                 else if (sl == 3) { get_q8_0_mv_rms(); get_q8_0_gu_rms(); }
                 else if (sl == 4) { get_q4_k_mv_rms(); get_q4_k_gu_rms(); }
@@ -705,13 +720,30 @@ public:
     bool forward_llm_unified_graph(const LlmGraphRunParams& rp) override {
         if (!graph_ready_ || !is_foreground_.load(std::memory_order_relaxed)) return false;
         if (!rp.kv_cache || !rp.input_embeds || rp.batch_m == 0 || rp.batch_m > graph_max_m_) return false;
-        if (rp.kv_cache->is_turbo3_2zone_kv() || rp.kv_cache->has_hot_ring() || rp.kv_cache->is_lastkv_mode()) return false;
+        if (rp.kv_cache->is_lastkv_mode()) return false;
+        const bool is_2zone = rp.kv_cache->is_turbo3_2zone_kv() && rp.kv_cache->has_hot_ring();
+        if ((rp.kv_cache->is_turbo3_2zone_kv() || rp.kv_cache->has_hot_ring()) && !is_2zone) return false;
         if (rp.compute_all_logits && rp.batch_m > 4u) return false;
 
         std::lock_guard<std::mutex> lk(gpu_mu_);
 
         id<MTLBuffer> kv_buf = bind_nocopy_cached(rp.kv_cache->raw_kv_mmap_base(), rp.kv_cache->raw_kv_total_bytes());
         if (!kv_buf) return false;
+
+        id<MTLBuffer> hot_buf   = nil;
+        id<MTLBuffer> quest_buf = nil;
+        if (is_2zone) {
+            if (!pso_2zone_store_) pso_2zone_store_ = make_pso(@"prt_2zone_hot_fp16_store");
+            if (!pso_quest_upd_)   pso_quest_upd_   = make_pso(@"prt_quest_update_pages");
+            if (!pso_2zone_store_ || !pso_quest_upd_) return false;
+            hot_buf = bind_nocopy_cached(rp.kv_cache->raw_hot_mmap_base(), rp.kv_cache->raw_hot_mmap_bytes());
+            if (!hot_buf) return false;
+            if (rp.kv_cache->has_quest_bounds()) {
+                quest_buf = bind_nocopy_cached(rp.kv_cache->raw_quest_mmap_base(), rp.kv_cache->raw_quest_mmap_bytes());
+                if (!quest_buf) return false;
+            }
+            rp.kv_cache->prepare_hot_ring_gpu_write(rp.start_pos, rp.batch_m);
+        }
 
         id<MTLBuffer> rec_buf = nil;
         if (graph_desc_.hybrid_qwen35 || graph_desc_.hybrid_lfm2 || graph_desc_.is_qwen4) {
@@ -753,7 +785,7 @@ public:
         const uint32_t hc_dim = hc * h;
         const uint32_t hc_lr  = gd.hc_low_rank;
         const uint32_t kv_mode = rp.kv_cache->is_k8v3_kv() ? 3u
-                               : (rp.kv_cache->is_turbo3_kv() ? 2u : (rp.kv_cache->is_q4_kv() ? 1u : 0u));
+                               : ((rp.kv_cache->is_turbo3_kv() || is_2zone) ? 2u : (rp.kv_cache->is_q4_kv() ? 1u : 0u));
         const uint64_t kv_layer_stride   = rp.kv_cache->raw_kv_layer_stride_bytes();
         const uint64_t kv_v_layer_stride = rp.kv_cache->raw_v_layer_stride_bytes();
         const uint64_t kv_half_bytes     = rp.kv_cache->raw_kv_half_bytes();
@@ -796,7 +828,8 @@ public:
         id<MTLComputePipelineState> gqa_pso = get_gqa_pso(hd);
         id<MTLComputePipelineState> gqa_flash_pso = (hd == 64u || hd == 128u || hd == 256u) ? get_gqa_flash_pso(hd) : nil;
         id<MTLComputePipelineState> gqa_qsa_pso = (qsa_buf != nil) ? get_gqa_qsa_pso(hd) : nil;
-        if (!gqa_pso) return false;
+        id<MTLComputePipelineState> gqa_2zone_pso = is_2zone ? get_gqa_2zone_pso(hd) : nil;
+        if (!gqa_pso || (is_2zone && !gqa_2zone_pso)) return false;
 
         auto woff = [&](const GraphTensorRef& ref) -> uint64_t {
             return ref.data ? static_cast<uint64_t>(static_cast<const uint8_t*>(ref.data) - graph_wbase_) : 0ULL;
@@ -807,7 +840,12 @@ public:
             id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
 
             id<MTLResource> res_scratch = graph_scratch_;
-            id<MTLResource> res_s_kv[2]  = { graph_scratch_, kv_buf };
+            id<MTLResource> res_s_kv[4]  = {
+                graph_scratch_, kv_buf,
+                hot_buf ? hot_buf : kv_buf,
+                quest_buf ? quest_buf : (hot_buf ? hot_buf : kv_buf)
+            };
+            const NSUInteger n_res_kv    = is_2zone ? (quest_buf ? 4u : 3u) : 2u;
             id<MTLResource> res_s_rec[3] = { graph_scratch_, rec_buf, rec_snap_buf ? rec_snap_buf : rec_buf };
             id<MTLResource> res_s_ple[3] = { graph_scratch_, ple_buf, ple_snap_buf ? ple_snap_buf : ple_buf };
             id<MTLResource> res_s_qsa[2] = { graph_scratch_, qsa_buf };
@@ -815,7 +853,7 @@ public:
                 [enc memoryBarrierWithResources:&res_scratch count:1];
             };
             auto barrier_kv = [&]() {
-                [enc memoryBarrierWithResources:res_s_kv count:2];
+                [enc memoryBarrierWithResources:res_s_kv count:n_res_kv];
             };
             auto barrier_rec = [&]() {
                 [enc memoryBarrierWithResources:res_s_rec count:(rec_snap_buf ? 3 : 2)];
@@ -855,6 +893,14 @@ public:
                         [enc setBytes:&mp length:sizeof(mp) atIndex:3];
                         [enc dispatchThreadgroups:MTLSizeMake((out_d + 31u) / 32u, (m_cnt + 7u) / 8u, 1)
                             threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    } else if (m_cnt >= 64u && pso_gemm64x32_[slot] != nil) {
+                        [enc setComputePipelineState:pso_gemm64x32_[slot]];
+                        [enc setBuffer:graph_wbuf_    offset:0     atIndex:0];
+                        [enc setBuffer:graph_scratch_ offset:x_off atIndex:1];
+                        [enc setBuffer:graph_scratch_ offset:y_off atIndex:2];
+                        [enc setBytes:&mp length:sizeof(mp) atIndex:3];
+                        [enc dispatchThreadgroups:MTLSizeMake((out_d + 31u) / 32u, (m_cnt + 63u) / 64u, 1)
+                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                     } else {
                         [enc setComputePipelineState:pso_gemm32x32_[slot]];
                         [enc setBuffer:graph_wbuf_    offset:0     atIndex:0];
@@ -1165,6 +1211,17 @@ public:
                 else if (kv_mode == 2u) flg |= 64u;
                 else if (kv_mode == 3u) flg |= 128u;
                 if (q_interleaved_gate) flg |= 32u;
+                if (is_2zone) flg |= 256u;
+
+                const uint64_t hot_row_f16 = uint64_t(nkv) * uint64_t(hd) * sizeof(uint16_t);
+                const uint64_t hot_ring_lstride = uint64_t(rp.kv_cache->hot_ring_capacity()) * hot_row_f16;
+                const uint64_t pin_lstride      = uint64_t(rp.kv_cache->pinned_fp16_capacity()) * hot_row_f16;
+                const uint64_t hot_k_loff  = is_2zone ? (rp.kv_cache->raw_hot_k_ring_offset_bytes() + uint64_t(kv_slot) * hot_ring_lstride) : 0ULL;
+                const uint64_t hot_v_loff  = is_2zone ? (rp.kv_cache->raw_hot_v_ring_offset_bytes() + uint64_t(kv_slot) * hot_ring_lstride) : 0ULL;
+                const uint64_t pin_k_loff  = is_2zone ? (rp.kv_cache->raw_pin_k_offset_bytes()      + uint64_t(kv_slot) * pin_lstride)      : 0ULL;
+                const uint64_t pin_v_loff  = is_2zone ? (rp.kv_cache->raw_pin_v_offset_bytes()      + uint64_t(kv_slot) * pin_lstride)      : 0ULL;
+                const uint64_t pin_map_off = is_2zone ? rp.kv_cache->raw_pos_to_pin_offset_bytes() : 0ULL;
+                const uint64_t quest_loff  = (is_2zone && quest_buf != nil) ? (uint64_t(kv_slot) * rp.kv_cache->raw_quest_layer_stride_bytes()) : 0ULL;
 
                 QkRopeKvParamsHost qkp {
                     woff(qn), woff(kn), kl_off, vl_off,
@@ -1184,6 +1241,31 @@ public:
                 [enc setBytes:&qkp length:sizeof(qkp) atIndex:7];
                 [enc dispatchThreadgroups:MTLSizeMake(nh + 2u * nkv, M, 1)
                     threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+                if (is_2zone) {
+                    barrier_kv();
+                    const uint32_t p_first = rp.start_pos / QuantizedKVCache::kQuestPageSize;
+                    const uint32_t p_last  = (rp.start_pos + M - 1u) / QuantizedKVCache::kQuestPageSize;
+                    TwoZoneWriteParamsHost twp {
+                        kl_off, hot_k_loff, hot_v_loff, pin_k_loff, pin_v_loff, pin_map_off, quest_loff,
+                        M, rp.start_pos, nkv, hd, rp.kv_cache->hot_ring_capacity(), p_first, p_last - p_first + 1u
+                    };
+                    [enc setComputePipelineState:pso_2zone_store_];
+                    [enc setBuffer:graph_scratch_ offset:k_off atIndex:0];
+                    [enc setBuffer:graph_scratch_ offset:v_off atIndex:1];
+                    [enc setBuffer:hot_buf        offset:0     atIndex:2];
+                    [enc setBytes:&twp length:sizeof(twp) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(nkv, M, 1)
+                        threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    if (quest_buf != nil) {
+                        [enc setComputePipelineState:pso_quest_upd_];
+                        [enc setBuffer:kv_buf    offset:0 atIndex:0];
+                        [enc setBuffer:quest_buf offset:0 atIndex:1];
+                        [enc setBytes:&twp length:sizeof(twp) atIndex:2];
+                        [enc dispatchThreadgroups:MTLSizeMake(p_last - p_first + 1u, nkv, 1)
+                            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    }
+                }
 
                 const bool do_qsa_k = (qsa_lw && qsa_buf != nil && qsa_lw->index_k_proj.data &&
                                        gd.indexer_kpool > 1u && kv_slot < rp.kv_cache->qsa_num_layers());
@@ -1262,6 +1344,25 @@ public:
                     [enc setBuffer:graph_scratch_ offset:L.qsa_sel_cnt   atIndex:3];
                     [enc setBuffer:graph_scratch_ offset:attn_out_off    atIndex:4];
                     [enc setBytes:&gqp length:sizeof(gqp) atIndex:5];
+                    [enc setThreadgroupMemoryLength:(8u * hd * sizeof(float)) atIndex:0];
+                    [enc dispatchThreadgroups:MTLSizeMake(nh, M, 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                } else if (is_2zone && gqa_2zone_pso != nil) {
+                    Gqa2ZoneParamsHost g2p {
+                        kl_off, vl_off, hot_k_loff, hot_v_loff, pin_k_loff, pin_v_loff, pin_map_off, quest_loff,
+                        M, rp.start_pos, nh, nkv, hd,
+                        rp.kv_cache->hot_window_tokens(), rp.kv_cache->hot_ring_capacity(),
+                        rp.kv_cache->hot_valid_floor(), rp.kv_cache->hot_max_written_end(),
+                        (quest_buf != nil) ? rp.kv_cache->quest_far_page_budget() : 0u,
+                        attn_scale, 0u
+                    };
+                    [enc setComputePipelineState:gqa_2zone_pso];
+                    [enc setBuffer:graph_scratch_ offset:q_dst_off                 atIndex:0];
+                    [enc setBuffer:kv_buf         offset:0                         atIndex:1];
+                    [enc setBuffer:hot_buf        offset:0                         atIndex:2];
+                    [enc setBuffer:(quest_buf ? quest_buf : hot_buf) offset:0      atIndex:3];
+                    [enc setBuffer:graph_scratch_ offset:attn_out_off              atIndex:4];
+                    [enc setBytes:&g2p length:sizeof(g2p) atIndex:5];
                     [enc setThreadgroupMemoryLength:(8u * hd * sizeof(float)) atIndex:0];
                     [enc dispatchThreadgroups:MTLSizeMake(nh, M, 1)
                         threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -2307,7 +2408,8 @@ public:
             if (slot < 0) return false;
             const bool is_float_t = (r.type == TensorType::F16 || r.type == TensorType::BF16 || r.type == TensorType::F32);
             if (m_cnt >= 8u && (is_float_t || (in_d % 32u == 0))) {
-                return (m_cnt <= 10u) ? (get_gemm8x32_pso(slot) != nil) : (get_gemm32x32_pso(slot) != nil);
+                return (m_cnt <= 10u) ? (get_gemm8x32_pso(slot) != nil)
+                                      : ((m_cnt >= 64u) ? (get_gemm64x32_pso(slot) != nil) : (get_gemm32x32_pso(slot) != nil));
             }
             return get_mv_pso_for(r.type) != nil;
         };
@@ -2440,7 +2542,8 @@ public:
                 const int slot = tensor_type_to_slot(w.type);
                 const bool is_float_t = (w.type == TensorType::F16 || w.type == TensorType::BF16 || w.type == TensorType::F32);
                 if (m_cnt >= 8u && slot >= 0 && (is_float_t || (in_d % 32u == 0))) {
-                    id<MTLComputePipelineState> gp = (m_cnt <= 10u) ? pso_gemm8x32_[slot] : pso_gemm32x32_[slot];
+                    id<MTLComputePipelineState> gp = (m_cnt <= 10u) ? pso_gemm8x32_[slot]
+                        : ((m_cnt >= 64u && pso_gemm64x32_[slot] != nil) ? pso_gemm64x32_[slot] : pso_gemm32x32_[slot]);
                     [enc setComputePipelineState:gp];
                     [enc setBuffer:wbuf    offset:0     atIndex:0];
                     [enc setBuffer:scratch offset:x_off atIndex:1];
@@ -2449,6 +2552,9 @@ public:
                     if (m_cnt <= 10u) {
                         [enc dispatchThreadgroups:MTLSizeMake((out_d + 31u) / 32u, (m_cnt + 7u) / 8u, 1)
                             threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    } else if (m_cnt >= 64u && pso_gemm64x32_[slot] != nil) {
+                        [enc dispatchThreadgroups:MTLSizeMake((out_d + 31u) / 32u, (m_cnt + 63u) / 64u, 1)
+                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                     } else {
                         [enc dispatchThreadgroups:MTLSizeMake((out_d + 31u) / 32u, (m_cnt + 31u) / 32u, 1)
                             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -2694,6 +2800,16 @@ public:
                     [enc setBytes:&mp length:sizeof(mp) atIndex:3];
                     [enc dispatchThreadgroups:MTLSizeMake((out_dim + 31u) / 32u, (batch_m + 7u) / 8u, 1)
                         threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                } else if (batch_m >= 64u) {
+                    id<MTLComputePipelineState> gp = get_gemm64x32_pso(slot);
+                    if (!gp) { fallback_->matmul(w_type, w_data, x, y, batch_m, out_dim, in_dim, scratch); return; }
+                    [enc setComputePipelineState:gp];
+                    [enc setBuffer:w_buf    offset:0 atIndex:0];
+                    [enc setBuffer:in_buf_  offset:0 atIndex:1];
+                    [enc setBuffer:out_buf_ offset:0 atIndex:2];
+                    [enc setBytes:&mp length:sizeof(mp) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake((out_dim + 31u) / 32u, (batch_m + 63u) / 64u, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 } else {
                     id<MTLComputePipelineState> gp = get_gemm32x32_pso(slot);
                     if (!gp) { fallback_->matmul(w_type, w_data, x, y, batch_m, out_dim, in_dim, scratch); return; }
@@ -3091,6 +3207,11 @@ private:
         if (!pso_gemm32x32_[slot]) pso_gemm32x32_[slot] = make_pso_fc(@"prt_gemm_sg32x32", slot_to_wt_code(slot), 0);
         return pso_gemm32x32_[slot];
     }
+    id<MTLComputePipelineState> get_gemm64x32_pso(int slot) {
+        if (slot < 0 || slot >= int(kNumSpecTypes)) return nil;
+        if (!pso_gemm64x32_[slot]) pso_gemm64x32_[slot] = make_pso_fc(@"prt_gemm_sg64x32", slot_to_wt_code(slot), 0);
+        return pso_gemm64x32_[slot];
+    }
     id<MTLComputePipelineState> get_float_mv_pso(int slot, bool rms) {
         if (slot < 0 || slot >= int(kNumSpecTypes)) return nil;
         int ri = rms ? 1 : 0;
@@ -3131,6 +3252,12 @@ private:
         if (s < 0) return nil;
         if (!pso_gqa_flash_[s]) pso_gqa_flash_[s] = make_pso_fc(@"prt_gqa_flash_prefill", hd, 1);
         return pso_gqa_flash_[s];
+    }
+    id<MTLComputePipelineState> get_gqa_2zone_pso(uint32_t hd) {
+        int s = (hd == 64u) ? 0 : ((hd == 128u) ? 1 : ((hd == 256u) ? 2 : 3));
+        uint32_t fc_hd = (s < 3) ? hd : 0u;
+        if (!pso_gqa_2zone_spec_[s]) pso_gqa_2zone_spec_[s] = make_pso_fc(@"prt_gqa_2zone_attn", fc_hd, 1);
+        return pso_gqa_2zone_spec_[s];
     }
 
     bool ensure_io_buffers(size_t req_bytes) {
@@ -3239,6 +3366,7 @@ private:
     id<MTLComputePipelineState> pso_float_mv_[2][kNumSpecTypes]   = { { nil } };
     id<MTLComputePipelineState> pso_gemm8x32_[kNumSpecTypes]      = { nil };
     id<MTLComputePipelineState> pso_gemm32x32_[kNumSpecTypes]     = { nil };
+    id<MTLComputePipelineState> pso_gemm64x32_[kNumSpecTypes]     = { nil };
     id<MTLComputePipelineState> pso_sparse_spec_[kNumSpecTypes]   = { nil };
     id<MTLComputePipelineState> pso_lm_argmax_[2][kNumSpecTypes]   = { { nil } };
     id<MTLComputePipelineState> pso_lm_argmax_m_[2][kNumSpecTypes] = { { nil } };
@@ -3246,7 +3374,10 @@ private:
     id<MTLComputePipelineState> pso_moe_down_[kNumSpecTypes]      = { nil };
     id<MTLComputePipelineState> pso_gqa_spec_[4]                  = { nil };
     id<MTLComputePipelineState> pso_gqa_qsa_spec_[4]              = { nil };
+    id<MTLComputePipelineState> pso_gqa_2zone_spec_[4]            = { nil };
     id<MTLComputePipelineState> pso_gqa_flash_[3]                 = { nil };
+    id<MTLComputePipelineState> pso_2zone_store_      = nil;
+    id<MTLComputePipelineState> pso_quest_upd_        = nil;
     id<MTLComputePipelineState> pso_rmsnorm_          = nil;
     id<MTLComputePipelineState> pso_qk_rope_kv_       = nil;
     id<MTLComputePipelineState> pso_swiglu_           = nil;

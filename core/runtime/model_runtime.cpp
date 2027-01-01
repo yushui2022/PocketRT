@@ -288,6 +288,20 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
             break;
     }
 
+    // Optional Qualcomm QNN Hexagon HTP LLM & Sparse MoE Offload Decorator (`libpocketrt_qnn.so` v2 ABI):
+    // Activated when `cfg.qnn_plugin_lib_path` is supplied (or automatically probed on Android in AUTO/CPU mode).
+    if (backend_ && cfg.backend != PRT_BACKEND_CPU_REF &&
+        backend_->type() != PRT_BACKEND_METAL) {
+        const bool probe_qnn_llm = (cfg.qnn_plugin_lib_path != nullptr && cfg.qnn_plugin_lib_path[0] != '\0')
+#if defined(__ANDROID__)
+            || (cfg.backend == PRT_BACKEND_AUTO || cfg.backend == PRT_BACKEND_KLEIDIAI_CPU)
+#endif
+        ;
+        if (probe_qnn_llm && backend_->type() == PRT_BACKEND_KLEIDIAI_CPU) {
+            backend_ = maybe_wrap_qnn_htp_llm_backend(std::move(backend_), cfg.qnn_plugin_lib_path);
+        }
+    }
+
     backend_->register_mmap_weights(gguf_.mmap_base(), gguf_.mmap_size());
     if (mmproj_gguf_.mmap_base() && mmproj_gguf_.mmap_size() > 0) {
         backend_->register_mmap_weights(mmproj_gguf_.mmap_base(), mmproj_gguf_.mmap_size());
@@ -422,7 +436,6 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
         : (output_norm_ != nullptr);
     const bool enable_metal_graph = (backend_->type() == PRT_BACKEND_METAL &&
                                      !hp_.has_lastkv &&
-                                     resolved_kv_quant_ != PRT_KV_QUANT_TURBO3_2ZONE &&
                                      has_out_norm && output_weight_ && !llm_layers_.empty());
     const bool prefer_vk_graph = (cfg.backend == PRT_BACKEND_VULKAN) ||
                                  backend_->supports_zero_copy_weights() ||

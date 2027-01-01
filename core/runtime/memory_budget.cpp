@@ -332,6 +332,29 @@ void QuantizedKVCache::rebuild_quest_all_pages() noexcept {
     }
 }
 
+void QuantizedKVCache::prepare_hot_ring_gpu_write(uint32_t start_pos, uint32_t batch_m) noexcept {
+    if (!hot_mmap_ || hot_ring_cap_ == 0 || batch_m == 0 || start_pos + batch_m > max_seq_len_) return;
+    if (start_pos > hot_max_written_end_) {
+        hot_valid_floor_ = start_pos;
+    }
+    for (uint32_t m = 0; m < batch_m; ++m) {
+        const uint32_t pos = start_pos + m;
+        if (pos_to_pin_slot_[pos] < 0 && is_pos_pinned(pos) && pinned_fp16_used_ < pinned_fp16_cap_) {
+            pos_to_pin_slot_[pos] = static_cast<int16_t>(pinned_fp16_used_++);
+        }
+    }
+    if (start_pos + batch_m > high_water_len_) {
+        high_water_len_ = start_pos + batch_m;
+    }
+    if (start_pos + batch_m > hot_max_written_end_) {
+        hot_max_written_end_ = start_pos + batch_m;
+        if (hot_max_written_end_ > hot_ring_cap_) {
+            const uint32_t min_valid = hot_max_written_end_ - hot_ring_cap_;
+            if (min_valid > hot_valid_floor_) hot_valid_floor_ = min_valid;
+        }
+    }
+}
+
 void QuantizedKVCache::release_cons_mmap() noexcept {
     if (cons_mmap_ && cons_mmap_bytes_ > 0) {
 #if defined(__APPLE__) || defined(__linux__) || defined(__ANDROID__)

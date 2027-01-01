@@ -22,7 +22,17 @@ Third-Party Open-Source Specifications, Patterns & Attribution:
      Apple Inc. linked dynamically from iOS / macOS SDKs (0 bytes bundled).
    - Khronos Vulkan 1.1+ interfaces follow the Vulkan Specification (Apache-2.0)
      and are resolved dynamically via libvulkan.so on Android / Linux.
-   - The optional Qualcomm QNN vision offload plugin (backends/qnn_plugin)
+   - The optional Qualcomm QNN vision & LLM/MoE offload plugin (backends/qnn_plugin)
      dynamically resolves Qualcomm AI Engine Direct (QAIRT / QNN) runtime
      symbols via dlopen("libQnnHtp.so") when deployed on Snapdragon devices;
      no proprietary Qualcomm SDK binaries are bundled in this repository.
+
+4. Open-Source Layout Interoperability & Algorithmic Research References
+   - Zero-copy compatibility with the open `les.moe.layout` v1 expert-major
+     GGUF specification defined by OpenBMB `llama.cpp-omni` (MIT License):
+       https://github.com/OpenBMB/llama.cpp-omni
+   - Clean-room C++20/Metal/Vulkan/NEON implementations inspired by public
+     research papers including Google TurboQuant (ICLR 2026), LastKV (2026),
+     MIT DuoAttention / Quest, MiniMax MFlashKV, Apple LLM in a Flash,
+     SJTU IPADS PowerInfer-2, YaRN, vLLM PagedAttention, and SGLang RadixAttention /
+     Compressed FSM Jump-Ahead (see README.md for full paper attributions).
