@@ -596,6 +596,12 @@ public:
     const StaticArena& arena() const noexcept { return arena_; }
 
     prt_status_t pin_system_prefix(const char* system_prompt_utf8);
+    prt_status_t pin_span(uint32_t start_token, uint32_t end_token) noexcept {
+        return kv_cache_.add_pinned_span(start_token, end_token) ? PRT_OK : PRT_ERR_INVALID_ARGUMENT;
+    }
+    void clear_pinned_spans() noexcept { kv_cache_.clear_pinned_spans(); }
+    uint32_t pinned_span_count() const noexcept { return kv_cache_.pinned_span_count(); }
+    QuantizedKVCache& kv_cache_mut() noexcept { return kv_cache_; }
     prt_status_t prefill_context_suffix(const char* text_utf8);
     void ensure_compaction_headroom(uint32_t needed_tokens) noexcept;
     prt_status_t save_kv_snapshot(const char* snapshot_path) const;

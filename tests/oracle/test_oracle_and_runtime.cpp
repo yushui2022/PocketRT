@@ -3,6 +3,7 @@
 #include "../../core/internal/quant_types.hpp"
 #include "../../core/runtime/gguf_loader.hpp"
 #include "../../core/runtime/memory_budget.hpp"
+#include "../../core/runtime/lastkv_ops.hpp"
 #include "../../core/structured/json_schema_fsm.hpp"
 
 #include <cmath>
@@ -3708,6 +3709,304 @@ void test_anti_repetition_and_modern_samplers_oracle() {
     ::unlink(gguf_path.c_str());
 }
 
+void test_two_zone_lse_pinned_spans_and_ring_rollback_oracle() {
+    std::printf("\n[23/23] Two-Zone LSE Merge, Non-Contiguous Pinned Spans & R07 Ring-Rollback Safety Oracle...\n");
+
+    // 23A. Exact 2-Way & 3-Way Online-Softmax LSE Merge vs FP64 Full-Sequence Softmax + -inf Guards
+    {
+        const float neg_inf = -std::numeric_limits<float>::infinity();
+        for (uint32_t D : {32u, 64u, 128u, 256u}) {
+            const uint32_t S = 53;
+            auto q = make_det_floats(D, 0.8f, 2300 + D);
+            auto k = make_det_floats(S * D, 0.8f, 2310 + D);
+            auto v = make_det_floats(S * D, 0.8f, 2320 + D);
+            const double scale = 1.0 / std::sqrt(static_cast<double>(D));
+
+            // Full FP64 reference over [0 .. S)
+            std::vector<double> sc(S);
+            double max_all = -1e300;
+            for (uint32_t t = 0; t < S; ++t) {
+                double dot = 0.0;
+                for (uint32_t d = 0; d < D; ++d) dot += double(q[d]) * double(k[t * D + d]);
+                sc[t] = dot * scale;
+                if (sc[t] > max_all) max_all = sc[t];
+            }
+            double sum_all = 0.0;
+            for (uint32_t t = 0; t < S; ++t) sum_all += std::exp(sc[t] - max_all);
+            const double lse_ref = max_all + std::log(sum_all);
+            std::vector<float> o_ref(D, 0.0f);
+            for (uint32_t d = 0; d < D; ++d) {
+                double acc = 0.0;
+                for (uint32_t t = 0; t < S; ++t) {
+                    acc += (std::exp(sc[t] - max_all) / sum_all) * double(v[t * D + d]);
+                }
+                o_ref[d] = static_cast<float>(acc);
+            }
+
+            auto zone_sdpa = [&](uint32_t t0, uint32_t t1, std::vector<float>& out_o) -> float {
+                out_o.assign(D, 0.0f);
+                if (t0 >= t1) return neg_inf;
+                float m = -1e30f;
+                for (uint32_t t = t0; t < t1; ++t) m = std::max(m, static_cast<float>(sc[t]));
+                float s = 0.0f;
+                for (uint32_t t = t0; t < t1; ++t) s += std::exp(static_cast<float>(sc[t]) - m);
+                for (uint32_t t = t0; t < t1; ++t) {
+                    const float w = std::exp(static_cast<float>(sc[t]) - m) / s;
+                    for (uint32_t d = 0; d < D; ++d) out_o[d] += w * v[t * D + d];
+                }
+                return m + std::log(s);
+            };
+
+            std::vector<float> o1, o2, o3, o_2w(D), o_3w(D);
+            const float l1_2 = zone_sdpa(0, 21, o1);
+            const float l2_2 = zone_sdpa(21, S, o2);
+            float l_tot_2 = 0.0f;
+            merge_lse_2way(o1.data(), l1_2, o2.data(), l2_2, o_2w.data(), D, &l_tot_2);
+            CHECK(max_abs_diff(o_ref.data(), o_2w.data(), D) < 1e-6f,
+                  "2-way LSE merge D=%u err=%.2e", D, max_abs_diff(o_ref.data(), o_2w.data(), D));
+            CHECK(std::fabs(l_tot_2 - static_cast<float>(lse_ref)) < 1e-5f,
+                  "2-way LSE scalar drift D=%u", D);
+
+            const float l1_3 = zone_sdpa(0, 9, o1);
+            const float l2_3 = zone_sdpa(9, 34, o2);
+            const float l3_3 = zone_sdpa(34, S, o3);
+            float l_tot_3 = 0.0f;
+            merge_lse_3way(o1.data(), l1_3, o2.data(), l2_3, o3.data(), l3_3, o_3w.data(), D, &l_tot_3);
+            CHECK(max_abs_diff(o_ref.data(), o_3w.data(), D) < 1e-6f,
+                  "3-way LSE merge D=%u err=%.2e", D, max_abs_diff(o_ref.data(), o_3w.data(), D));
+            CHECK(std::fabs(l_tot_3 - static_cast<float>(lse_ref)) < 1e-5f,
+                  "3-way LSE scalar drift D=%u", D);
+
+            // Empty-zone -inf guards (must never emit NaN!)
+            std::vector<float> o_empty(D, 999.0f), o_guard(D, 0.0f);
+            float lg = 0.0f;
+            merge_lse_2way(o_ref.data(), static_cast<float>(lse_ref), o_empty.data(), neg_inf, o_guard.data(), D, &lg);
+            CHECK(max_abs_diff(o_ref.data(), o_guard.data(), D) == 0.0f && lg == static_cast<float>(lse_ref),
+                  "2-way LSE right -inf guard failed");
+            merge_lse_2way(o_empty.data(), neg_inf, o_ref.data(), static_cast<float>(lse_ref), o_guard.data(), D, &lg);
+            CHECK(max_abs_diff(o_ref.data(), o_guard.data(), D) == 0.0f && lg == static_cast<float>(lse_ref),
+                  "2-way LSE left -inf guard failed");
+            merge_lse_2way(o_empty.data(), neg_inf, o_empty.data(), neg_inf, o_guard.data(), D, &lg);
+            CHECK(!std::isfinite(lg) && o_guard[0] == 0.0f, "2-way LSE double -inf guard failed");
+        }
+        std::printf("  PASS LSE 2/3-Way   | Exact FP64 parity (<1e-6) across D=32..256 + -inf empty-zone NaN guards\n");
+    }
+
+    // 23B. Two-Zone PRT_KV_QUANT_TURBO3_2ZONE (FP16 Hot-Ring + FP16 Pinned Tool Span + Turbo3 Far-Pool)
+    //      & Span-Aware Sliding-Window Eviction + R07 >3*W Rollback Torture Test
+    {
+        auto ref  = create_cpu_ref_backend();
+        auto neon = create_kleidiai_cpu_backend(2);
+        StaticArena arena;
+        CHECK(arena.init(8 * 1024 * 1024), "Suite 23 arena init failed");
+
+        const uint32_t layers = 2, seq = 128, n_heads = 4, n_kv = 2, hd = 64, hot_w = 16;
+        QuantizedKVCache kv_pure_t3, kv_2z_ref, kv_2z_neon;
+        CHECK(kv_pure_t3.init(layers, seq, n_kv, hd, PRT_KV_QUANT_TURBO3), "pure T3 init failed");
+        CHECK(kv_2z_ref.init(layers, seq, n_kv, hd, PRT_KV_QUANT_TURBO3_2ZONE), "2Z ref init failed");
+        CHECK(kv_2z_neon.init(layers, seq, n_kv, hd, PRT_KV_QUANT_TURBO3_2ZONE), "2Z neon init failed");
+        CHECK(kv_2z_ref.configure_hot_ring(hot_w, 64), "2Z ref configure_hot_ring failed");
+        CHECK(kv_2z_neon.configure_hot_ring(hot_w, 64), "2Z neon configure_hot_ring failed");
+
+        // Pin mid-sequence tool span [10, 14) + coalesced span [22, 26) U [24, 28) -> [22, 28)
+        CHECK(kv_2z_ref.add_pinned_span(10, 14) && kv_2z_ref.add_pinned_span(22, 26) && kv_2z_ref.add_pinned_span(24, 28),
+              "add_pinned_span failed");
+        CHECK(kv_2z_ref.pinned_span_count() == 2u, "Expected overlapping spans to coalesce to 2, got %u", kv_2z_ref.pinned_span_count());
+        CHECK(kv_2z_neon.add_pinned_span(10, 14) && kv_2z_neon.add_pinned_span(22, 28), "neon add_pinned_span failed");
+
+        const uint32_t P = 48;
+        auto k_seq = make_det_floats(P * n_kv * hd, 0.5f, 2331);
+        auto v_seq = make_det_floats(P * n_kv * hd, 0.5f, 2332);
+        // Inject sharp 30x outlier needle into pinned tool span [10, 14) (far outside hot window [33..48]!)
+        for (uint32_t t = 10; t < 14; ++t) {
+            for (uint32_t h = 0; h < n_kv; ++h) {
+                k_seq[(t * n_kv + h) * hd + 5]  = 32.0f;
+                v_seq[(t * n_kv + h) * hd + 11] = 28.0f;
+            }
+        }
+        for (uint32_t l = 0; l < layers; ++l) {
+            kv_pure_t3.write_kv_batch(l, 0, P, k_seq.data(), v_seq.data());
+            kv_2z_ref.write_kv_batch(l, 0, P, k_seq.data(), v_seq.data());
+            kv_2z_neon.write_kv_batch(l, 0, P, k_seq.data(), v_seq.data());
+        }
+        kv_pure_t3.advance_seq_len(P);
+        kv_2z_ref.advance_seq_len(P);
+        kv_2z_neon.advance_seq_len(P);
+        kv_2z_ref.commit_prompt_tail(P);
+        kv_2z_neon.commit_prompt_tail(P);
+
+        auto q_step = make_det_floats(n_heads * hd, 0.5f, 2333);
+        for (uint32_t h = 0; h < n_heads; ++h) q_step[h * hd + 5] = 2.5f; // query probes the pinned needle!
+        auto k_step = make_det_floats(n_kv * hd, 0.5f, 2334);
+        auto v_step = make_det_floats(n_kv * hd, 0.5f, 2335);
+        const float attn_scale = 1.0f / std::sqrt(static_cast<float>(hd));
+
+        // Exact FP32 reference over [0 .. P] (including step P)
+        std::vector<float> o_exact(n_heads * hd, 0.0f);
+        {
+            const uint32_t g = n_heads / n_kv;
+            for (uint32_t h = 0; h < n_heads; ++h) {
+                const uint32_t kvh = h / g;
+                const float* qh = q_step.data() + h * hd;
+                std::vector<float> sc(P + 1);
+                float mx = -1e30f;
+                for (uint32_t t = 0; t <= P; ++t) {
+                    const float* kh = (t < P) ? (k_seq.data() + (t * n_kv + kvh) * hd) : (k_step.data() + kvh * hd);
+                    float dot = 0.0f;
+                    for (uint32_t d = 0; d < hd; ++d) dot += qh[d] * kh[d];
+                    sc[t] = dot * attn_scale;
+                    if (sc[t] > mx) mx = sc[t];
+                }
+                float sm = 0.0f;
+                for (uint32_t t = 0; t <= P; ++t) { sc[t] = std::exp(sc[t] - mx); sm += sc[t]; }
+                for (uint32_t t = 0; t <= P; ++t) {
+                    const float w = sc[t] / sm;
+                    const float* vh = (t < P) ? (v_seq.data() + (t * n_kv + kvh) * hd) : (v_step.data() + kvh * hd);
+                    for (uint32_t d = 0; d < hd; ++d) o_exact[h * hd + d] += w * vh[d];
+                }
+            }
+        }
+
+        std::vector<float> o_t3(n_heads * hd), o_2z_r(n_heads * hd), o_2z_n(n_heads * hd);
+        DecodeAllocationTracker::reset_violations();
+        {
+            DecodeNoMallocGuard guard;
+            ref->gqa_attention_q8kv(0, q_step.data(), k_step.data(), v_step.data(), o_t3.data(), 1, P, n_heads, n_kv, hd, attn_scale, kv_pure_t3, arena);
+            ref->gqa_attention_q8kv(0, q_step.data(), k_step.data(), v_step.data(), o_2z_r.data(), 1, P, n_heads, n_kv, hd, attn_scale, kv_2z_ref, arena);
+            neon->gqa_attention_q8kv(0, q_step.data(), k_step.data(), v_step.data(), o_2z_n.data(), 1, P, n_heads, n_kv, hd, attn_scale, kv_2z_neon, arena);
+        }
+        CHECK(DecodeAllocationTracker::violation_count() == 0, "2-Zone GQA decode allocs > 0!");
+
+        const float err_t3 = max_abs_diff(o_exact.data(), o_t3.data(), o_exact.size());
+        const float err_2z = max_abs_diff(o_exact.data(), o_2z_n.data(), o_exact.size());
+        const double cos_rn = cosine_similarity(o_2z_r.data(), o_2z_n.data(), o_2z_r.size());
+        CHECK(cos_rn > 0.99999, "2-Zone Ref vs NEON cos=%.6f", cos_rn);
+        CHECK(err_2z * 4.0f < err_t3 && err_2z < 0.05f,
+              "Expected 2-Zone FP16-Pinned+HotRing (err=%.4f) to beat pure Turbo3 (err=%.4f) by >4x!", err_2z, err_t3);
+        std::printf("  PASS 2-Zone KV     | Pinned+Hot FP16 + Far Turbo3 err: %.4f -> %.5f (%.1fx more accurate, Ref==NEON cos=%.6f, Allocs=0)\n",
+                    err_t3, err_2z, err_t3 / std::max(1e-7f, err_2z), cos_rn);
+
+        // 23C. R07 Rollback Torture: write 4 * hot_w = 64 garbage thinking tokens [P .. P + 64) wrapping the ring twice,
+        //      then rewind_to(P, P) and re-run step P -> MUST match `o_2z_n` bit-for-bit (0.0 diff)!
+        auto garbage = make_det_floats(64 * n_kv * hd, 15.0f, 2399);
+        for (uint32_t l = 0; l < layers; ++l) {
+            CHECK(kv_2z_neon.write_kv_batch(l, P, 64, garbage.data(), garbage.data()), "garbage ring overwrite failed");
+        }
+        kv_2z_neon.advance_seq_len(P + 64);
+        CHECK(kv_2z_neon.hot_valid_floor() > P - hot_w, "Expected ring wrap to advance hot_valid_floor past prompt tail");
+
+        kv_2z_neon.rewind_to(P, P);
+        std::vector<float> o_after_rollback(n_heads * hd, 0.0f);
+        neon->gqa_attention_q8kv(0, q_step.data(), k_step.data(), v_step.data(), o_after_rollback.data(),
+                                 1, P, n_heads, n_kv, hd, attn_scale, kv_2z_neon, arena);
+        const float rb_diff = max_abs_diff(o_2z_n.data(), o_after_rollback.data(), o_2z_n.size());
+        CHECK(rb_diff == 0.0f, "R07 ring rollback corruption: diff=%.6e after >4*W overwrite!", rb_diff);
+        std::printf("  PASS R07 Rollback  | >4*W thinking-token ring wrap + rewind_to(P) bit-exact (diff=0.0)\n");
+
+        // 23D. Span-Aware Sliding-Window Eviction: drop 12 unpinned tokens starting at keep_prefix=4
+        //      Unpinned [4..10) (6) and [14..20) (6) drop; pinned [10..14) -> [4..8) and [22..28) -> [10..16) survive intact!
+        kv_2z_ref.advance_seq_len(P);
+        const uint16_t k_pin10_before = kv_2z_ref.exact_k_fp16(0, 10, P - 1, 0)[5];
+        const uint16_t k_pin23_before = kv_2z_ref.exact_k_fp16(0, 23, P - 1, 1)[0];
+        const BlockTurbo3 b_pin10_before = *kv_2z_ref.k_blocks_turbo3(0, 10, 0);
+        CHECK(kv_2z_ref.evict_middle(4, 12), "Span-aware evict_middle failed");
+        CHECK(kv_2z_ref.current_len() == P - 12u, "Expected cur_len=%u after dropping 12 unpinned, got %u", P - 12u, kv_2z_ref.current_len());
+        CHECK(kv_2z_ref.pinned_span_count() == 2u &&
+              kv_2z_ref.pinned_spans()[0].start == 4u && kv_2z_ref.pinned_spans()[0].end == 8u &&
+              kv_2z_ref.pinned_spans()[1].start == 10u && kv_2z_ref.pinned_spans()[1].end == 16u,
+              "Shifted pinned spans mismatch: [%u,%u), [%u,%u)",
+              kv_2z_ref.pinned_spans()[0].start, kv_2z_ref.pinned_spans()[0].end,
+              kv_2z_ref.pinned_spans()[1].start, kv_2z_ref.pinned_spans()[1].end);
+        CHECK(kv_2z_ref.has_exact_fp16_kv(4, kv_2z_ref.current_len() - 1u) &&
+              kv_2z_ref.exact_k_fp16(0, 4, kv_2z_ref.current_len() - 1u, 0)[5] == k_pin10_before &&
+              kv_2z_ref.exact_k_fp16(0, 11, kv_2z_ref.current_len() - 1u, 1)[0] == k_pin23_before &&
+              std::memcmp(kv_2z_ref.k_blocks_turbo3(0, 4, 0), &b_pin10_before, sizeof(BlockTurbo3)) == 0,
+              "Pinned span KV payload corrupted during evict_middle compaction!");
+        std::printf("  PASS Pinned Spans  | Non-contiguous spans [10,14)&[22,28) survived evict_middle -> [4,8)&[10,16) bit-exact\n");
+    }
+
+    // 23E. End-to-End GGUF Session: Auto `<tools>...</tools>` Pinning + TURBO3_2ZONE + .kvsnap Round-Trip (Ref == NEON == Metal)
+    {
+        const std::string gguf_path = get_tmp_path("pocketrt_2zone_tools.gguf");
+        const std::string snap_path = get_tmp_path("pocketrt_2zone_tools.kvsnap");
+        CHECK(build_test_multimodal_gguf(gguf_path, "qwen3vl", 256, 512, 2, 64), "Failed to write 2-Zone E2E GGUF");
+
+        const char* tool_prompt =
+            "System instructions: call functions accurately.\n"
+            "<tools>{\"name\":\"lookup_invoice\",\"parameters\":{\"id\":\"INV-9821\"}}</tools>\n"
+            "User: verify invoice INV-9821 status and total.";
+
+        auto run_be = [&](prt_backend_type_t be, bool test_snap) -> std::string {
+            prt_engine_config_t cfg = prt_default_engine_config();
+            cfg.backend = be;
+            cfg.memory_tier = PRT_MEM_TIER_4GB_STRICT;
+            cfg.kv_quant = PRT_KV_QUANT_TURBO3_2ZONE;
+            cfg.max_context_tokens = 256;
+            cfg.enable_prefix_kv_pinning = true;
+
+            prt_engine_t* eng = nullptr;
+            prt_session_t* sess = nullptr;
+            CHECK(prt_engine_create(gguf_path.c_str(), &cfg, &eng) == PRT_OK, "2-Zone E2E engine create failed");
+            CHECK(prt_session_create(eng, &sess) == PRT_OK, "2-Zone E2E session create failed");
+            CHECK(prt_session_kv_quant(sess) == PRT_KV_QUANT_TURBO3_2ZONE, "Expected PRT_KV_QUANT_TURBO3_2ZONE");
+
+            DecodeAllocationTracker::reset_violations();
+            prt_generation_options_t opts = prt_default_generation_options();
+            opts.max_new_tokens = 10;
+            opts.temperature = 0.0f;
+            opts.enable_speculative_decode = false;
+            char out[512] = {};
+            size_t out_len = 0;
+            CHECK(prt_session_generate(sess, tool_prompt, nullptr, &opts, nullptr, nullptr,
+                                       out, sizeof(out), &out_len, nullptr) == PRT_OK && out_len > 0,
+                  "2-Zone E2E generate failed");
+            CHECK(DecodeAllocationTracker::violation_count() == 0, "2-Zone E2E decode allocs > 0");
+            CHECK(prt_session_pinned_span_count(sess) >= 1u, "Expected <tools>...</tools> to auto-pin >= 1 span");
+
+            // Manual C ABI span pin + .kvsnap round-trip check
+            CHECK(prt_session_pin_span(sess, 0, 4) == PRT_OK, "prt_session_pin_span failed");
+            if (test_snap) {
+                CHECK(prt_session_save_kv_snapshot(sess, snap_path.c_str()) == PRT_OK, "2-Zone save_kv_snapshot failed");
+                prt_generation_options_t cont = opts;
+                cont.continue_conversation = true;
+                cont.max_new_tokens = 6;
+                char cont_a[256] = {}, cont_b[256] = {};
+                CHECK(prt_session_generate(sess, " Next:", nullptr, &cont, nullptr, nullptr,
+                                           cont_a, sizeof(cont_a), nullptr, nullptr) == PRT_OK,
+                      "2-Zone direct continuation failed");
+
+                prt_session_t* sess2 = nullptr;
+                CHECK(prt_session_create(eng, &sess2) == PRT_OK, "2-Zone sess2 create failed");
+                CHECK(prt_session_load_kv_snapshot(sess2, snap_path.c_str()) == PRT_OK, "2-Zone load_kv_snapshot failed");
+                CHECK(prt_session_pinned_span_count(sess2) >= 1u, "Restored .kvsnap lost pinned spans!");
+                CHECK(prt_session_generate(sess2, " Next:", nullptr, &cont, nullptr, nullptr,
+                                           cont_b, sizeof(cont_b), nullptr, nullptr) == PRT_OK,
+                      "2-Zone restored continuation failed");
+                CHECK(std::string(cont_a) == std::string(cont_b),
+                      "2-Zone .kvsnap continuation diverged: [%s] vs [%s]", cont_a, cont_b);
+                prt_session_destroy(sess2);
+            }
+
+            prt_session_clear_pinned_spans(sess);
+            CHECK(prt_session_pinned_span_count(sess) == 0u, "clear_pinned_spans failed");
+            prt_session_destroy(sess);
+            prt_engine_destroy(eng);
+            return std::string(out, out_len);
+        };
+
+        const std::string s_ref  = run_be(PRT_BACKEND_CPU_REF, false);
+        const std::string s_neon = run_be(PRT_BACKEND_KLEIDIAI_CPU, true);
+        CHECK(s_ref == s_neon, "2-Zone E2E Ref vs NEON mismatch: [%s] vs [%s]", s_ref.c_str(), s_neon.c_str());
+#if defined(__APPLE__)
+        const std::string s_mtl = run_be(PRT_BACKEND_METAL, false);
+        CHECK(s_ref == s_mtl, "2-Zone E2E Ref vs Metal mismatch: [%s] vs [%s]", s_ref.c_str(), s_mtl.c_str());
+#endif
+        std::printf("  PASS 2-Zone E2E    | Auto <tools> Pin + .kvsnap v3 + Ref==NEON==Metal parity | Allocs=0\n");
+        ::unlink(gguf_path.c_str());
+        ::unlink(snap_path.c_str());
+    }
+}
+
 } // namespace
 
 int main() {
@@ -3734,9 +4033,10 @@ int main() {
     test_qnn_htp_bridge_and_hyperos_guard_oracle();
     test_rolling_context_compaction_oracle();
     test_anti_repetition_and_modern_samplers_oracle();
+    test_two_zone_lse_pinned_spans_and_ring_rollback_oracle();
 
     if (g_failures == 0) {
-        std::printf("\nALL 22 POCKETRT ORACLE & RUNTIME SUITES PASSED (0 failures).\n");
+        std::printf("\nALL 23 POCKETRT ORACLE & RUNTIME SUITES PASSED (0 failures).\n");
         return 0;
     }
     std::fprintf(stderr, "\nFAILED with %d error(s).\n", g_failures);

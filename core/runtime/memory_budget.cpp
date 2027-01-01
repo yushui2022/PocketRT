@@ -226,6 +226,35 @@ QuantizedKVCache::~QuantizedKVCache() {
     release_rec_mmap();
     release_ple_mmap();
     release_qsa_mmap();
+    release_hot_mmap();
+}
+
+void QuantizedKVCache::release_hot_mmap() noexcept {
+    if (hot_mmap_ && hot_mmap_bytes_ > 0) {
+#if defined(__APPLE__) || defined(__linux__) || defined(__ANDROID__)
+        ::munmap(hot_mmap_, hot_mmap_bytes_);
+#else
+        std::free(hot_mmap_);
+#endif
+    }
+    hot_mmap_ = nullptr;
+    hot_mmap_bytes_ = 0;
+    hot_payload_bytes_ = 0;
+    hot_k_ring_ = nullptr;
+    hot_v_ring_ = nullptr;
+    hot_k_ckpt_ = nullptr;
+    hot_v_ckpt_ = nullptr;
+    pin_k_fp16_ = nullptr;
+    pin_v_fp16_ = nullptr;
+    pos_to_pin_slot_ = nullptr;
+    hot_window_ = 0;
+    hot_ring_cap_ = 0;
+    pinned_fp16_cap_ = 0;
+    pinned_fp16_used_ = 0;
+    hot_valid_floor_ = 0;
+    hot_max_written_end_ = 0;
+    hot_ckpt_end_ = 0;
+    hot_ckpt_len_ = 0;
 }
 
 void QuantizedKVCache::release_qsa_mmap() noexcept {
@@ -296,6 +325,7 @@ bool QuantizedKVCache::init(
         return false;
     }
     release_mmap();
+    release_hot_mmap();
 
     num_layers_ = num_layers;
     max_seq_len_ = max_seq_len;
@@ -308,7 +338,10 @@ bool QuantizedKVCache::init(
     rope_pos_ = 0;
     pinned_rope_pos_ = 0;
     total_evicted_tokens_ = 0;
-    if (kv_quant == PRT_KV_QUANT_K8V3) {
+    num_pinned_spans_ = 0;
+    if (kv_quant == PRT_KV_QUANT_TURBO3_2ZONE) {
+        kv_quant_ = PRT_KV_QUANT_TURBO3_2ZONE;
+    } else if (kv_quant == PRT_KV_QUANT_K8V3) {
         kv_quant_ = PRT_KV_QUANT_K8V3;
     } else if (kv_quant == PRT_KV_QUANT_TURBO3) {
         kv_quant_ = PRT_KV_QUANT_TURBO3;
@@ -325,12 +358,14 @@ bool QuantizedKVCache::init(
 #endif
     page_size_ = std::max<size_t>(static_cast<size_t>(os_ps), 16384ULL);
 
-    const size_t k_blk_size = (kv_quant_ == PRT_KV_QUANT_TURBO3) ? sizeof(BlockTurbo3)
-                            : (kv_quant_ == PRT_KV_QUANT_Q4_0)   ? sizeof(BlockQ4_0)
-                                                                 : sizeof(BlockQ8_0);
-    const size_t v_blk_size = (kv_quant_ == PRT_KV_QUANT_TURBO3 || kv_quant_ == PRT_KV_QUANT_K8V3) ? sizeof(BlockTurbo3)
-                            : (kv_quant_ == PRT_KV_QUANT_Q4_0)   ? sizeof(BlockQ4_0)
-                                                                 : sizeof(BlockQ8_0);
+    const bool k_is_t3 = (kv_quant_ == PRT_KV_QUANT_TURBO3 || kv_quant_ == PRT_KV_QUANT_TURBO3_2ZONE);
+    const bool v_is_t3 = (k_is_t3 || kv_quant_ == PRT_KV_QUANT_K8V3);
+    const size_t k_blk_size = k_is_t3 ? sizeof(BlockTurbo3)
+                            : (kv_quant_ == PRT_KV_QUANT_Q4_0) ? sizeof(BlockQ4_0)
+                                                               : sizeof(BlockQ8_0);
+    const size_t v_blk_size = v_is_t3 ? sizeof(BlockTurbo3)
+                            : (kv_quant_ == PRT_KV_QUANT_Q4_0) ? sizeof(BlockQ4_0)
+                                                               : sizeof(BlockQ8_0);
     token_row_bytes_   = static_cast<size_t>(num_kv_heads_) * blocks_per_head_ * k_blk_size;
     v_token_row_bytes_ = static_cast<size_t>(num_kv_heads_) * blocks_per_head_ * v_blk_size;
     const size_t raw_k_layer = static_cast<size_t>(max_seq_len_) * token_row_bytes_;
@@ -362,7 +397,243 @@ bool QuantizedKVCache::init(
     k_mmap_ = static_cast<uint8_t*>(ptr);
     v_mmap_ = k_mmap_ + half_mmap_bytes_;
 #endif
+    if (kv_quant_ == PRT_KV_QUANT_TURBO3_2ZONE) {
+        // Size default FP16 hot-ring & pinned pool to stay compact (<= 24 MiB SLC-friendly budget).
+        const size_t kv_row_f16_bytes = static_cast<size_t>(num_layers_) * num_kv_heads_ * head_dim_ * sizeof(uint16_t) * 2ULL;
+        const size_t max_hot_slots = std::max<size_t>(64ULL, (24ULL * 1024ULL * 1024ULL) / std::max<size_t>(1ULL, kv_row_f16_bytes));
+        // Total slots per layer = 3 * W (ring 2W + ckpt W) + pin_cap <= max_hot_slots
+        uint32_t def_w = std::min<uint32_t>(256u, std::max<uint32_t>(16u, max_seq_len_ / 4u));
+        def_w = std::min<uint32_t>(def_w, max_seq_len_);
+        while (def_w > 16u && static_cast<size_t>(def_w) * 4ULL > max_hot_slots) {
+            def_w /= 2u;
+        }
+        const size_t rem_slots = (max_hot_slots > static_cast<size_t>(def_w) * 3ULL)
+            ? (max_hot_slots - static_cast<size_t>(def_w) * 3ULL)
+            : 32ULL;
+        const uint32_t def_pin = static_cast<uint32_t>(std::min<size_t>({static_cast<size_t>(max_seq_len_), 512ULL, std::max<size_t>(32ULL, rem_slots)}));
+        if (!configure_hot_ring(def_w, def_pin)) {
+            release_mmap();
+            return false;
+        }
+    }
     return true;
+}
+
+bool QuantizedKVCache::configure_hot_ring(uint32_t window_tokens, uint32_t pinned_fp16_cap) {
+    release_hot_mmap();
+    if (window_tokens == 0 || num_layers_ == 0 || max_seq_len_ == 0) return false;
+    hot_window_ = std::min<uint32_t>(window_tokens, max_seq_len_);
+    hot_ring_cap_ = 2u * hot_window_;
+    pinned_fp16_cap_ = std::min<uint32_t>(pinned_fp16_cap, max_seq_len_);
+
+    const size_t row_elems = static_cast<size_t>(num_kv_heads_) * head_dim_;
+    const size_t ring_elems = static_cast<size_t>(num_layers_) * hot_ring_cap_ * row_elems;
+    const size_t ckpt_elems = static_cast<size_t>(num_layers_) * hot_window_ * row_elems;
+    const size_t pin_elems  = static_cast<size_t>(num_layers_) * pinned_fp16_cap_ * row_elems;
+    const size_t total_u16  = 2ULL * (ring_elems + ckpt_elems + pin_elems);
+    const size_t map_i16_bytes = static_cast<size_t>(max_seq_len_) * sizeof(int16_t);
+    hot_payload_bytes_ = total_u16 * sizeof(uint16_t) + map_i16_bytes;
+    const size_t ps = std::max<size_t>(page_size_, 16384ULL);
+    hot_mmap_bytes_ = (hot_payload_bytes_ + ps - 1ULL) & ~(ps - 1ULL);
+
+#if defined(__APPLE__) || defined(__linux__) || defined(__ANDROID__)
+    void* ptr = ::mmap(nullptr, hot_mmap_bytes_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (ptr == MAP_FAILED || !ptr) {
+        release_hot_mmap();
+        return false;
+    }
+    hot_mmap_ = static_cast<uint8_t*>(ptr);
+#else
+    void* ptr = nullptr;
+    if (::posix_memalign(&ptr, ps, hot_mmap_bytes_) != 0 || !ptr) {
+        release_hot_mmap();
+        return false;
+    }
+    std::memset(ptr, 0, hot_mmap_bytes_);
+    hot_mmap_ = static_cast<uint8_t*>(ptr);
+#endif
+
+    auto* u16_base = reinterpret_cast<uint16_t*>(hot_mmap_);
+    size_t off = 0;
+    hot_k_ring_ = u16_base + off; off += ring_elems;
+    hot_v_ring_ = u16_base + off; off += ring_elems;
+    hot_k_ckpt_ = u16_base + off; off += ckpt_elems;
+    hot_v_ckpt_ = u16_base + off; off += ckpt_elems;
+    pin_k_fp16_ = u16_base + off; off += pin_elems;
+    pin_v_fp16_ = u16_base + off; off += pin_elems;
+    pos_to_pin_slot_ = reinterpret_cast<int16_t*>(u16_base + off);
+    std::fill_n(pos_to_pin_slot_, max_seq_len_, static_cast<int16_t>(-1));
+    return true;
+}
+
+void QuantizedKVCache::promote_range_to_pinned_fp16(uint32_t start, uint32_t end) noexcept {
+    if (!hot_mmap_ || pinned_fp16_cap_ == 0 || start >= end) return;
+    const uint32_t lim = std::min<uint32_t>({end, hot_max_written_end_, max_seq_len_});
+    const size_t row_elems = static_cast<size_t>(num_kv_heads_) * head_dim_;
+    for (uint32_t pos = std::max(start, hot_valid_floor_); pos < lim; ++pos) {
+        if (pos_to_pin_slot_[pos] >= 0 || pinned_fp16_used_ >= pinned_fp16_cap_) continue;
+        const int16_t pslot = static_cast<int16_t>(pinned_fp16_used_++);
+        pos_to_pin_slot_[pos] = pslot;
+        const uint32_t rslot = pos % hot_ring_cap_;
+        for (uint32_t l = 0; l < num_layers_; ++l) {
+            std::memcpy(
+                pin_k_fp16_ + (static_cast<size_t>(l) * pinned_fp16_cap_ + static_cast<size_t>(pslot)) * row_elems,
+                hot_k_ring_ + (static_cast<size_t>(l) * hot_ring_cap_ + rslot) * row_elems,
+                row_elems * sizeof(uint16_t)
+            );
+            std::memcpy(
+                pin_v_fp16_ + (static_cast<size_t>(l) * pinned_fp16_cap_ + static_cast<size_t>(pslot)) * row_elems,
+                hot_v_ring_ + (static_cast<size_t>(l) * hot_ring_cap_ + rslot) * row_elems,
+                row_elems * sizeof(uint16_t)
+            );
+        }
+    }
+}
+
+bool QuantizedKVCache::add_pinned_span(uint32_t start, uint32_t end) noexcept {
+    if (start >= end || start >= max_seq_len_) return false;
+    end = std::min(end, max_seq_len_);
+
+    // Insert into sorted `pinned_spans_` and coalesce overlapping or adjacent intervals.
+    PinnedSpan tmp[kMaxPinnedSpans + 1u];
+    uint32_t n_tmp = 0;
+    bool inserted = false;
+    for (uint32_t i = 0; i < num_pinned_spans_; ++i) {
+        if (!inserted && start <= pinned_spans_[i].start) {
+            tmp[n_tmp++] = PinnedSpan{start, end};
+            inserted = true;
+        }
+        tmp[n_tmp++] = pinned_spans_[i];
+    }
+    if (!inserted) {
+        tmp[n_tmp++] = PinnedSpan{start, end};
+    }
+
+    PinnedSpan merged[kMaxPinnedSpans + 1u];
+    uint32_t n_merged = 0;
+    for (uint32_t i = 0; i < n_tmp; ++i) {
+        if (n_merged > 0 && tmp[i].start <= merged[n_merged - 1u].end) {
+            merged[n_merged - 1u].end = std::max(merged[n_merged - 1u].end, tmp[i].end);
+        } else {
+            merged[n_merged++] = tmp[i];
+        }
+    }
+    if (n_merged > kMaxPinnedSpans) return false;
+
+    num_pinned_spans_ = n_merged;
+    for (uint32_t i = 0; i < n_merged; ++i) pinned_spans_[i] = merged[i];
+    if (hot_mmap_) {
+        promote_range_to_pinned_fp16(start, end);
+    }
+    return true;
+}
+
+void QuantizedKVCache::clear_pinned_spans() noexcept {
+    num_pinned_spans_ = 0;
+    if (hot_mmap_ && pos_to_pin_slot_) {
+        // Retain only prefix-pinned FP16 slots `[0 .. pinned_len_)` if any.
+        int16_t max_kept = -1;
+        for (uint32_t p = 0; p < pinned_len_ && p < max_seq_len_; ++p) {
+            if (pos_to_pin_slot_[p] > max_kept) max_kept = pos_to_pin_slot_[p];
+        }
+        for (uint32_t p = pinned_len_; p < max_seq_len_; ++p) {
+            pos_to_pin_slot_[p] = -1;
+        }
+        pinned_fp16_used_ = static_cast<uint32_t>(max_kept + 1);
+    }
+}
+
+bool QuantizedKVCache::is_pos_pinned(uint32_t pos) const noexcept {
+    if (pos < pinned_len_) return true;
+    for (uint32_t i = 0; i < num_pinned_spans_; ++i) {
+        if (pos < pinned_spans_[i].start) break;
+        if (pos < pinned_spans_[i].end) return true;
+    }
+    return false;
+}
+
+void QuantizedKVCache::commit_prompt_tail(uint32_t prompt_len) noexcept {
+    if (!hot_mmap_ || hot_window_ == 0) return;
+    if (prompt_len == 0 || prompt_len > hot_max_written_end_) {
+        hot_ckpt_end_ = 0;
+        hot_ckpt_len_ = 0;
+        return;
+    }
+    const uint32_t tail_start = std::max<uint32_t>(
+        hot_valid_floor_,
+        (prompt_len > hot_window_) ? (prompt_len - hot_window_) : 0u
+    );
+    if (tail_start >= prompt_len) {
+        hot_ckpt_end_ = prompt_len;
+        hot_ckpt_len_ = 0;
+        return;
+    }
+    const uint32_t cnt = prompt_len - tail_start;
+    const size_t row_elems = static_cast<size_t>(num_kv_heads_) * head_dim_;
+    for (uint32_t l = 0; l < num_layers_; ++l) {
+        uint16_t* kc = hot_k_ckpt_ + static_cast<size_t>(l) * hot_window_ * row_elems;
+        uint16_t* vc = hot_v_ckpt_ + static_cast<size_t>(l) * hot_window_ * row_elems;
+        const uint16_t* kr = hot_k_ring_ + static_cast<size_t>(l) * hot_ring_cap_ * row_elems;
+        const uint16_t* vr = hot_v_ring_ + static_cast<size_t>(l) * hot_ring_cap_ * row_elems;
+        for (uint32_t i = 0; i < cnt; ++i) {
+            const uint32_t rslot = (tail_start + i) % hot_ring_cap_;
+            std::memcpy(kc + static_cast<size_t>(i) * row_elems, kr + static_cast<size_t>(rslot) * row_elems, row_elems * sizeof(uint16_t));
+            std::memcpy(vc + static_cast<size_t>(i) * row_elems, vr + static_cast<size_t>(rslot) * row_elems, row_elems * sizeof(uint16_t));
+        }
+    }
+    hot_ckpt_end_ = prompt_len;
+    hot_ckpt_len_ = cnt;
+}
+
+void QuantizedKVCache::rewind_to(uint32_t new_len, uint32_t new_rope_pos) noexcept {
+    if (new_len <= cur_len_) cur_len_ = new_len;
+    rope_pos_ = new_rope_pos;
+
+    // Trim any pinned spans or FP16 pinned slots strictly beyond `new_len`.
+    uint32_t kept_spans = 0;
+    for (uint32_t i = 0; i < num_pinned_spans_; ++i) {
+        if (pinned_spans_[i].start >= new_len) break;
+        pinned_spans_[kept_spans].start = pinned_spans_[i].start;
+        pinned_spans_[kept_spans].end = std::min(pinned_spans_[i].end, new_len);
+        if (pinned_spans_[kept_spans].start < pinned_spans_[kept_spans].end) ++kept_spans;
+    }
+    num_pinned_spans_ = kept_spans;
+
+    if (!hot_mmap_) return;
+    if (pos_to_pin_slot_ && hot_max_written_end_ > new_len) {
+        const uint32_t clr_end = std::min(hot_max_written_end_, max_seq_len_);
+        for (uint32_t p = new_len; p < clr_end; ++p) pos_to_pin_slot_[p] = -1;
+        int16_t max_slot = -1;
+        for (uint32_t p = 0; p < std::min(new_len, max_seq_len_); ++p) {
+            if (pos_to_pin_slot_[p] > max_slot) max_slot = pos_to_pin_slot_[p];
+        }
+        pinned_fp16_used_ = static_cast<uint32_t>(max_slot + 1);
+    }
+
+    // R07 Rollback-Safe Consumer Ring Restore:
+    // If generation wrapped modulo `2 * hot_window_` and overwrote the prompt tail `[ckpt_start, new_len)`,
+    // restore exact FP16 rows from `hot_k_ckpt_ / hot_v_ckpt_`!
+    const uint32_t ckpt_start = (hot_ckpt_end_ >= hot_ckpt_len_) ? (hot_ckpt_end_ - hot_ckpt_len_) : 0u;
+    if (hot_ckpt_len_ > 0 && new_len <= hot_ckpt_end_ && new_len > ckpt_start) {
+        const uint32_t restore_cnt = new_len - ckpt_start;
+        if (hot_valid_floor_ > ckpt_start) {
+            const size_t row_elems = static_cast<size_t>(num_kv_heads_) * head_dim_;
+            for (uint32_t l = 0; l < num_layers_; ++l) {
+                const uint16_t* kc = hot_k_ckpt_ + static_cast<size_t>(l) * hot_window_ * row_elems;
+                const uint16_t* vc = hot_v_ckpt_ + static_cast<size_t>(l) * hot_window_ * row_elems;
+                uint16_t* kr = hot_k_ring_ + static_cast<size_t>(l) * hot_ring_cap_ * row_elems;
+                uint16_t* vr = hot_v_ring_ + static_cast<size_t>(l) * hot_ring_cap_ * row_elems;
+                for (uint32_t i = 0; i < restore_cnt; ++i) {
+                    const uint32_t rslot = (ckpt_start + i) % hot_ring_cap_;
+                    std::memcpy(kr + static_cast<size_t>(rslot) * row_elems, kc + static_cast<size_t>(i) * row_elems, row_elems * sizeof(uint16_t));
+                    std::memcpy(vr + static_cast<size_t>(rslot) * row_elems, vc + static_cast<size_t>(i) * row_elems, row_elems * sizeof(uint16_t));
+                }
+            }
+            hot_valid_floor_ = ckpt_start;
+        }
+    }
+    if (hot_valid_floor_ > new_len) hot_valid_floor_ = new_len;
+    hot_max_written_end_ = new_len;
 }
 
 size_t QuantizedKVCache::committed_bytes() const noexcept {
@@ -371,7 +642,16 @@ size_t QuantizedKVCache::committed_bytes() const noexcept {
     const size_t v_active = static_cast<size_t>(high_water_len_) * v_token_row_bytes_;
     const size_t k_paged = std::min((k_active + page_size_ - 1) & ~(page_size_ - 1), layer_stride_bytes_);
     const size_t v_paged = std::min((v_active + page_size_ - 1) & ~(page_size_ - 1), v_layer_stride_bytes_);
-    return static_cast<size_t>(num_layers_) * (k_paged + v_paged) + recurrent_bytes();
+    size_t hot_active = 0;
+    if (hot_mmap_ && hot_window_ > 0) {
+        const size_t active_ring = std::min<size_t>(high_water_len_, hot_ring_cap_);
+        const size_t row_f16 = static_cast<size_t>(num_kv_heads_) * head_dim_ * sizeof(uint16_t);
+        const size_t raw_hot = static_cast<size_t>(num_layers_) * 2ULL *
+                               (active_ring + hot_ckpt_len_ + pinned_fp16_used_) * row_f16 +
+                               static_cast<size_t>(high_water_len_) * sizeof(int16_t);
+        hot_active = std::min((raw_hot + page_size_ - 1) & ~(page_size_ - 1), hot_mmap_bytes_);
+    }
+    return static_cast<size_t>(num_layers_) * (k_paged + v_paged) + recurrent_bytes() + hot_active;
 }
 
 void QuantizedKVCache::trim_unused_pages() noexcept {
@@ -416,36 +696,145 @@ void QuantizedKVCache::trim_unused_pages() noexcept {
 
 bool QuantizedKVCache::evict_middle(uint32_t keep_prefix, uint32_t drop_count) noexcept {
     if (!k_mmap_ || !v_mmap_ || drop_count == 0 || keep_prefix >= cur_len_) return false;
-    if (keep_prefix + drop_count > cur_len_) {
-        drop_count = cur_len_ - keep_prefix;
-    }
-    const uint32_t tail_tokens = cur_len_ - (keep_prefix + drop_count);
-    const size_t k_dst_off = static_cast<size_t>(keep_prefix) * token_row_bytes_;
-    const size_t k_src_off = static_cast<size_t>(keep_prefix + drop_count) * token_row_bytes_;
-    const size_t k_move_bytes = static_cast<size_t>(tail_tokens) * token_row_bytes_;
-    const size_t v_dst_off = static_cast<size_t>(keep_prefix) * v_token_row_bytes_;
-    const size_t v_src_off = static_cast<size_t>(keep_prefix + drop_count) * v_token_row_bytes_;
-    const size_t v_move_bytes = static_cast<size_t>(tail_tokens) * v_token_row_bytes_;
+    if (num_pinned_spans_ == 0) {
+        if (keep_prefix + drop_count > cur_len_) {
+            drop_count = cur_len_ - keep_prefix;
+        }
+        const uint32_t tail_tokens = cur_len_ - (keep_prefix + drop_count);
+        const size_t k_dst_off = static_cast<size_t>(keep_prefix) * token_row_bytes_;
+        const size_t k_src_off = static_cast<size_t>(keep_prefix + drop_count) * token_row_bytes_;
+        const size_t k_move_bytes = static_cast<size_t>(tail_tokens) * token_row_bytes_;
+        const size_t v_dst_off = static_cast<size_t>(keep_prefix) * v_token_row_bytes_;
+        const size_t v_src_off = static_cast<size_t>(keep_prefix + drop_count) * v_token_row_bytes_;
+        const size_t v_move_bytes = static_cast<size_t>(tail_tokens) * v_token_row_bytes_;
 
-    if (tail_tokens > 0) {
-        for (uint32_t l = 0; l < num_layers_; ++l) {
-            uint8_t* kl = k_mmap_ + static_cast<size_t>(l) * layer_stride_bytes_;
-            uint8_t* vl = v_mmap_ + static_cast<size_t>(l) * v_layer_stride_bytes_;
-            std::memmove(kl + k_dst_off, kl + k_src_off, k_move_bytes);
-            std::memmove(vl + v_dst_off, vl + v_src_off, v_move_bytes);
+        if (tail_tokens > 0) {
+            for (uint32_t l = 0; l < num_layers_; ++l) {
+                uint8_t* kl = k_mmap_ + static_cast<size_t>(l) * layer_stride_bytes_;
+                uint8_t* vl = v_mmap_ + static_cast<size_t>(l) * v_layer_stride_bytes_;
+                std::memmove(kl + k_dst_off, kl + k_src_off, k_move_bytes);
+                std::memmove(vl + v_dst_off, vl + v_src_off, v_move_bytes);
+            }
+            if (hot_mmap_ && pos_to_pin_slot_) {
+                std::memmove(pos_to_pin_slot_ + keep_prefix,
+                             pos_to_pin_slot_ + keep_prefix + drop_count,
+                             static_cast<size_t>(tail_tokens) * sizeof(int16_t));
+            }
+        }
+        if (hot_mmap_ && pos_to_pin_slot_) {
+            std::fill(pos_to_pin_slot_ + (cur_len_ - drop_count), pos_to_pin_slot_ + cur_len_, static_cast<int16_t>(-1));
+            hot_valid_floor_ = cur_len_ - drop_count;
+            hot_max_written_end_ = cur_len_ - drop_count;
+            hot_ckpt_len_ = 0;
+        }
+        cur_len_ -= drop_count;
+        total_evicted_tokens_ += drop_count;
+        return true;
+    }
+
+    // Span-aware compaction: preserve [0 .. keep_prefix) and every pinned span [s, e) intact!
+    struct KeepSeg {
+        uint32_t src;
+        uint32_t len;
+    };
+    KeepSeg segs[2u * kMaxPinnedSpans + 2u];
+    uint32_t n_segs = 0;
+    PinnedSpan updated_spans[kMaxPinnedSpans];
+    uint32_t n_updated = 0;
+
+    uint32_t cursor = keep_prefix;
+    uint32_t rem_drop = drop_count;
+    uint32_t total_dropped = 0;
+
+    for (uint32_t i = 0; i < num_pinned_spans_; ++i) {
+        const uint32_t sp_s = pinned_spans_[i].start;
+        const uint32_t sp_e = std::min(pinned_spans_[i].end, cur_len_);
+        if (sp_e <= keep_prefix) {
+            if (sp_s < sp_e) updated_spans[n_updated++] = PinnedSpan{sp_s, sp_e};
+            continue;
+        }
+        if (sp_s >= cur_len_) break;
+
+        // Unpinned gap [cursor, eff_s) before this pinned span
+        const uint32_t eff_s = std::max(sp_s, cursor);
+        if (eff_s > cursor) {
+            const uint32_t gap = eff_s - cursor;
+            const uint32_t d = std::min(rem_drop, gap);
+            rem_drop -= d;
+            total_dropped += d;
+            if (gap > d) {
+                segs[n_segs++] = KeepSeg{cursor + d, gap - d};
+            }
+        }
+        // Keep the pinned span itself intact and shift its post-keep_prefix coordinates by total_dropped
+        const uint32_t new_s = (sp_s < keep_prefix) ? sp_s : (eff_s - total_dropped);
+        const uint32_t span_tail_len = sp_e - eff_s;
+        if (span_tail_len > 0) {
+            segs[n_segs++] = KeepSeg{eff_s, span_tail_len};
+        }
+        const uint32_t new_e = sp_e - total_dropped;
+        if (new_s < new_e) {
+            updated_spans[n_updated++] = PinnedSpan{new_s, new_e};
+        }
+        cursor = sp_e;
+    }
+
+    if (cursor < cur_len_) {
+        const uint32_t gap = cur_len_ - cursor;
+        const uint32_t d = std::min(rem_drop, gap);
+        rem_drop -= d;
+        total_dropped += d;
+        if (gap > d) {
+            segs[n_segs++] = KeepSeg{cursor + d, gap - d};
         }
     }
-    cur_len_ -= drop_count;
-    total_evicted_tokens_ += drop_count;
-    // Keep rope_pos_ monotonically advancing so active-window relative positions remain exact!
+
+    if (total_dropped == 0) return false;
+
+    // Coalesce adjacent surviving segments to minimize memmove calls
+    uint32_t dst_pos = keep_prefix;
+    for (uint32_t s = 0; s < n_segs; ++s) {
+        const uint32_t src_pos = segs[s].src;
+        const uint32_t len = segs[s].len;
+        if (len == 0) continue;
+        if (dst_pos != src_pos) {
+            for (uint32_t l = 0; l < num_layers_; ++l) {
+                uint8_t* kl = k_mmap_ + static_cast<size_t>(l) * layer_stride_bytes_;
+                uint8_t* vl = v_mmap_ + static_cast<size_t>(l) * v_layer_stride_bytes_;
+                std::memmove(kl + static_cast<size_t>(dst_pos) * token_row_bytes_,
+                             kl + static_cast<size_t>(src_pos) * token_row_bytes_,
+                             static_cast<size_t>(len) * token_row_bytes_);
+                std::memmove(vl + static_cast<size_t>(dst_pos) * v_token_row_bytes_,
+                             vl + static_cast<size_t>(src_pos) * v_token_row_bytes_,
+                             static_cast<size_t>(len) * v_token_row_bytes_);
+            }
+            if (hot_mmap_ && pos_to_pin_slot_) {
+                std::memmove(pos_to_pin_slot_ + dst_pos,
+                             pos_to_pin_slot_ + src_pos,
+                             static_cast<size_t>(len) * sizeof(int16_t));
+            }
+        }
+        dst_pos += len;
+    }
+
+    num_pinned_spans_ = n_updated;
+    for (uint32_t i = 0; i < n_updated; ++i) pinned_spans_[i] = updated_spans[i];
+
+    if (hot_mmap_ && pos_to_pin_slot_) {
+        std::fill(pos_to_pin_slot_ + dst_pos, pos_to_pin_slot_ + cur_len_, static_cast<int16_t>(-1));
+        hot_valid_floor_ = dst_pos;
+        hot_max_written_end_ = dst_pos;
+        hot_ckpt_len_ = 0;
+    }
+    cur_len_ = dst_pos;
+    total_evicted_tokens_ += total_dropped;
     return true;
 }
 
 void QuantizedKVCache::clear(bool keep_pinned_prefix) noexcept {
     const uint32_t prev_hw = high_water_len_;
     if (keep_pinned_prefix) {
-        cur_len_ = pinned_len_;
-        rope_pos_ = pinned_rope_pos_;
+        rewind_to(pinned_len_, pinned_rope_pos_);
         total_evicted_tokens_ = 0;
         mtp_kv_len_ = pinned_len_;
     } else {
@@ -455,6 +844,18 @@ void QuantizedKVCache::clear(bool keep_pinned_prefix) noexcept {
         rope_pos_ = 0;
         total_evicted_tokens_ = 0;
         mtp_kv_len_ = 0;
+        num_pinned_spans_ = 0;
+        if (hot_mmap_) {
+            hot_valid_floor_ = 0;
+            hot_max_written_end_ = 0;
+            hot_ckpt_end_ = 0;
+            hot_ckpt_len_ = 0;
+            pinned_fp16_used_ = 0;
+            if (pos_to_pin_slot_) {
+                const uint32_t clr_n = std::min(prev_hw, max_seq_len_);
+                std::fill_n(pos_to_pin_slot_, clr_n, static_cast<int16_t>(-1));
+            }
+        }
     }
     if (rec_mmap_ && rec_floats_ > 0) {
         // Recurrent state cannot be truncated like a KV cache: restore the pinned snapshot or zero it.
@@ -584,14 +985,40 @@ bool QuantizedKVCache::write_kv_batch(
     uint8_t* vl = v_mmap_ + static_cast<size_t>(layer_idx) * v_layer_stride_bytes_;
 
     float rot_tmp[512];
-    const bool k_turbo3 = (kv_quant_ == PRT_KV_QUANT_TURBO3);
-    const bool v_turbo3 = (kv_quant_ == PRT_KV_QUANT_TURBO3 || kv_quant_ == PRT_KV_QUANT_K8V3);
+    const bool k_turbo3 = (kv_quant_ == PRT_KV_QUANT_TURBO3 || kv_quant_ == PRT_KV_QUANT_TURBO3_2ZONE);
+    const bool v_turbo3 = (k_turbo3 || kv_quant_ == PRT_KV_QUANT_K8V3);
     if (v_turbo3 && head_dim_ > 512u) return false;
+
+    if (hot_mmap_ && start_pos > hot_max_written_end_) {
+        hot_valid_floor_ = start_pos;
+    }
 
     for (uint32_t m = 0; m < batch_m; ++m) {
         const uint32_t pos = start_pos + m;
         const float* k_row = k_fp32 + static_cast<size_t>(m) * kv_stride;
         const float* v_row = v_fp32 + static_cast<size_t>(m) * kv_stride;
+
+        if (hot_mmap_ && hot_ring_cap_ > 0) {
+            const uint32_t rslot = pos % hot_ring_cap_;
+            uint16_t* kr_f16 = hot_k_ring_ + (static_cast<size_t>(layer_idx) * hot_ring_cap_ + rslot) * kv_stride;
+            uint16_t* vr_f16 = hot_v_ring_ + (static_cast<size_t>(layer_idx) * hot_ring_cap_ + rslot) * kv_stride;
+            for (size_t i = 0; i < kv_stride; ++i) {
+                kr_f16[i] = fp32_to_fp16(k_row[i]);
+                vr_f16[i] = fp32_to_fp16(v_row[i]);
+            }
+            int16_t pslot = pos_to_pin_slot_[pos];
+            if (pslot < 0 && is_pos_pinned(pos) && pinned_fp16_used_ < pinned_fp16_cap_) {
+                pslot = static_cast<int16_t>(pinned_fp16_used_++);
+                pos_to_pin_slot_[pos] = pslot;
+            }
+            if (pslot >= 0) {
+                uint16_t* kp_f16 = pin_k_fp16_ + (static_cast<size_t>(layer_idx) * pinned_fp16_cap_ + static_cast<size_t>(pslot)) * kv_stride;
+                uint16_t* vp_f16 = pin_v_fp16_ + (static_cast<size_t>(layer_idx) * pinned_fp16_cap_ + static_cast<size_t>(pslot)) * kv_stride;
+                std::memcpy(kp_f16, kr_f16, kv_stride * sizeof(uint16_t));
+                std::memcpy(vp_f16, vr_f16, kv_stride * sizeof(uint16_t));
+            }
+        }
+
         for (uint32_t h = 0; h < num_kv_heads_; ++h) {
             const size_t blk_off = (static_cast<size_t>(pos) * num_kv_heads_ + h) * blocks_per_head_;
             if (k_turbo3) {
@@ -617,6 +1044,13 @@ bool QuantizedKVCache::write_kv_batch(
     }
     if (start_pos + batch_m > high_water_len_) {
         high_water_len_ = start_pos + batch_m;
+    }
+    if (hot_mmap_ && start_pos + batch_m > hot_max_written_end_) {
+        hot_max_written_end_ = start_pos + batch_m;
+        if (hot_max_written_end_ > hot_ring_cap_) {
+            const uint32_t min_valid = hot_max_written_end_ - hot_ring_cap_;
+            if (min_valid > hot_valid_floor_) hot_valid_floor_ = min_valid;
+        }
     }
     return true;
 }

@@ -315,7 +315,9 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
             kv_budget = std::min<size_t>(kv_budget, static_cast<size_t>(mem_policy_.max_dirty_ram_bytes / 2ULL));
         }
 
-        if (cfg.kv_quant == PRT_KV_QUANT_K8V3) {
+        if (cfg.kv_quant == PRT_KV_QUANT_TURBO3_2ZONE) {
+            resolved_kv_quant_ = PRT_KV_QUANT_TURBO3_2ZONE;
+        } else if (cfg.kv_quant == PRT_KV_QUANT_K8V3) {
             resolved_kv_quant_ = PRT_KV_QUANT_K8V3;
         } else if (cfg.kv_quant == PRT_KV_QUANT_TURBO3) {
             resolved_kv_quant_ = PRT_KV_QUANT_TURBO3;
@@ -337,32 +339,37 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
             resolved_kv_quant_ = PRT_KV_QUANT_Q8_0;
         }
 
+        const bool is_any_t3 = (resolved_kv_quant_ == PRT_KV_QUANT_TURBO3 ||
+                                resolved_kv_quant_ == PRT_KV_QUANT_TURBO3_2ZONE);
+        const size_t eff_kv_budget = (resolved_kv_quant_ == PRT_KV_QUANT_TURBO3_2ZONE && kv_budget > 32ULL * 1024ULL * 1024ULL)
+            ? (kv_budget - 24ULL * 1024ULL * 1024ULL)
+            : kv_budget;
         const size_t bytes_per_tok = std::max<size_t>(1ULL,
-            (resolved_kv_quant_ == PRT_KV_QUANT_K8V3)   ? k8v3_bytes_per_tok :
-            (resolved_kv_quant_ == PRT_KV_QUANT_TURBO3) ? t3_bytes_per_tok :
-            (resolved_kv_quant_ == PRT_KV_QUANT_Q4_0)   ? q4_bytes_per_tok : q8_bytes_per_tok);
+            (resolved_kv_quant_ == PRT_KV_QUANT_K8V3) ? k8v3_bytes_per_tok :
+            is_any_t3                                 ? t3_bytes_per_tok :
+            (resolved_kv_quant_ == PRT_KV_QUANT_Q4_0) ? q4_bytes_per_tok : q8_bytes_per_tok);
 
         if (cfg.max_context_tokens > 0) {
             resolved_max_context_tokens_ = cfg.max_context_tokens;
         } else if (hp_.n_ctx_train == 0) {
             // Synthetic test fixture without GGUF context_length: keep compact tier default.
             uint32_t ctx = mem_policy_.default_context_tokens;
-            if (bytes_per_tok * ctx > kv_budget && ctx > 1024u) {
-                ctx = std::max<uint32_t>(1024u, static_cast<uint32_t>(kv_budget / bytes_per_tok));
+            if (bytes_per_tok * ctx > eff_kv_budget && ctx > 1024u) {
+                ctx = std::max<uint32_t>(1024u, static_cast<uint32_t>(eff_kv_budget / bytes_per_tok));
             }
             resolved_max_context_tokens_ = ctx;
         } else {
             uint32_t tier_cap = 32768u;
             if (mem_policy_.tier == PRT_MEM_TIER_4GB_STRICT) {
-                tier_cap = (resolved_kv_quant_ == PRT_KV_QUANT_TURBO3) ? 131072u
-                         : (resolved_kv_quant_ == PRT_KV_QUANT_Q4_0)   ? 65536u : 32768u;
+                tier_cap = is_any_t3 ? 131072u
+                         : (resolved_kv_quant_ == PRT_KV_QUANT_Q4_0) ? 65536u : 32768u;
             } else if (mem_policy_.tier == PRT_MEM_TIER_6GB_BALANCED) {
                 tier_cap = (resolved_kv_quant_ == PRT_KV_QUANT_Q8_0) ? 65536u : 131072u;
             } else {
                 tier_cap = 131072u;
             }
             const uint32_t hard_cap = std::min<uint32_t>(tier_cap, hp_.n_ctx_train);
-            const uint32_t max_fit = static_cast<uint32_t>(std::min<size_t>(hard_cap, kv_budget / bytes_per_tok));
+            const uint32_t max_fit = static_cast<uint32_t>(std::min<size_t>(hard_cap, eff_kv_budget / bytes_per_tok));
             // Round down to clean power-of-two (1K .. 128K) for predictable paging.
             uint32_t pow2 = 1024u;
             while (pow2 * 2u <= max_fit) pow2 *= 2u;
@@ -397,12 +404,14 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
         ? (hc_head_norm_ && hc_head_down_ && hc_head_up_)
         : (output_norm_ != nullptr);
     const bool enable_metal_graph = (backend_->type() == PRT_BACKEND_METAL &&
+                                     resolved_kv_quant_ != PRT_KV_QUANT_TURBO3_2ZONE &&
                                      has_out_norm && output_weight_ && !llm_layers_.empty());
     const bool prefer_vk_graph = (cfg.backend == PRT_BACKEND_VULKAN) ||
                                  backend_->supports_zero_copy_weights() ||
                                  !hw_caps.has_arm_dotprod;
     const bool enable_vulkan_graph = (!hp_.hybrid_qwen35 && !hp_.is_moe && !hp_.is_qwen4 &&
                                       resolved_kv_quant_ != PRT_KV_QUANT_TURBO3 &&
+                                      resolved_kv_quant_ != PRT_KV_QUANT_TURBO3_2ZONE &&
                                       resolved_kv_quant_ != PRT_KV_QUANT_K8V3 &&
                                       hp_.rope_scaling_type == 0u &&
                                       cfg.sliding_window_sink_tokens == 0 &&
@@ -1880,6 +1889,30 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
         }
     }
 
+    // Automatic dynamic `<tools>...</tools>` span pinning (R01): keeps mid-thread tool schemas
+    // immune from sliding-window eviction and in exact FP16 under PRT_KV_QUANT_TURBO3_2ZONE!
+    if (engine_.config().enable_prefix_kv_pinning && num_visual_tokens == 0 &&
+        prompt_str.find("<tools>") != std::string::npos) {
+        const uint32_t span_base = (opts.continue_conversation || !lcp_reused)
+            ? (lcp_reused ? 0u : kv_cache_.current_len())
+            : 0u;
+        const bool span_bos = tok.should_add_bos() && (span_base == 0u);
+        size_t search_pos = 0;
+        while (true) {
+            const size_t ts = prompt_str.find("<tools>", search_pos);
+            if (ts == std::string::npos) break;
+            const size_t te_tag = prompt_str.find("</tools>", ts + 7u);
+            if (te_tag == std::string::npos) break;
+            const size_t te = te_tag + 8u;
+            const uint32_t tok_s = span_base + static_cast<uint32_t>(tok.encode(prompt_str.substr(0, ts), span_bos).size());
+            const uint32_t tok_e = span_base + static_cast<uint32_t>(tok.encode(prompt_str.substr(0, te), span_bos).size());
+            if (tok_e > tok_s) {
+                kv_cache_.add_pinned_span(tok_s, tok_e);
+            }
+            search_pos = te;
+        }
+    }
+
     const uint32_t new_prompt_toks = static_cast<uint32_t>(prefix_toks.size() + suffix_toks.size());
     if (opts.continue_conversation && has_pending_unfed_token_) {
         prefix_toks.insert(prefix_toks.begin(), pending_unfed_token_);
@@ -2130,6 +2163,7 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
             }
         }
         kv_cache_.set_rope_pos(final_rope_pos);
+        kv_cache_.commit_prompt_tail(kv_cache_.current_len());
 
         // Record newly materialized prefill token IDs for O(1) LCP prefix reuse on future requests.
         if (kv_cache_.total_evicted_tokens() == 0 &&

@@ -96,6 +96,12 @@ public:
     QuantizedKVCache(const QuantizedKVCache&) = delete;
     QuantizedKVCache& operator=(const QuantizedKVCache&) = delete;
 
+    struct PinnedSpan {
+        uint32_t start = 0;
+        uint32_t end = 0;
+    };
+    static constexpr uint32_t kMaxPinnedSpans = 32u;
+
     bool init(
         uint32_t num_layers,
         uint32_t max_seq_len,
@@ -104,10 +110,24 @@ public:
         prt_kv_quant_t kv_quant = PRT_KV_QUANT_Q8_0
     );
 
+    // Optional re-configuration of the FP16 Hot-Ring & Pinned-Span pool (active under PRT_KV_QUANT_TURBO3_2ZONE).
+    bool configure_hot_ring(uint32_t window_tokens, uint32_t pinned_fp16_cap = 512u);
+
+    // Non-contiguous Pinned KV Spans `[start, end)` (0 heap allocations, sorted & auto-merged).
+    bool add_pinned_span(uint32_t start, uint32_t end) noexcept;
+    void clear_pinned_spans() noexcept;
+    uint32_t pinned_span_count() const noexcept { return num_pinned_spans_; }
+    const PinnedSpan* pinned_spans() const noexcept { return pinned_spans_; }
+    bool is_pos_pinned(uint32_t pos) const noexcept;
+
     void clear(bool keep_pinned_prefix = true) noexcept;
     void pin_current_as_prefix() noexcept {
         pinned_len_ = cur_len_;
         pinned_rope_pos_ = rope_pos_;
+        commit_prompt_tail(cur_len_);
+        if (hot_mmap_ && pinned_len_ > 0) {
+            promote_range_to_pinned_fp16(0u, pinned_len_);
+        }
         if (rec_mmap_ && rec_floats_ > 0) rec_snapshot_.assign(rec_mmap_, rec_mmap_ + rec_floats_);
         if (ple_mmap_ && ple_floats_ > 0) {
             ple_conv_snapshot_.assign(ple_mmap_, ple_mmap_ + ple_floats_);
@@ -115,20 +135,21 @@ public:
         }
     }
 
+    // Freeze a rollback-safe prompt-tail snapshot `[max(0, prompt_len - W), prompt_len)` so long
+    // `--think` / speculative rollouts (> 2*W tokens) never corrupt reusable prompt prefixes on rewind_to().
+    void commit_prompt_tail(uint32_t prompt_len) noexcept;
+
     // Advise the OS kernel to reclaim untouched/cleared KV tail pages beyond `cur_len_`
     // back to physical RAM (iOS MADV_FREE_REUSABLE / Android MADV_DONTNEED).
     void trim_unused_pages() noexcept;
 
-    // Controlled Attention Sink + Sliding Window eviction (0 mallocs, memmove per layer):
-    // Keeps [0 .. keep_prefix) and shifts [keep_prefix + drop_count .. cur_len_) left by drop_count.
+    // Controlled Attention Sink + Sliding Window eviction (0 mallocs, preserves pinned_spans_ intact!):
+    // Keeps [0 .. keep_prefix) and all non-contiguous `pinned_spans_`, dropping up to `drop_count` unpinned tokens.
     // Preserves monotonic `rope_pos_` for exact relative positions in the active window.
     bool evict_middle(uint32_t keep_prefix, uint32_t drop_count) noexcept;
 
-    // O(1) rollback of sequence length and RoPE cursor (used by speculative decode verify).
-    void rewind_to(uint32_t new_len, uint32_t new_rope_pos) noexcept {
-        if (new_len <= cur_len_) cur_len_ = new_len;
-        rope_pos_ = new_rope_pos;
-    }
+    // O(1) rollback of sequence length and RoPE cursor (restores prompt-tail FP16 ring checkpoint if overwritten!).
+    void rewind_to(uint32_t new_len, uint32_t new_rope_pos) noexcept;
 
     uint32_t current_rope_pos() const noexcept { return rope_pos_; }
     void set_rope_pos(uint32_t pos) noexcept { rope_pos_ = pos; }
@@ -227,8 +248,73 @@ public:
     prt_kv_quant_t kv_quant() const noexcept { return kv_quant_; }
     bool is_q4_kv() const noexcept { return kv_quant_ == PRT_KV_QUANT_Q4_0; }
     bool is_turbo3_kv() const noexcept { return kv_quant_ == PRT_KV_QUANT_TURBO3; }
+    bool is_turbo3_2zone_kv() const noexcept { return kv_quant_ == PRT_KV_QUANT_TURBO3_2ZONE; }
     bool is_k8v3_kv() const noexcept { return kv_quant_ == PRT_KV_QUANT_K8V3; }
-    size_t reserved_bytes() const noexcept { return total_reserved_bytes_ + recurrent_bytes(); }
+    bool has_hot_ring() const noexcept { return hot_mmap_ != nullptr && hot_window_ > 0; }
+    uint32_t hot_window_tokens() const noexcept { return hot_window_; }
+    uint32_t hot_ring_capacity() const noexcept { return hot_ring_cap_; }
+    uint32_t pinned_fp16_capacity() const noexcept { return pinned_fp16_cap_; }
+    uint32_t pinned_fp16_used() const noexcept { return pinned_fp16_used_; }
+    uint32_t hot_valid_floor() const noexcept { return hot_valid_floor_; }
+    uint32_t hot_max_written_end() const noexcept { return hot_max_written_end_; }
+    uint32_t hot_ckpt_end() const noexcept { return hot_ckpt_end_; }
+    uint32_t hot_ckpt_len() const noexcept { return hot_ckpt_len_; }
+    uint8_t* raw_hot_mmap_base() noexcept { return hot_mmap_; }
+    const uint8_t* raw_hot_mmap_base() const noexcept { return hot_mmap_; }
+    size_t raw_hot_mmap_bytes() const noexcept { return hot_mmap_bytes_; }
+    size_t raw_hot_payload_bytes() const noexcept { return hot_payload_bytes_; }
+    void restore_hot_ring_cursors(
+        uint32_t valid_floor, uint32_t max_written_end,
+        uint32_t ckpt_end, uint32_t ckpt_len, uint32_t pin_used
+    ) noexcept {
+        hot_valid_floor_ = valid_floor;
+        hot_max_written_end_ = max_written_end;
+        hot_ckpt_end_ = ckpt_end;
+        hot_ckpt_len_ = ckpt_len;
+        pinned_fp16_used_ = pin_used;
+    }
+    void restore_pinned_spans(const PinnedSpan* spans, uint32_t count) noexcept {
+        num_pinned_spans_ = std::min<uint32_t>(count, kMaxPinnedSpans);
+        for (uint32_t i = 0; i < num_pinned_spans_; ++i) pinned_spans_[i] = spans[i];
+    }
+
+    inline bool is_hot_ring_pos_valid(uint32_t pos) const noexcept {
+        return hot_mmap_ != nullptr && pos >= hot_valid_floor_ && pos < hot_max_written_end_;
+    }
+
+    inline bool has_exact_fp16_kv(uint32_t pos, uint32_t query_pos) const noexcept {
+        if (!hot_mmap_ || pos >= max_seq_len_) return false;
+        if (pos_to_pin_slot_[pos] >= 0) return true;
+        const uint32_t causal_len = query_pos + 1u;
+        const uint32_t win_start = (causal_len > hot_window_) ? (causal_len - hot_window_) : 0u;
+        return (pos >= win_start) && is_hot_ring_pos_valid(pos);
+    }
+
+    inline const uint16_t* exact_k_fp16(uint32_t layer_idx, uint32_t pos, uint32_t /*query_pos*/, uint32_t kv_head) const noexcept {
+        const size_t row_elems = static_cast<size_t>(num_kv_heads_) * head_dim_;
+        const int16_t pslot = pos_to_pin_slot_[pos];
+        if (pslot >= 0) {
+            return pin_k_fp16_ + (static_cast<size_t>(layer_idx) * pinned_fp16_cap_ + static_cast<size_t>(pslot)) * row_elems +
+                   static_cast<size_t>(kv_head) * head_dim_;
+        }
+        const uint32_t rslot = pos % hot_ring_cap_;
+        return hot_k_ring_ + (static_cast<size_t>(layer_idx) * hot_ring_cap_ + rslot) * row_elems +
+               static_cast<size_t>(kv_head) * head_dim_;
+    }
+
+    inline const uint16_t* exact_v_fp16(uint32_t layer_idx, uint32_t pos, uint32_t /*query_pos*/, uint32_t kv_head) const noexcept {
+        const size_t row_elems = static_cast<size_t>(num_kv_heads_) * head_dim_;
+        const int16_t pslot = pos_to_pin_slot_[pos];
+        if (pslot >= 0) {
+            return pin_v_fp16_ + (static_cast<size_t>(layer_idx) * pinned_fp16_cap_ + static_cast<size_t>(pslot)) * row_elems +
+                   static_cast<size_t>(kv_head) * head_dim_;
+        }
+        const uint32_t rslot = pos % hot_ring_cap_;
+        return hot_v_ring_ + (static_cast<size_t>(layer_idx) * hot_ring_cap_ + rslot) * row_elems +
+               static_cast<size_t>(kv_head) * head_dim_;
+    }
+
+    size_t reserved_bytes() const noexcept { return total_reserved_bytes_ + recurrent_bytes() + hot_mmap_bytes_; }
     size_t committed_bytes() const noexcept;
     size_t allocated_bytes() const noexcept { return committed_bytes(); }
 
@@ -290,6 +376,8 @@ private:
     void release_rec_mmap() noexcept;
     void release_ple_mmap() noexcept;
     void release_qsa_mmap() noexcept;
+    void release_hot_mmap() noexcept;
+    void promote_range_to_pinned_fp16(uint32_t start, uint32_t end) noexcept;
 
     uint32_t num_layers_ = 0;
     uint32_t max_seq_len_ = 0;
@@ -342,6 +430,28 @@ private:
     size_t qsa_mmap_bytes_ = 0;
     uint8_t* qsa_mmap_ = nullptr;
     uint32_t mtp_kv_len_ = 0;
+
+    PinnedSpan pinned_spans_[kMaxPinnedSpans] {};
+    uint32_t num_pinned_spans_ = 0;
+
+    uint32_t hot_window_ = 0;
+    uint32_t hot_ring_cap_ = 0;
+    uint32_t pinned_fp16_cap_ = 0;
+    uint32_t pinned_fp16_used_ = 0;
+    uint32_t hot_valid_floor_ = 0;
+    uint32_t hot_max_written_end_ = 0;
+    uint32_t hot_ckpt_end_ = 0;
+    uint32_t hot_ckpt_len_ = 0;
+    size_t hot_payload_bytes_ = 0;
+    size_t hot_mmap_bytes_ = 0;
+    uint8_t* hot_mmap_ = nullptr;
+    uint16_t* hot_k_ring_ = nullptr;
+    uint16_t* hot_v_ring_ = nullptr;
+    uint16_t* hot_k_ckpt_ = nullptr;
+    uint16_t* hot_v_ckpt_ = nullptr;
+    uint16_t* pin_k_fp16_ = nullptr;
+    uint16_t* pin_v_fp16_ = nullptr;
+    int16_t* pos_to_pin_slot_ = nullptr;
 };
 
 } // namespace pocketrt

@@ -73,7 +73,8 @@ typedef enum prt_kv_quant_e {
     PRT_KV_QUANT_Q8_0          = 1, /* 8-bit symmetric KV cache (34B / 32 elems, 8.50 bpe) */
     PRT_KV_QUANT_Q4_0          = 2, /* 4-bit symmetric KV cache (18B / 32 elems, 4.50 bpe, -47% RAM) */
     PRT_KV_QUANT_TURBO3        = 3, /* Symmetric Hadamard 3-bit Lloyd-Max KV (14B / 32 elems, 3.50 bpe, -59% RAM) */
-    PRT_KV_QUANT_K8V3          = 4  /* Asymmetric K=Q8_0 (34B) + V=Turbo3 (14B), 6.00 bpe (-29% vs Q8_0, zero K outlier collapse) */
+    PRT_KV_QUANT_K8V3          = 4, /* Asymmetric K=Q8_0 (34B) + V=Turbo3 (14B), 6.00 bpe (-29% vs Q8_0, zero K outlier collapse) */
+    PRT_KV_QUANT_TURBO3_2ZONE  = 5  /* Two-Zone FP16 Hot-Ring + Pinned Spans + Turbo3 Far-Pool via exact LSE merge */
 } prt_kv_quant_t;
 
 typedef enum prt_pixel_format_e {
@@ -280,6 +281,20 @@ PRT_API prt_status_t prt_session_pin_system_prefix(
     prt_session_t* session,
     const char* system_prompt_utf8
 );
+
+/*
+ * Non-contiguous Pinned KV Spans `[start_token, end_token)` (e.g. dynamically injected
+ * `<tools>...</tools>` schemas, strict negative rubric clauses, or exact entity IDs):
+ * - Protected from sliding-window eviction (`evict_middle` compacts unpinned tokens around them).
+ * - Under `PRT_KV_QUANT_TURBO3_2ZONE` (and `LastKV` models), kept in exact full/FP16 precision.
+ */
+PRT_API prt_status_t prt_session_pin_span(
+    prt_session_t* session,
+    uint32_t start_token,
+    uint32_t end_token
+);
+PRT_API void prt_session_clear_pinned_spans(prt_session_t* session);
+PRT_API uint32_t prt_session_pinned_span_count(const prt_session_t* session);
 
 /*
  * Rolling Context Compaction for Long / Infinite On-Device Multi-Turn Sessions:
