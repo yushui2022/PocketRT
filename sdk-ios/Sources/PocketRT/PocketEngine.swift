@@ -423,6 +423,11 @@ public final class PocketEngine: @unchecked Sendable {
         images: [CGImage] = [],
         maxNewTokens: UInt32 = 256,
         temperature: Float = 0.0,
+        topK: UInt32 = 40,
+        topP: Float = 0.95,
+        minP: Float = 0.05,
+        repeatPenalty: Float = 1.0,
+        penaltyLastN: UInt32 = 64,
         continueConversation: Bool = false
     ) async throws -> (text: String, metrics: PocketPerfMetrics) {
         let rgbas: [(data: [UInt8], width: UInt32, height: UInt32)] = try images.map { cg in
@@ -437,6 +442,11 @@ public final class PocketEngine: @unchecked Sendable {
                     var opts = prt_default_generation_options()
                     opts.max_new_tokens = maxNewTokens
                     opts.temperature = temperature
+                    opts.top_k = topK
+                    opts.top_p = topP
+                    opts.min_p = minP
+                    opts.repeat_penalty = repeatPenalty
+                    opts.penalty_last_n = penaltyLastN
                     opts.continue_conversation = continueConversation
 
                     var outBuf = [CChar](repeating: 0, count: 65536)
@@ -496,6 +506,11 @@ public final class PocketEngine: @unchecked Sendable {
         prompt: String,
         maxNewTokens: UInt32 = 256,
         temperature: Float = 0.0,
+        topK: UInt32 = 40,
+        topP: Float = 0.95,
+        minP: Float = 0.05,
+        repeatPenalty: Float = 1.0,
+        penaltyLastN: UInt32 = 64,
         continueConversation: Bool = false
     ) -> AsyncThrowingStream<String, Error> {
         AsyncThrowingStream { continuation in
@@ -512,6 +527,11 @@ public final class PocketEngine: @unchecked Sendable {
                     var opts = prt_default_generation_options()
                     opts.max_new_tokens = maxNewTokens
                     opts.temperature = temperature
+                    opts.top_k = topK
+                    opts.top_p = topP
+                    opts.min_p = minP
+                    opts.repeat_penalty = repeatPenalty
+                    opts.penalty_last_n = penaltyLastN
                     opts.continue_conversation = continueConversation
 
                     var outLen: Int = 0
@@ -537,6 +557,11 @@ public final class PocketEngine: @unchecked Sendable {
         messages: [PocketChatMessage],
         maxNewTokens: UInt32 = 256,
         temperature: Float = 0.0,
+        topK: UInt32 = 40,
+        topP: Float = 0.95,
+        minP: Float = 0.05,
+        repeatPenalty: Float = 1.0,
+        penaltyLastN: UInt32 = 64,
         enableThinking: Bool = false
     ) async throws -> (text: String, metrics: PocketPerfMetrics) {
         try await withCheckedThrowingContinuation { cont in
@@ -548,6 +573,11 @@ public final class PocketEngine: @unchecked Sendable {
                     var opts = prt_default_generation_options()
                     opts.max_new_tokens = maxNewTokens
                     opts.temperature = temperature
+                    opts.top_k = topK
+                    opts.top_p = topP
+                    opts.min_p = minP
+                    opts.repeat_penalty = repeatPenalty
+                    opts.penalty_last_n = penaltyLastN
                     opts.continue_conversation = false // Auto-LCP reuses shared prefix across multi-turn messages!
 
                     var outBuf = [CChar](repeating: 0, count: 65536)
@@ -577,6 +607,11 @@ public final class PocketEngine: @unchecked Sendable {
         messages: [PocketChatMessage],
         maxNewTokens: UInt32 = 256,
         temperature: Float = 0.0,
+        topK: UInt32 = 40,
+        topP: Float = 0.95,
+        minP: Float = 0.05,
+        repeatPenalty: Float = 1.0,
+        penaltyLastN: UInt32 = 64,
         enableThinking: Bool = false
     ) -> AsyncThrowingStream<String, Error> {
         AsyncThrowingStream { continuation in
@@ -593,6 +628,11 @@ public final class PocketEngine: @unchecked Sendable {
                     var opts = prt_default_generation_options()
                     opts.max_new_tokens = maxNewTokens
                     opts.temperature = temperature
+                    opts.top_k = topK
+                    opts.top_p = topP
+                    opts.min_p = minP
+                    opts.repeat_penalty = repeatPenalty
+                    opts.penalty_last_n = penaltyLastN
                     opts.continue_conversation = false
 
                     var outLen: Int = 0

@@ -54,6 +54,10 @@ final class EngineManager: ObservableObject {
     @Published var kvQuantMode: UInt32 = 0 // 0=AUTO, 1=Q8_0, 2=Q4_0, 3=TURBO3, 4=K8V3
     @Published var maxContextOverride: UInt32 = 0 // 0=Auto, 8192=8K, 32768=32K, 131072=128K
     @Published var temperature: Float = 0.0
+    @Published var topK: UInt32 = 40
+    @Published var topP: Float = 0.95
+    @Published var minP: Float = 0.05
+    @Published var repeatPenalty: Float = 1.10
     @Published var systemPrompt: String = ""
     @Published var isLoadingModel: Bool = false
     @Published var isRunning: Bool = false
@@ -519,6 +523,10 @@ final class EngineManager: ObservableObject {
         continueConversation: Bool = false,
         allowPrefixReuse: Bool = false,
         temperatureOverride: Float? = nil,
+        topKOverride: UInt32? = nil,
+        topPOverride: Float? = nil,
+        minPOverride: Float? = nil,
+        repeatPenaltyOverride: Float? = nil,
         systemPromptOverride: String? = nil,
         onTokenStream: (@Sendable (String) -> Void)? = nil
     ) async -> (text: String, telemetry: RunTelemetry) {
@@ -534,6 +542,10 @@ final class EngineManager: ObservableObject {
         let skipThink = skipThinking
         let useSpec = enableSpeculative
         let temp = temperatureOverride ?? temperature
+        let tk = topKOverride ?? topK
+        let tp = topPOverride ?? topP
+        let mp = minPOverride ?? minP
+        let repPen = (jsonSchema == nil) ? (repeatPenaltyOverride ?? repeatPenalty) : Float(1.0)
         let sysTxt = (systemPromptOverride ?? systemPrompt).trimmingCharacters(in: .whitespacesAndNewlines)
         let rawPrompt = prompt
         let explicitMessages = chatMessages
@@ -637,6 +649,10 @@ final class EngineManager: ObservableObject {
                 var opts = prt_default_generation_options()
                 opts.max_new_tokens = maxTokens
                 opts.temperature = temp
+                opts.top_k = tk
+                opts.top_p = tp
+                opts.min_p = mp
+                opts.repeat_penalty = repPen
                 opts.enable_jump_ahead_fsm = jumpAhead
                 opts.enable_speculative_decode = useSpec && (jsonSchema == nil)
                 opts.continue_conversation = continueConversation

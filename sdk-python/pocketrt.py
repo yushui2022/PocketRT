@@ -194,6 +194,11 @@ class _CGenerationOptions(Structure):
         ("enable_speculative_decode", c_bool),
         ("speculative_draft_tokens", c_uint32),
         ("continue_conversation", c_bool),
+        ("top_k", c_uint32),
+        ("top_p", c_float),
+        ("min_p", c_float),
+        ("repeat_penalty", c_float),
+        ("penalty_last_n", c_uint32),
     ]
 
 
@@ -737,6 +742,11 @@ class PocketEngine:
         images: Optional[Sequence[PocketImage]] = None,
         max_new_tokens: int = 256,
         temperature: float = 0.0,
+        top_k: int = 40,
+        top_p: float = 0.95,
+        min_p: float = 0.05,
+        repeat_penalty: float = 1.0,
+        penalty_last_n: int = 64,
         json_schema: Optional[Union[str, Mapping[str, Any]]] = None,
         enable_speculative_decode: bool = True,
         continue_conversation: bool = False,
@@ -746,6 +756,11 @@ class PocketEngine:
         opts = self._lib.prt_default_generation_options()
         opts.max_new_tokens = int(max_new_tokens)
         opts.temperature = float(temperature)
+        opts.top_k = int(top_k)
+        opts.top_p = float(top_p)
+        opts.min_p = float(min_p)
+        opts.repeat_penalty = float(repeat_penalty)
+        opts.penalty_last_n = int(penalty_last_n)
         opts.enable_speculative_decode = bool(enable_speculative_decode)
         opts.continue_conversation = bool(continue_conversation)
 
@@ -796,6 +811,11 @@ class PocketEngine:
         images: Optional[Sequence[PocketImage]] = None,
         max_new_tokens: int = 256,
         temperature: float = 0.0,
+        top_k: int = 40,
+        top_p: float = 0.95,
+        min_p: float = 0.05,
+        repeat_penalty: float = 1.0,
+        penalty_last_n: int = 64,
         enable_thinking: bool = False,
         enable_speculative_decode: bool = True,
         on_token: Optional[Callable[[str], Optional[bool]]] = None,
@@ -804,6 +824,11 @@ class PocketEngine:
         opts = self._lib.prt_default_generation_options()
         opts.max_new_tokens = int(max_new_tokens)
         opts.temperature = float(temperature)
+        opts.top_k = int(top_k)
+        opts.top_p = float(top_p)
+        opts.min_p = float(min_p)
+        opts.repeat_penalty = float(repeat_penalty)
+        opts.penalty_last_n = int(penalty_last_n)
         opts.enable_speculative_decode = bool(enable_speculative_decode)
         opts.continue_conversation = False  # Auto-LCP reuses shared prefix across turns
 

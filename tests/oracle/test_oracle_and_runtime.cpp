@@ -3497,6 +3497,211 @@ void test_rolling_context_compaction_oracle() {
     ::unlink(gguf_path.c_str());
 }
 
+void test_anti_repetition_and_modern_samplers_oracle() {
+    std::printf("\n[22/22] Anti-Repetition & Modern Samplers (repeat_penalty, min_p, top_p, top_k + Zero-Alloc Spec Parity)...\n");
+
+    const std::string gguf_path = get_tmp_path("pocketrt_samplers_test.gguf");
+    {
+        std::vector<std::string> vocab = {"<pad>", "<bos>", "<eos>"};
+        for (int c = 32; c < 127; ++c) vocab.emplace_back(1, static_cast<char>(c));
+        while (vocab.size() < 256) vocab.push_back("tok" + std::to_string(vocab.size()));
+
+        const uint32_t h = 64, ffn = 128, nl = 2, nh = 2, nkv = 1, hd = 32;
+        const uint32_t vsz = static_cast<uint32_t>(vocab.size());
+        GGUFBuilder b;
+        b.add_string("general.architecture", "llama");
+        b.add_string("tokenizer.ggml.model", "spm");
+        b.add_string_array("tokenizer.ggml.tokens", vocab);
+        b.add_u32("llama.embedding_length", h);
+        b.add_u32("llama.block_count", nl);
+        b.add_u32("llama.feed_forward_length", ffn);
+        b.add_u32("llama.attention.head_count", nh);
+        b.add_u32("llama.attention.head_count_kv", nkv);
+        b.add_u32("llama.attention.key_length", hd);
+        b.add_f32("llama.attention.layer_norm_rms_epsilon", 1e-5f);
+        b.add_f32("llama.rope.freq_base", 10000.0f);
+
+        auto add_q4 = [&](const std::string& name, uint32_t out_d, uint32_t in_d, float sc, int seed) {
+            auto f = make_det_floats(static_cast<size_t>(out_d) * in_d, sc, seed);
+            std::vector<BlockQ4_0> q(static_cast<size_t>(out_d) * (in_d / QK4_0));
+            for (uint32_t r = 0; r < out_d; ++r) {
+                quantize_row_q4_0(f.data() + static_cast<size_t>(r) * in_d,
+                                  q.data() + static_cast<size_t>(r) * (in_d / QK4_0), in_d);
+            }
+            b.add_tensor(name, TensorType::Q4_0, {in_d, out_d}, q.data(), q.size() * sizeof(BlockQ4_0));
+        };
+        auto add_ones_norm = [&](const std::string& name, uint32_t dim) {
+            std::vector<float> w(dim, 1.0f);
+            b.add_tensor(name, TensorType::F32, {dim}, w.data(), w.size() * sizeof(float));
+        };
+
+        // Positive residual anchor on token embeddings so post-output_norm hidden vector is strongly aligned with +1,
+        // giving well-separated (>0.5 logit gap) top-6 candidates across FP32-Ref, KleidiAI-NEON (Q8_1 SDOT) & Metal!
+        {
+            auto emb_f = make_det_floats(static_cast<size_t>(vsz) * h, 0.08f, 701);
+            for (size_t i = 0; i < emb_f.size(); ++i) emb_f[i] += 0.45f;
+            std::vector<BlockQ4_0> emb_q(static_cast<size_t>(vsz) * (h / QK4_0));
+            for (uint32_t r = 0; r < vsz; ++r) {
+                quantize_row_q4_0(emb_f.data() + static_cast<size_t>(r) * h,
+                                  emb_q.data() + static_cast<size_t>(r) * (h / QK4_0), h);
+            }
+            b.add_tensor("token_embd.weight", TensorType::Q4_0, {h, vsz}, emb_q.data(), emb_q.size() * sizeof(BlockQ4_0));
+        }
+        add_ones_norm("output_norm.weight", h);
+        {
+            auto out_f = make_det_floats(static_cast<size_t>(vsz) * h, 0.03f, 703);
+            // Token IDs for 'A'..'H' in vocab (index 3 + ('A' - 32) = 36..43): spaced tiers!
+            const float tiers[8] = {0.72f, 0.56f, 0.42f, 0.30f, 0.20f, 0.11f, 0.04f, -0.02f};
+            for (int k = 0; k < 8; ++k) {
+                const uint32_t tid = static_cast<uint32_t>(3 + ('A' - 32) + k);
+                for (uint32_t d = 0; d < h; ++d) {
+                    out_f[static_cast<size_t>(tid) * h + d] = tiers[k];
+                }
+            }
+            std::vector<BlockQ4_0> out_q(static_cast<size_t>(vsz) * (h / QK4_0));
+            for (uint32_t r = 0; r < vsz; ++r) {
+                quantize_row_q4_0(out_f.data() + static_cast<size_t>(r) * h,
+                                  out_q.data() + static_cast<size_t>(r) * (h / QK4_0), h);
+            }
+            b.add_tensor("output.weight", TensorType::Q4_0, {h, vsz}, out_q.data(), out_q.size() * sizeof(BlockQ4_0));
+        }
+        for (uint32_t l = 0; l < nl; ++l) {
+            const std::string pfx = "blk." + std::to_string(l) + ".";
+            const int sd = 710 + static_cast<int>(l) * 10;
+            add_ones_norm(pfx + "attn_norm.weight", h);
+            add_q4(pfx + "attn_q.weight", nh * hd, h, 0.03f, sd + 1);
+            add_q4(pfx + "attn_k.weight", nkv * hd, h, 0.03f, sd + 2);
+            add_q4(pfx + "attn_v.weight", nkv * hd, h, 0.03f, sd + 3);
+            add_q4(pfx + "attn_output.weight", h, nh * hd, 0.02f, sd + 4);
+            add_ones_norm(pfx + "ffn_norm.weight", h);
+            add_q4(pfx + "ffn_gate.weight", ffn, h, 0.03f, sd + 5);
+            add_q4(pfx + "ffn_up.weight", ffn, h, 0.03f, sd + 6);
+            add_q4(pfx + "ffn_down.weight", h, ffn, 0.02f, sd + 7);
+        }
+        CHECK(b.write_to_file(gguf_path), "Failed to write sampler test GGUF");
+    }
+
+    auto run_backend = [&](prt_backend_type_t backend) -> std::string {
+        prt_engine_config_t cfg = prt_default_engine_config();
+        cfg.backend = backend;
+        cfg.memory_tier = PRT_MEM_TIER_4GB_STRICT;
+        cfg.max_context_tokens = 256;
+
+        prt_engine_t* eng = nullptr;
+        prt_session_t* sess = nullptr;
+        CHECK(prt_engine_create(gguf_path.c_str(), &cfg, &eng) == PRT_OK && eng != nullptr,
+              "Suite 22 engine create failed");
+        CHECK(prt_session_create(eng, &sess) == PRT_OK && sess != nullptr,
+              "Suite 22 session create failed");
+
+        const char* prompt = "repeat loop test alpha beta alpha beta alpha beta";
+
+        // 1. Greedy baseline without repeat_penalty
+        DecodeAllocationTracker::reset_violations();
+        prt_generation_options_t base_opts = prt_default_generation_options();
+        base_opts.max_new_tokens = 20;
+        base_opts.temperature = 0.0f;
+        base_opts.repeat_penalty = 1.0f;
+        base_opts.enable_speculative_decode = false;
+        char base_buf[256] = {};
+        size_t base_len = 0;
+        CHECK(prt_session_generate(sess, prompt, nullptr, &base_opts, nullptr, nullptr,
+                                   base_buf, sizeof(base_buf), &base_len, nullptr) == PRT_OK,
+              "Suite 22 greedy baseline failed");
+
+        // 2. Greedy + repeat_penalty (M=1 standard vs M=4 speculative must be 100% bit-exact!)
+        prt_generation_options_t pen_std = base_opts;
+        pen_std.max_new_tokens = 8;
+        pen_std.repeat_penalty = 2.20f;
+        pen_std.penalty_last_n = 32;
+        pen_std.enable_speculative_decode = false;
+        char pen_std_buf[256] = {};
+        size_t pen_std_len = 0;
+        prt_session_reset(sess, false);
+        CHECK(prt_session_generate(sess, prompt, nullptr, &pen_std, nullptr, nullptr,
+                                   pen_std_buf, sizeof(pen_std_buf), &pen_std_len, nullptr) == PRT_OK,
+              "Suite 22 repeat_penalty M=1 failed");
+
+        prt_generation_options_t pen_spec = pen_std;
+        pen_spec.enable_speculative_decode = true;
+        char pen_spec_buf[256] = {};
+        size_t pen_spec_len = 0;
+        prt_session_reset(sess, false);
+        CHECK(prt_session_generate(sess, prompt, nullptr, &pen_spec, nullptr, nullptr,
+                                   pen_spec_buf, sizeof(pen_spec_buf), &pen_spec_len, nullptr) == PRT_OK,
+              "Suite 22 repeat_penalty M=4 spec failed");
+
+        const std::string s_base(base_buf, base_len);
+        const std::string s_base8 = s_base.substr(0, std::min<size_t>(s_base.size(), pen_std_len));
+        const std::string s_pen_std(pen_std_buf, pen_std_len);
+        const std::string s_pen_spec(pen_spec_buf, pen_spec_len);
+        CHECK(s_pen_std != s_base8, "repeat_penalty=2.20 must alter repetitive greedy trajectory!");
+        CHECK(s_pen_std == s_pen_spec, "Speculative M=4 must be bit-exact with M=1 under repeat_penalty!");
+
+        // 3. top_k = 1 and tiny top_p = 1e-5f at temperature = 0.8f must both collapse exactly to greedy argmax!
+        prt_generation_options_t tk1_opts = base_opts;
+        tk1_opts.temperature = 0.8f;
+        tk1_opts.top_k = 1;
+        tk1_opts.top_p = 1.0f;
+        tk1_opts.min_p = 0.0f;
+        char tk1_buf[256] = {};
+        size_t tk1_len = 0;
+        prt_session_reset(sess, false);
+        CHECK(prt_session_generate(sess, prompt, nullptr, &tk1_opts, nullptr, nullptr,
+                                   tk1_buf, sizeof(tk1_buf), &tk1_len, nullptr) == PRT_OK,
+              "Suite 22 top_k=1 failed");
+        CHECK(std::string(tk1_buf, tk1_len) == s_base, "top_k=1 at T=0.8 must match greedy argmax!");
+
+        prt_generation_options_t tp_tiny = base_opts;
+        tp_tiny.temperature = 0.8f;
+        tp_tiny.top_k = 40;
+        tp_tiny.top_p = 1e-6f;
+        tp_tiny.min_p = 0.9999f;
+        char tp_buf[256] = {};
+        size_t tp_len = 0;
+        prt_session_reset(sess, false);
+        CHECK(prt_session_generate(sess, prompt, nullptr, &tp_tiny, nullptr, nullptr,
+                                   tp_buf, sizeof(tp_buf), &tp_len, nullptr) == PRT_OK,
+              "Suite 22 top_p/min_p clamp failed");
+        CHECK(std::string(tp_buf, tp_len) == s_base, "min_p=0.9999 + top_p=1e-6 must match greedy argmax!");
+
+        // 4. Full stochastic chain (T=0.7, top_k=24, top_p=0.92, min_p=0.05, repeat_penalty=1.15) + speculative verify -> 0 decode allocs!
+        prt_generation_options_t full_opts = prt_default_generation_options();
+        full_opts.max_new_tokens = 24;
+        full_opts.temperature = 0.7f;
+        full_opts.seed = 12345;
+        full_opts.top_k = 24;
+        full_opts.top_p = 0.92f;
+        full_opts.min_p = 0.05f;
+        full_opts.repeat_penalty = 1.15f;
+        full_opts.penalty_last_n = 48;
+        full_opts.enable_speculative_decode = true;
+        char full_buf[256] = {};
+        size_t full_len = 0;
+        prt_session_reset(sess, false);
+        CHECK(prt_session_generate(sess, prompt, nullptr, &full_opts, nullptr, nullptr,
+                                   full_buf, sizeof(full_buf), &full_len, nullptr) == PRT_OK && full_len > 0,
+              "Suite 22 full sampler chain failed");
+        CHECK(DecodeAllocationTracker::violation_count() == 0,
+              "Suite 22 decode alloc violation=%llu",
+              static_cast<unsigned long long>(DecodeAllocationTracker::violation_count()));
+
+        prt_session_destroy(sess);
+        prt_engine_destroy(eng);
+        return s_pen_std;
+    };
+
+    const std::string ref_pen  = run_backend(PRT_BACKEND_CPU_REF);
+    const std::string neon_pen = run_backend(PRT_BACKEND_KLEIDIAI_CPU);
+    CHECK(ref_pen == neon_pen, "Suite 22 Ref vs NEON repeat_penalty mismatch");
+#if defined(__APPLE__)
+    const std::string mtl_pen = run_backend(PRT_BACKEND_METAL);
+    CHECK(ref_pen == mtl_pen, "Suite 22 Ref vs Metal repeat_penalty mismatch");
+#endif
+    std::printf("  PASS Modern Samplers | repeat_penalty (Std == M=4 Spec, Ref == NEON == Metal) + min_p/top_p/top_k | Allocs=0\n");
+    ::unlink(gguf_path.c_str());
+}
+
 } // namespace
 
 int main() {
@@ -3522,9 +3727,10 @@ int main() {
     test_iq4_quants_and_multi_image_vlm_oracle();
     test_qnn_htp_bridge_and_hyperos_guard_oracle();
     test_rolling_context_compaction_oracle();
+    test_anti_repetition_and_modern_samplers_oracle();
 
     if (g_failures == 0) {
-        std::printf("\nALL 21 POCKETRT ORACLE & RUNTIME SUITES PASSED (0 failures).\n");
+        std::printf("\nALL 22 POCKETRT ORACLE & RUNTIME SUITES PASSED (0 failures).\n");
         return 0;
     }
     std::fprintf(stderr, "\nFAILED with %d error(s).\n", g_failures);

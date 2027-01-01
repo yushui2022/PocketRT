@@ -265,6 +265,9 @@ public final class MainActivity extends Activity {
     private boolean chatSkipThink = true;
     private int chatMaxTokens = 256;
     private float chatTemperature = 0.0f;
+    private float chatMinP = 0.05f;
+    private float chatTopP = 0.95f;
+    private float chatRepeatPenalty = 1.10f;
     private String chatSystemPrompt = "";
     private Bitmap chatPendingBitmap = null;
 
@@ -1904,9 +1907,13 @@ public final class MainActivity extends Activity {
 
         btnChatParams = makeToggleChip(formatChatParamsChip(), false);
         btnChatParams.setOnClickListener(v -> DesignSystem.showChatParamsDialog(
-                this, chatSystemPrompt, chatTemperature, chatMaxTokens, (sys, temp, maxT) -> {
+                this, chatSystemPrompt, chatTemperature, chatMinP, chatTopP, chatRepeatPenalty, chatMaxTokens,
+                (sys, temp, minP, topP, repPen, maxT) -> {
                     chatSystemPrompt = sys;
                     chatTemperature = temp;
+                    chatMinP = minP;
+                    chatTopP = topP;
+                    chatRepeatPenalty = repPen;
                     chatMaxTokens = maxT;
                     btnChatParams.setText(formatChatParamsChip());
                     styleToggleChip(btnChatParams, !chatSystemPrompt.isEmpty());
@@ -1959,7 +1966,7 @@ public final class MainActivity extends Activity {
     }
 
     private String formatChatParamsChip() {
-        return String.format(Locale.US, "T=%.1f · %d", chatTemperature, chatMaxTokens);
+        return String.format(Locale.US, "T=%.1f · R=%.2f · %d", chatTemperature, chatRepeatPenalty, chatMaxTokens);
     }
 
     private void refreshChatHeader() {
@@ -2106,7 +2113,15 @@ public final class MainActivity extends Activity {
 
             @Override
             public LocalApiServer.CompletionResult runChatCompletion(
-                    String[] roles, String[] contents, int maxTokens, float temperature, LocalApiServer.StreamSink streamSink
+                    String[] roles,
+                    String[] contents,
+                    int maxTokens,
+                    float temperature,
+                    int topK,
+                    float topP,
+                    float minP,
+                    float repeatPenalty,
+                    LocalApiServer.StreamSink streamSink
             ) {
                 if (models.isEmpty()) {
                     return new LocalApiServer.CompletionResult("", 0, 0, 0, "No local GGUF model imported");
@@ -2137,8 +2152,10 @@ public final class MainActivity extends Activity {
                                     streamSink.onToken(piece);
                                     return true;
                                 } : null;
-                                String out = PocketNative.nativeGenerateStreamBitmap(
-                                        engineHandle, sessionHandle, null, formattedPrompt, maxTokens, temperature, false, cb, m);
+                                String out = PocketNative.nativeGenerateBitmapsEx(
+                                        engineHandle, sessionHandle, null, formattedPrompt, maxTokens,
+                                        temperature, topK, topP, minP, repeatPenalty, 64,
+                                        false, cb, m);
                                 box[0] = new LocalApiServer.CompletionResult(
                                         out != null ? out.trim() : "", (int) m[3], (int) m[4], m[6], null);
                             }
@@ -3023,6 +3040,9 @@ public final class MainActivity extends Activity {
         final boolean skipThink = chatSkipThink;
         final int maxToks = chatMaxTokens;
         final float temp = chatTemperature;
+        final float minP = chatMinP;
+        final float topP = chatTopP;
+        final float repPen = chatRepeatPenalty;
         final String sysPrompt = chatSystemPrompt != null ? chatSystemPrompt.trim() : "";
 
         final List<String> histRoles = new ArrayList<>();
@@ -3110,8 +3130,13 @@ public final class MainActivity extends Activity {
                     return true;
                 };
 
-                String reply = PocketNative.nativeGenerateStreamBitmap(
-                        engineHandle, sessionHandle, bmp, formatted, maxToks, temp, false, streamCb, m);
+                Bitmap[] bmpArr = (bmp != null)
+                        ? new Bitmap[]{bmp.getConfig() == Bitmap.Config.ARGB_8888 ? bmp : bmp.copy(Bitmap.Config.ARGB_8888, false)}
+                        : null;
+                String reply = PocketNative.nativeGenerateBitmapsEx(
+                        engineHandle, sessionHandle, bmpArr, formatted, maxToks,
+                        temp, 40, topP, minP, repPen, 64,
+                        false, streamCb, m);
                 long[] ms = PocketNative.nativeGetMemoryStats(engineHandle);
                 double dirtyMb = ms[1] / 1048576.0;
                 int ctxUsed = PocketNative.nativeCurrentContextTokens(sessionHandle);

@@ -309,14 +309,17 @@ public final class DesignSystem {
     }
 
     public interface OnParamsSubmitListener {
-        void onSubmit(String systemPrompt, float temperature, int maxTokens);
+        void onSubmit(String systemPrompt, float temperature, float minP, float topP, float repeatPenalty, int maxTokens);
     }
 
-    /** Enterprise Light modal for Chat Generation Settings (System Prompt, Temperature, Max Tokens). */
+    /** Enterprise Light modal for Chat Generation Settings (System Prompt, Temp, Min-P, Top-P, Repeat Pen, Max Tokens). */
     public static void showChatParamsDialog(
             Context ctx,
             String curSystemPrompt,
             float curTemp,
+            float curMinP,
+            float curTopP,
+            float curRepeatPenalty,
             int curMaxTokens,
             OnParamsSubmitListener onSubmit
     ) {
@@ -350,10 +353,22 @@ public final class DesignSystem {
 
         final float[] temps = {0.0f, 0.3f, 0.7f};
         final int[] tempIdx = {curTemp < 0.15f ? 0 : (curTemp < 0.5f ? 1 : 2)};
+        final float[] minPs = {0.0f, 0.05f, 0.10f};
+        final int[] minPIdx = {curMinP < 0.02f ? 0 : (curMinP < 0.08f ? 1 : 2)};
+        final float[] topPs = {0.90f, 0.95f, 1.0f};
+        final int[] topPIdx = {curTopP < 0.925f ? 0 : (curTopP < 0.98f ? 1 : 2)};
+        final float[] repPens = {1.0f, 1.10f, 1.15f};
+        final int[] repIdx = {curRepeatPenalty < 1.05f ? 0 : (curRepeatPenalty < 1.125f ? 1 : 2)};
         final int[] maxOpts = {128, 256, 512, 1024};
         final int[] maxIdx = {curMaxTokens <= 128 ? 0 : (curMaxTokens <= 256 ? 1 : (curMaxTokens <= 512 ? 2 : 3))};
 
         sheet.addView(optionRow(ctx, "Temp", new String[]{"0.0", "0.3", "0.7"}, tempIdx[0], i -> tempIdx[0] = i));
+        sheet.addView(divider(ctx));
+        sheet.addView(optionRow(ctx, "Min-P", new String[]{"Off", "0.05", "0.10"}, minPIdx[0], i -> minPIdx[0] = i));
+        sheet.addView(divider(ctx));
+        sheet.addView(optionRow(ctx, "Top-P", new String[]{"0.90", "0.95", "1.0"}, topPIdx[0], i -> topPIdx[0] = i));
+        sheet.addView(divider(ctx));
+        sheet.addView(optionRow(ctx, "Rep Pen", new String[]{"1.0", "1.10", "1.15"}, repIdx[0], i -> repIdx[0] = i));
         sheet.addView(divider(ctx));
         sheet.addView(optionRow(ctx, "Max Tok", new String[]{"128", "256", "512", "1K"}, maxIdx[0], i -> maxIdx[0] = i));
 
@@ -366,7 +381,12 @@ public final class DesignSystem {
         Button btnSave = button(ctx, "Apply", ButtonVariant.FILLED);
         btnSave.setOnClickListener(v -> {
             dlg.dismiss();
-            if (onSubmit != null) onSubmit.onSubmit(etSys.getText().toString().trim(), temps[tempIdx[0]], maxOpts[maxIdx[0]]);
+            if (onSubmit != null) {
+                onSubmit.onSubmit(
+                        etSys.getText().toString().trim(),
+                        temps[tempIdx[0]], minPs[minPIdx[0]], topPs[topPIdx[0]], repPens[repIdx[0]],
+                        maxOpts[maxIdx[0]]);
+            }
         });
         btnRow.addView(btnCancel);
         LinearLayout.LayoutParams lpS = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(ctx, 48));

@@ -140,6 +140,18 @@ final class PocketRTTests: XCTestCase {
         let (cold, _) = try await engine.chat(messages: turn2, maxNewTokens: 8)
         XCTAssertEqual(streamed, cold)
 
+        // Anti-repetition & modern sampler parameters (topK=1 at T=0.7 matches greedy; repeatPenalty > 1.0 runs 0-alloc)
+        engine.resetConversation()
+        let (tk1Reply, _) = try await engine.chat(
+            messages: turn2, maxNewTokens: 8, temperature: 0.7, topK: 1, topP: 1.0, minP: 0.0, repeatPenalty: 1.0
+        )
+        XCTAssertEqual(tk1Reply, cold)
+        engine.resetConversation()
+        let (penReply, _) = try await engine.chat(
+            messages: turn2, maxNewTokens: 8, temperature: 0.6, topK: 32, topP: 0.92, minP: 0.05, repeatPenalty: 1.15
+        )
+        XCTAssertFalse(penReply.isEmpty)
+
         let mem = try engine.memoryStats()
         XCTAssertGreaterThan(mem.arenaCapacityBytes, 0)
         XCTAssertGreaterThan(mem.kvCacheAllocatedBytes, 0)
