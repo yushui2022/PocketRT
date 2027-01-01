@@ -6,24 +6,38 @@
     ) override {
         std::lock_guard<std::mutex> lk(gpu_mu_);
         destroy_llm_graph();
-        if (!gpu_usable() || !ensure_compute_pipelines_locked() || !desc.layers || desc.n_layers == 0 || desc.hybrid_qwen35 ||
+        if (!gpu_usable() || !ensure_compute_pipelines_locked() || !desc.layers || desc.n_layers == 0 ||
+            desc.is_moe || desc.is_qwen4 ||
             desc.hidden_dim == 0 || desc.ffn_dim == 0 || desc.vocab_size == 0 ||
             desc.n_heads == 0 || desc.n_kv_heads == 0 || desc.head_dim == 0 ||
             desc.head_dim > 512 || (desc.head_dim % 32u) != 0u ||
             pipe_add_ == VK_NULL_HANDLE || pipe_kv_write_ == VK_NULL_HANDLE) {
             return false;
         }
-        if (desc.kv_quant == PRT_KV_QUANT_TURBO3_2ZONE || desc.has_lastkv) return false;
+        if (desc.has_lastkv) return false;
         if (desc.rope_dims > desc.head_dim || (desc.rope_dims & 1u) != 0u) return false;
         if (desc.kv_is_q4 && pipe_kv_write_q4_ == VK_NULL_HANDLE) {
             return false;
         }
-        if ((desc.kv_quant == PRT_KV_QUANT_TURBO3 || desc.kv_quant == PRT_KV_QUANT_K8V3) &&
+        const bool is_2zone = (desc.kv_quant == PRT_KV_QUANT_TURBO3_2ZONE);
+        if ((desc.kv_quant == PRT_KV_QUANT_TURBO3 || is_2zone || desc.kv_quant == PRT_KV_QUANT_K8V3) &&
             pipe_kv_write_t3_ == VK_NULL_HANDLE) {
             return false;
         }
-        if (desc.use_imrope && pipe_imrope_ == VK_NULL_HANDLE) return false;
+        if (is_2zone && (pipe_kv_2zone_quest_ == VK_NULL_HANDLE || pipe_gqa_2zone_ == VK_NULL_HANDLE)) {
+            return false;
+        }
+        if ((desc.use_imrope || desc.hybrid_qwen35) && pipe_imrope_ == VK_NULL_HANDLE) return false;
         if (desc.hybrid_lfm2 && pipe_lfm2_shortconv_ == VK_NULL_HANDLE) return false;
+        if (desc.hybrid_qwen35 &&
+            (pipe_q35_convl2_ == VK_NULL_HANDLE || pipe_q35_dmulti_ == VK_NULL_HANDLE ||
+             pipe_q35_gnorm_ == VK_NULL_HANDLE || pipe_mul_sig_ig_ == VK_NULL_HANDLE ||
+             desc.ssm_n_k_heads == 0 || desc.ssm_n_v_heads == 0 ||
+             desc.ssm_head_k_dim == 0 || desc.ssm_head_k_dim > 256u ||
+             desc.ssm_head_v_dim == 0 || desc.ssm_head_v_dim > 256u ||
+             desc.ssm_conv_kernel < 1u || desc.ssm_conv_kernel > 8u)) {
+            return false;
+        }
 
         const uint32_t blocks_per_head = desc.head_dim / 32u;
         // kv_write_q8 / kv_write_q4 write disjoint pairs -> requires even blocks_per_pos.
@@ -45,6 +59,13 @@
         const uint32_t q_dim = desc.n_heads * desc.head_dim;
         const uint32_t kv_dim = desc.n_kv_heads * desc.head_dim;
         const uint32_t ffn = desc.ffn_dim;
+        const uint32_t q35_Hk = desc.ssm_n_k_heads;
+        const uint32_t q35_Hv = desc.ssm_n_v_heads;
+        const uint32_t q35_Sk = desc.ssm_head_k_dim;
+        const uint32_t q35_Sv = desc.ssm_head_v_dim;
+        const uint32_t q35_conv_ch = desc.hybrid_qwen35 ? (2u * q35_Hk * q35_Sk + q35_Hv * q35_Sv) : 0u;
+        const uint32_t q35_val_dim = desc.hybrid_qwen35 ? (q35_Hv * q35_Sv) : 0u;
+        const uint32_t wq_out_dim  = desc.hybrid_qwen35 ? (2u * q_dim) : q_dim;
 
         auto tensor_bytes = [](const GraphTensorRef& t, uint32_t out_d, uint32_t in_d) -> VkDeviceSize {
             return static_cast<VkDeviceSize>(out_d) * tensor_row_bytes(t.type, in_d);
@@ -61,21 +82,55 @@
         bool has_any_k_norm = false;
         for (uint32_t l = 0; l < desc.n_layers; ++l) {
             const auto& lw = desc.layers[l];
-            if ((lw.post_attn_norm.data && lw.post_attn_norm.type != TensorType::F32) ||
+            // In Qwen3.5 / MiniCPM-V 4.7 (`hybrid_qwen35`), `post_attn_norm` IS the pre-FFN norm (`lw.ffn_norm` is empty)!
+            const GraphTensorRef& eff_ffn_norm = desc.hybrid_qwen35 ? lw.post_attn_norm : lw.ffn_norm;
+            const bool has_gemma_post_attn = (!desc.hybrid_qwen35 && lw.post_attn_norm.data != nullptr);
+            if ((has_gemma_post_attn && lw.post_attn_norm.type != TensorType::F32) ||
                 (lw.post_ffn_norm.data && lw.post_ffn_norm.type != TensorType::F32)) {
                 return false;
             }
             if (!lw.attn_norm.data || lw.attn_norm.type != TensorType::F32 ||
-                !lw.ffn_norm.data || lw.ffn_norm.type != TensorType::F32 ||
+                !eff_ffn_norm.data || eff_ffn_norm.type != TensorType::F32 ||
                 !supported_w(lw.w_gate) || !supported_w(lw.w_up) || !supported_w(lw.w_down)) {
                 return false;
             }
-            total_w += aup(tensor_bytes(lw.attn_norm, 1, h)) + aup(tensor_bytes(lw.ffn_norm, 1, h)) +
+            total_w += aup(tensor_bytes(lw.attn_norm, 1, h)) + aup(tensor_bytes(eff_ffn_norm, 1, h)) +
                        aup(tensor_bytes(lw.w_gate, ffn, h)) + aup(tensor_bytes(lw.w_up, ffn, h)) +
                        aup(tensor_bytes(lw.w_down, h, ffn));
-            if (lw.post_attn_norm.data) { total_w += aup(tensor_bytes(lw.post_attn_norm, 1, h)); has_any_post_norm = true; }
-            if (lw.post_ffn_norm.data)  { total_w += aup(tensor_bytes(lw.post_ffn_norm, 1, h));  has_any_post_norm = true; }
-            if (desc.hybrid_lfm2 && lw.is_recurrent) {
+            if (has_gemma_post_attn)   { total_w += aup(tensor_bytes(lw.post_attn_norm, 1, h)); has_any_post_norm = true; }
+            if (lw.post_ffn_norm.data) { total_w += aup(tensor_bytes(lw.post_ffn_norm, 1, h));  has_any_post_norm = true; }
+            if (desc.hybrid_qwen35 && lw.is_recurrent) {
+                const bool merged_qkvz = (lw.ssm_qkv_gate.data != nullptr);
+                const bool merged_ba   = (lw.ssm_beta_alpha.data != nullptr);
+                if (merged_qkvz) {
+                    if (!supported_w(lw.ssm_qkv_gate)) return false;
+                    total_w += aup(tensor_bytes(lw.ssm_qkv_gate, q35_conv_ch + q35_val_dim, h));
+                } else {
+                    if (!supported_w(lw.ssm_qkv) || !supported_w(lw.ssm_z)) return false;
+                    total_w += aup(tensor_bytes(lw.ssm_qkv, q35_conv_ch, h)) +
+                               aup(tensor_bytes(lw.ssm_z, q35_val_dim, h));
+                }
+                if (merged_ba) {
+                    if (!supported_w(lw.ssm_beta_alpha)) return false;
+                    total_w += aup(tensor_bytes(lw.ssm_beta_alpha, 2u * q35_Hv, h));
+                } else {
+                    if (!supported_w(lw.ssm_beta) || !supported_w(lw.ssm_alpha)) return false;
+                    total_w += aup(tensor_bytes(lw.ssm_beta, q35_Hv, h)) +
+                               aup(tensor_bytes(lw.ssm_alpha, q35_Hv, h));
+                }
+                if (!lw.ssm_dt_bias.data || lw.ssm_dt_bias.type != TensorType::F32 ||
+                    !lw.ssm_a.data || lw.ssm_a.type != TensorType::F32 ||
+                    !lw.ssm_conv1d.data || lw.ssm_conv1d.type != TensorType::F32 ||
+                    !lw.ssm_norm.data || lw.ssm_norm.type != TensorType::F32 ||
+                    !supported_w(lw.ssm_out)) {
+                    return false;
+                }
+                total_w += aup(2ULL * q35_Hv * sizeof(float)) +
+                           aup(tensor_bytes(lw.ssm_conv1d, q35_conv_ch, desc.ssm_conv_kernel)) +
+                           aup(tensor_bytes(lw.ssm_norm, 1, q35_Sv)) +
+                           aup(tensor_bytes(lw.ssm_out, h, q35_val_dim));
+                n_rec_layers = std::max(n_rec_layers, lw.slot + 1u);
+            } else if (desc.hybrid_lfm2 && lw.is_recurrent) {
                 if (!supported_w(lw.sc_in_proj) || !supported_w(lw.sc_out_proj) ||
                     !lw.sc_conv.data || lw.sc_conv.type != TensorType::F32 || desc.ssm_conv_kernel < 1u || desc.ssm_conv_kernel > 8u) {
                     return false;
@@ -95,14 +150,14 @@
                     (lw.k_norm.data && lw.k_norm.type != TensorType::F32)) {
                     return false;
                 }
-                total_w += aup(tensor_bytes(lw.wq, q_dim, h)) + aup(tensor_bytes(lw.wk, kv_dim, h)) +
+                total_w += aup(tensor_bytes(lw.wq, wq_out_dim, h)) + aup(tensor_bytes(lw.wk, kv_dim, h)) +
                            aup(tensor_bytes(lw.wv, kv_dim, h)) + aup(tensor_bytes(lw.wo, h, q_dim));
-                if (lw.bq.data) total_w += aup(tensor_bytes(lw.bq, 1, q_dim));
+                if (lw.bq.data) total_w += aup(tensor_bytes(lw.bq, 1, wq_out_dim));
                 if (lw.bk.data) total_w += aup(tensor_bytes(lw.bk, 1, kv_dim));
                 if (lw.bv.data) total_w += aup(tensor_bytes(lw.bv, 1, kv_dim));
                 if (lw.q_norm.data) { total_w += aup(tensor_bytes(lw.q_norm, 1, desc.head_dim)); has_any_q_norm = true; }
                 if (lw.k_norm.data) { total_w += aup(tensor_bytes(lw.k_norm, 1, desc.head_dim)); has_any_k_norm = true; }
-                n_attn_layers = std::max(n_attn_layers, (desc.hybrid_lfm2 ? lw.slot : l) + 1u);
+                n_attn_layers = std::max(n_attn_layers, ((desc.hybrid_lfm2 || desc.hybrid_qwen35) ? lw.slot : l) + 1u);
             }
         }
         if (n_attn_layers == 0) n_attn_layers = 1u;
@@ -123,6 +178,7 @@
         g_k_pre_off_    = has_any_k_norm ? alloc_act(bm * kv_dim * sizeof(float)) : g_k_off_;
         g_v_off_        = alloc_act(bm * kv_dim * sizeof(float));
         g_attn_out_off_ = alloc_act(bm * q_dim * sizeof(float));
+        g_pin_map_off_  = is_2zone ? alloc_act(static_cast<VkDeviceSize>(max_seq_len) * sizeof(int16_t)) : g_attn_out_off_;
         g_proj_out_off_ = alloc_act(bm * h * sizeof(float));
         g_post_norm_off_= has_any_post_norm ? alloc_act(bm * h * sizeof(float)) : g_proj_out_off_;
         g_gate_off_     = alloc_act(bm * ffn * sizeof(float));
@@ -133,6 +189,14 @@
         if (desc.hybrid_lfm2) {
             g_bcx_off_    = alloc_act(bm * 3u * h * sizeof(float));
             g_conv_y_off_ = alloc_act(bm * h * sizeof(float));
+        } else if (desc.hybrid_qwen35) {
+            g_q35_qgate_off_ = alloc_act(bm * 2u * q_dim * sizeof(float));
+            g_bcx_off_       = alloc_act(bm * (q35_conv_ch + q35_val_dim) * sizeof(float));
+            g_q35_z_off_     = alloc_act(bm * q35_val_dim * sizeof(float));
+            g_conv_y_off_    = alloc_act(bm * q35_conv_ch * sizeof(float));
+            g_beta_off_      = alloc_act(bm * 2u * q35_Hv * sizeof(float));
+            g_alpha_off_     = alloc_act(bm * q35_Hv * sizeof(float));
+            g_q35_core_off_  = alloc_act(bm * q35_val_dim * sizeof(float));
         }
 
         g_dp4a_ready_ = (has_int_dot_prod_ &&
@@ -151,7 +215,7 @@
             g_xq_total_sz_ = (g_xm_off_ - g_xq_off_) + aup(bm * (max_qd >> 5) * sizeof(float) * 2u);
         }
 
-        const bool k_is_t3 = (desc.kv_quant == PRT_KV_QUANT_TURBO3);
+        const bool k_is_t3 = (desc.kv_quant == PRT_KV_QUANT_TURBO3 || is_2zone);
         const bool v_is_t3 = (k_is_t3 || desc.kv_quant == PRT_KV_QUANT_K8V3);
         const VkDeviceSize k_blk_sz = k_is_t3 ? sizeof(BlockTurbo3) : (desc.kv_is_q4 ? sizeof(BlockQ4_0) : sizeof(BlockQ8_0));
         const VkDeviceSize v_blk_sz = v_is_t3 ? sizeof(BlockTurbo3) : (desc.kv_is_q4 ? sizeof(BlockQ4_0) : sizeof(BlockQ8_0));
@@ -162,21 +226,36 @@
         const VkDeviceSize kv_k_total_bytes = kv_k_layer_bytes * n_attn_layers;
         const VkDeviceSize kv_v_total_bytes = kv_v_layer_bytes * n_attn_layers;
 
+        const uint32_t max_hot_ring = is_2zone ? std::min<uint32_t>(1024u, 2u * max_seq_len) : 0u;
+        const uint32_t max_pin_cap  = is_2zone ? std::min<uint32_t>(512u, max_seq_len) : 0u;
+        const uint32_t quest_pages  = is_2zone ? ((max_seq_len + 15u) / 16u) : 0u;
+        const VkDeviceSize row_f16_bytes = static_cast<VkDeviceSize>(desc.n_kv_heads) * desc.head_dim * sizeof(uint16_t);
+        const VkDeviceSize zone2_layer_bytes = is_2zone
+            ? aup((2ULL * (max_hot_ring + max_pin_cap) + 2ULL * quest_pages) * row_f16_bytes)
+            : 0;
+        const VkDeviceSize zone2_total_bytes = zone2_layer_bytes * n_attn_layers;
+
+        const VkDeviceSize q35_conv_bytes = desc.hybrid_qwen35
+            ? aup(static_cast<VkDeviceSize>(std::max(1u, desc.ssm_conv_kernel - 1u)) * q35_conv_ch * sizeof(float)) : 0;
+        const VkDeviceSize q35_ssm_bytes = desc.hybrid_qwen35
+            ? aup(static_cast<VkDeviceSize>(q35_Hv) * q35_Sv * q35_Sk * sizeof(float)) : 0;
         const VkDeviceSize sc_layer_bytes = desc.hybrid_lfm2
-            ? aup(static_cast<VkDeviceSize>(std::max(1u, desc.ssm_conv_kernel - 1u)) * h * sizeof(float)) : 0;
+            ? aup(static_cast<VkDeviceSize>(std::max(1u, desc.ssm_conv_kernel - 1u)) * h * sizeof(float))
+            : (q35_conv_bytes + q35_ssm_bytes);
         const VkDeviceSize sc_total_bytes = sc_layer_bytes * n_rec_layers;
 
         const VkDeviceSize ds_layer_bytes = (desc.n_deepstack_layers > 0) ? aup(bm * h * sizeof(float)) : 0;
         const VkDeviceSize ds_total_bytes = ds_layer_bytes * desc.n_deepstack_layers;
 
         if (act_cursor > max_storage_buffer_range_ ||
-            kv_k_total_bytes > max_storage_buffer_range_ || kv_v_total_bytes > max_storage_buffer_range_ ||
+            kv_k_layer_bytes > max_storage_buffer_range_ || kv_v_layer_bytes > max_storage_buffer_range_ ||
+            zone2_layer_bytes > max_storage_buffer_range_ ||
             sc_total_bytes > max_storage_buffer_range_ || ds_total_bytes > max_storage_buffer_range_) {
             return false;
         }
         if (gpu_budget_bytes > 0 &&
-            ((kv_k_total_bytes + kv_v_total_bytes) > (gpu_budget_bytes / 2ULL) ||
-             (total_w + act_cursor + kv_k_total_bytes + kv_v_total_bytes + sc_total_bytes + ds_total_bytes) > gpu_budget_bytes)) {
+            ((kv_k_total_bytes + kv_v_total_bytes + zone2_total_bytes) > (gpu_budget_bytes / 2ULL) ||
+             (total_w + act_cursor + kv_k_total_bytes + kv_v_total_bytes + zone2_total_bytes + sc_total_bytes + ds_total_bytes) > gpu_budget_bytes)) {
             return false;
         }
 
@@ -221,6 +300,10 @@
             destroy_llm_graph();
             return false;
         }
+        if (zone2_total_bytes > 0 && !create_host_buffer(graph_2zone_buf_, zone2_total_bytes)) {
+            destroy_llm_graph();
+            return false;
+        }
         if (sc_total_bytes > 0 && !create_host_buffer(graph_sc_state_buf_, sc_total_bytes)) {
             destroy_llm_graph();
             return false;
@@ -231,7 +314,7 @@
         }
 
         // Pre-allocate descriptor pool for ALL layer ops + chunked LM head (+ optional fused dp4a sets) -> 0 updates during decode!
-        const uint32_t sets_per_layer = g_dp4a_ready_ ? 38u : 28u;
+        const uint32_t sets_per_layer = (g_dp4a_ready_ ? 38u : 28u) + (is_2zone ? 3u : 0u) + (desc.hybrid_qwen35 ? 10u : 0u);
         const uint32_t total_sets = desc.n_layers * sets_per_layer + num_out_chunks * (g_dp4a_ready_ ? 2u : 1u) + 4u;
         VkDescriptorPoolSize psz {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, total_sets * 4u};
         VkDescriptorPoolCreateInfo dpci {};
@@ -286,10 +369,20 @@
         const VkDeviceSize x_sz = aup(bm * h * sizeof(float));
         const VkDeviceSize q_sz = aup(bm * q_dim * sizeof(float));
         const VkDeviceSize kv_sz = aup(bm * kv_dim * sizeof(float));
+        const VkDeviceSize pin_map_sz = is_2zone ? aup(static_cast<VkDeviceSize>(max_seq_len) * sizeof(int16_t)) : 0;
+        const VkDeviceSize act_q_to_pin_sz = is_2zone ? ((g_pin_map_off_ - g_q_off_) + pin_map_sz) : 0;
         const VkDeviceSize ffn_sz = aup(bm * ffn * sizeof(float));
         const VkDeviceSize pos_sz = aup(bm * 4u * sizeof(int32_t));
         const VkDeviceSize logit_sz = aup(static_cast<VkDeviceSize>(desc.vocab_size) * sizeof(float));
         const VkDeviceSize bcx_sz = desc.hybrid_lfm2 ? aup(bm * 3u * h * sizeof(float)) : 0;
+        const VkDeviceSize q35_qgate_sz = desc.hybrid_qwen35 ? aup(bm * 2u * q_dim * sizeof(float)) : 0;
+        const VkDeviceSize q35_big_sz   = desc.hybrid_qwen35 ? aup(bm * (q35_conv_ch + q35_val_dim) * sizeof(float)) : 0;
+        const VkDeviceSize q35_z_sz     = desc.hybrid_qwen35 ? aup(bm * q35_val_dim * sizeof(float)) : 0;
+        const VkDeviceSize q35_conv_sz  = desc.hybrid_qwen35 ? aup(bm * q35_conv_ch * sizeof(float)) : 0;
+        const VkDeviceSize q35_beta_sz  = desc.hybrid_qwen35 ? aup(bm * 2u * q35_Hv * sizeof(float)) : 0;
+        const VkDeviceSize q35_alpha_sz = desc.hybrid_qwen35 ? aup(bm * q35_Hv * sizeof(float)) : 0;
+        const VkDeviceSize q35_core_sz  = desc.hybrid_qwen35 ? aup(bm * q35_val_dim * sizeof(float)) : 0;
+        const VkDeviceSize q35_bac_sz   = desc.hybrid_qwen35 ? ((g_q35_core_off_ - g_beta_off_) + q35_core_sz) : 0;
         const VkBuffer ab = graph_act_buf_.buf;
         const VkBuffer db = dummy_buf_.buf;
         const VkDeviceSize ds_sz = dummy_buf_.size;
@@ -347,19 +440,23 @@
         for (uint32_t l = 0; l < desc.n_layers; ++l) {
             const auto& lw = desc.layers[l];
             auto& gl = graph_layers_[l];
-            gl.is_recurrent = (desc.hybrid_lfm2 && lw.is_recurrent) ? 1u : 0u;
-            gl.slot = desc.hybrid_lfm2 ? lw.slot : l;
+            const bool is_hybrid = (desc.hybrid_lfm2 || desc.hybrid_qwen35);
+            gl.is_recurrent = (is_hybrid && lw.is_recurrent) ? 1u : 0u;
+            gl.slot = is_hybrid ? lw.slot : l;
             gl.rope_theta = lw.rope_theta;
 
+            const GraphTensorRef& eff_ffn_norm = desc.hybrid_qwen35 ? lw.post_attn_norm : lw.ffn_norm;
+            const bool has_gemma_post_attn = (!desc.hybrid_qwen35 && lw.post_attn_norm.data != nullptr);
+
             if (!upload_tensor(lw.attn_norm, 1, h, gl.attn_norm) ||
-                !upload_tensor(lw.ffn_norm, 1, h, gl.ffn_norm) ||
+                !upload_tensor(eff_ffn_norm, 1, h, gl.ffn_norm) ||
                 !upload_tensor(lw.w_gate, ffn, h, gl.w_gate) ||
                 !upload_tensor(lw.w_up, ffn, h, gl.w_up) ||
                 !upload_tensor(lw.w_down, h, ffn, gl.w_down)) {
                 destroy_llm_graph();
                 return false;
             }
-            if (lw.post_attn_norm.data && !upload_tensor(lw.post_attn_norm, 1, h, gl.post_attn_norm)) {
+            if (has_gemma_post_attn && !upload_tensor(lw.post_attn_norm, 1, h, gl.post_attn_norm)) {
                 destroy_llm_graph();
                 return false;
             }
@@ -371,7 +468,85 @@
             write_ds(gl.ds_attn_norm, ab, g_x_off_, x_sz, slab_buf(gl.attn_norm), gl.attn_norm.offset, gl.attn_norm.range,
                      db, 0, ds_sz, ab, g_x_norm_off_, x_sz);
 
-            if (gl.is_recurrent) {
+            if (desc.hybrid_qwen35 && gl.is_recurrent) {
+                gl.sc_state_off    = sc_layer_bytes * gl.slot;
+                gl.sc_state_range  = q35_conv_bytes;
+                gl.ssm_state_off   = gl.sc_state_off + q35_conv_bytes;
+                gl.ssm_state_range = q35_ssm_bytes;
+                gl.q35_merged_qkvz = (lw.ssm_qkv_gate.data != nullptr);
+                gl.q35_merged_ba   = (lw.ssm_beta_alpha.data != nullptr);
+
+                if (gl.q35_merged_qkvz) {
+                    if (!upload_tensor(lw.ssm_qkv_gate, q35_conv_ch + q35_val_dim, h, gl.ssm_qkv_gate)) { destroy_llm_graph(); return false; }
+                    gl.ds_q35_qkv = next_ds();
+                    write_ds(gl.ds_q35_qkv, slab_buf(gl.ssm_qkv_gate), gl.ssm_qkv_gate.offset, gl.ssm_qkv_gate.range,
+                             ab, g_x_norm_off_, x_sz, ab, g_bcx_off_, q35_big_sz, db, 0, ds_sz);
+                } else {
+                    if (!upload_tensor(lw.ssm_qkv, q35_conv_ch, h, gl.ssm_qkv) ||
+                        !upload_tensor(lw.ssm_z, q35_val_dim, h, gl.ssm_z)) {
+                        destroy_llm_graph();
+                        return false;
+                    }
+                    gl.ds_q35_qkv = next_ds();
+                    write_ds(gl.ds_q35_qkv, slab_buf(gl.ssm_qkv), gl.ssm_qkv.offset, gl.ssm_qkv.range,
+                             ab, g_x_norm_off_, x_sz, ab, g_bcx_off_, q35_big_sz, db, 0, ds_sz);
+                    gl.ds_q35_z = next_ds();
+                    write_ds(gl.ds_q35_z, slab_buf(gl.ssm_z), gl.ssm_z.offset, gl.ssm_z.range,
+                             ab, g_x_norm_off_, x_sz, ab, g_q35_z_off_, q35_z_sz, db, 0, ds_sz);
+                }
+
+                if (gl.q35_merged_ba) {
+                    if (!upload_tensor(lw.ssm_beta_alpha, 2u * q35_Hv, h, gl.ssm_beta_alpha)) { destroy_llm_graph(); return false; }
+                    gl.ds_q35_beta = next_ds();
+                    write_ds(gl.ds_q35_beta, slab_buf(gl.ssm_beta_alpha), gl.ssm_beta_alpha.offset, gl.ssm_beta_alpha.range,
+                             ab, g_x_norm_off_, x_sz, ab, g_beta_off_, q35_beta_sz, db, 0, ds_sz);
+                } else {
+                    if (!upload_tensor(lw.ssm_beta, q35_Hv, h, gl.ssm_beta) ||
+                        !upload_tensor(lw.ssm_alpha, q35_Hv, h, gl.ssm_alpha)) {
+                        destroy_llm_graph();
+                        return false;
+                    }
+                    gl.ds_q35_beta = next_ds();
+                    write_ds(gl.ds_q35_beta, slab_buf(gl.ssm_beta), gl.ssm_beta.offset, gl.ssm_beta.range,
+                             ab, g_x_norm_off_, x_sz, ab, g_beta_off_, q35_beta_sz, db, 0, ds_sz);
+                    gl.ds_q35_alpha = next_ds();
+                    write_ds(gl.ds_q35_alpha, slab_buf(gl.ssm_alpha), gl.ssm_alpha.offset, gl.ssm_alpha.range,
+                             ab, g_x_norm_off_, x_sz, ab, g_alpha_off_, q35_alpha_sz, db, 0, ds_sz);
+                }
+
+                std::vector<float> dt_a_concat(2u * q35_Hv);
+                std::memcpy(dt_a_concat.data(),          lw.ssm_dt_bias.data, q35_Hv * sizeof(float));
+                std::memcpy(dt_a_concat.data() + q35_Hv, lw.ssm_a.data,       q35_Hv * sizeof(float));
+                if (!upload_raw(dt_a_concat.data(), 2ULL * q35_Hv * sizeof(float), TensorType::F32, gl.ssm_dt_a) ||
+                    !upload_tensor(lw.ssm_conv1d, q35_conv_ch, desc.ssm_conv_kernel, gl.ssm_conv1d) ||
+                    !upload_tensor(lw.ssm_norm, 1, q35_Sv, gl.ssm_norm) ||
+                    !upload_tensor(lw.ssm_out, h, q35_val_dim, gl.ssm_out)) {
+                    destroy_llm_graph();
+                    return false;
+                }
+
+                gl.ds_q35_convl2 = next_ds();
+                write_ds(gl.ds_q35_convl2, ab, g_bcx_off_, q35_big_sz,
+                         slab_buf(gl.ssm_conv1d), gl.ssm_conv1d.offset, gl.ssm_conv1d.range,
+                         graph_sc_state_buf_.buf, gl.sc_state_off, gl.sc_state_range,
+                         ab, g_conv_y_off_, q35_conv_sz);
+
+                gl.ds_q35_dmulti = next_ds();
+                write_ds(gl.ds_q35_dmulti, ab, g_conv_y_off_, q35_conv_sz,
+                         ab, g_beta_off_, q35_bac_sz,
+                         slab_buf(gl.ssm_dt_a), gl.ssm_dt_a.offset, gl.ssm_dt_a.range,
+                         graph_sc_state_buf_.buf, gl.ssm_state_off, gl.ssm_state_range);
+
+                gl.ds_q35_gnorm = next_ds();
+                write_ds(gl.ds_q35_gnorm, ab, g_q35_core_off_, q35_core_sz,
+                         ab, gl.q35_merged_qkvz ? g_bcx_off_ : g_q35_z_off_, gl.q35_merged_qkvz ? q35_big_sz : q35_z_sz,
+                         slab_buf(gl.ssm_norm), gl.ssm_norm.offset, gl.ssm_norm.range,
+                         db, 0, ds_sz);
+
+                gl.ds_q35_out = next_ds();
+                write_ds(gl.ds_q35_out, slab_buf(gl.ssm_out), gl.ssm_out.offset, gl.ssm_out.range,
+                         ab, g_q35_core_off_, q35_core_sz, ab, g_proj_out_off_, x_sz, db, 0, ds_sz);
+            } else if (gl.is_recurrent) {
                 gl.sc_state_off = sc_layer_bytes * gl.slot;
                 gl.sc_state_range = sc_layer_bytes;
                 if (!upload_tensor(lw.sc_in_proj, 3u * h, h, gl.sc_in_proj) ||
@@ -396,14 +571,14 @@
                 gl.kv_layer_range   = kv_k_layer_bytes;
                 gl.kv_v_layer_off   = kv_v_layer_bytes * gl.slot;
                 gl.kv_v_layer_range = kv_v_layer_bytes;
-                if (!upload_tensor(lw.wq, q_dim, h, gl.wq) ||
+                if (!upload_tensor(lw.wq, wq_out_dim, h, gl.wq) ||
                     !upload_tensor(lw.wk, kv_dim, h, gl.wk) ||
                     !upload_tensor(lw.wv, kv_dim, h, gl.wv) ||
                     !upload_tensor(lw.wo, h, q_dim, gl.wo)) {
                     destroy_llm_graph();
                     return false;
                 }
-                if (lw.bq.data && !upload_tensor(lw.bq, 1, q_dim, gl.bq)) { destroy_llm_graph(); return false; }
+                if (lw.bq.data && !upload_tensor(lw.bq, 1, wq_out_dim, gl.bq)) { destroy_llm_graph(); return false; }
                 if (lw.bk.data && !upload_tensor(lw.bk, 1, kv_dim, gl.bk)) { destroy_llm_graph(); return false; }
                 if (lw.bv.data && !upload_tensor(lw.bv, 1, kv_dim, gl.bv)) { destroy_llm_graph(); return false; }
                 if (lw.q_norm.data && !upload_tensor(lw.q_norm, 1, desc.head_dim, gl.q_norm)) { destroy_llm_graph(); return false; }
@@ -411,15 +586,23 @@
 
                 const VkDeviceSize q_dst_off = gl.q_norm.valid() ? g_q_pre_off_ : g_q_off_;
                 const VkDeviceSize k_dst_off = gl.k_norm.valid() ? g_k_pre_off_ : g_k_off_;
+                const VkDeviceSize wq_dst_off = desc.hybrid_qwen35 ? g_q35_qgate_off_ : q_dst_off;
+                const VkDeviceSize wq_dst_sz  = desc.hybrid_qwen35 ? q35_qgate_sz     : q_sz;
                 gl.ds_wq = next_ds();
-                write_ds(gl.ds_wq, slab_buf(gl.wq), gl.wq.offset, gl.wq.range, ab, g_x_norm_off_, x_sz, ab, q_dst_off, q_sz, db, 0, ds_sz);
+                write_ds(gl.ds_wq, slab_buf(gl.wq), gl.wq.offset, gl.wq.range, ab, g_x_norm_off_, x_sz, ab, wq_dst_off, wq_dst_sz, db, 0, ds_sz);
                 gl.ds_wk = next_ds();
                 write_ds(gl.ds_wk, slab_buf(gl.wk), gl.wk.offset, gl.wk.range, ab, g_x_norm_off_, x_sz, ab, k_dst_off, kv_sz, db, 0, ds_sz);
                 gl.ds_wv = next_ds();
                 write_ds(gl.ds_wv, slab_buf(gl.wv), gl.wv.offset, gl.wv.range, ab, g_x_norm_off_, x_sz, ab, g_v_off_, kv_sz, db, 0, ds_sz);
                 if (gl.bq.valid()) {
                     gl.ds_bq = next_ds();
-                    write_ds(gl.ds_bq, slab_buf(gl.bq), gl.bq.offset, gl.bq.range, db, 0, ds_sz, db, 0, ds_sz, ab, q_dst_off, q_sz);
+                    write_ds(gl.ds_bq, slab_buf(gl.bq), gl.bq.offset, gl.bq.range, db, 0, ds_sz, db, 0, ds_sz, ab, wq_dst_off, wq_dst_sz);
+                }
+                if (desc.hybrid_qwen35) {
+                    gl.ds_q35_deint_q = next_ds();
+                    write_ds(gl.ds_q35_deint_q, ab, g_q35_qgate_off_, q35_qgate_sz, db, 0, ds_sz, db, 0, ds_sz, ab, q_dst_off, q_sz);
+                    gl.ds_q35_mul_sig = next_ds();
+                    write_ds(gl.ds_q35_mul_sig, ab, g_q35_qgate_off_, q35_qgate_sz, db, 0, ds_sz, db, 0, ds_sz, ab, g_attn_out_off_, q_sz);
                 }
                 if (gl.bk.valid()) {
                     gl.ds_bk = next_ds();
@@ -455,6 +638,23 @@
                 write_ds(gl.ds_gqa, graph_kv_k_buf_.buf, gl.kv_layer_off, gl.kv_layer_range,
                          graph_kv_v_buf_.buf, gl.kv_v_layer_off, gl.kv_v_layer_range,
                          ab, g_q_off_, q_sz, ab, g_attn_out_off_, q_sz);
+                if (is_2zone) {
+                    gl.zone2_layer_off   = zone2_layer_bytes * gl.slot;
+                    gl.zone2_layer_range = zone2_layer_bytes;
+                    gl.ds_2zone_store = next_ds();
+                    write_ds(gl.ds_2zone_store, ab, g_k_off_, kv_sz, ab, g_v_off_, kv_sz,
+                             ab, g_pin_map_off_, pin_map_sz,
+                             graph_2zone_buf_.buf, gl.zone2_layer_off, gl.zone2_layer_range);
+                    gl.ds_quest_upd = next_ds();
+                    write_ds(gl.ds_quest_upd, graph_kv_k_buf_.buf, gl.kv_layer_off, gl.kv_layer_range,
+                             db, 0, ds_sz, db, 0, ds_sz,
+                             graph_2zone_buf_.buf, gl.zone2_layer_off, gl.zone2_layer_range);
+                    gl.ds_gqa_2zone = next_ds();
+                    write_ds(gl.ds_gqa_2zone, graph_kv_k_buf_.buf, gl.kv_layer_off, gl.kv_layer_range,
+                             graph_kv_v_buf_.buf, gl.kv_v_layer_off, gl.kv_v_layer_range,
+                             graph_2zone_buf_.buf, gl.zone2_layer_off, gl.zone2_layer_range,
+                             ab, g_q_off_, act_q_to_pin_sz);
+                }
                 gl.ds_wo = next_ds();
                 write_ds(gl.ds_wo, slab_buf(gl.wo), gl.wo.offset, gl.wo.range, ab, g_attn_out_off_, q_sz, ab, g_proj_out_off_, x_sz, db, 0, ds_sz);
             }
@@ -505,10 +705,12 @@
                     gl.ds_attn_norm_q8 = next_ds();
                     write_ds(gl.ds_attn_norm_q8, ab, g_x_off_, x_sz, slab_buf(gl.attn_norm), gl.attn_norm.offset, gl.attn_norm.range,
                              db, 0, ds_sz, ab, g_xq_off_, g_xq_total_sz_);
-                    const VkDeviceSize q_dp4a_dst = gl.q_norm.valid() ? g_q_pre_off_ : g_q_off_;
-                    const VkDeviceSize k_dp4a_dst = gl.k_norm.valid() ? g_k_pre_off_ : g_k_off_;
+                    const VkDeviceSize q_dp4a_dst  = gl.q_norm.valid() ? g_q_pre_off_ : g_q_off_;
+                    const VkDeviceSize k_dp4a_dst  = gl.k_norm.valid() ? g_k_pre_off_ : g_k_off_;
+                    const VkDeviceSize wq_dp4a_dst = desc.hybrid_qwen35 ? g_q35_qgate_off_ : q_dp4a_dst;
+                    const VkDeviceSize wq_dp4a_sz  = desc.hybrid_qwen35 ? q35_qgate_sz     : q_sz;
                     gl.ds_wq_dp4a = next_ds();
-                    write_ds(gl.ds_wq_dp4a, slab_buf(gl.wq), gl.wq.offset, gl.wq.range, ab, g_xq_off_, xq_h_sz, ab, q_dp4a_dst, q_sz, ab, g_xm_off_, xm_h_sz);
+                    write_ds(gl.ds_wq_dp4a, slab_buf(gl.wq), gl.wq.offset, gl.wq.range, ab, g_xq_off_, xq_h_sz, ab, wq_dp4a_dst, wq_dp4a_sz, ab, g_xm_off_, xm_h_sz);
                     gl.ds_wk_dp4a = next_ds();
                     write_ds(gl.ds_wk_dp4a, slab_buf(gl.wk), gl.wk.offset, gl.wk.range, ab, g_xq_off_, xq_h_sz, ab, k_dp4a_dst, kv_sz, ab, g_xm_off_, xm_h_sz);
                     gl.ds_wv_dp4a = next_ds();
@@ -562,6 +764,17 @@
         graph_max_batch_ = static_cast<uint32_t>(bm);
         graph_ds_layer_bytes_ = ds_layer_bytes;
         graph_sc_total_bytes_ = sc_total_bytes;
+        graph_n_attn_layers_ = n_attn_layers;
+        graph_n_rec_layers_ = n_rec_layers;
+        graph_q35_conv_bytes_ = q35_conv_bytes;
+        graph_q35_ssm_bytes_ = q35_ssm_bytes;
+        graph_hot_ring_cap_ = max_hot_ring;
+        graph_pin_fp16_cap_ = max_pin_cap;
+        graph_quest_pages_ = quest_pages;
+        graph_kv_k_layer_bytes_ = kv_k_layer_bytes;
+        graph_kv_v_layer_bytes_ = kv_v_layer_bytes;
+        graph_zone2_layer_bytes_ = zone2_layer_bytes;
+        graph_host_kv_dirty_ = false;
         graph_kv_owner_ = nullptr;
         graph_ready_ = true;
         return true;
@@ -575,30 +788,58 @@
             grp.start_pos + grp.batch_m > graph_max_seq_) {
             return false;
         }
+        const bool is_2zone = (gd_.kv_quant == PRT_KV_QUANT_TURBO3_2ZONE);
+        if (is_2zone && (!grp.kv_cache->has_hot_ring() ||
+                         grp.kv_cache->hot_ring_capacity() > graph_hot_ring_cap_ ||
+                         grp.kv_cache->pinned_fp16_capacity() > graph_pin_fp16_cap_)) {
+            return false;
+        }
         std::lock_guard<std::mutex> lk(gpu_mu_);
         if (!graph_ready_ || !gpu_usable()) return false;
 
         if (grp.start_pos == 0) {
             graph_kv_owner_ = grp.kv_cache;
-            if (gd_.hybrid_lfm2 && graph_sc_state_buf_.mapped && graph_sc_total_bytes_ > 0) {
+            graph_host_kv_dirty_ = false;
+            if ((gd_.hybrid_lfm2 || gd_.hybrid_qwen35) && graph_sc_state_buf_.mapped && graph_sc_total_bytes_ > 0) {
                 std::memset(graph_sc_state_buf_.mapped, 0, static_cast<size_t>(graph_sc_total_bytes_));
                 flush_buffer(graph_sc_state_buf_, 0, graph_sc_total_bytes_);
             }
-        } else if (graph_kv_owner_ != grp.kv_cache) {
-            return false;
+            if (is_2zone && graph_act_buf_.mapped && grp.kv_cache->raw_pos_to_pin()) {
+                const VkDeviceSize pmap_b = static_cast<VkDeviceSize>(
+                    std::min<uint32_t>(graph_max_seq_, grp.kv_cache->max_seq_len())) * sizeof(int16_t);
+                std::memcpy(static_cast<uint8_t*>(graph_act_buf_.mapped) + g_pin_map_off_,
+                            grp.kv_cache->raw_pos_to_pin(), static_cast<size_t>(pmap_b));
+                flush_buffer(graph_act_buf_, g_pin_map_off_, pmap_b);
+            }
+        } else if (graph_kv_owner_ != grp.kv_cache || graph_host_kv_dirty_) {
+            upload_host_kv_to_gpu_locked(*grp.kv_cache, grp.start_pos);
+            graph_kv_owner_ = grp.kv_cache;
+            graph_host_kv_dirty_ = false;
         }
 
         const bool use_sparse_head = (grp.out_logits && grp.active_logit_rows && grp.num_active_logit_rows > 0 &&
                                       grp.num_active_logit_rows * 8u < gd_.vocab_size);
         for (uint32_t off = 0; off < grp.batch_m; off += graph_max_batch_) {
             const uint32_t chunk_m = std::min(graph_max_batch_, grp.batch_m - off);
+            const uint32_t c_start = grp.start_pos + off;
             const bool is_last = (off + chunk_m == grp.batch_m);
+            const bool chunk_use_imrope = gd_.use_imrope || (grp.pos_4d != nullptr);
             uint32_t local_pos[256];
-            if (!gd_.use_imrope) {
+            if (!chunk_use_imrope) {
                 for (uint32_t i = 0; i < chunk_m; ++i) {
                     local_pos[i] = grp.pos_4d
                         ? static_cast<uint32_t>(grp.pos_4d[static_cast<size_t>(off + i) * 4u])
                         : (grp.rope_base + off + i);
+                }
+            }
+            if (is_2zone) {
+                grp.kv_cache->prepare_hot_ring_gpu_write(c_start, chunk_m);
+                if (graph_act_buf_.mapped && grp.kv_cache->raw_pos_to_pin()) {
+                    const VkDeviceSize p_off = g_pin_map_off_ + static_cast<VkDeviceSize>(c_start) * sizeof(int16_t);
+                    const VkDeviceSize p_len = static_cast<VkDeviceSize>(chunk_m) * sizeof(int16_t);
+                    std::memcpy(static_cast<uint8_t*>(graph_act_buf_.mapped) + p_off,
+                                grp.kv_cache->raw_pos_to_pin() + c_start, static_cast<size_t>(p_len));
+                    flush_buffer(graph_act_buf_, p_off, p_len);
                 }
             }
             const int32_t* chunk_pos4d = grp.pos_4d ? (grp.pos_4d + static_cast<size_t>(off) * 4u) : nullptr;
@@ -628,13 +869,14 @@
             if (!forward_llm_graph_chunk_locked(
                     grp.input_embeds + static_cast<size_t>(off) * gd_.hidden_dim,
                     chunk_m,
-                    grp.start_pos + off,
-                    gd_.use_imrope ? nullptr : local_pos,
+                    c_start,
+                    chunk_use_imrope ? nullptr : local_pos,
                     chunk_pos4d,
                     grp.rope_base + off,
                     chunk_ds_layers,
                     (is_last && !use_sparse_head) ? grp.out_logits : nullptr,
-                    (is_last && use_sparse_head) ? sparse_norm_buf_.data() : nullptr)) {
+                    (is_last && use_sparse_head) ? sparse_norm_buf_.data() : nullptr,
+                    grp.kv_cache)) {
                 graph_kv_owner_ = nullptr;
                 return false;
             }
@@ -672,7 +914,7 @@
         float* out_last_norm = nullptr
     ) override {
         if (!graph_ready_ || !gpu_usable() || !input_embeds || !pos_ids || batch_m == 0 ||
-            gd_.hybrid_lfm2 || gd_.use_imrope ||
+            gd_.hybrid_lfm2 || gd_.hybrid_qwen35 || gd_.use_imrope ||
             graph_max_batch_ == 0 || start_pos + batch_m > graph_max_seq_) {
             return false;
         }
@@ -697,7 +939,8 @@
                     pos_ids[off],
                     0u,
                     is_last ? out_last_logits : nullptr,
-                    is_last ? out_last_norm : nullptr)) {
+                    is_last ? out_last_norm : nullptr,
+                    nullptr)) {
                 graph_kv_owner_ = nullptr;
                 return false;
             }
@@ -714,7 +957,8 @@
         uint32_t rope_base,
         uint32_t active_ds_layers,
         float* out_last_logits,
-        float* out_last_norm
+        float* out_last_norm,
+        const QuantizedKVCache* kv_cache_2z = nullptr
     ) {
         if (!gpu_usable()) return false;
 
@@ -732,7 +976,8 @@
         auto* act_base = static_cast<uint8_t*>(graph_act_buf_.mapped);
         std::memcpy(act_base + g_x_off_, input_embeds, static_cast<size_t>(x_bytes));
         flush_buffer(graph_act_buf_, g_x_off_, x_bytes);
-        if (gd_.use_imrope && pos_4d) {
+        const bool use_imrope_chunk = (gd_.use_imrope || pos_4d != nullptr) && (pipe_imrope_ != VK_NULL_HANDLE);
+        if (use_imrope_chunk && pos_4d) {
             const VkDeviceSize p4_bytes = static_cast<VkDeviceSize>(batch_m) * 4u * sizeof(int32_t);
             std::memcpy(act_base + g_pos_off_, pos_4d, static_cast<size_t>(p4_bytes));
             flush_buffer(graph_act_buf_, g_pos_off_, p4_bytes);
@@ -832,13 +1077,14 @@
             fn_.cmd_dispatch(cmd_buf_, (total + 127u) / 128u, 1, 1);
         };
         auto emit_rope = [&](VkDescriptorSet ds, uint32_t n_heads_r, float layer_theta) {
-            if (gd_.use_imrope) {
+            if (use_imrope_chunk) {
                 const uint32_t rdims = gd_.rope_dims > 0u ? gd_.rope_dims : gd_.head_dim;
                 const uint32_t pairs = batch_m * n_heads_r * (rdims >> 1);
                 ImRopePushHost pc {batch_m, n_heads_r, gd_.head_dim, rdims, layer_theta,
                                    pos_4d ? 1u : 0u, rope_base,
                                    gd_.mrope_sections[0], gd_.mrope_sections[1],
-                                   gd_.mrope_sections[2], gd_.mrope_sections[3]};
+                                   gd_.mrope_sections[2], gd_.mrope_sections[3],
+                                   gd_.rope_scaling_type, gd_.rope_scaling_factor, gd_.rope_orig_ctx};
                 fn_.cmd_bind_pipe(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_imrope_);
                 fn_.cmd_bind_ds(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 1, &ds, 0, nullptr);
                 fn_.cmd_push_consts(cmd_buf_, pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
@@ -856,12 +1102,13 @@
             }
         };
 
+        const bool is_2zone = (gd_.kv_quant == PRT_KV_QUANT_TURBO3_2ZONE);
         const uint32_t kv_mode = (gd_.kv_quant == PRT_KV_QUANT_K8V3) ? 3u
-                               : ((gd_.kv_quant == PRT_KV_QUANT_TURBO3) ? 2u : (gd_.kv_is_q4 ? 1u : 0u));
+                               : ((gd_.kv_quant == PRT_KV_QUANT_TURBO3 || is_2zone) ? 2u : (gd_.kv_is_q4 ? 1u : 0u));
         VkPipeline kv_wr_pipe = (kv_mode >= 2u) ? pipe_kv_write_t3_ : (gd_.kv_is_q4 ? pipe_kv_write_q4_ : pipe_kv_write_);
         VkPipeline gqa_pipe   = (pipe_gqa_sg_ != VK_NULL_HANDLE && gd_.head_dim <= 256u) ? pipe_gqa_sg_ : pipe_gqa_;
 
-        bool contiguous_pos = (!gd_.use_imrope && pos_ids != nullptr);
+        bool contiguous_pos = (!use_imrope_chunk && pos_ids != nullptr);
         if (contiguous_pos) {
             for (uint32_t i = 0; i < batch_m; ++i) {
                 if (pos_ids[i] != start_pos + i) { contiguous_pos = false; break; }
@@ -892,7 +1139,77 @@
                 emit_bar();
             }
 
-            if (gl.is_recurrent) {
+            if (gd_.hybrid_qwen35 && gl.is_recurrent) {
+                norm_ready = false;
+                norm_q8_ready = false;
+                const uint32_t Hk = gd_.ssm_n_k_heads;
+                const uint32_t Hv = gd_.ssm_n_v_heads;
+                const uint32_t Sk = gd_.ssm_head_k_dim;
+                const uint32_t Sv = gd_.ssm_head_v_dim;
+                const uint32_t conv_ch = 2u * Hk * Sk + Hv * Sv;
+                const uint32_t val_dim = Hv * Sv;
+
+                if (gl.q35_merged_qkvz) {
+                    emit_lin(gl.ds_q35_qkv, gl.ssm_qkv_gate.type, batch_m, conv_ch + val_dim, h, 0u);
+                } else {
+                    emit_lin(gl.ds_q35_qkv, gl.ssm_qkv.type, batch_m, conv_ch, h, 0u);
+                    emit_lin(gl.ds_q35_z,   gl.ssm_z.type,   batch_m, val_dim, h, 0u);
+                }
+                if (gl.q35_merged_ba) {
+                    emit_lin(gl.ds_q35_beta, gl.ssm_beta_alpha.type, batch_m, 2u * Hv, h, 0u);
+                } else {
+                    emit_lin(gl.ds_q35_beta,  gl.ssm_beta.type,  batch_m, Hv, h, 0u);
+                    emit_lin(gl.ds_q35_alpha, gl.ssm_alpha.type, batch_m, Hv, h, 0u);
+                }
+                emit_bar();
+
+                {
+                    Q35ConvL2PushHost cl2 {
+                        batch_m, conv_ch, gd_.ssm_conv_kernel, Hk, Hv, Sk, Sv,
+                        gl.q35_merged_qkvz ? (conv_ch + val_dim) : conv_ch, gd_.rms_eps
+                    };
+                    fn_.cmd_bind_pipe(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_q35_convl2_);
+                    fn_.cmd_bind_ds(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 1, &gl.ds_q35_convl2, 0, nullptr);
+                    fn_.cmd_push_consts(cmd_buf_, pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(cl2), &cl2);
+                    fn_.cmd_dispatch(cmd_buf_, 2u * Hk + Hv, 1, 1);
+                }
+                emit_bar();
+
+                {
+                    const uint32_t alpha_w_off = gl.q35_merged_ba
+                        ? Hv
+                        : static_cast<uint32_t>((g_alpha_off_ - g_beta_off_) >> 2);
+                    const uint32_t core_w_off  = static_cast<uint32_t>((g_q35_core_off_ - g_beta_off_) >> 2);
+                    Q35DeltaPushHost dp {
+                        batch_m, conv_ch, Hk, Hv, Sk, Sv,
+                        gl.q35_merged_ba ? (2u * Hv) : Hv,
+                        alpha_w_off, core_w_off,
+                        1.0f / std::sqrt(static_cast<float>(Sv))
+                    };
+                    fn_.cmd_bind_pipe(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_q35_dmulti_);
+                    fn_.cmd_bind_ds(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 1, &gl.ds_q35_dmulti, 0, nullptr);
+                    fn_.cmd_push_consts(cmd_buf_, pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(dp), &dp);
+                    fn_.cmd_dispatch(cmd_buf_, val_dim, 1, 1);
+                }
+                emit_bar();
+
+                {
+                    Q35GatedNormPushHost gnp {
+                        batch_m, Hv, Sv,
+                        gl.q35_merged_qkvz ? (conv_ch + val_dim) : val_dim,
+                        gl.q35_merged_qkvz ? conv_ch : 0u,
+                        0u, gd_.rms_eps
+                    };
+                    fn_.cmd_bind_pipe(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_q35_gnorm_);
+                    fn_.cmd_bind_ds(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 1, &gl.ds_q35_gnorm, 0, nullptr);
+                    fn_.cmd_push_consts(cmd_buf_, pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(gnp), &gnp);
+                    fn_.cmd_dispatch(cmd_buf_, batch_m * Hv, 1, 1);
+                }
+                emit_bar();
+
+                emit_lin(gl.ds_q35_out, gl.ssm_out.type, batch_m, h, val_dim, 0u);
+                emit_bar();
+            } else if (gl.is_recurrent) {
                 norm_ready = false;
                 norm_q8_ready = false;
                 emit_lin(gl.ds_sc_in, gl.sc_in_proj.type, batch_m, 3u * h, h, 0u);
@@ -908,12 +1225,13 @@
                 emit_lin(gl.ds_sc_out, gl.sc_out_proj.type, batch_m, h, h, 0u);
                 emit_bar();
             } else {
+                const uint32_t wq_out_d = gd_.hybrid_qwen35 ? (2u * q_dim) : q_dim;
                 if (layer_dp4a_qkv && norm_q8_ready) {
-                    emit_lin_dp4a(gl.ds_wq_dp4a, gl.wq.type, batch_m, q_dim, h, 0u);
+                    emit_lin_dp4a(gl.ds_wq_dp4a, gl.wq.type, batch_m, wq_out_d, h, 0u);
                     emit_lin_dp4a(gl.ds_wk_dp4a, gl.wk.type, batch_m, kv_dim, h, 0u);
                     emit_lin_dp4a(gl.ds_wv_dp4a, gl.wv.type, batch_m, kv_dim, h, 0u);
                 } else {
-                    emit_lin(gl.ds_wq, gl.wq.type, batch_m, q_dim, h, 0u);
+                    emit_lin(gl.ds_wq, gl.wq.type, batch_m, wq_out_d, h, 0u);
                     emit_lin(gl.ds_wk, gl.wk.type, batch_m, kv_dim, h, 0u);
                     emit_lin(gl.ds_wv, gl.wv.type, batch_m, kv_dim, h, 0u);
                 }
@@ -922,9 +1240,17 @@
                 emit_bar();
 
                 if (gl.bq.valid() || gl.bk.valid() || gl.bv.valid()) {
-                    if (gl.bq.valid()) emit_add(gl.ds_bq, batch_m * q_dim, q_dim, 1.0f);
+                    if (gl.bq.valid()) emit_add(gl.ds_bq, batch_m * wq_out_d, wq_out_d, 1.0f);
                     if (gl.bk.valid()) emit_add(gl.ds_bk, batch_m * kv_dim, kv_dim, 1.0f);
                     if (gl.bv.valid()) emit_add(gl.ds_bv, batch_m * kv_dim, kv_dim, 1.0f);
+                    emit_bar();
+                }
+                if (gd_.hybrid_qwen35) {
+                    MulSigInterleavedPushHost mp0 {batch_m, gd_.n_heads, gd_.head_dim, 0u};
+                    fn_.cmd_bind_pipe(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_mul_sig_ig_);
+                    fn_.cmd_bind_ds(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 1, &gl.ds_q35_deint_q, 0, nullptr);
+                    fn_.cmd_push_consts(cmd_buf_, pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(mp0), &mp0);
+                    fn_.cmd_dispatch(cmd_buf_, (batch_m * q_dim + 63u) / 64u, 1, 1);
                     emit_bar();
                 }
                 if (gl.q_norm.valid() || gl.k_norm.valid()) {
@@ -966,9 +1292,48 @@
                         fn_.cmd_dispatch(cmd_buf_, (pairs + 63u) / 64u, 1, 1);
                     }
                     emit_bar();
+
+                    if (is_2zone && kv_cache_2z) {
+                        const uint32_t p_first = start_pos >> 4;
+                        const uint32_t p_last  = (start_pos + batch_m - 1u) >> 4;
+                        const uint32_t n_pages = p_last - p_first + 1u;
+                        TwoZoneWritePushHost tw0 {
+                            0u, batch_m, start_pos, gd_.n_kv_heads, gd_.head_dim,
+                            kv_cache_2z->hot_ring_capacity(), kv_cache_2z->pinned_fp16_capacity(),
+                            p_first, n_pages, 0u
+                        };
+                        fn_.cmd_bind_pipe(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_kv_2zone_quest_);
+                        fn_.cmd_bind_ds(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 1, &gl.ds_2zone_store, 0, nullptr);
+                        fn_.cmd_push_consts(cmd_buf_, pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(tw0), &tw0);
+                        fn_.cmd_dispatch(cmd_buf_, gd_.n_kv_heads, batch_m, 1);
+
+                        TwoZoneWritePushHost tw1 = tw0;
+                        tw1.mode = 1u;
+                        fn_.cmd_bind_ds(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 1, &gl.ds_quest_upd, 0, nullptr);
+                        fn_.cmd_push_consts(cmd_buf_, pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(tw1), &tw1);
+                        fn_.cmd_dispatch(cmd_buf_, n_pages, gd_.n_kv_heads, 1);
+                        emit_bar();
+                    }
                 }
 
-                {
+                if (is_2zone && kv_cache_2z) {
+                    Gqa2ZonePushHost g2p {
+                        batch_m, start_pos, gd_.n_heads, gd_.n_kv_heads, gd_.head_dim,
+                        kv_cache_2z->hot_window_tokens(),
+                        kv_cache_2z->hot_ring_capacity(),
+                        kv_cache_2z->pinned_fp16_capacity(),
+                        kv_cache_2z->hot_valid_floor(),
+                        kv_cache_2z->hot_max_written_end(),
+                        kv_cache_2z->has_quest_bounds() ? kv_cache_2z->quest_far_page_budget() : 0u,
+                        static_cast<uint32_t>((g_attn_out_off_ - g_q_off_) >> 2),
+                        static_cast<uint32_t>((g_pin_map_off_ - g_q_off_) >> 2),
+                        attn_scale
+                    };
+                    fn_.cmd_bind_pipe(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_gqa_2zone_);
+                    fn_.cmd_bind_ds(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 1, &gl.ds_gqa_2zone, 0, nullptr);
+                    fn_.cmd_push_consts(cmd_buf_, pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(g2p), &g2p);
+                    fn_.cmd_dispatch(cmd_buf_, gd_.n_heads, batch_m, 1);
+                } else {
                     AttnPushHost ap {batch_m, start_pos, gd_.n_heads, gd_.n_kv_heads, gd_.head_dim, bph, attn_scale, kv_mode};
                     fn_.cmd_bind_pipe(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, gqa_pipe);
                     fn_.cmd_bind_ds(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 1, &gl.ds_gqa, 0, nullptr);
@@ -976,6 +1341,15 @@
                     fn_.cmd_dispatch(cmd_buf_, gd_.n_heads, batch_m, 1);
                 }
                 emit_bar();
+
+                if (gd_.hybrid_qwen35) {
+                    MulSigInterleavedPushHost mp1 {batch_m, gd_.n_heads, gd_.head_dim, 1u};
+                    fn_.cmd_bind_pipe(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_mul_sig_ig_);
+                    fn_.cmd_bind_ds(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 1, &gl.ds_q35_mul_sig, 0, nullptr);
+                    fn_.cmd_push_consts(cmd_buf_, pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(mp1), &mp1);
+                    fn_.cmd_dispatch(cmd_buf_, (batch_m * q_dim + 63u) / 64u, 1, 1);
+                    emit_bar();
+                }
 
                 emit_lin(gl.ds_wo, gl.wo.type, batch_m, h, q_dim, 0u);
                 emit_bar();
@@ -1121,12 +1495,173 @@
 
     void invalidate_llm_graph(const void* session_tag) noexcept override {
         std::lock_guard<std::mutex> lk(gpu_mu_);
-        if (graph_kv_owner_ == session_tag) graph_kv_owner_ = nullptr;
+        if (graph_kv_owner_ == session_tag) {
+            graph_kv_owner_ = nullptr;
+            graph_host_kv_dirty_ = false;
+        }
     }
 
     bool has_active_llm_graph_session(const void* session_tag) const noexcept override {
         std::lock_guard<std::mutex> lk(gpu_mu_);
         return graph_ready_ && graph_kv_owner_ == session_tag;
+    }
+
+    void notify_host_kv_mutated(const QuantizedKVCache* kv_cache) noexcept override {
+        std::lock_guard<std::mutex> lk(gpu_mu_);
+        if (graph_ready_ && graph_kv_owner_ == kv_cache) {
+            graph_host_kv_dirty_ = true;
+        }
+    }
+
+    void sync_llm_graph_to_host_kv(QuantizedKVCache* kv_cache) noexcept override {
+        if (!kv_cache) return;
+        std::lock_guard<std::mutex> lk(gpu_mu_);
+        if (!graph_ready_ || graph_kv_owner_ != kv_cache) return;
+
+        const uint32_t cur_len = std::min(kv_cache->current_len(), graph_max_seq_);
+        const size_t k_row_b = kv_cache->raw_kv_token_row_bytes();
+        const size_t v_row_b = kv_cache->raw_v_token_row_bytes();
+        const size_t k_st    = kv_cache->raw_kv_layer_stride_bytes();
+        const size_t v_st    = kv_cache->raw_v_layer_stride_bytes();
+        const uint32_t n_att = std::min(kv_cache->num_layers(), graph_n_attn_layers_);
+        if (cur_len > 0 && graph_kv_k_buf_.mapped && graph_kv_v_buf_.mapped) {
+            for (uint32_t s = 0; s < n_att; ++s) {
+                const VkDeviceSize ko = graph_kv_k_layer_bytes_ * s;
+                const VkDeviceSize vo = graph_kv_v_layer_bytes_ * s;
+                const size_t kb = static_cast<size_t>(cur_len) * k_row_b;
+                const size_t vb = static_cast<size_t>(cur_len) * v_row_b;
+                invalidate_buffer(graph_kv_k_buf_, ko, kb);
+                invalidate_buffer(graph_kv_v_buf_, vo, vb);
+                std::memcpy(kv_cache->raw_kv_mmap_base() + static_cast<size_t>(s) * k_st,
+                            static_cast<const uint8_t*>(graph_kv_k_buf_.mapped) + ko, kb);
+                std::memcpy(kv_cache->raw_v_mmap_base() + static_cast<size_t>(s) * v_st,
+                            static_cast<const uint8_t*>(graph_kv_v_buf_.mapped) + vo, vb);
+            }
+        }
+        if ((gd_.hybrid_lfm2 || gd_.hybrid_qwen35) && graph_sc_state_buf_.mapped && kv_cache->recurrent_data() && graph_sc_total_bytes_ > 0) {
+            invalidate_buffer(graph_sc_state_buf_, 0, graph_sc_total_bytes_);
+            const uint32_t n_rec = std::min(kv_cache->num_recurrent_layers(), graph_n_rec_layers_);
+            if (gd_.hybrid_qwen35) {
+                const VkDeviceSize rec_l_b = graph_q35_conv_bytes_ + graph_q35_ssm_bytes_;
+                const size_t conv_b = kv_cache->recurrent_conv_elems() * sizeof(float);
+                const size_t ssm_b  = (kv_cache->recurrent_layer_stride() - kv_cache->recurrent_conv_elems()) * sizeof(float);
+                for (uint32_t r = 0; r < n_rec; ++r) {
+                    const auto* src_r = static_cast<const uint8_t*>(graph_sc_state_buf_.mapped) + rec_l_b * r;
+                    std::memcpy(kv_cache->conv_state(r), src_r, conv_b);
+                    std::memcpy(kv_cache->ssm_state(r),  src_r + graph_q35_conv_bytes_, ssm_b);
+                }
+            } else {
+                const VkDeviceSize sc_l_b = aup_align(static_cast<VkDeviceSize>(
+                    std::max(1u, gd_.ssm_conv_kernel - 1u)) * gd_.hidden_dim * sizeof(float));
+                const size_t conv_b = kv_cache->recurrent_conv_elems() * sizeof(float);
+                for (uint32_t r = 0; r < n_rec; ++r) {
+                    std::memcpy(kv_cache->conv_state(r),
+                                static_cast<const uint8_t*>(graph_sc_state_buf_.mapped) + sc_l_b * r, conv_b);
+                }
+            }
+        }
+        if (gd_.kv_quant == PRT_KV_QUANT_TURBO3_2ZONE && graph_2zone_buf_.mapped && kv_cache->has_hot_ring()) {
+            const size_t row_f16_b = static_cast<size_t>(gd_.n_kv_heads) * gd_.head_dim * sizeof(uint16_t);
+            const size_t hot_b     = static_cast<size_t>(kv_cache->hot_ring_capacity()) * row_f16_b;
+            const size_t pin_b     = static_cast<size_t>(kv_cache->pinned_fp16_capacity()) * row_f16_b;
+            const uint32_t q_pages = (cur_len + 15u) >> 4;
+            const size_t quest_b   = static_cast<size_t>(q_pages) * 2ULL * row_f16_b;
+            for (uint32_t s = 0; s < n_att; ++s) {
+                const VkDeviceSize zo = graph_zone2_layer_bytes_ * s;
+                invalidate_buffer(graph_2zone_buf_, zo, 2ULL * (hot_b + pin_b) + quest_b);
+                const auto* zb = static_cast<const uint8_t*>(graph_2zone_buf_.mapped) + zo;
+                std::memcpy(kv_cache->raw_hot_k_ring_layer(s), zb, hot_b);
+                std::memcpy(kv_cache->raw_hot_v_ring_layer(s), zb + hot_b, hot_b);
+                if (pin_b > 0) {
+                    std::memcpy(kv_cache->raw_pin_k_layer(s), zb + 2ULL * hot_b, pin_b);
+                    std::memcpy(kv_cache->raw_pin_v_layer(s), zb + 2ULL * hot_b + pin_b, pin_b);
+                }
+                if (quest_b > 0 && kv_cache->has_quest_bounds()) {
+                    std::memcpy(kv_cache->raw_quest_mmap_base() + static_cast<size_t>(s) * kv_cache->raw_quest_layer_stride_bytes(),
+                                zb + 2ULL * (hot_b + pin_b), quest_b);
+                }
+            }
+        }
+    }
+
+    VkDeviceSize aup_align(VkDeviceSize n) const noexcept {
+        const VkDeviceSize align = std::max<VkDeviceSize>(min_storage_align_, 64);
+        return (n + align - 1u) & ~(align - 1u);
+    }
+
+    void upload_host_kv_to_gpu_locked(const QuantizedKVCache& kv, uint32_t upto_len) noexcept {
+        const uint32_t copy_len = std::min({upto_len, kv.current_len(), graph_max_seq_});
+        const size_t k_row_b = kv.raw_kv_token_row_bytes();
+        const size_t v_row_b = kv.raw_v_token_row_bytes();
+        const size_t k_st    = kv.raw_kv_layer_stride_bytes();
+        const size_t v_st    = kv.raw_v_layer_stride_bytes();
+        const uint32_t n_att = std::min(kv.num_layers(), graph_n_attn_layers_);
+        if (copy_len > 0 && graph_kv_k_buf_.mapped && graph_kv_v_buf_.mapped) {
+            for (uint32_t s = 0; s < n_att; ++s) {
+                const VkDeviceSize ko = graph_kv_k_layer_bytes_ * s;
+                const VkDeviceSize vo = graph_kv_v_layer_bytes_ * s;
+                const size_t kb = static_cast<size_t>(copy_len) * k_row_b;
+                const size_t vb = static_cast<size_t>(copy_len) * v_row_b;
+                std::memcpy(static_cast<uint8_t*>(graph_kv_k_buf_.mapped) + ko,
+                            kv.raw_kv_mmap_base() + static_cast<size_t>(s) * k_st, kb);
+                std::memcpy(static_cast<uint8_t*>(graph_kv_v_buf_.mapped) + vo,
+                            kv.raw_v_mmap_base() + static_cast<size_t>(s) * v_st, vb);
+                flush_buffer(graph_kv_k_buf_, ko, kb);
+                flush_buffer(graph_kv_v_buf_, vo, vb);
+            }
+        }
+        if ((gd_.hybrid_lfm2 || gd_.hybrid_qwen35) && graph_sc_state_buf_.mapped && kv.recurrent_data() && graph_sc_total_bytes_ > 0) {
+            const uint32_t n_rec = std::min(kv.num_recurrent_layers(), graph_n_rec_layers_);
+            if (gd_.hybrid_qwen35) {
+                const VkDeviceSize rec_l_b = graph_q35_conv_bytes_ + graph_q35_ssm_bytes_;
+                const size_t conv_b = kv.recurrent_conv_elems() * sizeof(float);
+                const size_t ssm_b  = (kv.recurrent_layer_stride() - kv.recurrent_conv_elems()) * sizeof(float);
+                for (uint32_t r = 0; r < n_rec; ++r) {
+                    auto* dst_r = static_cast<uint8_t*>(graph_sc_state_buf_.mapped) + rec_l_b * r;
+                    const float* src_c = kv.recurrent_data() + static_cast<size_t>(r) * kv.recurrent_layer_stride();
+                    std::memcpy(dst_r,                         src_c, conv_b);
+                    std::memcpy(dst_r + graph_q35_conv_bytes_, src_c + kv.recurrent_conv_elems(), ssm_b);
+                }
+            } else {
+                const VkDeviceSize sc_l_b = aup_align(static_cast<VkDeviceSize>(
+                    std::max(1u, gd_.ssm_conv_kernel - 1u)) * gd_.hidden_dim * sizeof(float));
+                const size_t conv_b = kv.recurrent_conv_elems() * sizeof(float);
+                for (uint32_t r = 0; r < n_rec; ++r) {
+                    std::memcpy(static_cast<uint8_t*>(graph_sc_state_buf_.mapped) + sc_l_b * r,
+                                kv.recurrent_data() + static_cast<size_t>(r) * kv.recurrent_layer_stride(), conv_b);
+                }
+            }
+            flush_buffer(graph_sc_state_buf_, 0, graph_sc_total_bytes_);
+        }
+        if (gd_.kv_quant == PRT_KV_QUANT_TURBO3_2ZONE && graph_2zone_buf_.mapped && kv.has_hot_ring()) {
+            const size_t row_f16_b = static_cast<size_t>(gd_.n_kv_heads) * gd_.head_dim * sizeof(uint16_t);
+            const size_t hot_b     = static_cast<size_t>(kv.hot_ring_capacity()) * row_f16_b;
+            const size_t pin_b     = static_cast<size_t>(kv.pinned_fp16_capacity()) * row_f16_b;
+            const uint32_t q_pages = (copy_len + 15u) >> 4;
+            const size_t quest_b   = static_cast<size_t>(q_pages) * 2ULL * row_f16_b;
+            for (uint32_t s = 0; s < n_att; ++s) {
+                const VkDeviceSize zo = graph_zone2_layer_bytes_ * s;
+                auto* zb = static_cast<uint8_t*>(graph_2zone_buf_.mapped) + zo;
+                std::memcpy(zb, kv.raw_hot_k_ring_layer(s), hot_b);
+                std::memcpy(zb + hot_b, kv.raw_hot_v_ring_layer(s), hot_b);
+                if (pin_b > 0) {
+                    std::memcpy(zb + 2ULL * hot_b, kv.raw_pin_k_layer(s), pin_b);
+                    std::memcpy(zb + 2ULL * hot_b + pin_b, kv.raw_pin_v_layer(s), pin_b);
+                }
+                if (quest_b > 0 && kv.has_quest_bounds()) {
+                    std::memcpy(zb + 2ULL * (hot_b + pin_b),
+                                kv.raw_quest_mmap_base() + static_cast<size_t>(s) * kv.raw_quest_layer_stride_bytes(), quest_b);
+                }
+                flush_buffer(graph_2zone_buf_, zo, 2ULL * (hot_b + pin_b) + quest_b);
+            }
+            if (graph_act_buf_.mapped && kv.raw_pos_to_pin()) {
+                const VkDeviceSize pmap_b = static_cast<VkDeviceSize>(
+                    std::min<uint32_t>(graph_max_seq_, kv.max_seq_len())) * sizeof(int16_t);
+                std::memcpy(static_cast<uint8_t*>(graph_act_buf_.mapped) + g_pin_map_off_,
+                            kv.raw_pos_to_pin(), static_cast<size_t>(pmap_b));
+                flush_buffer(graph_act_buf_, g_pin_map_off_, pmap_b);
+            }
+        }
     }
 
 private:

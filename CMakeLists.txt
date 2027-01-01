@@ -11,6 +11,7 @@ option(POCKETRT_BUILD_SHARED "Build shared library (libpocketrt.so / .dylib) ins
 option(POCKETRT_BUILD_TESTS "Build PocketRT numerical oracle & benchmark suites" ON)
 option(POCKETRT_BUILD_ANDROID_JNI "Build Android JNI bridge into libpocketrt_jni.so" OFF)
 option(POCKETRT_BUILD_ANDROID_CLI_TESTS "Build standalone CLI oracle & bench binaries on Android" OFF)
+option(POCKETRT_BUILD_QNN_PLUGIN "Build optional 16KB-aligned Qualcomm QNN HTP dynamic operator module (libpocketrt_qnn)" OFF)
 
 if(APPLE)
     enable_language(OBJCXX)
@@ -135,6 +136,22 @@ if(POCKETRT_BUILD_ANDROID_JNI)
     if(ANDROID)
         target_link_libraries(pocketrt_jni PRIVATE log android jnigraphics)
         target_link_options(pocketrt_jni PRIVATE "-Wl,-z,max-page-size=16384" "-Wl,--gc-sections")
+    endif()
+endif()
+
+if(POCKETRT_BUILD_QNN_PLUGIN)
+    add_library(pocketrt_qnn SHARED tools/qnn_htp_plugin/pocketrt_qnn_htp_wrapper.cpp)
+    target_include_directories(pocketrt_qnn PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/core
+        ${CMAKE_CURRENT_SOURCE_DIR}/core/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/core/internal
+    )
+    target_compile_options(pocketrt_qnn PRIVATE -O3 -ffunction-sections -fdata-sections -fvisibility=hidden)
+    if(ANDROID)
+        target_link_libraries(pocketrt_qnn PRIVATE dl log)
+        target_link_options(pocketrt_qnn PRIVATE "-Wl,-z,max-page-size=16384" "-Wl,--gc-sections")
+    else()
+        target_link_libraries(pocketrt_qnn PRIVATE ${CMAKE_DL_LIBS})
     endif()
 endif()
 

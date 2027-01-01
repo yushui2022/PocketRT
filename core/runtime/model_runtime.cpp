@@ -341,9 +341,8 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
     const bool prefer_vk_graph = (cfg.backend == PRT_BACKEND_VULKAN) ||
                                  backend_->supports_zero_copy_weights() ||
                                  !hw_caps.has_arm_dotprod;
-    const bool enable_vulkan_graph = (!hp_.hybrid_qwen35 && !hp_.is_moe && !hp_.is_qwen4 &&
+    const bool enable_vulkan_graph = (!hp_.is_moe && !hp_.is_qwen4 &&
                                       !hp_.has_lastkv &&
-                                      resolved_kv_quant_ != PRT_KV_QUANT_TURBO3_2ZONE &&
                                       cfg.sliding_window_sink_tokens == 0 &&
                                       backend_->type() == PRT_BACKEND_VULKAN &&
                                       prefer_vk_graph &&

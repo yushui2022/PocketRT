@@ -383,6 +383,127 @@ typedef Qnn_ErrorHandle_t (*QnnSystemContext_GetBinaryInfoFn_t)(
     const QnnSystemContext_BinaryInfo_t** binaryInfo, Qnn_ContextBinarySize_t* binaryInfoSize);
 typedef Qnn_ErrorHandle_t (*QnnSystemContext_FreeFn_t)(QnnSystemContext_Handle_t sysCtxHandle);
 
+/* ── 8. Clean-Room Provider Dispatch Tables (`QnnInterface_getProviders`) ─── */
+/*
+ * Maven Central (`com.qualcomm.qti:qnn-runtime`) and OEM vendor `libQnnHtp.so`
+ * builds compiled with `-fvisibility=hidden` export `QnnInterface_getProviders`
+ * (and `libQnnSystem.so` exports `QnnSystemInterface_getProviders`) rather than
+ * flat C symbols. All QNN v2.x minor releases append exclusively after slot 44
+ * (`deviceFree`), preserving strict prefix binary compatibility across QAIRT 2.x.
+ */
+typedef struct {
+    uint32_t major;
+    uint32_t minor;
+    uint32_t patch;
+} Qnn_Version_t;
+
+typedef struct {
+    Qnn_Version_t coreApiVersion;
+    Qnn_Version_t backendApiVersion;
+} Qnn_ApiVersion_t;
+
+typedef struct {
+    /*  1 */ void*                             propertyHasCapability;
+    /*  2 */ QnnBackend_CreateFn_t             backendCreate;
+    /*  3 */ void*                             backendSetConfig;
+    /*  4 */ void*                             backendGetApiVersion;
+    /*  5 */ void*                             backendGetBuildId;
+    /*  6 */ void*                             backendRegisterOpPackage;
+    /*  7 */ void*                             backendGetSupportedOperations;
+    /*  8 */ void*                             backendValidateOpConfig;
+    /*  9 */ QnnBackend_FreeFn_t               backendFree;
+    /* 10 */ QnnContext_CreateFn_t             contextCreate;
+    /* 11 */ void*                             contextSetConfig;
+    /* 12 */ void*                             contextGetBinarySize;
+    /* 13 */ void*                             contextGetBinary;
+    /* 14 */ QnnContext_CreateFromBinaryFn_t   contextCreateFromBinary;
+    /* 15 */ QnnContext_FreeFn_t               contextFree;
+    /* 16 */ QnnGraph_CreateFn_t               graphCreate;
+    /* 17 */ void*                             graphCreateSubgraph;
+    /* 18 */ void*                             graphSetConfig;
+    /* 19 */ QnnGraph_AddNodeFn_t              graphAddNode;
+    /* 20 */ QnnGraph_FinalizeFn_t             graphFinalize;
+    /* 21 */ QnnGraph_RetrieveFn_t             graphRetrieve;
+    /* 22 */ QnnGraph_ExecuteFn_t              graphExecute;
+    /* 23 */ void*                             graphExecuteAsync;
+    /* 24 */ QnnTensor_CreateContextTensorFn_t tensorCreateContextTensor;
+    /* 25 */ QnnTensor_CreateGraphTensorFn_t   tensorCreateGraphTensor;
+    /* 26 */ void*                             logCreate;
+    /* 27 */ void*                             logSetLogLevel;
+    /* 28 */ void*                             logFree;
+    /* 29 */ void*                             profileCreate;
+    /* 30 */ void*                             profileSetConfig;
+    /* 31 */ void*                             profileGetEvents;
+    /* 32 */ void*                             profileGetSubEvents;
+    /* 33 */ void*                             profileGetEventData;
+    /* 34 */ void*                             profileGetExtendedEventData;
+    /* 35 */ void*                             profileFree;
+    /* 36 */ QnnMem_RegisterFn_t               memRegister;
+    /* 37 */ QnnMem_DeRegisterFn_t             memDeRegister;
+    /* 38 */ void*                             deviceGetPlatformInfo;
+    /* 39 */ void*                             deviceFreePlatformInfo;
+    /* 40 */ QnnDevice_GetInfrastructureFn_t   deviceGetInfrastructure;
+    /* 41 */ QnnDevice_CreateFn_t              deviceCreate;
+    /* 42 */ void*                             deviceSetConfig;
+    /* 43 */ void*                             deviceGetInfo;
+    /* 44 */ QnnDevice_FreeFn_t                deviceFree;
+    /* 45 */ void*                             signalCreate;
+    /* 46 */ void*                             signalSetConfig;
+    /* 47 */ void*                             signalTrigger;
+    /* 48 */ void*                             signalFree;
+} QnnInterface_ImplementationV2_t;
+
+#ifndef QNN_INTERFACE_VER_NAME
+#  define QNN_INTERFACE_VER_NAME v2
+#endif
+
+typedef struct {
+    uint32_t         backendId;
+    const char*      providerName;
+    Qnn_ApiVersion_t apiVersion;
+    union {
+        QnnInterface_ImplementationV2_t v2;
+    };
+} QnnInterface_t;
+
+typedef Qnn_ErrorHandle_t (*QnnInterface_GetProvidersFn_t)(
+    const QnnInterface_t*** providerList, uint32_t* numProviders);
+
+typedef struct {
+    /*  1 */ QnnSystemContext_CreateFn_t        systemContextCreate;
+    /*  2 */ QnnSystemContext_GetBinaryInfoFn_t systemContextGetBinaryInfo;
+    /*  3 */ void*                              systemContextGetMetaData;
+    /*  4 */ QnnSystemContext_FreeFn_t          systemContextFree;
+    /*  5 */ void*                              systemTensorGetMemoryFootprint;
+    /*  6 */ void*                              systemLogCreate;
+    /*  7 */ void*                              systemLogSetLogLevel;
+    /*  8 */ void*                              systemLogFree;
+    /*  9 */ void*                              systemDlcCreateFromFile;
+    /* 10 */ void*                              systemDlcCreateFromBinary;
+    /* 11 */ void*                              systemDlcComposeGraphs;
+    /* 12 */ void*                              systemDlcGetOpMappings;
+    /* 13 */ void*                              systemDlcFree;
+    /* 14 */ void*                              systemProfileCreateSerializationTarget;
+    /* 15 */ void*                              systemProfileSerializeEventData;
+    /* 16 */ void*                              systemProfileFreeSerializationTarget;
+} QnnSystemInterface_ImplementationV1_t;
+
+#ifndef QNN_SYSTEM_INTERFACE_VER_NAME
+#  define QNN_SYSTEM_INTERFACE_VER_NAME v1
+#endif
+
+typedef struct {
+    int32_t       backendId;
+    const char*   providerName;
+    Qnn_Version_t systemApiVersion;
+    union {
+        QnnSystemInterface_ImplementationV1_t v1;
+    };
+} QnnSystemInterface_t;
+
+typedef Qnn_ErrorHandle_t (*QnnSystemInterface_GetProvidersFn_t)(
+    const QnnSystemInterface_t*** providerList, uint32_t* numProviders);
+
 #ifdef __cplusplus
 }
 #endif

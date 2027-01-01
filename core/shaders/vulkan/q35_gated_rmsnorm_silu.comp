@@ -1,0 +1,52 @@
+#version 450
+
+// Qwen3.5 / MiniCPM-V 4.7 Per-Head Gated RMSNorm (`RMSNorm(o) * w * SiLU(z)`) (Vulkan 1.0).
+// Grid: (batch_m * Hv, 1, 1), local_size_x = 32. Subgroup-agnostic.
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0)          buffer CoreInOutBuf { float inout_data[]; };
+layout(std430, binding = 1) readonly buffer ZBuf         { float z_data[];     };
+layout(std430, binding = 2) readonly buffer NormWBuf     { float norm_w[];     };
+
+layout(push_constant) uniform Q35GatedNormPush {
+    uint  batch_m;
+    uint  Hv;
+    uint  Sv;
+    uint  z_stride;
+    uint  z_col_off;
+    uint  use_sigmoid;
+    float eps;
+} pc;
+
+shared float s_red[32];
+
+void main() {
+    uint mh  = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    if (mh >= pc.batch_m * pc.Hv || pc.Sv == 0u) return;
+
+    uint m      = mh / pc.Hv;
+    uint hv     = mh % pc.Hv;
+    uint x_base = mh * pc.Sv;
+    uint z_base = m * pc.z_stride + pc.z_col_off + hv * pc.Sv;
+
+    float ss = 0.0;
+    for (uint i = tid; i < pc.Sv; i += 32u) {
+        float v = inout_data[x_base + i];
+        ss = fma(v, v, ss);
+    }
+    s_red[tid] = ss;
+    barrier();
+    for (uint s = 16u; s > 0u; s >>= 1) {
+        if (tid < s) s_red[tid] += s_red[tid + s];
+        barrier();
+    }
+    float inv = inversesqrt(s_red[0] / float(pc.Sv) + pc.eps);
+
+    for (uint i = tid; i < pc.Sv; i += 32u) {
+        float zv = z_data[z_base + i];
+        float gv = (pc.use_sigmoid != 0u) ? (1.0 / (1.0 + exp(-zv))) : (zv / (1.0 + exp(-zv)));
+        inout_data[x_base + i] = (inout_data[x_base + i] * inv * norm_w[i]) * gv;
+    }
+}

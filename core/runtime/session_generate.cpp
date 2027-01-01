@@ -179,6 +179,7 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
                 if (lcp > 0 && lcp >= kv_cache_.pinned_len()) {
                     if (lcp < kv_cache_.current_len()) {
                         kv_cache_.rewind_to(static_cast<uint32_t>(lcp), static_cast<uint32_t>(lcp));
+                        engine_.backend().notify_host_kv_mutated(&kv_cache_);
                     }
                     cached_tokens_.resize(lcp);
                     has_pending_unfed_token_ = false;
@@ -199,6 +200,7 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
                 engine_.backend().invalidate_llm_graph(&kv_cache_);
             } else if (cached_tokens_.size() > kv_cache_.pinned_len()) {
                 cached_tokens_.resize(kv_cache_.pinned_len());
+                engine_.backend().notify_host_kv_mutated(&kv_cache_);
             }
             has_pending_unfed_token_ = false;
         }
@@ -345,7 +347,9 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
             const uint32_t tok_s = span_base + static_cast<uint32_t>(tok.encode(prompt_str.substr(0, ts), span_bos).size());
             const uint32_t tok_e = span_base + static_cast<uint32_t>(tok.encode(prompt_str.substr(0, te), span_bos).size());
             if (tok_e > tok_s) {
+                engine_.backend().sync_llm_graph_to_host_kv(&kv_cache_);
                 kv_cache_.add_pinned_span(tok_s, tok_e);
+                engine_.backend().notify_host_kv_mutated(&kv_cache_);
             }
             search_pos = te;
         }
@@ -601,6 +605,7 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
             }
         }
         kv_cache_.set_rope_pos(final_rope_pos);
+        engine_.backend().sync_llm_graph_to_host_kv(&kv_cache_);
         kv_cache_.commit_prompt_tail(kv_cache_.current_len());
 
         // Record newly materialized prefill token IDs for O(1) LCP prefix reuse on future requests.

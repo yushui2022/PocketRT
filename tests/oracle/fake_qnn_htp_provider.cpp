@@ -60,6 +60,7 @@ FakeMemReg      g_mem[kMaxMemRegs] {};
 FakeMatMulGraph g_graphs[kMaxGraphs] {};
 uint32_t        g_dcvs_burst_votes = 0;
 uint32_t        g_memhandle_execs  = 0;
+uint32_t        g_provider_queries = 0;
 
 Qnn_ErrorHandle_t fake_create_power_id(uint32_t, uint32_t, uint32_t* out_id) {
     if (!out_id) return 1;
@@ -356,5 +357,41 @@ FAKE_QNN_EXPORT Qnn_ErrorHandle_t QnnGraph_execute(
 
 FAKE_QNN_EXPORT uint32_t fake_qnn_get_memhandle_execs(void) { return g_memhandle_execs; }
 FAKE_QNN_EXPORT uint32_t fake_qnn_get_dcvs_burst_votes(void) { return g_dcvs_burst_votes; }
+FAKE_QNN_EXPORT uint32_t fake_qnn_get_provider_queries(void) { return g_provider_queries; }
+
+FAKE_QNN_EXPORT Qnn_ErrorHandle_t QnnInterface_getProviders(
+    const QnnInterface_t*** providerList,
+    uint32_t* numProviders
+) {
+    if (!providerList || !numProviders) return 1;
+    static const QnnInterface_t kFakeProvider = [] {
+        QnnInterface_t p {};
+        p.backendId                        = 6u; // QNN_BACKEND_ID_HTP
+        p.providerName                     = "HTP_QTI_AISW";
+        p.apiVersion.coreApiVersion        = { 2u, 28u, 0u };
+        p.apiVersion.backendApiVersion     = { 5u, 34u, 0u };
+        p.v2.backendCreate                 = &QnnBackend_create;
+        p.v2.backendFree                   = &QnnBackend_free;
+        p.v2.contextCreate                 = &QnnContext_create;
+        p.v2.contextFree                   = &QnnContext_free;
+        p.v2.graphCreate                   = &QnnGraph_create;
+        p.v2.graphAddNode                  = &QnnGraph_addNode;
+        p.v2.graphFinalize                 = &QnnGraph_finalize;
+        p.v2.graphExecute                  = &QnnGraph_execute;
+        p.v2.tensorCreateContextTensor     = &QnnTensor_createContextTensor;
+        p.v2.tensorCreateGraphTensor       = &QnnTensor_createGraphTensor;
+        p.v2.memRegister                   = &QnnMem_register;
+        p.v2.memDeRegister                 = &QnnMem_deRegister;
+        p.v2.deviceGetInfrastructure       = &QnnDevice_getInfrastructure;
+        p.v2.deviceCreate                  = &QnnDevice_create;
+        p.v2.deviceFree                    = &QnnDevice_free;
+        return p;
+    }();
+    static const QnnInterface_t* kProviderArray[1] = { &kFakeProvider };
+    ++g_provider_queries;
+    *providerList = kProviderArray;
+    *numProviders = 1u;
+    return QNN_SUCCESS;
+}
 
 } // extern "C"

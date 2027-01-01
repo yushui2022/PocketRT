@@ -127,6 +127,7 @@ inline bool safe_add_u64(uint64_t a, uint64_t b, uint64_t& out) noexcept {
 
 prt_status_t SessionImpl::save_kv_snapshot(const char* snapshot_path) const {
     if (!snapshot_path || snapshot_path[0] == '\0') return PRT_ERR_INVALID_ARGUMENT;
+    engine_.backend().sync_llm_graph_to_host_kv(const_cast<QuantizedKVCache*>(&kv_cache_));
     const uint8_t* k_base = kv_cache_.raw_kv_mmap_base();
     const uint8_t* v_base = kv_cache_.raw_v_mmap_base();
     if (!k_base || !v_base) return PRT_ERR_INTERNAL;

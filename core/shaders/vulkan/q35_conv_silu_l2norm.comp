@@ -1,0 +1,108 @@
+#version 450
+
+// Qwen3.5 / MiniCPM-V 4.7 Gated DeltaNet Fused Causal Depthwise Conv1D + SiLU + Per-Head Q/K L2-Norm (Vulkan 1.0).
+// Grid: (2 * Hk + Hv, 1, 1), local_size_x = 32. Subgroup-agnostic (pure shared-memory L2 reduction).
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly  buffer BigBuf       { float big[];      };
+layout(std430, binding = 1) readonly  buffer ConvWBuf     { float cw_all[];   };
+layout(std430, binding = 2)           buffer ConvStateBuf { float cs_all[];   };
+layout(std430, binding = 3) writeonly buffer ConvOutBuf   { float conv_out[]; };
+
+layout(push_constant) uniform Q35ConvL2Push {
+    uint  batch_m;
+    uint  conv_ch;
+    uint  Kc;
+    uint  Hk;
+    uint  Hv;
+    uint  Sk;
+    uint  Sv;
+    uint  src_stride;
+    float eps;
+} pc;
+
+shared float s_red[32];
+
+void main() {
+    uint tgid     = gl_WorkGroupID.x;
+    uint tid      = gl_LocalInvocationID.x;
+    uint tot_h    = 2u * pc.Hk + pc.Hv;
+    if (tgid >= tot_h || pc.Kc == 0u || pc.Kc > 8u) return;
+
+    uint key_dim  = pc.Hk * pc.Sk;
+    bool is_qk    = (tgid < 2u * pc.Hk);
+    uint head_dim = is_qk ? pc.Sk : pc.Sv;
+    uint c_base   = is_qk
+        ? ((tgid < pc.Hk) ? (tgid * pc.Sk) : (key_dim + (tgid - pc.Hk) * pc.Sk))
+        : (2u * key_dim + (tgid - 2u * pc.Hk) * pc.Sv);
+    uint n_vec    = (head_dim + 31u) >> 5;
+    uint d_conv   = pc.Kc - 1u;
+
+    float st[8][7];
+    for (uint v = 0u; v < n_vec; ++v) {
+        uint off = v * 32u + tid;
+        if (off < head_dim) {
+            uint c = c_base + off;
+            for (uint k = 0u; k < d_conv; ++k) {
+                st[v][k] = cs_all[k * pc.conv_ch + c];
+            }
+        }
+    }
+
+    for (uint t = 0u; t < pc.batch_m; ++t) {
+        float yv[8];
+        float ss = 0.0;
+        for (uint v = 0u; v < n_vec; ++v) {
+            uint off = v * 32u + tid;
+            if (off < head_dim) {
+                uint c   = c_base + off;
+                uint w0  = c * pc.Kc;
+                float xt = big[t * pc.src_stride + c];
+                float sum = xt * cw_all[w0 + d_conv];
+                for (uint k = 0u; k < d_conv; ++k) {
+                    sum = fma(st[v][k], cw_all[w0 + k], sum);
+                }
+                for (uint k = 0u; k + 1u < d_conv; ++k) {
+                    st[v][k] = st[v][k + 1u];
+                }
+                if (d_conv > 0u) st[v][d_conv - 1u] = xt;
+                float sv = sum / (1.0 + exp(-sum));
+                yv[v] = sv;
+                ss = fma(sv, sv, ss);
+            } else {
+                yv[v] = 0.0;
+            }
+        }
+
+        float inv = 1.0;
+        if (is_qk) {
+            s_red[tid] = ss;
+            barrier();
+            for (uint s = 16u; s > 0u; s >>= 1) {
+                if (tid < s) s_red[tid] += s_red[tid + s];
+                barrier();
+            }
+            inv = inversesqrt(s_red[0] + pc.eps);
+            barrier();
+        }
+
+        for (uint v = 0u; v < n_vec; ++v) {
+            uint off = v * 32u + tid;
+            if (off < head_dim) {
+                uint c = c_base + off;
+                conv_out[t * pc.conv_ch + c] = yv[v] * inv;
+            }
+        }
+    }
+
+    for (uint v = 0u; v < n_vec; ++v) {
+        uint off = v * 32u + tid;
+        if (off < head_dim) {
+            uint c = c_base + off;
+            for (uint k = 0u; k < d_conv; ++k) {
+                cs_all[k * pc.conv_ch + c] = st[v][k];
+            }
+        }
+    }
+}

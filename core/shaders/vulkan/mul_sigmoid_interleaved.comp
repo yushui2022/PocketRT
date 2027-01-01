@@ -1,0 +1,32 @@
+#version 450
+
+// Qwen3.5 / MiniCPM-V 4.7 Interleaved `[Q(hd) | Gate(hd)]` Full-Attention Helper (Vulkan 1.0):
+//   - `pc.mode == 0`: De-interleave contiguous `Q` `[batch_m, nh, hd]` from `q_gate` `[batch_m, nh, 2 * hd]`
+//   - `pc.mode == 1`: Multiply `attn_out` `[batch_m, nh, hd]` in-place by `sigmoid(gate)` from `q_gate`
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer QGateBuf { float q_gate[]; };
+layout(std430, binding = 3)          buffer YBuf     { float y_data[]; };
+
+layout(push_constant) uniform MulSigInterleavedPush {
+    uint batch_m;
+    uint nh;
+    uint hd;
+    uint mode; // 0 = extract Q, 1 = y *= sigmoid(gate)
+} pc;
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint tot = pc.batch_m * pc.nh * pc.hd;
+    if (gid >= tot || pc.hd == 0u) return;
+
+    uint d  = gid % pc.hd;
+    uint mh = gid / pc.hd;
+    if (pc.mode == 0u) {
+        y_data[gid] = q_gate[mh * (2u * pc.hd) + d];
+    } else {
+        float g = q_gate[mh * (2u * pc.hd) + pc.hd + d];
+        y_data[gid] *= (1.0 / (1.0 + exp(-g)));
+    }
+}

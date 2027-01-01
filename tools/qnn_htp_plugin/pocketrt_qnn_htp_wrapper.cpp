@@ -144,8 +144,11 @@ struct PrtQnnLlmDebugStats {
     uint64_t mem_registrations;
     uint64_t graphs_compiled;
     uint64_t graph_executes;
+    uint64_t direct_neon_unpack_rows;
     uint32_t active_slots;
     uint32_t htp_arch;
+    uint32_t bound_via_vtable;
+    uint32_t reserved_pad;
 };
 
 // ── Dynamically Resolved QNN + FastRPC `rpcmem` Function Table ──────────────
@@ -185,6 +188,7 @@ struct QnnDynamicApi {
     prt_rpcmem_free_fn                 rpcmem_free                = nullptr;
     prt_rpcmem_to_fd_fn                rpcmem_to_fd               = nullptr;
     bool                               rpcmem_ready               = false;
+    bool                               bound_via_vtable           = false;
 
     bool load_htp(bool need_system_so) noexcept {
         const char* htp_override = std::getenv("POCKETRT_QNN_PROVIDER_LIB");
@@ -198,54 +202,70 @@ struct QnnDynamicApi {
         }
         if (!htp_so) return false;
 
-        // 1. Resolve direct flat C symbols exported by libQnnHtp.so (version-agnostic across QAIRT 2.x!)
-        backendCreate             = reinterpret_cast<QnnBackend_CreateFn_t>(::dlsym(htp_so, "QnnBackend_create"));
-        backendFree               = reinterpret_cast<QnnBackend_FreeFn_t>(::dlsym(htp_so, "QnnBackend_free"));
-        deviceCreate              = reinterpret_cast<QnnDevice_CreateFn_t>(::dlsym(htp_so, "QnnDevice_create"));
-        deviceFree                = reinterpret_cast<QnnDevice_FreeFn_t>(::dlsym(htp_so, "QnnDevice_free"));
-        deviceGetInfrastructure   = reinterpret_cast<QnnDevice_GetInfrastructureFn_t>(::dlsym(htp_so, "QnnDevice_getInfrastructure"));
-        contextCreate             = reinterpret_cast<QnnContext_CreateFn_t>(::dlsym(htp_so, "QnnContext_create"));
-        contextCreateFromBinary   = reinterpret_cast<QnnContext_CreateFromBinaryFn_t>(::dlsym(htp_so, "QnnContext_createFromBinary"));
-        contextFree               = reinterpret_cast<QnnContext_FreeFn_t>(::dlsym(htp_so, "QnnContext_free"));
-        graphCreate               = reinterpret_cast<QnnGraph_CreateFn_t>(::dlsym(htp_so, "QnnGraph_create"));
-        graphAddNode              = reinterpret_cast<QnnGraph_AddNodeFn_t>(::dlsym(htp_so, "QnnGraph_addNode"));
-        graphFinalize             = reinterpret_cast<QnnGraph_FinalizeFn_t>(::dlsym(htp_so, "QnnGraph_finalize"));
-        graphRetrieve             = reinterpret_cast<QnnGraph_RetrieveFn_t>(::dlsym(htp_so, "QnnGraph_retrieve"));
-        graphExecute              = reinterpret_cast<QnnGraph_ExecuteFn_t>(::dlsym(htp_so, "QnnGraph_execute"));
-        tensorCreateContextTensor = reinterpret_cast<QnnTensor_CreateContextTensorFn_t>(::dlsym(htp_so, "QnnTensor_createContextTensor"));
-        tensorCreateGraphTensor   = reinterpret_cast<QnnTensor_CreateGraphTensorFn_t>(::dlsym(htp_so, "QnnTensor_createGraphTensor"));
-        memRegister               = reinterpret_cast<QnnMem_RegisterFn_t>(::dlsym(htp_so, "QnnMem_register"));
-        memDeRegister             = reinterpret_cast<QnnMem_DeRegisterFn_t>(::dlsym(htp_so, "QnnMem_deRegister"));
+        const char* force_vtable_env = std::getenv("POCKETRT_QNN_VTABLE_ONLY");
+        const bool force_vtable = (force_vtable_env && force_vtable_env[0] == '1');
 
-#if defined(POCKETRT_WITH_QAIRT_SDK)
+        // 1. Resolve direct flat C symbols when exported by libQnnHtp.so
+        if (!force_vtable) {
+            backendCreate             = reinterpret_cast<QnnBackend_CreateFn_t>(::dlsym(htp_so, "QnnBackend_create"));
+            backendFree               = reinterpret_cast<QnnBackend_FreeFn_t>(::dlsym(htp_so, "QnnBackend_free"));
+            deviceCreate              = reinterpret_cast<QnnDevice_CreateFn_t>(::dlsym(htp_so, "QnnDevice_create"));
+            deviceFree                = reinterpret_cast<QnnDevice_FreeFn_t>(::dlsym(htp_so, "QnnDevice_free"));
+            deviceGetInfrastructure   = reinterpret_cast<QnnDevice_GetInfrastructureFn_t>(::dlsym(htp_so, "QnnDevice_getInfrastructure"));
+            contextCreate             = reinterpret_cast<QnnContext_CreateFn_t>(::dlsym(htp_so, "QnnContext_create"));
+            contextCreateFromBinary   = reinterpret_cast<QnnContext_CreateFromBinaryFn_t>(::dlsym(htp_so, "QnnContext_createFromBinary"));
+            contextFree               = reinterpret_cast<QnnContext_FreeFn_t>(::dlsym(htp_so, "QnnContext_free"));
+            graphCreate               = reinterpret_cast<QnnGraph_CreateFn_t>(::dlsym(htp_so, "QnnGraph_create"));
+            graphAddNode              = reinterpret_cast<QnnGraph_AddNodeFn_t>(::dlsym(htp_so, "QnnGraph_addNode"));
+            graphFinalize             = reinterpret_cast<QnnGraph_FinalizeFn_t>(::dlsym(htp_so, "QnnGraph_finalize"));
+            graphRetrieve             = reinterpret_cast<QnnGraph_RetrieveFn_t>(::dlsym(htp_so, "QnnGraph_retrieve"));
+            graphExecute              = reinterpret_cast<QnnGraph_ExecuteFn_t>(::dlsym(htp_so, "QnnGraph_execute"));
+            tensorCreateContextTensor = reinterpret_cast<QnnTensor_CreateContextTensorFn_t>(::dlsym(htp_so, "QnnTensor_createContextTensor"));
+            tensorCreateGraphTensor   = reinterpret_cast<QnnTensor_CreateGraphTensorFn_t>(::dlsym(htp_so, "QnnTensor_createGraphTensor"));
+            memRegister               = reinterpret_cast<QnnMem_RegisterFn_t>(::dlsym(htp_so, "QnnMem_register"));
+            memDeRegister             = reinterpret_cast<QnnMem_DeRegisterFn_t>(::dlsym(htp_so, "QnnMem_deRegister"));
+        }
+
+        // 2. Fallback (or primary on `-fvisibility=hidden` Maven/OEM `libQnnHtp.so`) via `QnnInterface_getProviders`
+        //    Works in BOTH clean-room zero-proprietary-header builds and `-DPOCKETRT_WITH_QAIRT_SDK=1` builds!
         if (!backendCreate || !graphExecute) {
             using GetProvidersFn = Qnn_ErrorHandle_t (*)(const QnnInterface_t***, uint32_t*);
             if (auto get_prov = reinterpret_cast<GetProvidersFn>(::dlsym(htp_so, "QnnInterface_getProviders"))) {
                 const QnnInterface_t** provs = nullptr;
                 uint32_t n_provs = 0;
-                if (get_prov(&provs, &n_provs) == QNN_SUCCESS && n_provs > 0 && provs[0]) {
-                    const auto& q = provs[0]->QNN_INTERFACE_VER_NAME;
-                    if (!backendCreate)             backendCreate             = q.backendCreate;
-                    if (!backendFree)               backendFree               = q.backendFree;
-                    if (!deviceCreate)              deviceCreate              = q.deviceCreate;
-                    if (!deviceFree)                deviceFree                = q.deviceFree;
-                    if (!deviceGetInfrastructure)   deviceGetInfrastructure   = q.deviceGetInfrastructure;
-                    if (!contextCreate)             contextCreate             = q.contextCreate;
-                    if (!contextCreateFromBinary)   contextCreateFromBinary   = q.contextCreateFromBinary;
-                    if (!contextFree)               contextFree               = q.contextFree;
-                    if (!graphCreate)               graphCreate               = q.graphCreate;
-                    if (!graphAddNode)              graphAddNode              = q.graphAddNode;
-                    if (!graphFinalize)             graphFinalize             = q.graphFinalize;
-                    if (!graphRetrieve)             graphRetrieve             = q.graphRetrieve;
-                    if (!graphExecute)              graphExecute              = q.graphExecute;
-                    if (!tensorCreateContextTensor) tensorCreateContextTensor = q.tensorCreateContextTensor;
-                    if (!tensorCreateGraphTensor)   tensorCreateGraphTensor   = q.tensorCreateGraphTensor;
-                    if (!memRegister)               memRegister               = q.memRegister;
-                    if (!memDeRegister)             memDeRegister             = q.memDeRegister;
+                if (get_prov(&provs, &n_provs) == QNN_SUCCESS && provs && n_provs > 0) {
+                    const QnnInterface_t* chosen = nullptr;
+                    for (uint32_t i = 0; i < n_provs; ++i) {
+                        if (provs[i] && provs[i]->apiVersion.coreApiVersion.major == 2u) {
+                            chosen = provs[i];
+                            break;
+                        }
+                    }
+                    if (!chosen) chosen = provs[0];
+                    if (chosen) {
+                        const auto& q = chosen->QNN_INTERFACE_VER_NAME;
+                        if (!backendCreate)             backendCreate             = q.backendCreate;
+                        if (!backendFree)               backendFree               = q.backendFree;
+                        if (!deviceCreate)              deviceCreate              = q.deviceCreate;
+                        if (!deviceFree)                deviceFree                = q.deviceFree;
+                        if (!deviceGetInfrastructure)   deviceGetInfrastructure   = q.deviceGetInfrastructure;
+                        if (!contextCreate)             contextCreate             = q.contextCreate;
+                        if (!contextCreateFromBinary)   contextCreateFromBinary   = q.contextCreateFromBinary;
+                        if (!contextFree)               contextFree               = q.contextFree;
+                        if (!graphCreate)               graphCreate               = q.graphCreate;
+                        if (!graphAddNode)              graphAddNode              = q.graphAddNode;
+                        if (!graphFinalize)             graphFinalize             = q.graphFinalize;
+                        if (!graphRetrieve)             graphRetrieve             = q.graphRetrieve;
+                        if (!graphExecute)              graphExecute              = q.graphExecute;
+                        if (!tensorCreateContextTensor) tensorCreateContextTensor = q.tensorCreateContextTensor;
+                        if (!tensorCreateGraphTensor)   tensorCreateGraphTensor   = q.tensorCreateGraphTensor;
+                        if (!memRegister)               memRegister               = q.memRegister;
+                        if (!memDeRegister)             memDeRegister             = q.memDeRegister;
+                        bound_via_vtable = (backendCreate != nullptr && graphExecute != nullptr);
+                    }
                 }
             }
         }
-#endif
 
         if (need_system_so) {
             const char* sys_override = std::getenv("POCKETRT_QNN_SYSTEM_LIB");
@@ -265,24 +285,34 @@ struct QnnDynamicApi {
                 }
             }
             if (!sys_so) return false;
-            systemContextCreate        = reinterpret_cast<QnnSystemContext_CreateFn_t>(::dlsym(sys_so, "QnnSystemContext_create"));
-            systemContextGetBinaryInfo = reinterpret_cast<QnnSystemContext_GetBinaryInfoFn_t>(::dlsym(sys_so, "QnnSystemContext_getBinaryInfo"));
-            systemContextFree          = reinterpret_cast<QnnSystemContext_FreeFn_t>(::dlsym(sys_so, "QnnSystemContext_free"));
-#if defined(POCKETRT_WITH_QAIRT_SDK)
-            if (!systemContextCreate || !systemContextGetBinaryInfo) {
+            if (!force_vtable) {
+                systemContextCreate        = reinterpret_cast<QnnSystemContext_CreateFn_t>(::dlsym(sys_so, "QnnSystemContext_create"));
+                systemContextGetBinaryInfo = reinterpret_cast<QnnSystemContext_GetBinaryInfoFn_t>(::dlsym(sys_so, "QnnSystemContext_getBinaryInfo"));
+                systemContextFree          = reinterpret_cast<QnnSystemContext_FreeFn_t>(::dlsym(sys_so, "QnnSystemContext_free"));
+            }
+            if (!systemContextCreate || !systemContextGetBinaryInfo || !systemContextFree) {
                 using GetSysFn = Qnn_ErrorHandle_t (*)(const QnnSystemInterface_t***, uint32_t*);
                 if (auto get_sys = reinterpret_cast<GetSysFn>(::dlsym(sys_so, "QnnSystemInterface_getProviders"))) {
                     const QnnSystemInterface_t** sp = nullptr;
                     uint32_t ns = 0;
-                    if (get_sys(&sp, &ns) == QNN_SUCCESS && ns > 0 && sp[0]) {
-                        const auto& s = sp[0]->QNN_SYSTEM_INTERFACE_VER_NAME;
-                        if (!systemContextCreate)        systemContextCreate        = s.systemContextCreate;
-                        if (!systemContextGetBinaryInfo) systemContextGetBinaryInfo = s.systemContextGetBinaryInfo;
-                        if (!systemContextFree)          systemContextFree          = s.systemContextFree;
+                    if (get_sys(&sp, &ns) == QNN_SUCCESS && sp && ns > 0) {
+                        const QnnSystemInterface_t* chosen_sys = nullptr;
+                        for (uint32_t i = 0; i < ns; ++i) {
+                            if (sp[i] && sp[i]->systemApiVersion.major == 1u) {
+                                chosen_sys = sp[i];
+                                break;
+                            }
+                        }
+                        if (!chosen_sys) chosen_sys = sp[0];
+                        if (chosen_sys) {
+                            const auto& s = chosen_sys->QNN_SYSTEM_INTERFACE_VER_NAME;
+                            if (!systemContextCreate)        systemContextCreate        = s.systemContextCreate;
+                            if (!systemContextGetBinaryInfo) systemContextGetBinaryInfo = s.systemContextGetBinaryInfo;
+                            if (!systemContextFree)          systemContextFree          = s.systemContextFree;
+                        }
                     }
                 }
             }
-#endif
             if (!systemContextCreate || !systemContextGetBinaryInfo || !systemContextFree) return false;
         }
 
@@ -748,6 +778,259 @@ inline float quantize_f32_row_to_s8(const float* __restrict src, int8_t* __restr
     return amax;
 }
 
+inline void convert_f32_row_to_fp16(const float* __restrict src, uint16_t* __restrict dst, uint32_t n) noexcept {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    uint32_t k = 0;
+    for (; k + 7u < n; k += 8u) {
+        const float16x4_t h0 = vcvt_f16_f32(vld1q_f32(src + k));
+        const float16x4_t h1 = vcvt_f16_f32(vld1q_f32(src + k + 4u));
+        vst1q_u16(dst + k, vreinterpretq_u16_f16(vcombine_f16(h0, h1)));
+    }
+    for (; k < n; ++k) dst[k] = fp32_to_fp16(src[k]);
+#else
+    for (uint32_t k = 0; k < n; ++k) dst[k] = fp32_to_fp16(src[k]);
+#endif
+}
+
+// Register-resident direct GGUF `BlockQ4_0` / `BlockQ8_0` -> `rpcmem` `FP16` & `W8A8` unpackers
+// Eliminates the `4 * in_dim` intermediate `dequant_row_` FP32 staging buffer on cold-expert LRU misses!
+inline void unpack_q4_0_row_to_fp16(
+    const pocketrt::BlockQ4_0* __restrict blks,
+    uint16_t* __restrict dst,
+    uint32_t in_dim
+) noexcept {
+    const uint32_t nb = in_dim / pocketrt::QK4_0;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    const uint8x16_t v0f = vdupq_n_u8(0x0Fu);
+    const int8x16_t  v8  = vdupq_n_s8(8);
+    for (uint32_t b = 0; b < nb; ++b) {
+        const float32x4_t vd = vdupq_n_f32(fp16_to_fp32(blks[b].d));
+        const uint8x16_t raw = vld1q_u8(blks[b].qs);
+        const int8x16_t  lo  = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(raw, v0f)), v8);
+        const int8x16_t  hi  = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(raw, 4)), v8);
+
+        const int16x8_t lo_a = vmovl_s8(vget_low_s8(lo));
+        const int16x8_t lo_b = vmovl_s8(vget_high_s8(lo));
+        const float16x4_t h0 = vcvt_f16_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo_a))),  vd));
+        const float16x4_t h1 = vcvt_f16_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo_a))), vd));
+        const float16x4_t h2 = vcvt_f16_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo_b))),  vd));
+        const float16x4_t h3 = vcvt_f16_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo_b))), vd));
+        vst1q_u16(dst + b * 32u,      vreinterpretq_u16_f16(vcombine_f16(h0, h1)));
+        vst1q_u16(dst + b * 32u + 8u, vreinterpretq_u16_f16(vcombine_f16(h2, h3)));
+
+        const int16x8_t hi_a = vmovl_s8(vget_low_s8(hi));
+        const int16x8_t hi_b = vmovl_s8(vget_high_s8(hi));
+        const float16x4_t h4 = vcvt_f16_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi_a))),  vd));
+        const float16x4_t h5 = vcvt_f16_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi_a))), vd));
+        const float16x4_t h6 = vcvt_f16_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi_b))),  vd));
+        const float16x4_t h7 = vcvt_f16_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi_b))), vd));
+        vst1q_u16(dst + b * 32u + 16u, vreinterpretq_u16_f16(vcombine_f16(h4, h5)));
+        vst1q_u16(dst + b * 32u + 24u, vreinterpretq_u16_f16(vcombine_f16(h6, h7)));
+    }
+#else
+    for (uint32_t b = 0; b < nb; ++b) {
+        const float d = fp16_to_fp32(blks[b].d);
+        uint16_t* out = dst + b * 32u;
+        for (uint32_t j = 0; j < 16u; ++j) {
+            const int x0 = (blks[b].qs[j] & 0x0Fu) - 8;
+            const int x1 = (blks[b].qs[j] >> 4)    - 8;
+            out[j]       = fp32_to_fp16(static_cast<float>(x0) * d);
+            out[j + 16u] = fp32_to_fp16(static_cast<float>(x1) * d);
+        }
+    }
+#endif
+}
+
+inline void unpack_q8_0_row_to_fp16(
+    const pocketrt::BlockQ8_0* __restrict blks,
+    uint16_t* __restrict dst,
+    uint32_t in_dim
+) noexcept {
+    const uint32_t nb = in_dim / pocketrt::QK8_0;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    for (uint32_t b = 0; b < nb; ++b) {
+        const float32x4_t vd = vdupq_n_f32(fp16_to_fp32(blks[b].d));
+        const int8x16_t q0 = vld1q_s8(blks[b].qs);
+        const int8x16_t q1 = vld1q_s8(blks[b].qs + 16u);
+
+        const int16x8_t a0 = vmovl_s8(vget_low_s8(q0));
+        const int16x8_t a1 = vmovl_s8(vget_high_s8(q0));
+        const float16x4_t h0 = vcvt_f16_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(a0))),  vd));
+        const float16x4_t h1 = vcvt_f16_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(a0))), vd));
+        const float16x4_t h2 = vcvt_f16_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(a1))),  vd));
+        const float16x4_t h3 = vcvt_f16_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(a1))), vd));
+        vst1q_u16(dst + b * 32u,      vreinterpretq_u16_f16(vcombine_f16(h0, h1)));
+        vst1q_u16(dst + b * 32u + 8u, vreinterpretq_u16_f16(vcombine_f16(h2, h3)));
+
+        const int16x8_t b0 = vmovl_s8(vget_low_s8(q1));
+        const int16x8_t b1 = vmovl_s8(vget_high_s8(q1));
+        const float16x4_t h4 = vcvt_f16_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(b0))),  vd));
+        const float16x4_t h5 = vcvt_f16_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(b0))), vd));
+        const float16x4_t h6 = vcvt_f16_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(b1))),  vd));
+        const float16x4_t h7 = vcvt_f16_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(b1))), vd));
+        vst1q_u16(dst + b * 32u + 16u, vreinterpretq_u16_f16(vcombine_f16(h4, h5)));
+        vst1q_u16(dst + b * 32u + 24u, vreinterpretq_u16_f16(vcombine_f16(h6, h7)));
+    }
+#else
+    for (uint32_t b = 0; b < nb; ++b) {
+        const float d = fp16_to_fp32(blks[b].d);
+        uint16_t* out = dst + b * 32u;
+        for (uint32_t j = 0; j < 32u; ++j) out[j] = fp32_to_fp16(static_cast<float>(blks[b].qs[j]) * d);
+    }
+#endif
+}
+
+inline float unpack_q4_0_row_to_w8a8(
+    const pocketrt::BlockQ4_0* __restrict blks,
+    int8_t* __restrict dst,
+    uint32_t in_dim
+) noexcept {
+    const uint32_t nb = in_dim / pocketrt::QK4_0;
+    float amax = 0.0f;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    const uint8x16_t v0f   = vdupq_n_u8(0x0Fu);
+    const int8x16_t  v8    = vdupq_n_s8(8);
+    const int8x16_t  vn127 = vdupq_n_s8(-127);
+    for (uint32_t b = 0; b < nb; ++b) {
+        const float ad = std::fabs(fp16_to_fp32(blks[b].d));
+        if (ad == 0.0f) continue;
+        const uint8x16_t raw = vld1q_u8(blks[b].qs);
+        const int8x16_t  lo  = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(raw, v0f)), v8);
+        const int8x16_t  hi  = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(raw, 4)), v8);
+        const uint8_t qmax = vmaxvq_u8(vreinterpretq_u8_s8(vmaxq_s8(vabsq_s8(lo), vabsq_s8(hi))));
+        amax = std::max(amax, ad * static_cast<float>(qmax));
+    }
+    if (amax == 0.0f) {
+        std::memset(dst, 0, in_dim);
+        return 0.0f;
+    }
+    const float32x4_t vinv = vdupq_n_f32(127.0f / amax);
+    for (uint32_t b = 0; b < nb; ++b) {
+        const float32x4_t vd = vdupq_n_f32(fp16_to_fp32(blks[b].d));
+        const uint8x16_t raw = vld1q_u8(blks[b].qs);
+        const int8x16_t  lo  = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(raw, v0f)), v8);
+        const int8x16_t  hi  = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(raw, 4)), v8);
+
+        const int16x8_t lo_a = vmovl_s8(vget_low_s8(lo));
+        const int16x8_t lo_b = vmovl_s8(vget_high_s8(lo));
+        const int32x4_t q0 = vcvtnq_s32_f32(vmulq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo_a))),  vd), vinv));
+        const int32x4_t q1 = vcvtnq_s32_f32(vmulq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo_a))), vd), vinv));
+        const int32x4_t q2 = vcvtnq_s32_f32(vmulq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo_b))),  vd), vinv));
+        const int32x4_t q3 = vcvtnq_s32_f32(vmulq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo_b))), vd), vinv));
+        const int8x16_t b_lo = vmaxq_s8(
+            vcombine_s8(vqmovn_s16(vcombine_s16(vqmovn_s32(q0), vqmovn_s32(q1))),
+                        vqmovn_s16(vcombine_s16(vqmovn_s32(q2), vqmovn_s32(q3)))),
+            vn127);
+        vst1q_s8(dst + b * 32u, b_lo);
+
+        const int16x8_t hi_a = vmovl_s8(vget_low_s8(hi));
+        const int16x8_t hi_b = vmovl_s8(vget_high_s8(hi));
+        const int32x4_t q4 = vcvtnq_s32_f32(vmulq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi_a))),  vd), vinv));
+        const int32x4_t q5 = vcvtnq_s32_f32(vmulq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi_a))), vd), vinv));
+        const int32x4_t q6 = vcvtnq_s32_f32(vmulq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi_b))),  vd), vinv));
+        const int32x4_t q7 = vcvtnq_s32_f32(vmulq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi_b))), vd), vinv));
+        const int8x16_t b_hi = vmaxq_s8(
+            vcombine_s8(vqmovn_s16(vcombine_s16(vqmovn_s32(q4), vqmovn_s32(q5))),
+                        vqmovn_s16(vcombine_s16(vqmovn_s32(q6), vqmovn_s32(q7)))),
+            vn127);
+        vst1q_s8(dst + b * 32u + 16u, b_hi);
+    }
+#else
+    for (uint32_t b = 0; b < nb; ++b) {
+        const float ad = std::fabs(fp16_to_fp32(blks[b].d));
+        int qmax = 0;
+        for (uint32_t j = 0; j < 16u; ++j) {
+            qmax = std::max(qmax, std::abs(static_cast<int>(blks[b].qs[j] & 0x0Fu) - 8));
+            qmax = std::max(qmax, std::abs(static_cast<int>(blks[b].qs[j] >> 4) - 8));
+        }
+        amax = std::max(amax, ad * static_cast<float>(qmax));
+    }
+    const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    for (uint32_t b = 0; b < nb; ++b) {
+        const float d = fp16_to_fp32(blks[b].d);
+        int8_t* out = dst + b * 32u;
+        for (uint32_t j = 0; j < 16u; ++j) {
+            const float f0 = (static_cast<float>(static_cast<int>(blks[b].qs[j] & 0x0Fu) - 8) * d) * inv;
+            const float f1 = (static_cast<float>(static_cast<int>(blks[b].qs[j] >> 4) - 8) * d) * inv;
+            out[j]       = static_cast<int8_t>(std::clamp(static_cast<int>(std::round(f0)), -127, 127));
+            out[j + 16u] = static_cast<int8_t>(std::clamp(static_cast<int>(std::round(f1)), -127, 127));
+        }
+    }
+#endif
+    return amax;
+}
+
+inline float unpack_q8_0_row_to_w8a8(
+    const pocketrt::BlockQ8_0* __restrict blks,
+    int8_t* __restrict dst,
+    uint32_t in_dim
+) noexcept {
+    const uint32_t nb = in_dim / pocketrt::QK8_0;
+    float amax = 0.0f;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    const int8x16_t vn127 = vdupq_n_s8(-127);
+    for (uint32_t b = 0; b < nb; ++b) {
+        const float ad = std::fabs(fp16_to_fp32(blks[b].d));
+        if (ad == 0.0f) continue;
+        const int8x16_t a0 = vqabsq_s8(vld1q_s8(blks[b].qs));
+        const int8x16_t a1 = vqabsq_s8(vld1q_s8(blks[b].qs + 16u));
+        const uint8_t qmax = vmaxvq_u8(vreinterpretq_u8_s8(vmaxq_s8(a0, a1)));
+        amax = std::max(amax, ad * static_cast<float>(qmax));
+    }
+    if (amax == 0.0f) {
+        std::memset(dst, 0, in_dim);
+        return 0.0f;
+    }
+    const float32x4_t vinv = vdupq_n_f32(127.0f / amax);
+    for (uint32_t b = 0; b < nb; ++b) {
+        const float32x4_t vd = vdupq_n_f32(fp16_to_fp32(blks[b].d));
+        const int8x16_t r0 = vld1q_s8(blks[b].qs);
+        const int8x16_t r1 = vld1q_s8(blks[b].qs + 16u);
+
+        const int16x8_t a0 = vmovl_s8(vget_low_s8(r0));
+        const int16x8_t a1 = vmovl_s8(vget_high_s8(r0));
+        const int32x4_t q0 = vcvtnq_s32_f32(vmulq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(a0))),  vd), vinv));
+        const int32x4_t q1 = vcvtnq_s32_f32(vmulq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(a0))), vd), vinv));
+        const int32x4_t q2 = vcvtnq_s32_f32(vmulq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(a1))),  vd), vinv));
+        const int32x4_t q3 = vcvtnq_s32_f32(vmulq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(a1))), vd), vinv));
+        const int8x16_t b0 = vmaxq_s8(
+            vcombine_s8(vqmovn_s16(vcombine_s16(vqmovn_s32(q0), vqmovn_s32(q1))),
+                        vqmovn_s16(vcombine_s16(vqmovn_s32(q2), vqmovn_s32(q3)))),
+            vn127);
+        vst1q_s8(dst + b * 32u, b0);
+
+        const int16x8_t c0 = vmovl_s8(vget_low_s8(r1));
+        const int16x8_t c1 = vmovl_s8(vget_high_s8(r1));
+        const int32x4_t q4 = vcvtnq_s32_f32(vmulq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(c0))),  vd), vinv));
+        const int32x4_t q5 = vcvtnq_s32_f32(vmulq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(c0))), vd), vinv));
+        const int32x4_t q6 = vcvtnq_s32_f32(vmulq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(c1))),  vd), vinv));
+        const int32x4_t q7 = vcvtnq_s32_f32(vmulq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(c1))), vd), vinv));
+        const int8x16_t b1 = vmaxq_s8(
+            vcombine_s8(vqmovn_s16(vcombine_s16(vqmovn_s32(q4), vqmovn_s32(q5))),
+                        vqmovn_s16(vcombine_s16(vqmovn_s32(q6), vqmovn_s32(q7)))),
+            vn127);
+        vst1q_s8(dst + b * 32u + 16u, b1);
+    }
+#else
+    for (uint32_t b = 0; b < nb; ++b) {
+        const float ad = std::fabs(fp16_to_fp32(blks[b].d));
+        int qmax = 0;
+        for (uint32_t j = 0; j < 32u; ++j) qmax = std::max(qmax, std::abs(static_cast<int>(blks[b].qs[j])));
+        amax = std::max(amax, ad * static_cast<float>(qmax));
+    }
+    const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    for (uint32_t b = 0; b < nb; ++b) {
+        const float d = fp16_to_fp32(blks[b].d);
+        int8_t* out = dst + b * 32u;
+        for (uint32_t j = 0; j < 32u; ++j) {
+            const float f = (static_cast<float>(blks[b].qs[j]) * d) * inv;
+            out[j] = static_cast<int8_t>(std::clamp(static_cast<int>(std::round(f)), -127, 127));
+        }
+    }
+#endif
+    return amax;
+}
+
 struct RpcDmaBuffer {
     void*    ptr        = nullptr;
     size_t   bytes      = 0;
@@ -922,8 +1205,7 @@ public:
                 auto* dst16 = static_cast<uint16_t*>(act_in_dma_.ptr);
                 for (uint32_t m = 0; m < m_run; ++m) {
                     const float* xm = x + static_cast<size_t>(m_off + m) * in_dim;
-                    uint16_t* dm = dst16 + static_cast<size_t>(m) * in_dim;
-                    for (uint32_t k = 0; k < in_dim; ++k) dm[k] = fp32_to_fp16(xm[k]);
+                    convert_f32_row_to_fp16(xm, dst16 + static_cast<size_t>(m) * in_dim, in_dim);
                 }
                 if (m_bkt > m_run) {
                     std::memset(dst16 + static_cast<size_t>(m_run) * in_dim, 0,
@@ -1120,6 +1402,7 @@ public:
         out->fastrpc_window_cap_bytes = window_cap_bytes_;
         out->active_slots             = num_slots_;
         out->htp_arch                 = htp_arch_;
+        out->bound_via_vtable         = api_.bound_via_vtable ? 1u : 0u;
     }
 
     void shutdown() noexcept {
@@ -1361,31 +1644,62 @@ private:
         ++stats_.slot_misses;
 
         // 3. Unpack GGUF rows directly into pre-allocated FastRPC `rpcmem` ION DMA buffer
+        //    Fast single-pass register-resident Arm64 NEON unpackers handle `Q4_0` & `Q8_0`
+        //    with ZERO intermediate `dequant_row_` FP32 staging traffic!
         const auto* base_u8 = static_cast<const uint8_t*>(tile_src);
+        const TensorType tt = static_cast<TensorType>(ggml_type);
         if (use_fp16) {
             auto* out16 = static_cast<uint16_t*>(dst_slot.dma.ptr);
-            if (static_cast<TensorType>(ggml_type) == TensorType::F16) {
+            if (tt == TensorType::F16) {
                 std::memcpy(out16, base_u8, static_cast<size_t>(n_tile) * in_dim * sizeof(uint16_t));
+            } else if (tt == TensorType::F32) {
+                convert_f32_row_to_fp16(reinterpret_cast<const float*>(base_u8), out16, n_tile * in_dim);
+                stats_.direct_neon_unpack_rows += n_tile;
+            } else if (tt == TensorType::Q4_0 && (in_dim % pocketrt::QK4_0) == 0u) {
+                for (uint32_t r = 0; r < n_tile; ++r) {
+                    const auto* sblk = reinterpret_cast<const pocketrt::BlockQ4_0*>(base_u8 + static_cast<size_t>(r) * w_row_src_bytes);
+                    unpack_q4_0_row_to_fp16(sblk, out16 + static_cast<size_t>(r) * in_dim, in_dim);
+                }
+                stats_.direct_neon_unpack_rows += n_tile;
+            } else if (tt == TensorType::Q8_0 && (in_dim % pocketrt::QK8_0) == 0u) {
+                for (uint32_t r = 0; r < n_tile; ++r) {
+                    const auto* sblk = reinterpret_cast<const pocketrt::BlockQ8_0*>(base_u8 + static_cast<size_t>(r) * w_row_src_bytes);
+                    unpack_q8_0_row_to_fp16(sblk, out16 + static_cast<size_t>(r) * in_dim, in_dim);
+                }
+                stats_.direct_neon_unpack_rows += n_tile;
             } else {
                 for (uint32_t r = 0; r < n_tile; ++r) {
                     if (!dequant_gguf_row_to_f32(ggml_type, base_u8 + static_cast<size_t>(r) * w_row_src_bytes, dequant_row_, in_dim)) {
                         dst_slot.key_ptr = nullptr;
                         return nullptr;
                     }
-                    uint16_t* drow = out16 + static_cast<size_t>(r) * in_dim;
-                    for (uint32_t k = 0; k < in_dim; ++k) drow[k] = fp32_to_fp16(dequant_row_[k]);
+                    convert_f32_row_to_fp16(dequant_row_, out16 + static_cast<size_t>(r) * in_dim, in_dim);
                 }
             }
         } else {
             auto* out8 = static_cast<int8_t*>(dst_slot.dma.ptr);
-            for (uint32_t r = 0; r < n_tile; ++r) {
-                const uint8_t* srow = base_u8 + static_cast<size_t>(r) * w_row_src_bytes;
-                if (!dequant_gguf_row_to_f32(ggml_type, srow, dequant_row_, in_dim)) {
-                    dst_slot.key_ptr = nullptr;
-                    return nullptr;
+            if (tt == TensorType::Q4_0 && (in_dim % pocketrt::QK4_0) == 0u) {
+                for (uint32_t r = 0; r < n_tile; ++r) {
+                    const auto* sblk = reinterpret_cast<const pocketrt::BlockQ4_0*>(base_u8 + static_cast<size_t>(r) * w_row_src_bytes);
+                    dst_slot.row_amax[r] = unpack_q4_0_row_to_w8a8(sblk, out8 + static_cast<size_t>(r) * in_dim, in_dim);
                 }
-                dst_slot.row_amax[r] = quantize_f32_row_to_s8(
-                    dequant_row_, out8 + static_cast<size_t>(r) * in_dim, in_dim);
+                stats_.direct_neon_unpack_rows += n_tile;
+            } else if (tt == TensorType::Q8_0 && (in_dim % pocketrt::QK8_0) == 0u) {
+                for (uint32_t r = 0; r < n_tile; ++r) {
+                    const auto* sblk = reinterpret_cast<const pocketrt::BlockQ8_0*>(base_u8 + static_cast<size_t>(r) * w_row_src_bytes);
+                    dst_slot.row_amax[r] = unpack_q8_0_row_to_w8a8(sblk, out8 + static_cast<size_t>(r) * in_dim, in_dim);
+                }
+                stats_.direct_neon_unpack_rows += n_tile;
+            } else {
+                for (uint32_t r = 0; r < n_tile; ++r) {
+                    const uint8_t* srow = base_u8 + static_cast<size_t>(r) * w_row_src_bytes;
+                    if (!dequant_gguf_row_to_f32(ggml_type, srow, dequant_row_, in_dim)) {
+                        dst_slot.key_ptr = nullptr;
+                        return nullptr;
+                    }
+                    dst_slot.row_amax[r] = quantize_f32_row_to_s8(
+                        dequant_row_, out8 + static_cast<size_t>(r) * in_dim, in_dim);
+                }
             }
         }
 

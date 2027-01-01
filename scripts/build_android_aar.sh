@@ -34,11 +34,18 @@ fi
 if [[ ! -d "${TOOLCHAIN}" ]]; then
     TOOLCHAIN="${NDK_DIR}/toolchains/llvm/prebuilt/linux-x86_64"
 fi
+if [[ ! -d "${TOOLCHAIN}" ]]; then
+    TOOLCHAIN="${NDK_DIR}/toolchains/llvm/prebuilt/windows-x86_64"
+fi
 
 CXX="${TOOLCHAIN}/bin/aarch64-linux-android26-clang++"
+[[ -x "${CXX}" ]] || CXX="${TOOLCHAIN}/bin/aarch64-linux-android26-clang++.cmd"
 AR="${TOOLCHAIN}/bin/llvm-ar"
+[[ -x "${AR}" ]] || AR="${TOOLCHAIN}/bin/llvm-ar.exe"
 OBJCOPY="${TOOLCHAIN}/bin/llvm-objcopy"
+[[ -x "${OBJCOPY}" ]] || OBJCOPY="${TOOLCHAIN}/bin/llvm-objcopy.exe"
 STRIP="${TOOLCHAIN}/bin/llvm-strip"
+[[ -x "${STRIP}" ]] || STRIP="${TOOLCHAIN}/bin/llvm-strip.exe"
 
 echo "==> Using Android NDK: ${NDK_DIR}"
 echo "==> Compiler         : ${CXX}"

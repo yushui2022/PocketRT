@@ -446,6 +446,32 @@ public:
     const uint8_t* raw_hot_mmap_base() const noexcept { return hot_mmap_; }
     size_t raw_hot_mmap_bytes() const noexcept { return hot_mmap_bytes_; }
     size_t raw_hot_payload_bytes() const noexcept { return hot_payload_bytes_; }
+    int16_t* raw_pos_to_pin() noexcept { return pos_to_pin_slot_; }
+    const int16_t* raw_pos_to_pin() const noexcept { return pos_to_pin_slot_; }
+    uint16_t* raw_hot_k_ring_layer(uint32_t l) noexcept {
+        return hot_k_ring_ + static_cast<size_t>(l) * hot_ring_cap_ * num_kv_heads_ * head_dim_;
+    }
+    const uint16_t* raw_hot_k_ring_layer(uint32_t l) const noexcept {
+        return hot_k_ring_ + static_cast<size_t>(l) * hot_ring_cap_ * num_kv_heads_ * head_dim_;
+    }
+    uint16_t* raw_hot_v_ring_layer(uint32_t l) noexcept {
+        return hot_v_ring_ + static_cast<size_t>(l) * hot_ring_cap_ * num_kv_heads_ * head_dim_;
+    }
+    const uint16_t* raw_hot_v_ring_layer(uint32_t l) const noexcept {
+        return hot_v_ring_ + static_cast<size_t>(l) * hot_ring_cap_ * num_kv_heads_ * head_dim_;
+    }
+    uint16_t* raw_pin_k_layer(uint32_t l) noexcept {
+        return pin_k_fp16_ + static_cast<size_t>(l) * pinned_fp16_cap_ * num_kv_heads_ * head_dim_;
+    }
+    const uint16_t* raw_pin_k_layer(uint32_t l) const noexcept {
+        return pin_k_fp16_ + static_cast<size_t>(l) * pinned_fp16_cap_ * num_kv_heads_ * head_dim_;
+    }
+    uint16_t* raw_pin_v_layer(uint32_t l) noexcept {
+        return pin_v_fp16_ + static_cast<size_t>(l) * pinned_fp16_cap_ * num_kv_heads_ * head_dim_;
+    }
+    const uint16_t* raw_pin_v_layer(uint32_t l) const noexcept {
+        return pin_v_fp16_ + static_cast<size_t>(l) * pinned_fp16_cap_ * num_kv_heads_ * head_dim_;
+    }
     void restore_hot_ring_cursors(
         uint32_t valid_floor, uint32_t max_written_end,
         uint32_t ckpt_end, uint32_t ckpt_len, uint32_t pin_used

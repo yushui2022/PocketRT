@@ -708,6 +708,10 @@ public:
     virtual bool has_active_llm_graph_session(const void*) const noexcept {
         return false;
     }
+
+    virtual void sync_llm_graph_to_host_kv(QuantizedKVCache*) noexcept {}
+
+    virtual void notify_host_kv_mutated(const QuantizedKVCache*) noexcept {}
 };
 
 // Optional Fixed-Shape NPU Vision Offload Interface (Apple CoreML ANE / Qualcomm QNN HTP Plugin)

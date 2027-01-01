@@ -1,0 +1,119 @@
+#version 450
+
+// Qwen3.5 / MiniCPM-V 4.7 Multi-Step Register-Resident Gated DeltaNet Recurrent State Update (Vulkan 1.0).
+// Grid: (Hv * Sv, 1, 1), local_size_x = 32. Subgroup-agnostic (works on ALL Adreno, Mali, & desktop GPUs).
+//
+// `ba_core` (`binding = 1`) spans `[g_beta_off_ .. g_q35_core_off_ + core_sz)` inside `graph_act_buf_`:
+//   - `beta`  at float offset `0` (`[batch_m, ab_stride]`)
+//   - `alpha` at `pc.alpha_word_off` (either `Hv` inside merged `[beta|alpha]`, or `(g_alpha_off_ - g_beta_off_) >> 2`)
+//   - `core`  at `pc.core_word_off` (`[batch_m, Hv * Sv]`)
+// `dt_a` (`binding = 2`) holds `[dt_bias(Hv) | ssm_a(Hv)]` (`2 * Hv` FP32 floats).
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer ConvOutBuf       { float conv_out[]; };
+layout(std430, binding = 1)          buffer BetaAlphaCoreBuf { float ba_core[];  };
+layout(std430, binding = 2) readonly buffer DtABuf           { float dt_a[];     };
+layout(std430, binding = 3)          buffer StateSBuf        { float s_state[];  };
+
+layout(push_constant) uniform Q35DeltaPush {
+    uint  batch_m;
+    uint  conv_ch;
+    uint  Hk;
+    uint  Hv;
+    uint  Sk;
+    uint  Sv;
+    uint  ab_stride;
+    uint  alpha_word_off;
+    uint  core_word_off;
+    float out_scale;
+} pc;
+
+shared float s_red[32];
+
+void main() {
+    uint row_idx = gl_WorkGroupID.x;
+    uint tid     = gl_LocalInvocationID.x;
+    uint val_dim = pc.Hv * pc.Sv;
+    if (row_idx >= val_dim || pc.Sk == 0u || pc.Sk > 256u) return;
+
+    uint hv       = row_idx / pc.Sv;
+    uint j        = row_idx % pc.Sv;
+    uint hk       = hv % pc.Hk;
+    uint key_dim  = pc.Hk * pc.Sk;
+    uint n_vec    = (pc.Sk + 31u) >> 5;
+    uint row_base = row_idx * pc.Sk;
+
+    float dt_h = dt_a[hv];
+    float a_h  = dt_a[pc.Hv + hv];
+    bool  merged_ba = (pc.ab_stride == 2u * pc.Hv);
+
+    float s_reg[8];
+    for (uint c = 0u; c < n_vec; ++c) {
+        uint idx = c * 32u + tid;
+        s_reg[c] = (idx < pc.Sk) ? s_state[row_base + idx] : 0.0;
+    }
+
+    for (uint t = 0u; t < pc.batch_m; ++t) {
+        uint  co_base = t * pc.conv_ch;
+        uint  q_base  = co_base + hk * pc.Sk;
+        uint  k_base  = co_base + key_dim + hk * pc.Sk;
+        float vd_j    = conv_out[co_base + 2u * key_dim + row_idx];
+
+        float b_raw = ba_core[t * pc.ab_stride + hv];
+        float a_raw = merged_ba
+            ? ba_core[t * pc.ab_stride + pc.Hv + hv]
+            : ba_core[pc.alpha_word_off + t * pc.Hv + hv];
+
+        float bta   = 1.0 / (1.0 + exp(-b_raw));
+        float ab    = a_raw + dt_h;
+        float sp    = (ab > 20.0) ? ab : log(1.0 + exp(ab));
+        float decay = exp(sp * a_h);
+
+        float dk_loc = 0.0;
+        float k_reg[8];
+        for (uint c = 0u; c < n_vec; ++c) {
+            uint idx = c * 32u + tid;
+            float kv = (idx < pc.Sk) ? conv_out[k_base + idx] : 0.0;
+            k_reg[c] = kv;
+            dk_loc   = fma(s_reg[c], kv, dk_loc);
+        }
+
+        s_red[tid] = dk_loc;
+        barrier();
+        for (uint s = 16u; s > 0u; s >>= 1) {
+            if (tid < s) s_red[tid] += s_red[tid + s];
+            barrier();
+        }
+        float delta_j = bta * (vd_j - s_red[0] * decay);
+        barrier();
+
+        float o_loc = 0.0;
+        for (uint c = 0u; c < n_vec; ++c) {
+            uint idx = c * 32u + tid;
+            if (idx < pc.Sk) {
+                float sn = fma(s_reg[c], decay, k_reg[c] * delta_j);
+                s_reg[c] = sn;
+                o_loc    = fma(sn, conv_out[q_base + idx], o_loc);
+            }
+        }
+
+        s_red[tid] = o_loc;
+        barrier();
+        for (uint s = 16u; s > 0u; s >>= 1) {
+            if (tid < s) s_red[tid] += s_red[tid + s];
+            barrier();
+        }
+        if (tid == 0u) {
+            ba_core[pc.core_word_off + t * val_dim + row_idx] = s_red[0] * pc.out_scale;
+        }
+        barrier();
+    }
+
+    for (uint c = 0u; c < n_vec; ++c) {
+        uint idx = c * 32u + tid;
+        if (idx < pc.Sk) {
+            s_state[row_base + idx] = s_reg[c];
+        }
+    }
+}

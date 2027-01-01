@@ -638,9 +638,16 @@ public:
 
     prt_status_t pin_system_prefix(const char* system_prompt_utf8);
     prt_status_t pin_span(uint32_t start_token, uint32_t end_token) noexcept {
-        return kv_cache_.add_pinned_span(start_token, end_token) ? PRT_OK : PRT_ERR_INVALID_ARGUMENT;
+        engine_.backend().sync_llm_graph_to_host_kv(&kv_cache_);
+        const bool ok = kv_cache_.add_pinned_span(start_token, end_token);
+        if (ok) engine_.backend().notify_host_kv_mutated(&kv_cache_);
+        return ok ? PRT_OK : PRT_ERR_INVALID_ARGUMENT;
     }
-    void clear_pinned_spans() noexcept { kv_cache_.clear_pinned_spans(); }
+    void clear_pinned_spans() noexcept {
+        engine_.backend().sync_llm_graph_to_host_kv(&kv_cache_);
+        kv_cache_.clear_pinned_spans();
+        engine_.backend().notify_host_kv_mutated(&kv_cache_);
+    }
     uint32_t pinned_span_count() const noexcept { return kv_cache_.pinned_span_count(); }
     QuantizedKVCache& kv_cache_mut() noexcept { return kv_cache_; }
     prt_status_t prefill_context_suffix(const char* text_utf8);
