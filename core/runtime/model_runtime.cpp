@@ -235,9 +235,17 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
     st = parse_hyperparams_and_bind_weights();
     if (st != PRT_OK) return st;
 
-    // Enable Flash-Streaming MoE (madvise WILLNEED expert prefetch) when MoE mmap exceeds 65% of RAM
-    flash_streaming_moe_ = hp_.is_moe &&
-        (gguf_.mmap_size() > (query_total_physical_ram_bytes() * 65ULL) / 100ULL);
+    // Enable Flash-Streaming MoE (async lock-free LES cross-layer lookahead + global unpartitioned LRU)
+    // when MoE mmap exceeds 55% of physical RAM or strict/balanced low-RAM tiers load a multi-GB MoE GGUF.
+    const uint64_t phys_ram_all = query_total_physical_ram_bytes();
+    const bool tight_tier_moe =
+        (mem_policy_.tier == PRT_MEM_TIER_4GB_STRICT   && gguf_.mmap_size() > 1600ULL * 1024ULL * 1024ULL) ||
+        (mem_policy_.tier == PRT_MEM_TIER_6GB_BALANCED && gguf_.mmap_size() > 2800ULL * 1024ULL * 1024ULL);
+    const bool want_flash_moe = hp_.is_moe &&
+        (gguf_.mmap_size() > (phys_ram_all * 55ULL) / 100ULL || tight_tier_moe);
+    if (want_flash_moe) {
+        configure_moe_flash_streaming(true, 0u);
+    }
 
     // Optional external vision mmproj GGUF (e.g. openbmb/MiniCPM-V-4.7-1B mmproj-model-f16.gguf)
     if (cfg.mmproj_gguf_path && cfg.mmproj_gguf_path[0] != '\0') {
@@ -661,6 +669,8 @@ size_t EngineImpl::recommended_session_arena_bytes(uint32_t max_batch_tokens) co
                        + static_cast<size_t>(hp_.vocab_size) * sizeof(float) * 8
                        + static_cast<size_t>(resolved_max_context_tokens_) * sizeof(float) * 2ULL
                        + (hp_.is_qwen4 ? (12ULL * static_cast<size_t>(hp_.hc_mult) * h * sizeof(float)) : 0ULL)
+                       + (hp_.is_moe ? (32ULL * (static_cast<size_t>(hp_.n_experts_used + 2u) * h +
+                                                 3ULL * static_cast<size_t>(hp_.expert_ffn_dim)) * sizeof(float)) : 0ULL)
                        + 6 * 1024 * 1024; // includes 4 MB AMX strip-dequant tile + M=4 verify logits + SampleCand + 128K attn score scratch
     if (hp_.hybrid_lfm2) {
         // Reserve 4 per-step ShortConv snapshots (~320 KB) for zero-replay O(1) speculative rollback
@@ -1252,6 +1262,10 @@ prt_status_t EngineImpl::forward_qwen35_hybrid(
         const auto& lw = llm_layers_[l];
         const uint32_t slot = hp_.layer_slot[l];
         backend_->rmsnorm(x, static_cast<const float*>(lw.attn_norm->data), xn, M, h, eps);
+        if (l == 0u && flash_streaming_moe_ && hp_.is_moe && lw.ffn_gate_inp) {
+            // Overlap Layer 0 MoE paging with Layer 0 Attention/GDN compute!
+            predict_and_submit_moe_lookahead(0u, xn, M, arena);
+        }
 
         if (hp_.is_recurrent[l]) {
             if (lw.ssm_qkv_gate) {
@@ -1387,7 +1401,7 @@ prt_status_t EngineImpl::forward_qwen35_hybrid(
 
         backend_->rmsnorm(x, static_cast<const float*>(lw.post_attn_norm->data), xn, M, h, eps);
         if (hp_.is_moe && lw.ffn_gate_inp) {
-            run_moe_ffn(lw, xn, proj, M, arena);
+            run_moe_ffn(static_cast<int32_t>(l), lw, xn, proj, M, arena);
         } else {
             linear_pair(lw.w_gate, lw.w_up, xn, gate_buf, up_buf, ffn, ffn, h);
             backend_->swiglu(gate_buf, up_buf, act_buf, M * ffn);
@@ -1493,6 +1507,10 @@ prt_status_t EngineImpl::forward_lfm2_hybrid(
         const auto& lw = llm_layers_[l];
         const uint32_t slot = hp_.layer_slot[l];
         backend_->rmsnorm(x, static_cast<const float*>(lw.attn_norm->data), xn, M, h, eps);
+        if (l == 0u && flash_streaming_moe_ && hp_.is_moe && lw.ffn_gate_inp) {
+            // Overlap Layer 0 MoE paging with Layer 0 Attention/GDN compute!
+            predict_and_submit_moe_lookahead(0u, xn, M, arena);
+        }
 
         if (hp_.is_recurrent[l]) {
             linear(lw.sc_in_proj, xn, bcx, 3 * h, h);

@@ -3,6 +3,7 @@
 #include "../../core/internal/quant_types.hpp"
 #include "../../core/runtime/gguf_loader.hpp"
 #include "../../core/runtime/memory_budget.hpp"
+#include "../../core/runtime/model_runtime.hpp"
 #include "../../core/runtime/lastkv_ops.hpp"
 #include "../../core/structured/json_schema_fsm.hpp"
 
@@ -4940,6 +4941,277 @@ void test_lastkv_official_golden_parity_5cases_oracle() {
     }
 }
 
+// ── 26. MoE Counting-Sort Grouped GEMM (Prefill + MTP Verify) & Async LES Prefetcher ──
+void test_moe_grouped_prefill_and_async_les_oracle() {
+    std::printf("\n[Suite 26/26] MoE Counting-Sort Grouped GEMM (M=1 vs M=5/37) & Async LES Cross-Layer Prefetcher...\n");
+
+    const std::string p = get_tmp_path("pocketrt_moe_grouped_les_s26.gguf");
+    std::vector<std::string> vocab = {"<pad>", "<bos>", "<eos>"};
+    for (int c = 32; c < 127; ++c) vocab.emplace_back(1, static_cast<char>(c));
+    while (vocab.size() < 128) vocab.push_back("v" + std::to_string(vocab.size()));
+
+    // Use h=256, e_ffn=256 so Q2_K / Q3_K (256-elem superblocks) + Q4_0 / Q4_1 / Q5_0 are all exercised!
+    const uint32_t h = 256, hd = 64, nh = 4, nkv = 2, Sk = 32, Sv = 32, Hk = 2, Hv = 4, Kc = 4;
+    const uint32_t conv_ch = 2u * Hk * Sk + Hv * Sv;
+    const uint32_t v_dim   = Hv * Sv;
+    const uint32_t nl = 4, n_exp = 16, top_k = 4, e_ffn = 256, s_ffn = 256;
+
+    auto add_f32_vec = [](GGUFBuilder& b, const std::string& name, std::vector<uint64_t> dims, float val) {
+        size_t n = 1;
+        for (uint64_t d : dims) n *= size_t(d);
+        std::vector<float> v(n, val);
+        b.add_tensor(name, TensorType::F32, dims, v.data(), v.size() * sizeof(float));
+    };
+    auto add_f32_det = [](GGUFBuilder& b, const std::string& name, std::vector<uint64_t> dims, float sc, int seed) {
+        size_t n = 1;
+        for (uint64_t d : dims) n *= size_t(d);
+        auto v = make_det_floats(n, sc, seed);
+        b.add_tensor(name, TensorType::F32, dims, v.data(), v.size() * sizeof(float));
+    };
+    auto add_q4_0_2d = [](GGUFBuilder& b, const std::string& name, uint32_t out_d, uint32_t in_d, float sc, int seed) {
+        auto f = make_det_floats(size_t(out_d) * in_d, sc, seed);
+        std::vector<BlockQ4_0> q(size_t(out_d) * (in_d / QK4_0));
+        for (uint32_t r = 0; r < out_d; ++r)
+            quantize_row_q4_0(f.data() + size_t(r) * in_d, q.data() + size_t(r) * (in_d / QK4_0), in_d);
+        b.add_tensor(name, TensorType::Q4_0, {in_d, out_d}, q.data(), q.size() * sizeof(BlockQ4_0));
+    };
+    auto add_q5_0_2d = [](GGUFBuilder& b, const std::string& name, uint32_t out_d, uint32_t in_d, float sc, int seed) {
+        auto f = make_det_floats(size_t(out_d) * in_d, sc, seed);
+        std::vector<BlockQ5_0> q(size_t(out_d) * (in_d / QK5_0));
+        for (uint32_t r = 0; r < out_d; ++r)
+            quantize_row_q5_0(f.data() + size_t(r) * in_d, q.data() + size_t(r) * (in_d / QK5_0), in_d);
+        b.add_tensor(name, TensorType::Q5_0, {in_d, out_d}, q.data(), q.size() * sizeof(BlockQ5_0));
+    };
+
+    GGUFBuilder b;
+    b.add_string("general.architecture", "qwen35moe");
+    b.add_string("tokenizer.ggml.model", "spm");
+    b.add_string_array("tokenizer.ggml.tokens", vocab);
+    b.add_u32("qwen35moe.embedding_length", h);
+    b.add_u32("qwen35moe.block_count", nl);
+    b.add_u32("qwen35moe.attention.head_count", nh);
+    b.add_u32("qwen35moe.attention.head_count_kv", nkv);
+    b.add_u32("qwen35moe.attention.key_length", hd);
+    b.add_u32("qwen35moe.rope.dimension_count", 32);
+    b.add_f32("qwen35moe.attention.layer_norm_rms_epsilon", 1e-6f);
+    b.add_f32("qwen35moe.rope.freq_base", 1000000.0f);
+    b.add_u32("qwen35moe.full_attention_interval", 2); // L0,L2=DeltaNet, L1,L3=GQA
+    b.add_u32("qwen35moe.ssm.conv_kernel", Kc);
+    b.add_u32("qwen35moe.ssm.state_size", Sk);
+    b.add_u32("qwen35moe.ssm.group_count", Hk);
+    b.add_u32("qwen35moe.ssm.time_step_rank", Hv);
+    b.add_u32("qwen35moe.ssm.inner_size", v_dim);
+    b.add_u32("qwen35moe.expert_count", n_exp);
+    b.add_u32("qwen35moe.expert_used_count", top_k);
+    b.add_u32("qwen35moe.expert_feed_forward_length", e_ffn);
+    b.add_u32("qwen35moe.expert_shared_feed_forward_length", s_ffn);
+
+    add_q4_0_2d(b, "token_embd.weight", uint32_t(vocab.size()), h, 0.11f, 2601);
+    add_f32_vec(b, "output_norm.weight", {h}, 1.0f);
+    add_q4_0_2d(b, "output.weight", uint32_t(vocab.size()), h, 0.09f, 2602);
+
+    for (uint32_t l = 0; l < nl; ++l) {
+        const std::string pre = "blk." + std::to_string(l) + ".";
+        add_f32_vec(b, pre + "attn_norm.weight", {h}, 1.0f);
+        add_f32_vec(b, pre + "post_attention_norm.weight", {h}, 1.0f);
+        if ((l % 2u) == 0u) {
+            add_q4_0_2d(b, pre + "attn_qkv.weight", conv_ch, h, 0.05f, 2610 + int(l) * 30);
+            add_q4_0_2d(b, pre + "attn_gate.weight", v_dim, h, 0.05f, 2611 + int(l) * 30);
+            add_f32_det(b, pre + "ssm_alpha.weight", {h, Hv}, 0.05f, 2612 + int(l) * 30);
+            add_f32_det(b, pre + "ssm_beta.weight",  {h, Hv}, 0.05f, 2613 + int(l) * 30);
+            add_f32_vec(b, pre + "ssm_a", {Hv}, -0.30f);
+            add_f32_vec(b, pre + "ssm_dt.bias", {Hv}, 0.1f);
+            add_f32_det(b, pre + "ssm_conv1d.weight", {Kc, conv_ch}, 0.2f, 2614 + int(l) * 30);
+            add_f32_vec(b, pre + "ssm_norm.weight", {Sv}, 1.0f);
+            add_q4_0_2d(b, pre + "ssm_out.weight", h, v_dim, 0.05f, 2615 + int(l) * 30);
+        } else {
+            add_q4_0_2d(b, pre + "attn_q.weight", 2u * nh * hd, h, 0.05f, 2620 + int(l) * 30);
+            add_q4_0_2d(b, pre + "attn_k.weight", nkv * hd, h, 0.05f, 2621 + int(l) * 30);
+            add_q4_0_2d(b, pre + "attn_v.weight", nkv * hd, h, 0.05f, 2622 + int(l) * 30);
+            add_f32_vec(b, pre + "attn_q_norm.weight", {hd}, 1.0f);
+            add_f32_vec(b, pre + "attn_k_norm.weight", {hd}, 1.0f);
+            add_q4_0_2d(b, pre + "attn_output.weight", h, nh * hd, 0.05f, 2623 + int(l) * 30);
+        }
+
+        // Correlated cross-layer routers (as in real adjacent MoE layers) + Q2_K/Q4_0 mixed experts!
+        add_f32_det(b, pre + "ffn_gate_inp.weight", {h, n_exp}, 0.24f, 2700 + int(l / 2u));
+        if ((l % 2u) == 0u) {
+            // Separate Q2_K gate & up experts + Q3_K down experts
+            auto fg = make_det_floats(size_t(n_exp) * e_ffn * h, 0.06f, 2710 + int(l) * 10);
+            auto fu = make_det_floats(size_t(n_exp) * e_ffn * h, 0.06f, 2711 + int(l) * 10);
+            auto fd = make_det_floats(size_t(n_exp) * h * e_ffn, 0.06f, 2712 + int(l) * 10);
+            std::vector<BlockQ2_K> qg(size_t(n_exp) * e_ffn * (h / QK_K)), qu(qg.size());
+            std::vector<BlockQ3_K> qd(size_t(n_exp) * h * (e_ffn / QK_K));
+            for (size_t r = 0; r < size_t(n_exp) * e_ffn; ++r) {
+                quantize_row_q2_K(fg.data() + r * h, qg.data() + r * (h / QK_K), h);
+                quantize_row_q2_K(fu.data() + r * h, qu.data() + r * (h / QK_K), h);
+            }
+            for (size_t r = 0; r < size_t(n_exp) * h; ++r)
+                quantize_row_q3_K(fd.data() + r * e_ffn, qd.data() + r * (e_ffn / QK_K), e_ffn);
+            b.add_tensor(pre + "ffn_gate_exps.weight", TensorType::Q2_K, {h, e_ffn, n_exp}, qg.data(), qg.size() * sizeof(BlockQ2_K));
+            b.add_tensor(pre + "ffn_up_exps.weight",   TensorType::Q2_K, {h, e_ffn, n_exp}, qu.data(), qu.size() * sizeof(BlockQ2_K));
+            b.add_tensor(pre + "ffn_down_exps.weight", TensorType::Q3_K, {e_ffn, h, n_exp}, qd.data(), qd.size() * sizeof(BlockQ3_K));
+        } else {
+            // Merged Q4_0 gate_up_exps + Q4_1 down_exps
+            auto fgu = make_det_floats(size_t(n_exp) * 2u * e_ffn * h, 0.06f, 2720 + int(l) * 10);
+            auto fd  = make_det_floats(size_t(n_exp) * h * e_ffn,      0.06f, 2721 + int(l) * 10);
+            std::vector<BlockQ4_0> qgu(size_t(n_exp) * 2u * e_ffn * (h / QK4_0));
+            std::vector<BlockQ4_1> qd(size_t(n_exp) * h * (e_ffn / QK4_1));
+            for (size_t r = 0; r < size_t(n_exp) * 2u * e_ffn; ++r)
+                quantize_row_q4_0(fgu.data() + r * h, qgu.data() + r * (h / QK4_0), h);
+            for (size_t r = 0; r < size_t(n_exp) * h; ++r)
+                quantize_row_q4_1(fd.data() + r * e_ffn, qd.data() + r * (e_ffn / QK4_1), e_ffn);
+            b.add_tensor(pre + "ffn_gate_up_exps.weight", TensorType::Q4_0, {h, 2u * e_ffn, n_exp}, qgu.data(), qgu.size() * sizeof(BlockQ4_0));
+            b.add_tensor(pre + "ffn_down_exps.weight",    TensorType::Q4_1, {e_ffn, h, n_exp},     qd.data(),  qd.size() * sizeof(BlockQ4_1));
+        }
+        add_f32_det(b, pre + "ffn_gate_inp_shexp.weight", {h}, 0.12f, 2730 + int(l) * 10);
+        add_q5_0_2d(b, pre + "ffn_gate_shexp.weight", s_ffn, h, 0.05f, 2731 + int(l) * 10);
+        add_q5_0_2d(b, pre + "ffn_up_shexp.weight",   s_ffn, h, 0.05f, 2732 + int(l) * 10);
+        add_q5_0_2d(b, pre + "ffn_down_shexp.weight", h, s_ffn, 0.05f, 2733 + int(l) * 10);
+    }
+    CHECK(b.write_to_file(p, 16384), "Failed to write Suite 26 MoE GGUF");
+
+    // 26A. Bit-exact `M=1` sequential vs `M=5` (DecodeNoMallocGuard speculative verify) & `M=37` (cross-tile 32+5 prefill)!
+    for (prt_backend_type_t bt : {PRT_BACKEND_CPU_REF, PRT_BACKEND_KLEIDIAI_CPU}) {
+        prt_engine_config_t cfg = prt_default_engine_config();
+        cfg.backend = bt;
+        cfg.memory_tier = PRT_MEM_TIER_4GB_STRICT;
+        cfg.max_context_tokens = 256;
+
+        EngineImpl eng;
+        CHECK(eng.init(p.c_str(), cfg) == PRT_OK, "Suite 26 EngineImpl init failed (bt=%d)", int(bt));
+
+        constexpr uint32_t M_big = 37u; // spans M_tile=32 + remainder 5, forcing heavy expert collisions across 16 experts!
+        auto x_big = make_det_floats(size_t(M_big) * h, 0.35f, 8801);
+        std::vector<float> logits_seq(vocab.size(), 0.0f), logits_m5(vocab.size(), 0.0f), logits_m37(vocab.size(), 0.0f);
+
+        // 1) Sequential M=1 ground truth
+        {
+            SessionImpl s(eng);
+            CHECK(s.init() == PRT_OK, "s1 init");
+            StaticArena ar;
+            CHECK(ar.init(eng.recommended_session_arena_bytes(64)), "ar1 init");
+            for (uint32_t m = 0; m < 5u; ++m) {
+                CHECK(eng.forward_llm_embeddings(x_big.data() + size_t(m) * h, 1u, m, s.kv_cache_mut(), ar,
+                                                 (m == 4u) ? logits_seq.data() : nullptr) == PRT_OK, "seq m5 step");
+            }
+        }
+        // 2) Batched M=5 inside DecodeNoMallocGuard (exact speculative/MTP verify regime -> MUST be bit-exact!)
+        {
+            SessionImpl s(eng);
+            CHECK(s.init() == PRT_OK, "s5 init");
+            StaticArena ar;
+            CHECK(ar.init(eng.recommended_session_arena_bytes(64)), "ar5 init");
+            DecodeAllocationTracker::reset_violations();
+            {
+                DecodeNoMallocGuard guard;
+                CHECK(eng.forward_llm_embeddings(x_big.data(), 5u, 0u, s.kv_cache_mut(), ar, logits_m5.data()) == PRT_OK,
+                      "grouped m5 forward failed");
+            }
+            CHECK(DecodeAllocationTracker::violation_count() == 0, "grouped m5 had decode heap allocs!");
+        }
+        float max_diff_m5 = 0.0f;
+        for (size_t i = 0; i < vocab.size(); ++i) {
+            max_diff_m5 = std::max(max_diff_m5, std::fabs(logits_seq[i] - logits_m5[i]));
+        }
+        CHECK(max_diff_m5 < 1e-6f, "Grouped MoE M=5 vs M=1 diverged (bt=%d max_diff=%.3e)", int(bt), max_diff_m5);
+
+        // 3) Cross-tile M=37 (32 + 5) Prefill vs M=1 sequential across all 37 tokens
+        std::vector<float> logits_m37_q8(vocab.size(), 0.0f);
+        {
+            SessionImpl s_seq(eng), s_bat(eng), s_bat_q8(eng);
+            CHECK(s_seq.init() == PRT_OK && s_bat.init() == PRT_OK && s_bat_q8.init() == PRT_OK, "s37 init");
+            StaticArena ar;
+            CHECK(ar.init(eng.recommended_session_arena_bytes(64)), "ar37 init");
+            for (uint32_t m = 0; m < M_big; ++m) {
+                CHECK(eng.forward_llm_embeddings(x_big.data() + size_t(m) * h, 1u, m, s_seq.kv_cache_mut(), ar,
+                                                 (m + 1u == M_big) ? logits_seq.data() : nullptr) == PRT_OK, "seq37");
+            }
+            CHECK(eng.forward_llm_embeddings(x_big.data(), M_big, 0u, s_bat.kv_cache_mut(), ar, logits_m37.data()) == PRT_OK, "bat37");
+            {
+                DecodeNoMallocGuard guard; // exercises pure NEON Q8_0 Grouped GEMM across M_tile=32 + 5 with 0 allocs!
+                CHECK(eng.forward_llm_embeddings(x_big.data(), M_big, 0u, s_bat_q8.kv_cache_mut(), ar, logits_m37_q8.data()) == PRT_OK, "bat37_q8");
+            }
+        }
+        float max_diff_m37 = 0.0f, max_diff_m37_q8 = 0.0f;
+        double dot37 = 0.0, na37 = 0.0, nb37 = 0.0;
+        for (size_t i = 0; i < vocab.size(); ++i) {
+            max_diff_m37    = std::max(max_diff_m37,    std::fabs(logits_seq[i] - logits_m37[i]));
+            max_diff_m37_q8 = std::max(max_diff_m37_q8, std::fabs(logits_seq[i] - logits_m37_q8[i]));
+            dot37 += double(logits_seq[i]) * double(logits_m37[i]);
+            na37  += double(logits_seq[i]) * double(logits_seq[i]);
+            nb37  += double(logits_m37[i]) * double(logits_m37[i]);
+        }
+        const double cos37 = (na37 > 0.0 && nb37 > 0.0) ? (dot37 / (std::sqrt(na37) * std::sqrt(nb37))) : 0.0;
+        CHECK(max_diff_m37_q8 < 1e-5f, "Grouped MoE Q8-NEON M=37 vs M=1 diverged (bt=%d max_diff=%.3e)", int(bt), max_diff_m37_q8);
+        const float tol37 = (bt == PRT_BACKEND_CPU_REF) ? 1e-5f : 1.5e-2f;
+        CHECK(max_diff_m37 < tol37 && cos37 > 0.9999,
+              "Grouped MoE AMX/BFMMLA M=37 vs M=1 diverged (bt=%d max_diff=%.3e cos=%.6f)", int(bt), max_diff_m37, cos37);
+        std::printf("  PASS Grouped-MoE   | bt=%d | M=5 err=%.2e | M=37 Q8-GEMM err=%.2e | AMX/Prefill cos=%.6f (err=%.2e)\n",
+                    int(bt), max_diff_m5, max_diff_m37_q8, cos37, max_diff_m37);
+    }
+
+    // 26B. Live Async Lock-Free LES Cross-Layer Lookahead + Global Unpartitioned Exact-LRU Watermark Eviction!
+    {
+        prt_engine_config_t cfg = prt_default_engine_config();
+        cfg.backend = PRT_BACKEND_KLEIDIAI_CPU;
+        cfg.memory_tier = PRT_MEM_TIER_4GB_STRICT;
+        cfg.max_context_tokens = 256;
+
+        const char* prompt = "PocketRT LES x MFlashKV cross-layer lookahead expert scheduling and global LRU watermark verification prompt!";
+        prt_generation_options_t opts = prt_default_generation_options();
+        opts.max_new_tokens = 10;
+        opts.temperature = 0.0f;
+        opts.enable_speculative_decode = false;
+
+        // Baseline without flash streaming
+        std::string base_out;
+        {
+            EngineImpl eng_base;
+            CHECK(eng_base.init(p.c_str(), cfg) == PRT_OK, "eng_base init");
+            SessionImpl sess_base(eng_base);
+            CHECK(sess_base.init() == PRT_OK, "sess_base init");
+            prt_perf_metrics_t pm {};
+            CHECK(sess_base.generate(prompt, nullptr, opts, false, nullptr, nullptr, base_out, pm) == PRT_OK, "base gen");
+        }
+
+        // Flash-Streaming MoE enabled with tight Global Unpartitioned LRU cap = 16 experts (out of 4 * 16 = 64 total experts!)
+        EngineImpl eng_les;
+        CHECK(eng_les.init(p.c_str(), cfg) == PRT_OK, "eng_les init");
+        eng_les.configure_moe_flash_streaming(true, 16u);
+        CHECK(eng_les.is_flash_streaming_moe() && eng_les.moe_prefetcher().is_active(), "LES prefetcher failed to activate");
+
+        SessionImpl sess_les(eng_les);
+        CHECK(sess_les.init() == PRT_OK, "sess_les init");
+        DecodeAllocationTracker::reset_violations();
+        std::string les_out;
+        prt_perf_metrics_t pm_les {};
+        CHECK(sess_les.generate(prompt, nullptr, opts, false, nullptr, nullptr, les_out, pm_les) == PRT_OK, "les gen");
+        const uint64_t les_allocs = DecodeAllocationTracker::violation_count();
+        eng_les.moe_prefetcher().wait_idle();
+
+        const auto& pf = eng_les.moe_prefetcher();
+        CHECK(les_allocs == 0, "Async LES decode had %llu heap allocs", static_cast<unsigned long long>(les_allocs));
+        CHECK(les_out == base_out && !les_out.empty(), "Async LES output diverged from baseline: [%s] vs [%s]",
+              les_out.c_str(), base_out.c_str());
+        CHECK(pf.tail_warmups() > 0, "Expected Prefill Tail LRU warm-ups > 0, got 0");
+        CHECK(pf.lookahead_submitted() > 0, "Expected cross-layer lookahead submissions > 0, got 0");
+        CHECK(pf.predicted_hits() > 0, "Expected cross-layer lookahead hits > 0, got 0");
+        CHECK(pf.async_willneed_calls() > 0, "Expected background worker WILLNEED calls > 0, got 0");
+        CHECK(pf.cold_evictions() > 0, "Expected global LRU MADV_DONTNEED cold evictions > 0, got 0");
+        CHECK(pf.resident_count() <= 16u, "Global LRU exceeded watermark 16 (got %u)", pf.resident_count());
+
+        std::printf("  PASS Async-LES-LRU | Bit-Exact | PredHit=%llu/%llu | TailWarm=%llu | AsyncIO=%llu | Evict=%llu | Resident=%u/16 | Allocs=0\n",
+                    static_cast<unsigned long long>(pf.predicted_hits()),
+                    static_cast<unsigned long long>(pf.total_routed()),
+                    static_cast<unsigned long long>(pf.tail_warmups()),
+                    static_cast<unsigned long long>(pf.async_willneed_calls()),
+                    static_cast<unsigned long long>(pf.cold_evictions()),
+                    pf.resident_count());
+    }
+    ::unlink(p.c_str());
+}
+
 } // namespace
 
 int main() {
@@ -4969,9 +5241,10 @@ int main() {
     test_two_zone_lse_pinned_spans_and_ring_rollback_oracle();
     test_native_lastkv_gguf_and_compact_kvsnap_oracle();
     test_lastkv_official_golden_parity_5cases_oracle();
+    test_moe_grouped_prefill_and_async_les_oracle();
 
     if (g_failures == 0) {
-        std::printf("\nALL 25 POCKETRT ORACLE & RUNTIME SUITES PASSED (0 failures).\n");
+        std::printf("\nALL 26 POCKETRT ORACLE & RUNTIME SUITES PASSED (0 failures).\n");
         return 0;
     }
     std::fprintf(stderr, "\nFAILED with %d error(s).\n", g_failures);

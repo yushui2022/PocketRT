@@ -4,6 +4,7 @@
 #include "../internal/backend_iface.hpp"
 #include "gguf_loader.hpp"
 #include "memory_budget.hpp"
+#include "moe_prefetcher.hpp"
 #include "speculative_decoder.hpp"
 #include "tokenizer.hpp"
 #include "../structured/json_schema_fsm.hpp"
@@ -449,12 +450,19 @@ private:
         float* out_normed_hidden = nullptr
     );
     void run_moe_ffn(
+        int32_t layer_idx,
         const LLMLayerWeights& lw,
         const float* x_in,
         float* out_ffn,
         uint32_t batch_m,
         StaticArena& arena
     );
+    void predict_and_submit_moe_lookahead(
+        uint32_t target_layer,
+        const float* approx_normed_x,
+        uint32_t batch_m,
+        StaticArena& arena
+    ) noexcept;
     void gather_ple_embeddings(
         const uint32_t* batch_token_ids,
         uint32_t batch_m,
@@ -551,6 +559,7 @@ private:
     std::vector<float> ple_conv1d_f32_; // pre-decoded F32 copy of 32 KB F16 ple_conv1d.weight
     std::deque<TensorView> synthetic_views_; // zero-copy row slices for fused QKV / Gate-Up weights (Phi-3/4)
     bool flash_streaming_moe_ = false;  // enable madvise WILLNEED/DONTNEED expert paging on tight RAM
+    MoeAsyncPrefetcher moe_prefetcher_;
     std::vector<LLMLayerWeights> llm_layers_;
     Qwen4MtpWeights mtp_weights_{};
 
@@ -584,6 +593,10 @@ private:
     std::atomic<uint64_t> last_arena_capacity_bytes_{0};
 public:
     prt_chat_template_t detected_chat_template() const noexcept;
+    void configure_moe_flash_streaming(bool enable, uint32_t resident_expert_cap = 0);
+    bool is_flash_streaming_moe() const noexcept { return flash_streaming_moe_; }
+    MoeAsyncPrefetcher& moe_prefetcher() noexcept { return moe_prefetcher_; }
+    const MoeAsyncPrefetcher& moe_prefetcher() const noexcept { return moe_prefetcher_; }
     void record_session_mem_telemetry(uint64_t kv_committed, uint64_t arena_peak, uint64_t arena_cap = 0) noexcept {
         last_kv_committed_bytes_.store(kv_committed, std::memory_order_relaxed);
         last_arena_peak_bytes_.store(arena_peak, std::memory_order_relaxed);

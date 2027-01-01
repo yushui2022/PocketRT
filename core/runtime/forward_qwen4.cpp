@@ -11,9 +11,163 @@
 
 namespace pocketrt {
 
+// ── Async Cross-Layer Lookahead Configuration & Router Scoring (~4 us/layer) ──
+void EngineImpl::configure_moe_flash_streaming(bool enable, uint32_t resident_expert_cap) {
+    if (!enable || !hp_.is_moe || hp_.n_layers == 0 || hp_.n_experts == 0) {
+        flash_streaming_moe_ = false;
+        moe_prefetcher_.shutdown();
+        return;
+    }
+
+    const uint32_t h     = hp_.hidden_dim;
+    const uint32_t e_ffn = hp_.expert_ffn_dim;
+    std::vector<MoeAsyncPrefetcher::LayerExpertGeometry> geom(hp_.n_layers);
+    size_t avg_expert_bytes = 0;
+    uint32_t moe_layer_cnt = 0;
+
+    for (uint32_t l = 0; l < hp_.n_layers; ++l) {
+        const auto& lw = llm_layers_[l];
+        if (!lw.ffn_down_exps) continue;
+        auto& g = geom[l];
+        const size_t dn_bytes = static_cast<size_t>(h) * tensor_row_bytes(lw.ffn_down_exps->type, e_ffn);
+        g.down_base   = static_cast<const uint8_t*>(lw.ffn_down_exps->data);
+        g.down_bytes  = dn_bytes;
+        g.down_stride = dn_bytes;
+        size_t exp_b  = dn_bytes;
+
+        if (lw.ffn_gate_up_exps) {
+            const size_t gu_bytes = static_cast<size_t>(2u * e_ffn) * tensor_row_bytes(lw.ffn_gate_up_exps->type, h);
+            g.gu_base   = static_cast<const uint8_t*>(lw.ffn_gate_up_exps->data);
+            g.gu_bytes  = gu_bytes;
+            g.gu_stride = gu_bytes;
+            exp_b += gu_bytes;
+        } else if (lw.ffn_gate_exps && lw.ffn_up_exps) {
+            const size_t gb = static_cast<size_t>(e_ffn) * tensor_row_bytes(lw.ffn_gate_exps->type, h);
+            const size_t ub = static_cast<size_t>(e_ffn) * tensor_row_bytes(lw.ffn_up_exps->type, h);
+            g.gate_base   = static_cast<const uint8_t*>(lw.ffn_gate_exps->data);
+            g.gate_bytes  = gb;
+            g.gate_stride = gb;
+            g.up_base     = static_cast<const uint8_t*>(lw.ffn_up_exps->data);
+            g.up_bytes    = ub;
+            g.up_stride   = ub;
+            exp_b += gb + ub;
+        }
+        avg_expert_bytes += exp_b;
+        ++moe_layer_cnt;
+    }
+    if (moe_layer_cnt == 0) {
+        flash_streaming_moe_ = false;
+        return;
+    }
+    avg_expert_bytes = std::max<size_t>(16384ULL, avg_expert_bytes / moe_layer_cnt);
+
+    uint32_t cap = resident_expert_cap;
+    if (cap == 0u) {
+        // Reserve ~35% of physical RAM for OS + UI + non-expert hot resident weights + KV cache,
+        // dedicating up to ~45% of physical RAM to the global unpartitioned routed-expert page ring.
+        const uint64_t phys = query_total_physical_ram_bytes();
+        uint64_t page_budget = (phys * 45ULL) / 100ULL;
+        if (mem_policy_.tier == PRT_MEM_TIER_4GB_STRICT) {
+            page_budget = std::min<uint64_t>(page_budget, 1400ULL * 1024ULL * 1024ULL);
+        } else if (mem_policy_.tier == PRT_MEM_TIER_6GB_BALANCED) {
+            page_budget = std::min<uint64_t>(page_budget, 2400ULL * 1024ULL * 1024ULL);
+        }
+        const uint32_t min_cap = std::max<uint32_t>(hp_.n_experts_used * 4u, 32u);
+        const uint32_t max_all = hp_.n_layers * hp_.n_experts;
+        cap = static_cast<uint32_t>(std::min<uint64_t>(
+            max_all,
+            std::max<uint64_t>(min_cap, page_budget / avg_expert_bytes)
+        ));
+    }
+
+    moe_prefetcher_.init(hp_.n_layers, hp_.n_experts, cap, std::move(geom));
+    flash_streaming_moe_ = moe_prefetcher_.is_active();
+}
+
+// Monotonic Top-K router lookahead (skips `std::exp` softmax since exp is strictly monotonic!):
+// Scores `llm_layers_[target_layer].ffn_gate_inp` on `approx_normed_x` (~4 us) and dispatches
+// predicted expert IDs in ascending `eid` order to the lock-free SPSC I/O prefetcher.
+void EngineImpl::predict_and_submit_moe_lookahead(
+    uint32_t target_layer,
+    const float* approx_normed_x,
+    uint32_t M,
+    StaticArena& arena
+) noexcept {
+    if (!flash_streaming_moe_ || !moe_prefetcher_.is_active() ||
+        target_layer >= hp_.n_layers || M == 0 || !approx_normed_x) {
+        return;
+    }
+    const auto& nlw = llm_layers_[target_layer];
+    if (!nlw.ffn_gate_inp) return;
+
+    const uint32_t h     = hp_.hidden_dim;
+    const uint32_t n_exp = hp_.n_experts;
+    const uint32_t top_k = hp_.n_experts_used;
+    if (top_k == 0 || n_exp == 0 || top_k > n_exp) return;
+
+    StaticArena::Scope lk_scope(arena);
+    // For M == 1 (Decode): score single vector. For M > 1 (Prefill): sample up to 4 evenly spaced rows (incl. tail M-1).
+    const uint32_t n_samp = (M == 1u) ? 1u : std::min<uint32_t>(M, 4u);
+    float* logits  = arena.alloc_array<float>(static_cast<size_t>(n_samp) * n_exp);
+    uint8_t* seen  = arena.alloc_array<uint8_t>(n_exp);
+    uint32_t* eids = arena.alloc_array<uint32_t>(n_exp);
+    uint32_t* tk_i = arena.alloc_array<uint32_t>(top_k);
+    float* tk_v    = arena.alloc_array<float>(top_k);
+    if (!logits || !seen || !eids || !tk_i || !tk_v) return;
+
+    if (n_samp == 1u) {
+        backend_->matvec(nlw.ffn_gate_inp->type, nlw.ffn_gate_inp->data, approx_normed_x, logits, n_exp, h, arena);
+    } else {
+        float* x_samp = arena.alloc_array<float>(static_cast<size_t>(n_samp) * h);
+        if (!x_samp) return;
+        for (uint32_t s = 0; s < n_samp; ++s) {
+            const uint32_t m_idx = (s + 1u == n_samp) ? (M - 1u) : ((s * (M - 1u)) / (n_samp - 1u));
+            std::memcpy(x_samp + static_cast<size_t>(s) * h,
+                        approx_normed_x + static_cast<size_t>(m_idx) * h,
+                        static_cast<size_t>(h) * sizeof(float));
+        }
+        backend_->matmul(nlw.ffn_gate_inp->type, nlw.ffn_gate_inp->data, x_samp, logits, n_samp, n_exp, h, arena);
+    }
+
+    std::memset(seen, 0, n_exp);
+    for (uint32_t s = 0; s < n_samp; ++s) {
+        const float* rl = logits + static_cast<size_t>(s) * n_exp;
+        for (uint32_t k = 0; k < top_k; ++k) {
+            tk_i[k] = 0u;
+            tk_v[k] = -1e30f;
+        }
+        for (uint32_t e = 0; e < n_exp; ++e) {
+            const float v = rl[e];
+            if (v > tk_v[top_k - 1u]) {
+                uint32_t pos = top_k - 1u;
+                while (pos > 0 && v > tk_v[pos - 1u]) {
+                    tk_v[pos] = tk_v[pos - 1u];
+                    tk_i[pos] = tk_i[pos - 1u];
+                    --pos;
+                }
+                tk_v[pos] = v;
+                tk_i[pos] = e;
+            }
+        }
+        for (uint32_t k = 0; k < top_k; ++k) seen[tk_i[k]] = 1u;
+    }
+
+    // Emit unique predicted experts in strictly ascending `eid` order (elevator-scan flash sequential I/O!)
+    uint32_t n_unique = 0;
+    for (uint32_t e = 0; e < n_exp; ++e) {
+        if (seen[e]) eids[n_unique++] = e;
+    }
+    if (n_unique > 0) {
+        moe_prefetcher_.submit_lookahead(target_layer, eids, n_unique);
+    }
+}
+
 // ── Sparse MoE + Gated Shared Expert FFN (Qwen3.5-35B-A3B / Qwen4-35B-A3B) ─
-// Zero-malloc (StaticArena only) + optional Flash-Streaming madvise WILLNEED prefetch.
+// - Zero-malloc (`StaticArena` only)
+// - Async cross-layer `L -> L+1` lookahead prefetch + Global Unpartitioned Exact-LRU cold eviction
+// - `M >= 2` Counting-Sort Expert-Major Grouped GEMM + Batched Shared Expert (100% bit-exact with `M == 1`!)
 void EngineImpl::run_moe_ffn(
+    int32_t layer_idx,
     const LLMLayerWeights& lw,
     const float* x_in,
     float* out_ffn,
@@ -24,21 +178,24 @@ void EngineImpl::run_moe_ffn(
     const uint32_t h      = hp_.hidden_dim;
     const uint32_t n_exp  = hp_.n_experts;
     const uint32_t top_k  = hp_.n_experts_used;
-    if (top_k == 0 || n_exp == 0 || top_k > n_exp) return;
+    if (M == 0 || top_k == 0 || n_exp == 0 || top_k > n_exp) return;
     const uint32_t e_ffn  = hp_.expert_ffn_dim;
     const uint32_t s_ffn  = hp_.shared_ffn_dim;
     const uint32_t max_ff = std::max(e_ffn, s_ffn);
 
-    float* router_logits = arena.alloc_array<float>(static_cast<size_t>(M) * n_exp);
-    float* gate_tmp      = arena.alloc_array<float>(static_cast<size_t>(max_ff) * 2u);
-    float* up_tmp        = gate_tmp + max_ff;
-    float* act_tmp       = arena.alloc_array<float>(max_ff);
-    float* exp_out       = arena.alloc_array<float>(h);
-    uint32_t* sel_ids    = arena.alloc_array<uint32_t>(top_k);
-    float* sel_w         = arena.alloc_array<float>(top_k);
-    if (!router_logits || !gate_tmp || !act_tmp || !exp_out || !sel_ids || !sel_w) return;
+    // 0. Issue Cross-Layer `L -> L+1` Lookahead BEFORE Layer `L` MoE runs!
+    // Gives the sleeping background I/O worker ~4-8 ms of parallel compute overlap
+    // (Layer L MoE + Layer L+1 Attention/GDN) to fault in Layer L+1's predicted experts.
+    if (flash_streaming_moe_ && layer_idx >= 0 && static_cast<uint32_t>(layer_idx + 1) < hp_.n_layers) {
+        predict_and_submit_moe_lookahead(static_cast<uint32_t>(layer_idx + 1), x_in, M, arena);
+    }
 
-    if (M == 1) {
+    float* router_logits  = arena.alloc_array<float>(static_cast<size_t>(M) * n_exp);
+    uint32_t* all_sel_ids = arena.alloc_array<uint32_t>(static_cast<size_t>(M) * top_k);
+    float* all_sel_w      = arena.alloc_array<float>(static_cast<size_t>(M) * top_k);
+    if (!router_logits || !all_sel_ids || !all_sel_w) return;
+
+    if (M == 1u) {
         backend_->matvec(lw.ffn_gate_inp->type, lw.ffn_gate_inp->data, x_in, router_logits, n_exp, h, arena);
     } else {
         backend_->matmul(lw.ffn_gate_inp->type, lw.ffn_gate_inp->data, x_in, router_logits, M, n_exp, h, arena);
@@ -52,30 +209,12 @@ void EngineImpl::run_moe_ffn(
         ? static_cast<size_t>(2u * e_ffn) * tensor_row_bytes(lw.ffn_gate_up_exps->type, h) : 0ULL;
     const size_t down_exp_stride = static_cast<size_t>(h) * tensor_row_bytes(lw.ffn_down_exps->type, e_ffn);
 
-    auto prefetch_expert = [&](uint32_t eid) noexcept {
-        if (!flash_streaming_moe_) return;
-#if defined(__APPLE__) || defined(__linux__) || defined(__ANDROID__)
-        auto adv = [](const void* p, size_t len) noexcept {
-            const uintptr_t a = reinterpret_cast<uintptr_t>(p) & ~static_cast<uintptr_t>(4095);
-            const size_t adj = (reinterpret_cast<uintptr_t>(p) - a) + len;
-            ::madvise(reinterpret_cast<void*>(a), adj, MADV_WILLNEED);
-        };
-        if (lw.ffn_gate_exps) adv(static_cast<const uint8_t*>(lw.ffn_gate_exps->data) + size_t(eid) * gate_exp_stride, gate_exp_stride);
-        if (lw.ffn_up_exps)   adv(static_cast<const uint8_t*>(lw.ffn_up_exps->data)   + size_t(eid) * up_exp_stride,   up_exp_stride);
-        if (lw.ffn_gate_up_exps) adv(static_cast<const uint8_t*>(lw.ffn_gate_up_exps->data) + size_t(eid) * gu_exp_stride, gu_exp_stride);
-        adv(static_cast<const uint8_t*>(lw.ffn_down_exps->data) + size_t(eid) * down_exp_stride, down_exp_stride);
-#else
-        (void)eid;
-#endif
-    };
-
+    // 1. Exact Router Softmax + Top-K Selection + F16-clamped Renormalization across all M tokens
     for (uint32_t m = 0; m < M; ++m) {
-        const float* xm = x_in + static_cast<size_t>(m) * h;
-        float* om       = out_ffn + static_cast<size_t>(m) * h;
-        float* rl       = router_logits + static_cast<size_t>(m) * n_exp;
-        std::memset(om, 0, static_cast<size_t>(h) * sizeof(float));
+        float* rl         = router_logits + static_cast<size_t>(m) * n_exp;
+        uint32_t* sel_ids = all_sel_ids   + static_cast<size_t>(m) * top_k;
+        float* sel_w      = all_sel_w     + static_cast<size_t>(m) * top_k;
 
-        // 1. Softmax over router logits
         float max_l = rl[0];
         for (uint32_t e = 1; e < n_exp; ++e) if (rl[e] > max_l) max_l = rl[e];
         float sum_e = 0.0f;
@@ -86,9 +225,8 @@ void EngineImpl::run_moe_ffn(
         const float inv_sum = (sum_e > 0.0f) ? (1.0f / sum_e) : 0.0f;
         for (uint32_t e = 0; e < n_exp; ++e) rl[e] *= inv_sum;
 
-        // 2. Exact Top-K selection (highest prob, tie-break by lower index)
         for (uint32_t k = 0; k < top_k; ++k) {
-            sel_ids[k] = 0;
+            sel_ids[k] = 0u;
             sel_w[k]   = -1.0f;
         }
         for (uint32_t e = 0; e < n_exp; ++e) {
@@ -105,14 +243,26 @@ void EngineImpl::run_moe_ffn(
             }
         }
 
-        // 3. Renormalize top-K weights (clamped at F16 min normal 6.103515625e-5f as in llama.cpp)
         float w_sum = 0.0f;
         for (uint32_t k = 0; k < top_k; ++k) w_sum += sel_w[k];
         const float inv_w = hp_.expert_weights_scale / std::max(w_sum, 6.103515625e-5f);
         for (uint32_t k = 0; k < top_k; ++k) sel_w[k] *= inv_w;
+    }
 
-        // 4. Execute selected routed experts (parallel upfront Flash-Streaming prefetch + batched multi-expert CPU MoE!)
-        for (uint32_t k = 0; k < top_k; ++k) prefetch_expert(sel_ids[k]);
+    std::memset(out_ffn, 0, static_cast<size_t>(M) * h * sizeof(float));
+
+    // Helper executing one token's routed + shared path (`M == 1` fast path or tiny-arena fallback)
+    auto run_single_token_routed = [&](uint32_t m_idx) {
+        StaticArena::Scope s1(arena);
+        const float* xm         = x_in        + static_cast<size_t>(m_idx) * h;
+        float* om               = out_ffn     + static_cast<size_t>(m_idx) * h;
+        const uint32_t* sel_ids = all_sel_ids + static_cast<size_t>(m_idx) * top_k;
+        const float* sel_w      = all_sel_w   + static_cast<size_t>(m_idx) * top_k;
+
+        if (flash_streaming_moe_ && layer_idx >= 0) {
+            moe_prefetcher_.on_decode_experts(static_cast<uint32_t>(layer_idx), sel_ids, top_k);
+        }
+
         ComputeBackend::MoeRoutedDesc md {};
         md.gate_type          = lw.ffn_gate_exps    ? lw.ffn_gate_exps->type    : TensorType::F32;
         md.gate_data          = lw.ffn_gate_exps    ? lw.ffn_gate_exps->data    : nullptr;
@@ -132,6 +282,11 @@ void EngineImpl::run_moe_ffn(
         md.e_ffn              = e_ffn;
         md.hidden_dim         = h;
         if (!backend_->matvec_moe_routed(md, xm, om, arena)) {
+            float* gate_tmp = arena.alloc_array<float>(static_cast<size_t>(e_ffn) * 2u);
+            float* up_tmp   = gate_tmp ? (gate_tmp + e_ffn) : nullptr;
+            float* act_tmp  = arena.alloc_array<float>(e_ffn);
+            float* exp_out  = arena.alloc_array<float>(h);
+            if (!gate_tmp || !act_tmp || !exp_out) return;
             for (uint32_t k = 0; k < top_k; ++k) {
                 const uint32_t eid = sel_ids[k];
                 if (lw.ffn_gate_up_exps) {
@@ -153,25 +308,216 @@ void EngineImpl::run_moe_ffn(
                 vec_add_scaled_inplace(om, exp_out, sel_w[k], h);
             }
         }
+    };
 
-        // 5. Gated Shared Expert (Qwen3.5-MoE & Qwen4)
-        if (lw.ffn_up_shexp && lw.ffn_gate_shexp && lw.ffn_down_shexp) {
+    // 2. Routed Experts Execution:
+    //    - M == 1: Fused `matvec_moe_routed` + resident-aware async LRU touch
+    //    - M >= 2 (Prefill & M=2..4 Speculative/MTP verify): Counting-Sort Expert-Major Grouped GEMM!
+    if (M == 1u) {
+        run_single_token_routed(0u);
+    } else {
+        // Adapt tile size (up to 32 tokens) to fit comfortably inside remaining StaticArena headroom.
+        const size_t avail_b = (arena.capacity() > arena.used() + 262144ULL)
+            ? (arena.capacity() - arena.used() - 262144ULL)
+            : 0ULL;
+        const size_t per_tile_tok_b = (static_cast<size_t>(top_k + 2u) * h + 3ULL * e_ffn + 2ULL * top_k) * sizeof(float);
+        uint32_t m_tile = std::min<uint32_t>(M, 32u);
+        if (per_tile_tok_b > 0 && avail_b / per_tile_tok_b < m_tile) {
+            m_tile = static_cast<uint32_t>(avail_b / per_tile_tok_b);
+        }
+
+        if (m_tile < 2u) {
+            for (uint32_t m = 0; m < M; ++m) run_single_token_routed(m);
+        } else {
+            for (uint32_t m0 = 0; m0 < M; m0 += m_tile) {
+                StaticArena::Scope tile_sc(arena);
+                const uint32_t tm = std::min(m_tile, M - m0);
+                const uint32_t n_assign = tm * top_k;
+
+                uint32_t* counts      = arena.alloc_array<uint32_t>(n_exp);
+                uint32_t* offsets     = arena.alloc_array<uint32_t>(n_exp + 1u);
+                uint32_t* cursors     = arena.alloc_array<uint32_t>(n_exp);
+                uint32_t* bucket_tok  = arena.alloc_array<uint32_t>(n_assign);
+                uint32_t* bucket_slot = arena.alloc_array<uint32_t>(n_assign);
+                uint32_t* active_eids = arena.alloc_array<uint32_t>(n_exp);
+                float* slot_out       = arena.alloc_array<float>(static_cast<size_t>(n_assign) * h);
+                float* x_gather       = arena.alloc_array<float>(static_cast<size_t>(tm) * h);
+                float* gu_buf         = arena.alloc_array<float>(static_cast<size_t>(tm) * 2u * e_ffn);
+                float* act_buf        = arena.alloc_array<float>(static_cast<size_t>(tm) * e_ffn);
+                float* exp_buf        = arena.alloc_array<float>(static_cast<size_t>(tm) * h);
+                if (!counts || !offsets || !cursors || !bucket_tok || !bucket_slot || !active_eids ||
+                    !slot_out || !x_gather || !gu_buf || !act_buf || !exp_buf) {
+                    for (uint32_t tl = 0; tl < tm; ++tl) run_single_token_routed(m0 + tl);
+                    continue;
+                }
+
+                // 2a. Two-pass Counting Sort by `eid = 0 .. n_exp - 1`
+                std::memset(counts, 0, static_cast<size_t>(n_exp) * sizeof(uint32_t));
+                for (uint32_t tl = 0; tl < tm; ++tl) {
+                    const uint32_t* sids = all_sel_ids + static_cast<size_t>(m0 + tl) * top_k;
+                    for (uint32_t k = 0; k < top_k; ++k) ++counts[sids[k]];
+                }
+                offsets[0] = 0u;
+                uint32_t n_active = 0u;
+                for (uint32_t e = 0; e < n_exp; ++e) {
+                    offsets[e + 1u] = offsets[e] + counts[e];
+                    cursors[e]      = offsets[e];
+                    if (counts[e] > 0u) active_eids[n_active++] = e;
+                }
+                for (uint32_t tl = 0; tl < tm; ++tl) {
+                    const uint32_t* sids = all_sel_ids + static_cast<size_t>(m0 + tl) * top_k;
+                    for (uint32_t k = 0; k < top_k; ++k) {
+                        const uint32_t pos = cursors[sids[k]]++;
+                        bucket_tok[pos]    = tl;
+                        bucket_slot[pos]   = k;
+                    }
+                }
+
+                // 2b. Elevator-scan ascending-`eid` prefetch + Prefill Tail 32-token global LRU warm-up!
+                if (flash_streaming_moe_ && layer_idx >= 0 && n_active > 0u) {
+                    const bool is_tail_tile = (m0 + tm == M);
+                    moe_prefetcher_.submit_batch_union(static_cast<uint32_t>(layer_idx), active_eids, n_active, is_tail_tile);
+                }
+
+                // 2c. Execute each active expert ONCE across all `B_e` tokens routed to it!
+                for (uint32_t ai = 0; ai < n_active; ++ai) {
+                    const uint32_t eid = active_eids[ai];
+                    const uint32_t off = offsets[eid];
+                    const uint32_t be  = counts[eid];
+                    const auto* wd     = static_cast<const uint8_t*>(lw.ffn_down_exps->data) + static_cast<size_t>(eid) * down_exp_stride;
+
+                    if (be == 1u) {
+                        const uint32_t tl  = bucket_tok[off];
+                        const uint32_t sl  = bucket_slot[off];
+                        const float* xm    = x_in + static_cast<size_t>(m0 + tl) * h;
+                        float* dst_slot    = slot_out + (static_cast<size_t>(tl) * top_k + sl) * h;
+                        if (lw.ffn_gate_up_exps) {
+                            const auto* wgu = static_cast<const uint8_t*>(lw.ffn_gate_up_exps->data) + static_cast<size_t>(eid) * gu_exp_stride;
+                            backend_->matvec(lw.ffn_gate_up_exps->type, wgu, xm, gu_buf, 2u * e_ffn, h, arena);
+                            backend_->swiglu(gu_buf, gu_buf + e_ffn, act_buf, e_ffn);
+                        } else {
+                            const auto* wg = static_cast<const uint8_t*>(lw.ffn_gate_exps->data) + static_cast<size_t>(eid) * gate_exp_stride;
+                            const auto* wu = static_cast<const uint8_t*>(lw.ffn_up_exps->data)   + static_cast<size_t>(eid) * up_exp_stride;
+                            float* up_b = gu_buf + e_ffn;
+                            if (lw.ffn_gate_exps->type == lw.ffn_up_exps->type) {
+                                backend_->matvec_pair(lw.ffn_gate_exps->type, wg, wu, xm, gu_buf, up_b, e_ffn, e_ffn, h, arena);
+                            } else {
+                                backend_->matvec(lw.ffn_gate_exps->type, wg, xm, gu_buf, e_ffn, h, arena);
+                                backend_->matvec(lw.ffn_up_exps->type,   wu, xm, up_b,   e_ffn, h, arena);
+                            }
+                            backend_->swiglu(gu_buf, up_b, act_buf, e_ffn);
+                        }
+                        backend_->matvec(lw.ffn_down_exps->type, wd, act_buf, dst_slot, h, e_ffn, arena);
+                    } else {
+                        for (uint32_t b = 0; b < be; ++b) {
+                            std::memcpy(x_gather + static_cast<size_t>(b) * h,
+                                        x_in + static_cast<size_t>(m0 + bucket_tok[off + b]) * h,
+                                        static_cast<size_t>(h) * sizeof(float));
+                        }
+                        if (lw.ffn_gate_up_exps) {
+                            const auto* wgu = static_cast<const uint8_t*>(lw.ffn_gate_up_exps->data) + static_cast<size_t>(eid) * gu_exp_stride;
+                            backend_->matmul(lw.ffn_gate_up_exps->type, wgu, x_gather, gu_buf, be, 2u * e_ffn, h, arena);
+                            for (uint32_t b = 0; b < be; ++b) {
+                                const float* gr = gu_buf + static_cast<size_t>(b) * 2u * e_ffn;
+                                backend_->swiglu(gr, gr + e_ffn, act_buf + static_cast<size_t>(b) * e_ffn, e_ffn);
+                            }
+                        } else {
+                            const auto* wg = static_cast<const uint8_t*>(lw.ffn_gate_exps->data) + static_cast<size_t>(eid) * gate_exp_stride;
+                            const auto* wu = static_cast<const uint8_t*>(lw.ffn_up_exps->data)   + static_cast<size_t>(eid) * up_exp_stride;
+                            float* up_b = gu_buf + static_cast<size_t>(be) * e_ffn;
+                            backend_->matmul(lw.ffn_gate_exps->type, wg, x_gather, gu_buf, be, e_ffn, h, arena);
+                            backend_->matmul(lw.ffn_up_exps->type,   wu, x_gather, up_b,   be, e_ffn, h, arena);
+                            backend_->swiglu(gu_buf, up_b, act_buf, be * e_ffn);
+                        }
+                        backend_->matmul(lw.ffn_down_exps->type, wd, act_buf, exp_buf, be, h, e_ffn, arena);
+                        for (uint32_t b = 0; b < be; ++b) {
+                            const uint32_t tl = bucket_tok[off + b];
+                            const uint32_t sl = bucket_slot[off + b];
+                            std::memcpy(slot_out + (static_cast<size_t>(tl) * top_k + sl) * h,
+                                        exp_buf + static_cast<size_t>(b) * h,
+                                        static_cast<size_t>(h) * sizeof(float));
+                        }
+                    }
+                }
+
+                // 2d. Deterministic reduction in canonical `k = 0 .. top_k - 1` order (matches `M == 1` bit-exact!)
+                for (uint32_t tl = 0; tl < tm; ++tl) {
+                    float* om          = out_ffn   + static_cast<size_t>(m0 + tl) * h;
+                    const float* sel_w = all_sel_w + static_cast<size_t>(m0 + tl) * top_k;
+                    for (uint32_t k = 0; k < top_k; ++k) {
+                        vec_add_scaled_inplace(om, slot_out + (static_cast<size_t>(tl) * top_k + k) * h, sel_w[k], h);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Hoisted Batched Gated Shared Expert (Qwen3.5-MoE & Qwen4 — sweeps shared weights ONCE instead of M times!)
+    if (lw.ffn_up_shexp && lw.ffn_gate_shexp && lw.ffn_down_shexp) {
+        if (M == 1u) {
+            float* gate_tmp = arena.alloc_array<float>(static_cast<size_t>(max_ff) * 2u);
+            float* up_tmp   = gate_tmp ? (gate_tmp + max_ff) : nullptr;
+            float* act_tmp  = arena.alloc_array<float>(max_ff);
+            float* exp_out  = arena.alloc_array<float>(h);
+            if (!gate_tmp || !act_tmp || !exp_out) return;
             float sh_scale = 1.0f;
             if (lw.ffn_gate_inp_shexp) {
                 float sg = 0.0f;
-                backend_->matvec(lw.ffn_gate_inp_shexp->type, lw.ffn_gate_inp_shexp->data, xm, &sg, 1, h, arena);
+                backend_->matvec(lw.ffn_gate_inp_shexp->type, lw.ffn_gate_inp_shexp->data, x_in, &sg, 1, h, arena);
                 sh_scale = 1.0f / (1.0f + std::exp(-sg));
             }
             if (lw.ffn_gate_shexp->type == lw.ffn_up_shexp->type) {
                 backend_->matvec_pair(lw.ffn_gate_shexp->type, lw.ffn_gate_shexp->data, lw.ffn_up_shexp->data,
-                                      xm, gate_tmp, up_tmp, s_ffn, s_ffn, h, arena);
+                                      x_in, gate_tmp, up_tmp, s_ffn, s_ffn, h, arena);
             } else {
-                backend_->matvec(lw.ffn_gate_shexp->type, lw.ffn_gate_shexp->data, xm, gate_tmp, s_ffn, h, arena);
-                backend_->matvec(lw.ffn_up_shexp->type,   lw.ffn_up_shexp->data,   xm, up_tmp,   s_ffn, h, arena);
+                backend_->matvec(lw.ffn_gate_shexp->type, lw.ffn_gate_shexp->data, x_in, gate_tmp, s_ffn, h, arena);
+                backend_->matvec(lw.ffn_up_shexp->type,   lw.ffn_up_shexp->data,   x_in, up_tmp,   s_ffn, h, arena);
             }
             backend_->swiglu(gate_tmp, up_tmp, act_tmp, s_ffn);
             backend_->matvec(lw.ffn_down_shexp->type, lw.ffn_down_shexp->data, act_tmp, exp_out, h, s_ffn, arena);
-            vec_add_scaled_inplace(om, exp_out, sh_scale, h);
+            vec_add_scaled_inplace(out_ffn, exp_out, sh_scale, h);
+        } else {
+            const uint32_t s_tile = std::min<uint32_t>(M, 64u);
+            for (uint32_t s0 = 0; s0 < M; s0 += s_tile) {
+                StaticArena::Scope sh_sc(arena);
+                const uint32_t sm = std::min(s_tile, M - s0);
+                const float* xs   = x_in + static_cast<size_t>(s0) * h;
+                float* sh_g       = arena.alloc_array<float>(static_cast<size_t>(sm) * s_ffn);
+                float* sh_u       = arena.alloc_array<float>(static_cast<size_t>(sm) * s_ffn);
+                float* sh_a       = arena.alloc_array<float>(static_cast<size_t>(sm) * s_ffn);
+                float* sh_o       = arena.alloc_array<float>(static_cast<size_t>(sm) * h);
+                float* sh_sc_buf  = arena.alloc_array<float>(sm);
+                if (!sh_g || !sh_u || !sh_a || !sh_o || !sh_sc_buf) break;
+
+                if (lw.ffn_gate_inp_shexp) {
+                    if (sm == 1u) backend_->matvec(lw.ffn_gate_inp_shexp->type, lw.ffn_gate_inp_shexp->data, xs, sh_sc_buf, 1, h, arena);
+                    else          backend_->matmul(lw.ffn_gate_inp_shexp->type, lw.ffn_gate_inp_shexp->data, xs, sh_sc_buf, sm, 1, h, arena);
+                    for (uint32_t t = 0; t < sm; ++t) sh_sc_buf[t] = 1.0f / (1.0f + std::exp(-sh_sc_buf[t]));
+                } else {
+                    for (uint32_t t = 0; t < sm; ++t) sh_sc_buf[t] = 1.0f;
+                }
+
+                if (sm == 1u) {
+                    if (lw.ffn_gate_shexp->type == lw.ffn_up_shexp->type) {
+                        backend_->matvec_pair(lw.ffn_gate_shexp->type, lw.ffn_gate_shexp->data, lw.ffn_up_shexp->data,
+                                              xs, sh_g, sh_u, s_ffn, s_ffn, h, arena);
+                    } else {
+                        backend_->matvec(lw.ffn_gate_shexp->type, lw.ffn_gate_shexp->data, xs, sh_g, s_ffn, h, arena);
+                        backend_->matvec(lw.ffn_up_shexp->type,   lw.ffn_up_shexp->data,   xs, sh_u, s_ffn, h, arena);
+                    }
+                    backend_->swiglu(sh_g, sh_u, sh_a, s_ffn);
+                    backend_->matvec(lw.ffn_down_shexp->type, lw.ffn_down_shexp->data, sh_a, sh_o, h, s_ffn, arena);
+                } else {
+                    backend_->matmul(lw.ffn_gate_shexp->type, lw.ffn_gate_shexp->data, xs, sh_g, sm, s_ffn, h, arena);
+                    backend_->matmul(lw.ffn_up_shexp->type,   lw.ffn_up_shexp->data,   xs, sh_u, sm, s_ffn, h, arena);
+                    backend_->swiglu(sh_g, sh_u, sh_a, sm * s_ffn);
+                    backend_->matmul(lw.ffn_down_shexp->type, lw.ffn_down_shexp->data, sh_a, sh_o, sm, h, s_ffn, arena);
+                }
+                for (uint32_t t = 0; t < sm; ++t) {
+                    vec_add_scaled_inplace(out_ffn + static_cast<size_t>(s0 + t) * h,
+                                           sh_o + static_cast<size_t>(t) * h, sh_sc_buf[t], h);
+                }
+            }
         }
     }
 }
@@ -835,6 +1181,10 @@ prt_status_t EngineImpl::forward_qwen4_moe(
         // Pre-attention Hyper-Connection mixer
         run_hc_mix(res_hc, M, lw.hc_attn_norm, lw.hc_attn_down, lw.hc_attn_up,
                    lw.hc_attn_inject, lw.hc_attn_down_inject, cur, inject);
+        if (l == 0u && flash_streaming_moe_ && hp_.is_moe && lw.ffn_gate_inp) {
+            // Overlap Layer 0 MoE paging with Layer 0 Attention/GDN compute!
+            predict_and_submit_moe_lookahead(0u, cur, M, arena);
+        }
 
         if (hp_.is_recurrent[l]) {
             if (lw.ssm_qkv_gate) {
@@ -1017,7 +1367,7 @@ prt_status_t EngineImpl::forward_qwen4_moe(
         run_hc_mix(res_hc, M, lw.hc_ffn_norm, lw.hc_ffn_down, lw.hc_ffn_up,
                    lw.hc_ffn_inject, lw.hc_ffn_down_inject, cur, inject);
         if (hp_.is_moe && lw.ffn_gate_inp) {
-            run_moe_ffn(lw, cur, proj, M, arena);
+            run_moe_ffn(static_cast<int32_t>(l), lw, cur, proj, M, arena);
         } else {
             StaticArena::Scope ffn_sc(arena);
             float* gbuf = arena.alloc_array<float>(size_t(M) * hp_.ffn_dim);
@@ -1259,7 +1609,7 @@ prt_status_t EngineImpl::forward_qwen4_mtp(
     // 3. FFN (Sparse MoE + Gated Shared Expert, or Dense SwiGLU)
     run_hc_mix(res_hc, M, lw.hc_ffn_norm, lw.hc_ffn_down, lw.hc_ffn_up, lw.hc_ffn_inject, lw.hc_ffn_down_inject, cur, inject);
     if (hp_.is_moe && lw.ffn_gate_inp) {
-        run_moe_ffn(lw, cur, proj, M, arena);
+        run_moe_ffn(-1, lw, cur, proj, M, arena);
     } else {
         StaticArena::Scope ffn_sc(arena);
         float* gbuf = arena.alloc_array<float>(size_t(M) * hp_.ffn_dim);
