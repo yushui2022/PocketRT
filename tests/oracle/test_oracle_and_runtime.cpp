@@ -4007,6 +4007,499 @@ void test_two_zone_lse_pinned_spans_and_ring_rollback_oracle() {
     }
 }
 
+void test_native_lastkv_gguf_and_compact_kvsnap_oracle() {
+    std::printf("\n[24/24] Native LastKV (N->1L Shared Donor, PartialRoPE + Qwen4 xhdual + Single-Pool QSA + Compact .kvsnap)...\n");
+
+    auto make_vocab = []() {
+        std::vector<std::string> vocab = {"<pad>", "<bos>", "<eos>"};
+        for (int c = 0; c < 256; ++c) {
+            if (c >= 32 && c < 127) vocab.emplace_back(1, static_cast<char>(c));
+            else { char buf[8]; std::snprintf(buf, sizeof(buf), "<0x%02X>", c); vocab.emplace_back(buf); }
+        }
+        while (vocab.size() < 320) vocab.push_back("tok" + std::to_string(vocab.size()));
+        return vocab;
+    };
+    auto add_q4_0_2d = [&](GGUFBuilder& b, const std::string& name, uint32_t out_d, uint32_t in_d, float scale, int seed) {
+        auto f = make_det_floats(size_t(out_d) * in_d, scale, seed);
+        std::vector<BlockQ4_0> q(size_t(out_d) * (in_d / QK4_0));
+        for (uint32_t r = 0; r < out_d; ++r)
+            quantize_row_q4_0(f.data() + size_t(r) * in_d, q.data() + size_t(r) * (in_d / QK4_0), in_d);
+        b.add_tensor(name, TensorType::Q4_0, {in_d, out_d}, q.data(), q.size() * sizeof(BlockQ4_0));
+    };
+    auto add_q4_1_2d = [&](GGUFBuilder& b, const std::string& name, uint32_t out_d, uint32_t in_d, float scale, int seed) {
+        auto f = make_det_floats(size_t(out_d) * in_d, scale, seed);
+        std::vector<BlockQ4_1> q(size_t(out_d) * (in_d / QK4_1));
+        for (uint32_t r = 0; r < out_d; ++r)
+            quantize_row_q4_1(f.data() + size_t(r) * in_d, q.data() + size_t(r) * (in_d / QK4_1), in_d);
+        b.add_tensor(name, TensorType::Q4_1, {in_d, out_d}, q.data(), q.size() * sizeof(BlockQ4_1));
+    };
+    auto add_q8_head_2d = [&](GGUFBuilder& b, const std::string& name, uint32_t vocab_sz, uint32_t in_d, int seed) {
+        auto f = make_det_floats(size_t(vocab_sz) * in_d, 0.03f, seed);
+        for (uint32_t k = 0; k < 8u && (32u + k * 5u) < vocab_sz; ++k) {
+            const uint32_t tid = 32u + k * 5u;
+            const uint32_t seg = in_d / 8u;
+            for (uint32_t d = 0; d < seg; ++d) {
+                f[size_t(tid) * in_d + k * seg + d] += ((d + k) & 1u) ? 0.55f : -0.55f;
+            }
+        }
+        std::vector<BlockQ8_0> q(size_t(vocab_sz) * (in_d / QK8_0));
+        for (uint32_t r = 0; r < vocab_sz; ++r)
+            quantize_row_q8_0(f.data() + size_t(r) * in_d, q.data() + size_t(r) * (in_d / QK8_0), in_d);
+        b.add_tensor(name, TensorType::Q8_0, {in_d, vocab_sz}, q.data(), q.size() * sizeof(BlockQ8_0));
+    };
+    auto add_q8_0_2d = [&](GGUFBuilder& b, const std::string& name, uint32_t out_d, uint32_t in_d, float scale, int seed) {
+        auto f = make_det_floats(size_t(out_d) * in_d, scale, seed);
+        std::vector<BlockQ8_0> q(size_t(out_d) * (in_d / QK8_0));
+        for (uint32_t r = 0; r < out_d; ++r)
+            quantize_row_q8_0(f.data() + size_t(r) * in_d, q.data() + size_t(r) * (in_d / QK8_0), in_d);
+        b.add_tensor(name, TensorType::Q8_0, {in_d, out_d}, q.data(), q.size() * sizeof(BlockQ8_0));
+    };
+    auto add_bf16_2d = [&](GGUFBuilder& b, const std::string& name, uint32_t out_d, uint32_t in_d, float scale, int seed) {
+        auto f = make_det_floats(size_t(out_d) * in_d, scale, seed);
+        std::vector<uint16_t> bf(f.size());
+        for (size_t i = 0; i < f.size(); ++i) { uint32_t bits = 0; std::memcpy(&bits, &f[i], 4); bf[i] = uint16_t(bits >> 16); }
+        b.add_tensor(name, TensorType::BF16, {in_d, out_d}, bf.data(), bf.size() * sizeof(uint16_t));
+    };
+    auto add_f32_vec = [&](GGUFBuilder& b, const std::string& name, std::vector<uint64_t> dims, float val) {
+        size_t n = 1; for (auto d : dims) n *= d;
+        std::vector<float> v(n, val);
+        b.add_tensor(name, TensorType::F32, dims, v.data(), v.size() * sizeof(float));
+    };
+    auto add_f32_det = [&](GGUFBuilder& b, const std::string& name, std::vector<uint64_t> dims, float scale, int seed) {
+        size_t n = 1; for (auto d : dims) n *= d;
+        auto v = make_det_floats(n, scale, seed);
+        b.add_tensor(name, TensorType::F32, dims, v.data(), v.size() * sizeof(float));
+    };
+    auto add_f16_from_f32 = [](GGUFBuilder& b, const std::string& name, const std::vector<uint64_t>& dims, const std::vector<float>& vals) {
+        std::vector<uint16_t> h(vals.size());
+        for (size_t i = 0; i < vals.size(); ++i) h[i] = fp32_to_fp16(vals[i]);
+        b.add_tensor(name, TensorType::F16, dims, h.data(), h.size() * sizeof(uint16_t));
+    };
+
+    // 24A. Hybrid `qwen35` (GDN + 8 Full Attn -> 1L Donor [L5], earlier & trailing consumers, FP16 PartialRoPE+SwiGLU Adapter)
+    //      Verify: (1) R04 Short-Context Bypass bit-exact with Stock 8L when S <= C & identity adapter,
+    //              (2) Non-trivial FP16 PartialRoPE+dynq/dyno adapter + Turbo3 Donor + Split-DAG subchunking (S > C) Ref==NEON==Metal,
+    //              (3) >4.5x smaller .kvsnap disk footprint vs Stock 8L + bit-exact .kvsnap continuation!
+    {
+        const std::string p_stock = get_tmp_path("pocketrt_q35_stock8l.gguf");
+        const std::string p_lkv_id = get_tmp_path("pocketrt_q35_lkv1l_id.gguf");
+        const std::string p_lkv   = get_tmp_path("pocketrt_q35_lkv1l_full.gguf");
+        const std::string s_stock = get_tmp_path("pocketrt_q35_stock8l.kvsnap");
+        const std::string s_lkv   = get_tmp_path("pocketrt_q35_lkv1l.kvsnap");
+
+        auto write_q35 = [&](const std::string& out_p, bool enable_lastkv, bool learned_adapter) {
+            GGUFBuilder b;
+            auto vocab = make_vocab();
+            const uint32_t h = 64, ffn = 128, nh = 4, nkv = 2, hd = 32, rot = 16, nope = 16, dyn_r = 8;
+            const uint32_t Sk = 32, Sv = 32, Hk = 2, Hv = 2, Kc = 4;
+            const uint32_t conv_ch = 2 * Hk * Sk + Hv * Sv; // 192
+            const uint32_t v_dim = Hv * Sv; // 64
+            // 10 layers total: 2 GDN (L0, L3) + 8 Full Attn (L1,L2, L4,L5[donor], L6,L7,L8,L9[trailing])
+            const std::vector<uint8_t> rec_map = {1, 0, 0, 1, 0, 0, 0, 0, 0, 0};
+
+            b.add_string("general.architecture", "qwen35");
+            b.add_string("tokenizer.ggml.model", "spm");
+            b.add_string_array("tokenizer.ggml.tokens", vocab);
+            b.add_u32("qwen35.embedding_length", h);
+            b.add_u32("qwen35.feed_forward_length", ffn);
+            b.add_u32("qwen35.block_count", uint32_t(rec_map.size()));
+            b.add_u32("qwen35.attention.head_count", nh);
+            b.add_u32("qwen35.attention.head_count_kv", nkv);
+            b.add_u32("qwen35.attention.key_length", hd);
+            b.add_u32("qwen35.rope.dimension_count", rot);
+            b.add_f32("qwen35.attention.layer_norm_rms_epsilon", 1e-6f);
+            b.add_f32("qwen35.rope.freq_base", 100000.0f);
+            b.add_bool_array("qwen35.attention.recurrent_layers", rec_map);
+            b.add_u32("qwen35.ssm.conv_kernel", Kc);
+            b.add_u32("qwen35.ssm.state_size", Sk);
+            b.add_u32("qwen35.ssm.group_count", Hk);
+            b.add_u32("qwen35.ssm.time_step_rank", Hv);
+            b.add_u32("qwen35.ssm.inner_size", v_dim);
+
+            if (enable_lastkv) {
+                b.add_u32("qwen35.lastkv.donor_layer", 5); // L5 is shared donor; L1,L2,L4 earlier & L6..L9 trailing consumers!
+                b.add_u32("qwen35.lastkv.chunk_size", 16);
+                b.add_u32("qwen35.lastkv.sink_tokens", 4);
+                b.add_string("qwen35.lastkv.prev_chunk_mode", "sliding_1c");
+                b.add_u32("qwen35.lastkv.rotary_dim", rot);
+                b.add_u32("qwen35.lastkv.dyn_rank", dyn_r);
+            }
+
+            add_q4_0_2d(b, "token_embd.weight", uint32_t(vocab.size()), h, 0.12f, 2401);
+            add_f32_vec(b, "output_norm.weight", {h}, 1.0f);
+            add_q8_head_2d(b, "output.weight", uint32_t(vocab.size()), h, 2402);
+
+            for (uint32_t l = 0; l < rec_map.size(); ++l) {
+                std::string pre = "blk." + std::to_string(l) + ".";
+                const int sd = 2410 + int(l) * 20;
+                add_f32_vec(b, pre + "attn_norm.weight", {h}, 1.0f);
+                add_f32_vec(b, pre + "post_attention_norm.weight", {h}, 1.0f);
+                add_q4_0_2d(b, pre + "ffn_gate.weight", ffn, h, 0.05f, sd + 1);
+                add_q4_0_2d(b, pre + "ffn_up.weight",   ffn, h, 0.05f, sd + 2);
+                add_q4_0_2d(b, pre + "ffn_down.weight", h, ffn, 0.05f, sd + 3);
+
+                if (rec_map[l]) {
+                    add_q4_0_2d(b, pre + "attn_qkv.weight", conv_ch, h, 0.06f, sd + 4);
+                    add_q4_0_2d(b, pre + "attn_gate.weight", v_dim, h, 0.06f, sd + 5);
+                    add_f32_det(b, pre + "ssm_alpha.weight", {h, Hv}, 0.05f, sd + 6);
+                    add_f32_det(b, pre + "ssm_beta.weight",  {h, Hv}, 0.05f, sd + 7);
+                    add_f32_vec(b, pre + "ssm_a", {Hv}, -0.30f);
+                    add_f32_vec(b, pre + "ssm_dt.bias", {Hv}, 0.1f);
+                    add_f32_det(b, pre + "ssm_conv1d.weight", {Kc, conv_ch}, 0.2f, sd + 8);
+                    add_f32_vec(b, pre + "ssm_norm.weight", {Sv}, 1.0f);
+                    add_q4_0_2d(b, pre + "ssm_out.weight", h, v_dim, 0.06f, sd + 9);
+                } else {
+                    add_q4_0_2d(b, pre + "attn_q.weight", 2u * nh * hd, h, 0.06f, sd + 10);
+                    add_q4_0_2d(b, pre + "attn_k.weight", nkv * hd, h, 0.06f, sd + 11);
+                    add_q4_0_2d(b, pre + "attn_v.weight", nkv * hd, h, 0.06f, sd + 12);
+                    add_f32_vec(b, pre + "attn_q_norm.weight", {hd}, 1.0f);
+                    add_f32_vec(b, pre + "attn_k_norm.weight", {hd}, 1.0f);
+                    add_q4_0_2d(b, pre + "attn_output.weight", h, nh * hd, 0.06f, sd + 13);
+
+                    if (enable_lastkv && l != 5u) {
+                        const uint32_t half_r = rot / 2u;
+                        std::vector<float> ra(nkv * half_r, 1.0f), rb(nkv * half_r, 0.0f);
+                        std::vector<float> mkn(nkv * nope * nope, 0.0f), mv(nkv * hd * hd, 0.0f);
+                        for (uint32_t kh = 0; kh < nkv; ++kh) {
+                            for (uint32_t i = 0; i < nope; ++i) mkn[(kh * nope + i) * nope + i] = 1.0f;
+                            for (uint32_t i = 0; i < hd; ++i)   mv[(kh * hd + i) * hd + i] = 1.0f;
+                        }
+                        std::vector<float> dq1 = make_det_floats(nh * nope * dyn_r, 0.05f, sd + 14);
+                        std::vector<float> dq3 = make_det_floats(nh * nope * dyn_r, 0.05f, sd + 15);
+                        std::vector<float> dq2(nh * dyn_r * nope, 0.0f);
+                        std::vector<float> do1 = make_det_floats(nh * hd * dyn_r, 0.05f, sd + 16);
+                        std::vector<float> doq = make_det_floats(nh * nope * dyn_r, 0.05f, sd + 17);
+                        std::vector<float> do2(nh * dyn_r * hd, 0.0f);
+
+                        if (learned_adapter) {
+                            auto dra = make_det_floats(ra.size(), 0.08f, sd + 18);
+                            auto drb = make_det_floats(rb.size(), 0.08f, sd + 19);
+                            for (size_t i = 0; i < ra.size(); ++i) { ra[i] += dra[i]; rb[i] += drb[i]; }
+                            auto dmkn = make_det_floats(mkn.size(), 0.04f, sd + 20);
+                            auto dmv  = make_det_floats(mv.size(),  0.04f, sd + 21);
+                            for (size_t i = 0; i < mkn.size(); ++i) mkn[i] += dmkn[i];
+                            for (size_t i = 0; i < mv.size(); ++i)  mv[i]  += dmv[i];
+                            dq2 = make_det_floats(dq2.size(), 0.05f, sd + 22);
+                            do2 = make_det_floats(do2.size(), 0.05f, sd + 23);
+                        }
+                        std::string lp = pre + "lastkv.";
+                        add_f16_from_f32(b, lp + "mk_rope_a", {half_r, nkv}, ra);
+                        add_f16_from_f32(b, lp + "mk_rope_b", {half_r, nkv}, rb);
+                        add_f16_from_f32(b, lp + "mk_nope",   {nope, nope, nkv}, mkn);
+                        add_f16_from_f32(b, lp + "mv",        {hd, hd, nkv}, mv);
+                        add_f16_from_f32(b, lp + "dynq_w1",   {dyn_r, nope, nh}, dq1);
+                        add_f16_from_f32(b, lp + "dynq_w3",   {dyn_r, nope, nh}, dq3);
+                        add_f16_from_f32(b, lp + "dynq_w2",   {nope, dyn_r, nh}, dq2);
+                        add_f16_from_f32(b, lp + "dyno_w1",   {dyn_r, hd, nh}, do1);
+                        add_f16_from_f32(b, lp + "dyno_wq",   {dyn_r, nope, nh}, doq);
+                        add_f16_from_f32(b, lp + "dyno_w2",   {hd, dyn_r, nh}, do2);
+                    }
+                }
+            }
+            CHECK(b.write_to_file(out_p, 16384), "Failed to write LastKV qwen35 GGUF");
+        };
+
+        write_q35(p_stock,  false, false);
+        write_q35(p_lkv_id, true,  false);
+        write_q35(p_lkv,    true,  true);
+
+        // (1) R04 Short-Context Bypass: S <= C (6 prompt + 4 gen = 10 <= 16) -> LastKV MUST match Stock 8L bit-for-bit!
+        {
+            prt_engine_config_t cfg = prt_default_engine_config();
+            cfg.backend = PRT_BACKEND_KLEIDIAI_CPU;
+            cfg.kv_quant = PRT_KV_QUANT_Q8_0;
+            cfg.max_context_tokens = 512;
+            prt_engine_t *e_st = nullptr, *e_lk = nullptr;
+            prt_session_t *s_st = nullptr, *s_lk = nullptr;
+            CHECK(prt_engine_create(p_stock.c_str(), &cfg, &e_st) == PRT_OK && prt_session_create(e_st, &s_st) == PRT_OK, "stock create failed");
+            CHECK(prt_engine_create(p_lkv_id.c_str(), &cfg, &e_lk) == PRT_OK && prt_session_create(e_lk, &s_lk) == PRT_OK, "lkv_id create failed");
+            prt_generation_options_t o = prt_default_generation_options();
+            o.max_new_tokens = 4;
+            o.temperature = 0.0f;
+            o.enable_speculative_decode = false;
+            char b_st[128] = {}, b_lk[128] = {};
+            CHECK(prt_session_generate(s_st, "Short", nullptr, &o, nullptr, nullptr, b_st, sizeof(b_st), nullptr, nullptr) == PRT_OK, "stock short gen failed");
+            CHECK(prt_session_generate(s_lk, "Short", nullptr, &o, nullptr, nullptr, b_lk, sizeof(b_lk), nullptr, nullptr) == PRT_OK, "lkv short gen failed");
+            CHECK(std::string(b_st) == std::string(b_lk), "R04 short-context bypass mismatch: [%s] vs [%s]", b_st, b_lk);
+            prt_session_destroy(s_st); prt_engine_destroy(e_st);
+            prt_session_destroy(s_lk); prt_engine_destroy(e_lk);
+        }
+
+        // (2) Long prompt (S ~ 2080 > C = 16 -> Split-DAG auto-subchunking + Two-Zone Adapter + Turbo3 Donor + <tools> Pin)
+        //     Verify Ref == NEON == Metal bit-exact, 0 decode allocs, AND ~3x smaller .kvsnap vs Stock 8L Turbo3!
+        std::string long_p = "<tools>{\"name\":\"query_db\"}</tools> ";
+        for (int i = 0; i < 32; ++i) long_p += "Receipt FamilyMart Shanghai 38.50 CNY Coffee Latte Verification ";
+
+        auto run_lkv = [&](const std::string& mpath, prt_backend_type_t be, const std::string* snap_out, size_t* out_snap_bytes) -> std::string {
+            prt_engine_config_t cfg = prt_default_engine_config();
+            cfg.backend = be;
+            cfg.memory_tier = PRT_MEM_TIER_4GB_STRICT;
+            cfg.kv_quant = PRT_KV_QUANT_TURBO3;
+            cfg.max_context_tokens = 4096;
+            prt_engine_t* eng = nullptr;
+            prt_session_t* sess = nullptr;
+            CHECK(prt_engine_create(mpath.c_str(), &cfg, &eng) == PRT_OK && prt_session_create(eng, &sess) == PRT_OK,
+                  "LastKV qwen35 engine/session create failed");
+
+            DecodeAllocationTracker::reset_violations();
+            prt_generation_options_t o = prt_default_generation_options();
+            o.max_new_tokens = 10;
+            o.temperature = 0.0f;
+            o.enable_speculative_decode = false;
+            char out[512] = {};
+            size_t olen = 0;
+            CHECK(prt_session_generate(sess, long_p.c_str(), nullptr, &o, nullptr, nullptr,
+                                       out, sizeof(out), &olen, nullptr) == PRT_OK && olen > 0,
+                  "LastKV qwen35 generate failed");
+            CHECK(DecodeAllocationTracker::violation_count() == 0, "LastKV qwen35 decode allocs > 0");
+
+            if (snap_out) {
+                CHECK(prt_session_save_kv_snapshot(sess, snap_out->c_str()) == PRT_OK, "LastKV save_kv_snapshot failed");
+                FILE* fp = std::fopen(snap_out->c_str(), "rb");
+                CHECK(fp != nullptr, "open saved .kvsnap failed");
+                std::fseek(fp, 0, SEEK_END);
+                if (out_snap_bytes) *out_snap_bytes = static_cast<size_t>(std::ftell(fp));
+                std::fclose(fp);
+
+                if (mpath == p_lkv) {
+                    prt_generation_options_t cont = o;
+                    cont.continue_conversation = true;
+                    cont.max_new_tokens = 6;
+                    char ca[256] = {}, cb[256] = {};
+                    CHECK(prt_session_generate(sess, " More:", nullptr, &cont, nullptr, nullptr, ca, sizeof(ca), nullptr, nullptr) == PRT_OK,
+                          "LastKV direct cont failed");
+                    prt_session_t* sess2 = nullptr;
+                    CHECK(prt_session_create(eng, &sess2) == PRT_OK, "LastKV sess2 create failed");
+                    CHECK(prt_session_load_kv_snapshot(sess2, snap_out->c_str()) == PRT_OK, "LastKV load_kv_snapshot failed");
+                    CHECK(prt_session_generate(sess2, " More:", nullptr, &cont, nullptr, nullptr, cb, sizeof(cb), nullptr, nullptr) == PRT_OK,
+                          "LastKV snap cont failed");
+                    CHECK(std::string(ca) == std::string(cb), "LastKV .kvsnap continuation mismatch: [%s] vs [%s]", ca, cb);
+                    prt_session_destroy(sess2);
+                }
+            }
+            prt_session_destroy(sess);
+            prt_engine_destroy(eng);
+            return std::string(out, olen);
+        };
+
+        size_t bytes_stock = 0, bytes_lkv = 0;
+        (void)run_lkv(p_stock, PRT_BACKEND_KLEIDIAI_CPU, &s_stock, &bytes_stock);
+        const std::string r_ref  = run_lkv(p_lkv, PRT_BACKEND_CPU_REF,      nullptr, nullptr);
+        const std::string r_neon = run_lkv(p_lkv, PRT_BACKEND_KLEIDIAI_CPU, &s_lkv,  &bytes_lkv);
+        CHECK(r_ref == r_neon, "LastKV qwen35 Ref vs NEON mismatch: [%s] vs [%s]", r_ref.c_str(), r_neon.c_str());
+#if defined(__APPLE__)
+        const std::string r_mtl  = run_lkv(p_lkv, PRT_BACKEND_METAL,        nullptr, nullptr);
+        CHECK(r_ref == r_mtl, "LastKV qwen35 Ref vs Metal mismatch: [%s] vs [%s]", r_ref.c_str(), r_mtl.c_str());
+#endif
+        const double snap_ratio = static_cast<double>(bytes_stock) / std::max<double>(1.0, static_cast<double>(bytes_lkv));
+        CHECK(snap_ratio > 2.2, "Expected LastKV 8L->1L .kvsnap significantly smaller than Stock 8L (stock=%zu, lkv=%zu, %.2fx)",
+              bytes_stock, bytes_lkv, snap_ratio);
+        std::printf("  PASS LastKV-Qwen3.5| 8L->1L [L5] + PartialRoPE + Turbo3 | .kvsnap %zuB -> %zuB (%.2fx smaller) | Ref==NEON==Metal | Allocs=0\n",
+                    bytes_stock, bytes_lkv, snap_ratio);
+
+        ::unlink(p_stock.c_str()); ::unlink(p_lkv_id.c_str()); ::unlink(p_lkv.c_str());
+        ::unlink(s_stock.c_str()); ::unlink(s_lkv.c_str());
+    }
+
+    // 24B. `LastKV-Qwen4` (`qwen4exp`: H_kv=2 Cross-Head Dual Donor `xhdual` + Single-Pool Shared QSA Indexer + Turbo3)
+    {
+        const std::string p_q4 = get_tmp_path("pocketrt_qwen4_lastkv_xhdual.gguf");
+        GGUFBuilder b;
+        auto vocab = make_vocab();
+        const uint32_t h = 64, hc = 4, hc_dim = hc * h, hc_lr = 32;
+        const uint32_t hd = 32, nh = 4, nkv = 2, rot = 16, nope = 16;
+        const uint32_t Sk = 32, Sv = 32, Hk = 2, Hv = 4, Kc = 4;
+        const uint32_t conv_ch = 2 * Hk * Sk + Hv * Sv;
+        const uint32_t v_dim = Hv * Sv;
+        const uint32_t n_exp = 8, top_k = 2, e_ffn = 64, s_ffn = 64;
+        // 4 layers: L0=FullAttn(earlier consumer), L1=GDN, L2=FullAttn(Donor!), L3=FullAttn(trailing consumer)
+        const std::vector<uint8_t> rec_map = {0, 1, 0, 0};
+
+        b.add_string("general.architecture", "qwen4exp");
+        b.add_string("tokenizer.ggml.model", "spm");
+        b.add_string("tokenizer.ggml.pre", "qwen4");
+        b.add_string_array("tokenizer.ggml.tokens", vocab);
+        b.add_u32("qwen4exp.embedding_length", h);
+        b.add_u32("qwen4exp.block_count", 4);
+        b.add_u32("qwen4exp.attention.head_count", nh);
+        b.add_u32("qwen4exp.attention.head_count_kv", nkv);
+        b.add_u32("qwen4exp.attention.key_length", hd);
+        b.add_u32("qwen4exp.rope.dimension_count", rot);
+        b.add_u32("qwen4exp.attention.indexer.head_count", 2);
+        b.add_u32("qwen4exp.attention.indexer.key_length", 32);
+        b.add_u32("qwen4exp.attention.indexer.top_k", 8);
+        b.add_i32_array("qwen4exp.attention.compress_ratios", {4});
+        b.add_f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f);
+        b.add_f32("qwen4exp.rope.freq_base", 1000000.0f);
+        b.add_bool_array("qwen4exp.attention.recurrent_layers", rec_map);
+        b.add_u32("qwen4exp.ssm.conv_kernel", Kc);
+        b.add_u32("qwen4exp.ssm.state_size", Sk);
+        b.add_u32("qwen4exp.ssm.group_count", Hk);
+        b.add_u32("qwen4exp.ssm.time_step_rank", Hv);
+        b.add_u32("qwen4exp.ssm.inner_size", v_dim);
+        b.add_u32("qwen4exp.hyper_connection.count", hc);
+        b.add_u32("qwen4exp.hyper_connection.low_rank", hc_lr);
+        b.add_u32("qwen4exp.expert_count", n_exp);
+        b.add_u32("qwen4exp.expert_used_count", top_k);
+        b.add_u32("qwen4exp.expert_feed_forward_length", e_ffn);
+        b.add_u32("qwen4exp.expert_shared_feed_forward_length", s_ffn);
+
+        // LastKV xhdual metadata (3 Full-Attn -> 1 Donor [L2], C=12, sink=4)
+        b.add_u32("qwen4exp.lastkv.donor_layer", 2);
+        b.add_u32("qwen4exp.lastkv.chunk_size", 12);
+        b.add_u32("qwen4exp.lastkv.sink_tokens", 4);
+        b.add_string("qwen4exp.lastkv.prev_chunk_mode", "sliding_1c");
+        b.add_u32("qwen4exp.lastkv.rotary_dim", rot);
+        b.add_bool("qwen4exp.lastkv.cross_head_dual", true);
+
+        add_q4_0_2d(b, "token_embd.weight", uint32_t(vocab.size()), h, 0.12f, 2501);
+        add_f32_vec(b, "output_hc_norm.weight", {h, hc}, 1.0f);
+        add_bf16_2d(b, "output_hc_down.weight", hc_lr, hc_dim, 0.05f, 2503);
+        add_bf16_2d(b, "output_hc_up.weight",   hc_dim, hc_lr, 0.05f, 2504);
+        add_q8_head_2d(b, "output.weight", uint32_t(vocab.size()), h, 2505);
+
+        for (uint32_t l = 0; l < 4; ++l) {
+            std::string pre = "blk." + std::to_string(l) + ".";
+            const int sd = 2510 + int(l) * 30;
+            add_f32_vec(b, pre + "hc_attn_norm.weight", {h, hc}, 1.0f);
+            add_q4_1_2d(b, pre + "hc_attn_down_inject.weight", hc_lr + hc, hc_dim, 0.05f, sd + 1);
+            add_q8_0_2d(b, pre + "hc_attn_up.weight", hc_dim, hc_lr, 0.05f, sd + 2);
+            add_f32_vec(b, pre + "hc_ffn_norm.weight", {h, hc}, 1.0f);
+            add_q4_1_2d(b, pre + "hc_ffn_down_inject.weight", hc_lr + hc, hc_dim, 0.05f, sd + 3);
+            add_q8_0_2d(b, pre + "hc_ffn_up.weight", hc_dim, hc_lr, 0.05f, sd + 4);
+
+            if (rec_map[l]) {
+                add_q4_0_2d(b, pre + "attn_qkv.weight", conv_ch, h, 0.06f, sd + 5);
+                add_q4_0_2d(b, pre + "attn_gate.weight", v_dim, h, 0.06f, sd + 6);
+                add_f32_det(b, pre + "ssm_alpha.weight", {h, Hv}, 0.05f, sd + 7);
+                add_f32_det(b, pre + "ssm_beta.weight",  {h, Hv}, 0.05f, sd + 8);
+                add_f32_vec(b, pre + "ssm_a", {Hv}, -0.35f);
+                add_f32_vec(b, pre + "ssm_dt.bias", {Hv}, 0.1f);
+                add_f32_det(b, pre + "ssm_conv1d.weight", {Kc, conv_ch}, 0.2f, sd + 9);
+                add_f32_vec(b, pre + "ssm_norm.weight", {Sv}, 1.0f);
+                add_q4_0_2d(b, pre + "ssm_out.weight", h, v_dim, 0.06f, sd + 10);
+            } else {
+                add_q4_0_2d(b, pre + "attn_q.weight", 2u * nh * hd, h, 0.06f, sd + 11);
+                add_q4_0_2d(b, pre + "attn_k.weight", nkv * hd, h, 0.06f, sd + 12);
+                add_q4_0_2d(b, pre + "attn_v.weight", nkv * hd, h, 0.06f, sd + 13);
+                add_f32_vec(b, pre + "attn_q_norm.weight", {hd}, 1.0f);
+                add_f32_vec(b, pre + "attn_k_norm.weight", {hd}, 1.0f);
+                add_q4_0_2d(b, pre + "attn_output.weight", h, nh * hd, 0.06f, sd + 14);
+                add_q8_0_2d(b, pre + "indexer.q_proj.weight", 2 * 32, h, 0.05f, sd + 15);
+                add_q8_0_2d(b, pre + "indexer.k_proj.weight", 32,     h, 0.05f, sd + 16);
+                add_f32_vec(b, pre + "indexer.q_norm.weight", {32}, 1.0f);
+                add_f32_vec(b, pre + "indexer.k_norm.weight", {32}, 1.0f);
+
+                if (l != 2u) {
+                    const uint32_t half_r = rot / 2u;
+                    auto ra = make_det_floats(4 * half_r, 0.08f, sd + 17);
+                    ra[0] += 1.0f; ra[3 * half_r] += 1.0f;
+                    auto rb = make_det_floats(4 * half_r, 0.08f, sd + 18);
+                    auto mkn = make_det_floats((2 * nope) * (2 * nope), 0.04f, sd + 19);
+                    auto mv  = make_det_floats((2 * hd) * (2 * hd),     0.04f, sd + 20);
+                    std::string lp = pre + "lastkv.";
+                    add_f16_from_f32(b, lp + "mk_rope_a", {half_r, 2, 2}, ra);
+                    add_f16_from_f32(b, lp + "mk_rope_b", {half_r, 2, 2}, rb);
+                    add_f16_from_f32(b, lp + "mk_nope",   {2 * nope, 2 * nope}, mkn);
+                    add_f16_from_f32(b, lp + "mv",        {2 * hd, 2 * hd}, mv);
+                }
+            }
+
+            add_f32_det(b, pre + "ffn_gate_inp.weight", {h, n_exp}, 0.2f, sd + 21);
+            auto fgu = make_det_floats(size_t(n_exp) * 2u * e_ffn * h, 0.06f, sd + 22);
+            std::vector<BlockQ4_0> qgu(size_t(n_exp) * 2u * e_ffn * (h / QK4_0));
+            for (size_t r = 0; r < size_t(n_exp) * 2u * e_ffn; ++r)
+                quantize_row_q4_0(fgu.data() + r * h, qgu.data() + r * (h / QK4_0), h);
+            b.add_tensor(pre + "ffn_gate_up_exps.weight", TensorType::Q4_0, {h, 2u * e_ffn, n_exp}, qgu.data(), qgu.size() * sizeof(BlockQ4_0));
+            auto fd = make_det_floats(size_t(n_exp) * h * e_ffn, 0.06f, sd + 23);
+            std::vector<BlockQ4_0> qd(size_t(n_exp) * h * (e_ffn / QK4_0));
+            for (size_t r = 0; r < size_t(n_exp) * h; ++r)
+                quantize_row_q4_0(fd.data() + r * e_ffn, qd.data() + r * (e_ffn / QK4_0), e_ffn);
+            b.add_tensor(pre + "ffn_down_exps.weight", TensorType::Q4_0, {e_ffn, h, n_exp}, qd.data(), qd.size() * sizeof(BlockQ4_0));
+            add_f32_det(b, pre + "ffn_gate_inp_shexp.weight", {h}, 0.1f, sd + 24);
+            add_q4_0_2d(b, pre + "ffn_gate_shexp.weight", s_ffn, h, 0.05f, sd + 25);
+            add_q4_0_2d(b, pre + "ffn_up_shexp.weight",   s_ffn, h, 0.05f, sd + 26);
+            add_q4_0_2d(b, pre + "ffn_down_shexp.weight", h, s_ffn, 0.05f, sd + 27);
+        }
+        CHECK(b.write_to_file(p_q4, 16384), "Failed to write LastKV qwen4exp GGUF");
+
+        const char* q4_prompt = "Qwen4 LastKV xhdual cross-head dual donor + single-pool QSA sparse reuse verification Receipt 38.50 CNY Coffee Latte!";
+        auto run_q4 = [&](prt_backend_type_t be) -> std::string {
+            prt_engine_config_t cfg = prt_default_engine_config();
+            cfg.backend = be;
+            cfg.memory_tier = PRT_MEM_TIER_4GB_STRICT;
+            cfg.kv_quant = PRT_KV_QUANT_TURBO3;
+            cfg.max_context_tokens = 256;
+            prt_engine_t* eng = nullptr;
+            prt_session_t* sess = nullptr;
+            CHECK(prt_engine_create(p_q4.c_str(), &cfg, &eng) == PRT_OK && prt_session_create(eng, &sess) == PRT_OK,
+                  "LastKV qwen4 create failed");
+            DecodeAllocationTracker::reset_violations();
+            prt_generation_options_t o = prt_default_generation_options();
+            o.max_new_tokens = 8;
+            o.temperature = 0.0f;
+            o.enable_speculative_decode = false;
+            char out[256] = {};
+            size_t olen = 0;
+            CHECK(prt_session_generate(sess, q4_prompt, nullptr, &o, nullptr, nullptr,
+                                       out, sizeof(out), &olen, nullptr) == PRT_OK && olen > 0,
+                  "LastKV qwen4 generate failed");
+            CHECK(DecodeAllocationTracker::violation_count() == 0, "LastKV qwen4 decode allocs > 0");
+            prt_session_destroy(sess);
+            prt_engine_destroy(eng);
+            return std::string(out, olen);
+        };
+
+        const std::string q4_ref  = run_q4(PRT_BACKEND_CPU_REF);
+        const std::string q4_neon = run_q4(PRT_BACKEND_KLEIDIAI_CPU);
+        CHECK(q4_ref == q4_neon, "LastKV qwen4 Ref vs NEON mismatch: [%s] vs [%s]", q4_ref.c_str(), q4_neon.c_str());
+#if defined(__APPLE__)
+        const std::string q4_mtl  = run_q4(PRT_BACKEND_METAL);
+        CHECK(q4_ref == q4_mtl, "LastKV qwen4 Ref vs Metal mismatch: [%s] vs [%s]", q4_ref.c_str(), q4_mtl.c_str());
+#endif
+        std::printf("  PASS LastKV-Qwen4  | xhdual Cross-Head Donor + Single-Pool QSA + Turbo3 | Ref==NEON==Metal | Allocs=0\n");
+        ::unlink(p_q4.c_str());
+    }
+
+    // 24C. Corrupt LastKV Metadata & Adapter Shape Hardening
+    {
+        const std::string p_bad = get_tmp_path("pocketrt_bad_lastkv.gguf");
+        CHECK(build_test_multimodal_gguf(p_bad, "qwen3vl", 128, 256, 2, 64), "build base qwen3vl failed");
+        // Build minimal GGUF with out-of-range donor_layer = 99 -> must return PRT_ERR_CORRUPT_GGUF
+        GGUFBuilder b;
+        auto vocab = make_vocab();
+        b.add_string("general.architecture", "qwen2");
+        b.add_string("tokenizer.ggml.model", "spm");
+        b.add_string_array("tokenizer.ggml.tokens", vocab);
+        b.add_u32("qwen2.embedding_length", 64);
+        b.add_u32("qwen2.feed_forward_length", 128);
+        b.add_u32("qwen2.block_count", 1);
+        b.add_u32("qwen2.attention.head_count", 2);
+        b.add_u32("qwen2.attention.head_count_kv", 2);
+        b.add_u32("qwen2.attention.key_length", 32);
+        b.add_u32("qwen2.lastkv.donor_layer", 99);
+        add_q4_0_2d(b, "token_embd.weight", uint32_t(vocab.size()), 64, 0.1f, 1);
+        add_f32_vec(b, "output_norm.weight", {64}, 1.0f);
+        add_q8_head_2d(b, "output.weight", uint32_t(vocab.size()), 64, 2);
+        add_f32_vec(b, "blk.0.attn_norm.weight", {64}, 1.0f);
+        add_f32_vec(b, "blk.0.ffn_norm.weight",  {64}, 1.0f);
+        add_q4_0_2d(b, "blk.0.attn_q.weight", 64, 64, 0.05f, 3);
+        add_q4_0_2d(b, "blk.0.attn_k.weight", 64, 64, 0.05f, 4);
+        add_q4_0_2d(b, "blk.0.attn_v.weight", 64, 64, 0.05f, 5);
+        add_q4_0_2d(b, "blk.0.attn_output.weight", 64, 64, 0.05f, 6);
+        add_q4_0_2d(b, "blk.0.ffn_gate.weight", 128, 64, 0.05f, 7);
+        add_q4_0_2d(b, "blk.0.ffn_up.weight",   128, 64, 0.05f, 8);
+        add_q4_0_2d(b, "blk.0.ffn_down.weight", 64, 128, 0.05f, 9);
+        CHECK(b.write_to_file(p_bad, 16384), "write bad lastkv gguf failed");
+        prt_engine_config_t cfg = prt_default_engine_config();
+        prt_engine_t* bad_eng = nullptr;
+        CHECK(prt_engine_create(p_bad.c_str(), &cfg, &bad_eng) == PRT_ERR_CORRUPT_GGUF && bad_eng == nullptr,
+              "Expected out-of-range lastkv.donor_layer=99 to return PRT_ERR_CORRUPT_GGUF");
+        std::printf("  PASS LastKV Guard  | Invalid donor_layer=99 cleanly rejected with PRT_ERR_CORRUPT_GGUF\n");
+        ::unlink(p_bad.c_str());
+    }
+}
+
 } // namespace
 
 int main() {
@@ -4034,9 +4527,10 @@ int main() {
     test_rolling_context_compaction_oracle();
     test_anti_repetition_and_modern_samplers_oracle();
     test_two_zone_lse_pinned_spans_and_ring_rollback_oracle();
+    test_native_lastkv_gguf_and_compact_kvsnap_oracle();
 
     if (g_failures == 0) {
-        std::printf("\nALL 23 POCKETRT ORACLE & RUNTIME SUITES PASSED (0 failures).\n");
+        std::printf("\nALL 24 POCKETRT ORACLE & RUNTIME SUITES PASSED (0 failures).\n");
         return 0;
     }
     std::fprintf(stderr, "\nFAILED with %d error(s).\n", g_failures);

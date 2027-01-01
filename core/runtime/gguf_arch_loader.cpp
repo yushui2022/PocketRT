@@ -267,6 +267,12 @@ prt_status_t EngineImpl::parse_hyperparams_and_bind_weights() {
     }
     } // non-hybrid
 
+    // Bind optional canonical LastKV (`N -> 1L` shared donor KV + DualSubspaceAdapter) metadata & tensors
+    {
+        prt_status_t lst = bind_lastkv_metadata_and_adapters(arch + ".");
+        if (lst != PRT_OK) return lst;
+    }
+
     // Bind optional embedded Vision Tower + Spatial Merge Projector
     vis_patch_w_  = gguf_.find_tensor("v.patch_embd.weight");
     vis_pos_embd_ = gguf_.find_tensor("v.position_embd.weight");
@@ -895,6 +901,151 @@ prt_status_t EngineImpl::bind_external_mmproj() {
         mm_down_b_ = mmproj_gguf_.find_tensor("mm.2.bias");
         if (!mm_up_w_ || !mm_down_w_) return PRT_ERR_CORRUPT_GGUF;
         if (hp_.n_deepstack_layers == 0) hp_.n_deepstack_layers = ds_found;
+    }
+
+    return PRT_OK;
+}
+
+prt_status_t EngineImpl::bind_lastkv_metadata_and_adapters(const std::string& a) {
+    if (!gguf_.has_meta(a + "lastkv.donor_layer")) {
+        return PRT_OK;
+    }
+    if (hp_.n_kv_heads == 0 || (hp_.n_heads % hp_.n_kv_heads) != 0) {
+        return PRT_ERR_CORRUPT_GGUF;
+    }
+
+    const uint32_t donor = static_cast<uint32_t>(gguf_.get_u64(a + "lastkv.donor_layer", UINT32_MAX));
+    const uint32_t chunk = static_cast<uint32_t>(gguf_.get_u64(a + "lastkv.chunk_size", 2048));
+    const uint32_t sink  = static_cast<uint32_t>(gguf_.get_u64(a + "lastkv.sink_tokens", 256));
+    const std::string mode = gguf_.get_string(a + "lastkv.prev_chunk_mode", "sliding_1c");
+    const uint32_t rot_d = static_cast<uint32_t>(gguf_.get_u64(a + "lastkv.rotary_dim", hp_.rope_dims));
+    const uint32_t dyn_r = static_cast<uint32_t>(gguf_.get_u64(a + "lastkv.dyn_rank", 0));
+    const bool xhdual_meta = gguf_.get_bool(a + "lastkv.cross_head_dual", false);
+
+    if (donor >= hp_.n_layers || chunk == 0 || rot_d > hp_.head_dim || (rot_d & 1u) != 0u) {
+        return PRT_ERR_CORRUPT_GGUF;
+    }
+    if (mode != "sliding_1c" && mode != "sliding_1c_blend_1c" && mode != "blend") {
+        return PRT_ERR_UNSUPPORTED_ARCH;
+    }
+
+    if (hp_.is_recurrent.empty()) {
+        hp_.is_recurrent.assign(hp_.n_layers, 0);
+        hp_.layer_slot.assign(hp_.n_layers, 0);
+        hp_.n_rec_layers = 0;
+        hp_.n_attn_layers = hp_.n_layers;
+    }
+    if (hp_.is_recurrent[donor]) {
+        return PRT_ERR_CORRUPT_GGUF;
+    }
+
+    hp_.has_lastkv = true;
+    hp_.lastkv_donor_layer = donor;
+    hp_.lastkv_donor_slot  = 0;
+    hp_.lastkv_chunk_size  = chunk;
+    hp_.lastkv_sink_tokens = sink;
+    hp_.lastkv_rotary_dim  = rot_d;
+    hp_.lastkv_dyn_rank    = dyn_r;
+    hp_.lastkv_xhdual      = xhdual_meta;
+    hp_.lastkv_num_consumers = 0;
+    hp_.lastkv_consumer_slot.assign(hp_.n_layers, -1);
+
+    for (uint32_t l = 0; l < hp_.n_layers; ++l) {
+        if (hp_.is_recurrent[l]) continue;
+        if (l == donor) {
+            hp_.layer_slot[l] = 0u;
+            hp_.lastkv_consumer_slot[l] = -1;
+        } else {
+            hp_.layer_slot[l] = 0u;
+            hp_.lastkv_consumer_slot[l] = static_cast<int32_t>(hp_.lastkv_num_consumers++);
+        }
+    }
+    if (hp_.has_mtp) {
+        hp_.mtp_kv_slot = 1u;
+    }
+
+    auto find_lkv = [&](const std::string& pfx, const char* name) -> const TensorView* {
+        if (const TensorView* t = gguf_.find_tensor(pfx + name)) return t;
+        return gguf_.find_tensor(pfx + name + ".weight");
+    };
+    auto elem_cnt = [](const TensorView* tv) -> uint64_t {
+        if (!tv || tv->n_dims == 0) return 0;
+        uint64_t n = 1;
+        for (uint32_t i = 0; i < tv->n_dims; ++i) n *= tv->dims[i];
+        return n;
+    };
+    auto valid_float_tv = [&](const TensorView* tv, uint64_t expected_elems) -> bool {
+        if (!tv) return true;
+        if (tv->type != TensorType::F32 && tv->type != TensorType::F16 && tv->type != TensorType::BF16) {
+            return false;
+        }
+        return elem_cnt(tv) == expected_elems;
+    };
+
+    const uint64_t hd     = hp_.head_dim;
+    const uint64_t nh     = hp_.n_heads;
+    const uint64_t nkv    = hp_.n_kv_heads;
+    const uint64_t half_r = rot_d / 2u;
+    const uint64_t nope_d = hd - rot_d;
+    const uint64_t q_in_d = (nope_d > 0) ? nope_d : hd;
+
+    for (uint32_t l = 0; l < hp_.n_layers; ++l) {
+        if (hp_.lastkv_consumer_slot[l] < 0) continue;
+        char pfx[32];
+        std::snprintf(pfx, sizeof(pfx), "blk.%u.lastkv.", l);
+        const std::string p(pfx);
+        auto& lw = llm_layers_[l];
+
+        lw.lkv_mk_rope_a = find_lkv(p, "mk_rope_a");
+        lw.lkv_mk_rope_b = find_lkv(p, "mk_rope_b");
+        lw.lkv_mk_nope   = find_lkv(p, "mk_nope");
+        lw.lkv_mv        = find_lkv(p, "mv");
+        lw.lkv_dynq_w1   = find_lkv(p, "dynq_w1");
+        lw.lkv_dynq_w2   = find_lkv(p, "dynq_w2");
+        lw.lkv_dynq_w3   = find_lkv(p, "dynq_w3");
+        lw.lkv_dyno_w1   = find_lkv(p, "dyno_w1");
+        lw.lkv_dyno_wq   = find_lkv(p, "dyno_wq");
+        lw.lkv_dyno_w2   = find_lkv(p, "dyno_w2");
+
+        bool layer_xh = xhdual_meta;
+        if (!layer_xh && nkv == 2u) {
+            if ((lw.lkv_mv && elem_cnt(lw.lkv_mv) == 4ULL * hd * hd) ||
+                (half_r > 0 && lw.lkv_mk_rope_a && elem_cnt(lw.lkv_mk_rope_a) == 4ULL * half_r)) {
+                layer_xh = true;
+            }
+        }
+        lw.lkv_xhdual = layer_xh;
+        if (layer_xh) {
+            if (nkv != 2u) return PRT_ERR_CORRUPT_GGUF;
+            hp_.lastkv_xhdual = true;
+            if (!valid_float_tv(lw.lkv_mk_rope_a, 4ULL * half_r) ||
+                !valid_float_tv(lw.lkv_mk_rope_b, 4ULL * half_r) ||
+                !valid_float_tv(lw.lkv_mk_nope,   4ULL * nope_d * nope_d) ||
+                !valid_float_tv(lw.lkv_mv,        4ULL * hd * hd)) {
+                return PRT_ERR_CORRUPT_GGUF;
+            }
+        } else {
+            if (!valid_float_tv(lw.lkv_mk_rope_a, nkv * half_r) ||
+                !valid_float_tv(lw.lkv_mk_rope_b, nkv * half_r) ||
+                !valid_float_tv(lw.lkv_mk_nope,   nkv * nope_d * nope_d) ||
+                !valid_float_tv(lw.lkv_mv,        nkv * hd * hd)) {
+                return PRT_ERR_CORRUPT_GGUF;
+            }
+        }
+
+        if ((lw.lkv_mk_rope_a != nullptr) != (lw.lkv_mk_rope_b != nullptr)) {
+            return PRT_ERR_CORRUPT_GGUF;
+        }
+        if (dyn_r > 0) {
+            if (!valid_float_tv(lw.lkv_dynq_w1, nh * nope_d * dyn_r) ||
+                !valid_float_tv(lw.lkv_dynq_w3, nh * nope_d * dyn_r) ||
+                !valid_float_tv(lw.lkv_dynq_w2, nh * dyn_r * nope_d) ||
+                !valid_float_tv(lw.lkv_dyno_w1, nh * hd * dyn_r) ||
+                !valid_float_tv(lw.lkv_dyno_wq, nh * q_in_d * dyn_r) ||
+                !valid_float_tv(lw.lkv_dyno_w2, nh * dyn_r * hd)) {
+                return PRT_ERR_CORRUPT_GGUF;
+            }
+        }
     }
 
     return PRT_OK;

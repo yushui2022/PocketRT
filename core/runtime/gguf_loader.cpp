@@ -406,6 +406,8 @@ bool GGUFModelFile::get_bool(const std::string& key, bool def) const {
     auto it = metadata_.find(key);
     if (it == metadata_.end()) return def;
     if (const auto* b = std::get_if<bool>(&it->second)) return *b;
+    if (const auto* u = std::get_if<uint64_t>(&it->second)) return *u != 0;
+    if (const auto* i = std::get_if<int64_t>(&it->second)) return *i != 0;
     return def;
 }
 
@@ -456,6 +458,13 @@ void GGUFBuilder::add_u32(const std::string& key, uint32_t val) {
 void GGUFBuilder::add_f32(const std::string& key, float val) {
     KVEntry e{key, GGUFMetaType::FLOAT32, {}};
     append_pod(e.encoded_val, val);
+    kvs_.push_back(std::move(e));
+}
+
+void GGUFBuilder::add_bool(const std::string& key, bool val) {
+    KVEntry e{key, GGUFMetaType::BOOL, {}};
+    uint8_t b = val ? 1u : 0u;
+    append_pod(e.encoded_val, b);
     kvs_.push_back(std::move(e));
 }
 

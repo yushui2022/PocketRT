@@ -127,6 +127,18 @@ struct ModelHyperparams {
     bool has_mtp = false;
     uint32_t mtp_layer_idx = 0;
     uint32_t mtp_kv_slot = 0;
+
+    // LastKV (`N -> 1L` Depth-Shared Global KV Cache + Bounded O(1) Consumer Ring)
+    bool has_lastkv = false;
+    uint32_t lastkv_donor_layer = UINT32_MAX;
+    uint32_t lastkv_donor_slot = 0;
+    uint32_t lastkv_num_consumers = 0;
+    uint32_t lastkv_chunk_size = 2048;
+    uint32_t lastkv_sink_tokens = 256;
+    uint32_t lastkv_rotary_dim = 0;
+    uint32_t lastkv_dyn_rank = 0;
+    bool lastkv_xhdual = false;
+    std::vector<int32_t> lastkv_consumer_slot; // [n_layers]: consumer slot 0..N-2, or -1 for donor / recurrent
     std::vector<uint8_t> is_recurrent;   // per layer: 1 = DeltaNet/ShortConv, 0 = full GQA attention
     std::vector<uint32_t> layer_slot;    // per layer: index into recurrent state or KV cache
     uint32_t n_rec_layers = 0;
@@ -241,6 +253,19 @@ struct LLMLayerWeights {
     const TensorView* sc_conv = nullptr;        // shortconv.conv.weight [l_cache, n_embd] F32
     const TensorView* sc_in_proj = nullptr;     // shortconv.in_proj.weight [n_embd, 3*n_embd]
     const TensorView* sc_out_proj = nullptr;    // shortconv.out_proj.weight [n_embd, n_embd]
+
+    // Optional LastKV DualSubspaceAdapter / PartialRoPE / Cross-Head `xhdual` tensors (`blk.<il>.lastkv.*`)
+    const TensorView* lkv_mk_rope_a = nullptr;
+    const TensorView* lkv_mk_rope_b = nullptr;
+    const TensorView* lkv_mk_nope   = nullptr;
+    const TensorView* lkv_mv        = nullptr;
+    const TensorView* lkv_dynq_w1   = nullptr;
+    const TensorView* lkv_dynq_w2   = nullptr;
+    const TensorView* lkv_dynq_w3   = nullptr;
+    const TensorView* lkv_dyno_w1   = nullptr;
+    const TensorView* lkv_dyno_wq   = nullptr;
+    const TensorView* lkv_dyno_w2   = nullptr;
+    bool lkv_xhdual = false;
 };
 
 struct Qwen4MtpWeights {
@@ -452,6 +477,7 @@ private:
     prt_status_t bind_qwen35_hybrid_layers(const std::string& arch_prefix, bool is_moe);
     prt_status_t bind_qwen4_moe_layers();
     prt_status_t bind_lfm2_hybrid_layers();
+    prt_status_t bind_lastkv_metadata_and_adapters(const std::string& arch_prefix);
     prt_status_t bind_external_mmproj();
     prt_status_t parse_hyperparams_and_bind_weights();
     const TensorView* slice_tensor_rows(const TensorView* src, uint32_t row_offset, uint32_t row_count);

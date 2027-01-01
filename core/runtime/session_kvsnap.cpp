@@ -59,6 +59,17 @@ struct KvSnapHeader {
     uint32_t hot_ckpt_end;
     uint32_t hot_ckpt_len;
     uint64_t hot_payload_bytes;
+    uint32_t cons_num_layers;
+    uint32_t cons_chunk_size;
+    uint32_t cons_sink_tokens;
+    uint32_t cons_ring_cap;
+    uint32_t cons_pin_cap;
+    uint32_t cons_pin_used;
+    uint32_t cons_valid_floor;
+    uint32_t cons_max_written_end;
+    uint32_t cons_ckpt_end;
+    uint32_t cons_ckpt_len;
+    uint64_t cons_payload_bytes;
     uint64_t payload_bytes;
     uint64_t payload_fnv64;
 };
@@ -91,6 +102,10 @@ inline uint64_t compute_engine_fingerprint(const EngineImpl& eng) noexcept {
         static_cast<uint64_t>(hp.has_ple ? 1u : 0u),
         static_cast<uint64_t>(hp.indexer_kpool),
         static_cast<uint64_t>(hp.is_moe ? hp.n_experts : 0u),
+        static_cast<uint64_t>(hp.has_lastkv ? 1u : 0u),
+        static_cast<uint64_t>(hp.has_lastkv ? hp.lastkv_donor_layer : 0u),
+        static_cast<uint64_t>(hp.has_lastkv ? hp.lastkv_chunk_size : 0u),
+        static_cast<uint64_t>(hp.has_lastkv ? hp.lastkv_sink_tokens : 0u),
         eng.weight_bytes()
     };
     return fnv1a_update(h, fields, sizeof(fields));
@@ -159,6 +174,28 @@ prt_status_t SessionImpl::save_kv_snapshot(const char* snapshot_path) const {
     hdr.hot_ckpt_end        = kv_cache_.hot_ckpt_end();
     hdr.hot_ckpt_len        = kv_cache_.hot_ckpt_len();
     hdr.hot_payload_bytes   = kv_cache_.has_hot_ring() ? kv_cache_.raw_hot_payload_bytes() : 0ULL;
+    hdr.cons_num_layers      = kv_cache_.is_lastkv_mode() ? kv_cache_.lastkv_num_consumers() : 0u;
+    hdr.cons_chunk_size      = kv_cache_.is_lastkv_mode() ? kv_cache_.lastkv_chunk_size() : 0u;
+    hdr.cons_sink_tokens     = kv_cache_.is_lastkv_mode() ? kv_cache_.lastkv_sink_tokens() : 0u;
+    hdr.cons_ring_cap        = kv_cache_.is_lastkv_mode() ? kv_cache_.lastkv_ring_capacity() : 0u;
+    hdr.cons_pin_cap         = kv_cache_.is_lastkv_mode() ? kv_cache_.lastkv_pin_capacity() : 0u;
+    hdr.cons_pin_used        = kv_cache_.is_lastkv_mode() ? kv_cache_.lastkv_pin_used() : 0u;
+    hdr.cons_valid_floor     = kv_cache_.is_lastkv_mode() ? kv_cache_.lastkv_valid_floor() : 0u;
+    hdr.cons_max_written_end = kv_cache_.is_lastkv_mode() ? kv_cache_.lastkv_max_written_end() : 0u;
+    hdr.cons_ckpt_end        = kv_cache_.is_lastkv_mode() ? kv_cache_.lastkv_ckpt_end() : 0u;
+    hdr.cons_ckpt_len        = kv_cache_.is_lastkv_mode() ? kv_cache_.lastkv_ckpt_len() : 0u;
+
+    const size_t cons_row_bytes = static_cast<size_t>(hdr.num_kv_heads) * hdr.head_dim * sizeof(uint16_t);
+    const uint32_t cons_sink_rows = std::min(hdr.cons_max_written_end, hdr.cons_sink_tokens);
+    const uint32_t cons_ring_rows = std::min(hdr.cons_max_written_end, hdr.cons_ring_cap);
+    const uint32_t cons_ckpt_rows = hdr.cons_ckpt_len;
+    const uint32_t cons_pin_rows  = hdr.cons_pin_used;
+    const uint32_t cons_map_rows  = std::min(hdr.cons_max_written_end, kv_cache_.max_seq_len());
+    hdr.cons_payload_bytes = (hdr.cons_num_layers > 0)
+        ? (static_cast<uint64_t>(hdr.cons_num_layers) * 2ULL *
+           static_cast<uint64_t>(cons_sink_rows + cons_ring_rows + cons_ckpt_rows + cons_pin_rows) * cons_row_bytes +
+           static_cast<uint64_t>(cons_map_rows) * sizeof(int16_t))
+        : 0ULL;
 
     const size_t k_layer_stride = kv_cache_.raw_kv_layer_stride_bytes();
     const size_t v_layer_stride = kv_cache_.raw_v_layer_stride_bytes();
@@ -213,6 +250,21 @@ prt_status_t SessionImpl::save_kv_snapshot(const char* snapshot_path) const {
     if (hdr.hot_payload_bytes > 0 && kv_cache_.raw_hot_mmap_base()) {
         hash_chunk(kv_cache_.raw_hot_mmap_base(), static_cast<size_t>(hdr.hot_payload_bytes));
     }
+    if (hdr.cons_num_layers > 0) {
+        for (uint32_t c = 0; c < hdr.cons_num_layers; ++c) {
+            hash_chunk(kv_cache_.raw_cons_k_sink(c), static_cast<size_t>(cons_sink_rows) * cons_row_bytes);
+            hash_chunk(kv_cache_.raw_cons_v_sink(c), static_cast<size_t>(cons_sink_rows) * cons_row_bytes);
+            hash_chunk(kv_cache_.raw_cons_k_ring(c), static_cast<size_t>(cons_ring_rows) * cons_row_bytes);
+            hash_chunk(kv_cache_.raw_cons_v_ring(c), static_cast<size_t>(cons_ring_rows) * cons_row_bytes);
+            hash_chunk(kv_cache_.raw_cons_k_ckpt(c), static_cast<size_t>(cons_ckpt_rows) * cons_row_bytes);
+            hash_chunk(kv_cache_.raw_cons_v_ckpt(c), static_cast<size_t>(cons_ckpt_rows) * cons_row_bytes);
+            hash_chunk(kv_cache_.raw_cons_k_pin(c),  static_cast<size_t>(cons_pin_rows)  * cons_row_bytes);
+            hash_chunk(kv_cache_.raw_cons_v_pin(c),  static_cast<size_t>(cons_pin_rows)  * cons_row_bytes);
+        }
+        if (cons_map_rows > 0) {
+            hash_chunk(kv_cache_.raw_cons_pos_to_pin(), static_cast<size_t>(cons_map_rows) * sizeof(int16_t));
+        }
+    }
     hdr.payload_bytes = total_payload;
     hdr.payload_fnv64 = fnv;
 
@@ -263,6 +315,21 @@ prt_status_t SessionImpl::save_kv_snapshot(const char* snapshot_path) const {
     }
     if (hdr.hot_payload_bytes > 0 && kv_cache_.raw_hot_mmap_base()) {
         write_chunk(kv_cache_.raw_hot_mmap_base(), static_cast<size_t>(hdr.hot_payload_bytes));
+    }
+    if (hdr.cons_num_layers > 0) {
+        for (uint32_t c = 0; c < hdr.cons_num_layers && ok; ++c) {
+            write_chunk(kv_cache_.raw_cons_k_sink(c), static_cast<size_t>(cons_sink_rows) * cons_row_bytes);
+            write_chunk(kv_cache_.raw_cons_v_sink(c), static_cast<size_t>(cons_sink_rows) * cons_row_bytes);
+            write_chunk(kv_cache_.raw_cons_k_ring(c), static_cast<size_t>(cons_ring_rows) * cons_row_bytes);
+            write_chunk(kv_cache_.raw_cons_v_ring(c), static_cast<size_t>(cons_ring_rows) * cons_row_bytes);
+            write_chunk(kv_cache_.raw_cons_k_ckpt(c), static_cast<size_t>(cons_ckpt_rows) * cons_row_bytes);
+            write_chunk(kv_cache_.raw_cons_v_ckpt(c), static_cast<size_t>(cons_ckpt_rows) * cons_row_bytes);
+            write_chunk(kv_cache_.raw_cons_k_pin(c),  static_cast<size_t>(cons_pin_rows)  * cons_row_bytes);
+            write_chunk(kv_cache_.raw_cons_v_pin(c),  static_cast<size_t>(cons_pin_rows)  * cons_row_bytes);
+        }
+        if (cons_map_rows > 0) {
+            write_chunk(kv_cache_.raw_cons_pos_to_pin(), static_cast<size_t>(cons_map_rows) * sizeof(int16_t));
+        }
     }
 
     if (ok) ok = (std::fflush(fp) == 0);
@@ -343,7 +410,15 @@ prt_status_t SessionImpl::load_kv_snapshot(const char* snapshot_path) {
                                   hdr.hot_window <= kv_cache_.max_seq_len() &&
                                   hdr.pinned_fp16_cap <= kv_cache_.max_seq_len() &&
                                   hdr.pinned_fp16_used <= hdr.pinned_fp16_cap &&
-                                  hdr.hot_ckpt_len <= hdr.hot_window));
+                                  hdr.hot_ckpt_len <= hdr.hot_window)) &&
+        hdr.cons_num_layers == (kv_cache_.is_lastkv_mode() ? kv_cache_.lastkv_num_consumers() : 0u) &&
+        (hdr.cons_num_layers == 0u || (hdr.cons_chunk_size == kv_cache_.lastkv_chunk_size() &&
+                                       hdr.cons_sink_tokens == kv_cache_.lastkv_sink_tokens() &&
+                                       hdr.cons_ring_cap == kv_cache_.lastkv_ring_capacity() &&
+                                       hdr.cons_pin_cap <= kv_cache_.max_seq_len() &&
+                                       hdr.cons_pin_used <= hdr.cons_pin_cap &&
+                                       hdr.cons_ckpt_len <= hdr.cons_chunk_size &&
+                                       hdr.cons_max_written_end <= kv_cache_.max_seq_len()));
 
     if (!header_ok) {
         std::fclose(fp);
@@ -398,6 +473,30 @@ prt_status_t SessionImpl::load_kv_snapshot(const char* snapshot_path) {
     }
     if (hdr.hot_payload_bytes != expected_hot_bytes ||
         !safe_add_u64(expected_payload, expected_hot_bytes, expected_payload)) {
+        std::fclose(fp);
+        return PRT_ERR_CORRUPT_GGUF;
+    }
+    uint64_t expected_cons_bytes = 0;
+    const uint64_t cons_row_bytes = static_cast<uint64_t>(hdr.num_kv_heads) * hdr.head_dim * sizeof(uint16_t);
+    const uint32_t cons_sink_rows = std::min(hdr.cons_max_written_end, hdr.cons_sink_tokens);
+    const uint32_t cons_ring_rows = std::min(hdr.cons_max_written_end, hdr.cons_ring_cap);
+    const uint32_t cons_ckpt_rows = hdr.cons_ckpt_len;
+    const uint32_t cons_pin_rows  = hdr.cons_pin_used;
+    const uint32_t cons_map_rows  = std::min(hdr.cons_max_written_end, kv_cache_.max_seq_len());
+    if (hdr.cons_num_layers > 0) {
+        const uint64_t saved_rows = static_cast<uint64_t>(cons_sink_rows) + cons_ring_rows + cons_ckpt_rows + cons_pin_rows;
+        uint64_t u16_bytes = 0;
+        if (!safe_mul_u64(saved_rows, cons_row_bytes, tmp1) ||
+            !safe_mul_u64(tmp1, hdr.cons_num_layers, tmp2) ||
+            !safe_mul_u64(tmp2, 2ULL, u16_bytes) ||
+            !safe_mul_u64(cons_map_rows, sizeof(int16_t), tmp1) ||
+            !safe_add_u64(u16_bytes, tmp1, expected_cons_bytes)) {
+            std::fclose(fp);
+            return PRT_ERR_CORRUPT_GGUF;
+        }
+    }
+    if (hdr.cons_payload_bytes != expected_cons_bytes ||
+        !safe_add_u64(expected_payload, expected_cons_bytes, expected_payload)) {
         std::fclose(fp);
         return PRT_ERR_CORRUPT_GGUF;
     }
@@ -488,6 +587,27 @@ prt_status_t SessionImpl::load_kv_snapshot(const char* snapshot_path) {
             read_chunk(kv_cache_.raw_hot_mmap_base(), static_cast<size_t>(hdr.hot_payload_bytes));
         }
     }
+    if (hdr.cons_num_layers > 0 && ok) {
+        if (hdr.cons_pin_cap != kv_cache_.lastkv_pin_capacity()) {
+            ok = kv_cache_.init_lastkv_consumers(hdr.cons_num_layers, hdr.cons_chunk_size, hdr.cons_sink_tokens, hdr.cons_pin_cap);
+        }
+        if (ok) {
+            std::fill_n(kv_cache_.raw_cons_pos_to_pin(), kv_cache_.max_seq_len(), static_cast<int16_t>(-1));
+            for (uint32_t c = 0; c < hdr.cons_num_layers && ok; ++c) {
+                read_chunk(kv_cache_.raw_cons_k_sink(c), static_cast<size_t>(cons_sink_rows) * cons_row_bytes);
+                read_chunk(kv_cache_.raw_cons_v_sink(c), static_cast<size_t>(cons_sink_rows) * cons_row_bytes);
+                read_chunk(kv_cache_.raw_cons_k_ring(c), static_cast<size_t>(cons_ring_rows) * cons_row_bytes);
+                read_chunk(kv_cache_.raw_cons_v_ring(c), static_cast<size_t>(cons_ring_rows) * cons_row_bytes);
+                read_chunk(kv_cache_.raw_cons_k_ckpt(c), static_cast<size_t>(cons_ckpt_rows) * cons_row_bytes);
+                read_chunk(kv_cache_.raw_cons_v_ckpt(c), static_cast<size_t>(cons_ckpt_rows) * cons_row_bytes);
+                read_chunk(kv_cache_.raw_cons_k_pin(c),  static_cast<size_t>(cons_pin_rows)  * cons_row_bytes);
+                read_chunk(kv_cache_.raw_cons_v_pin(c),  static_cast<size_t>(cons_pin_rows)  * cons_row_bytes);
+            }
+            if (cons_map_rows > 0) {
+                read_chunk(kv_cache_.raw_cons_pos_to_pin(), static_cast<size_t>(cons_map_rows) * sizeof(int16_t));
+            }
+        }
+    }
     std::fclose(fp);
 
     if (!ok) {
@@ -500,6 +620,12 @@ prt_status_t SessionImpl::load_kv_snapshot(const char* snapshot_path) {
         kv_cache_.restore_hot_ring_cursors(
             hdr.hot_valid_floor, hdr.hot_max_written_end,
             hdr.hot_ckpt_end, hdr.hot_ckpt_len, hdr.pinned_fp16_used
+        );
+    }
+    if (hdr.cons_num_layers > 0) {
+        kv_cache_.restore_lastkv_consumer_cursors(
+            hdr.cons_valid_floor, hdr.cons_max_written_end,
+            hdr.cons_ckpt_end, hdr.cons_ckpt_len, hdr.cons_pin_used
         );
     }
 
