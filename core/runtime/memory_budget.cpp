@@ -21,6 +21,26 @@ namespace pocketrt {
 namespace {
 thread_local int g_decode_lock_depth = 0;
 std::atomic<uint64_t> g_decode_violations{0};
+
+inline uint16_t fp32_to_fp16_floor_enclose(float v) noexcept {
+    uint16_t h = fp32_to_fp16(v);
+    if (fp16_to_fp32(h) > v) {
+        if ((h & 0x7FFFu) == 0u) h = 0x8001u;
+        else if (h & 0x8000u)    ++h;
+        else                     --h;
+    }
+    return h;
+}
+
+inline uint16_t fp32_to_fp16_ceil_enclose(float v) noexcept {
+    uint16_t h = fp32_to_fp16(v);
+    if (fp16_to_fp32(h) < v) {
+        if ((h & 0x7FFFu) == 0u) h = 0x0001u;
+        else if (h & 0x8000u)    --h;
+        else                     ++h;
+    }
+    return h;
+}
 } // namespace
 
 void DecodeAllocationTracker::enter_decode_scope() noexcept { ++g_decode_lock_depth; }
@@ -228,6 +248,88 @@ QuantizedKVCache::~QuantizedKVCache() {
     release_qsa_mmap();
     release_hot_mmap();
     release_cons_mmap();
+    release_quest_mmap();
+}
+
+void QuantizedKVCache::release_quest_mmap() noexcept {
+    if (quest_mmap_ && quest_mmap_bytes_ > 0) {
+#if defined(__APPLE__) || defined(__linux__) || defined(__ANDROID__)
+        ::munmap(quest_mmap_, quest_mmap_bytes_);
+#else
+        std::free(quest_mmap_);
+#endif
+    }
+    quest_mmap_ = nullptr;
+    quest_mmap_bytes_ = 0;
+    quest_layer_stride_ = 0;
+    quest_max_pages_ = 0;
+}
+
+bool QuantizedKVCache::init_quest_mmap() noexcept {
+    release_quest_mmap();
+    if (num_layers_ == 0 || max_seq_len_ == 0 || num_kv_heads_ == 0 || head_dim_ == 0) return false;
+    quest_max_pages_ = (max_seq_len_ + kQuestPageSize - 1u) / kQuestPageSize;
+    const size_t ps = std::max<size_t>(page_size_, 16384ULL);
+    const size_t raw_layer = static_cast<size_t>(quest_max_pages_) * num_kv_heads_ * 2ULL * head_dim_ * sizeof(uint16_t);
+    quest_layer_stride_ = (raw_layer + ps - 1ULL) & ~(ps - 1ULL);
+    quest_mmap_bytes_   = static_cast<size_t>(num_layers_) * quest_layer_stride_;
+#if defined(__APPLE__) || defined(__linux__) || defined(__ANDROID__)
+    void* ptr = ::mmap(nullptr, quest_mmap_bytes_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (ptr == MAP_FAILED || !ptr) {
+        release_quest_mmap();
+        return false;
+    }
+    quest_mmap_ = static_cast<uint8_t*>(ptr);
+#else
+    void* ptr = nullptr;
+    if (::posix_memalign(&ptr, ps, quest_mmap_bytes_) != 0 || !ptr) {
+        release_quest_mmap();
+        return false;
+    }
+    quest_mmap_ = static_cast<uint8_t*>(ptr);
+#endif
+    return true;
+}
+
+void QuantizedKVCache::update_quest_token_from_turbo3(
+    uint32_t layer_idx,
+    uint32_t pos,
+    uint32_t kv_head,
+    bool reset_slot
+) noexcept {
+    if (!quest_mmap_ || layer_idx >= num_layers_ || pos >= max_seq_len_ || kv_head >= num_kv_heads_ || head_dim_ > 512u) {
+        return;
+    }
+    float dq[512];
+    dequantize_row_turbo3(k_blocks_turbo3(layer_idx, pos, kv_head), dq, head_dim_);
+    const uint32_t page_id = pos / kQuestPageSize;
+    uint8_t* base = quest_mmap_ + static_cast<size_t>(layer_idx) * quest_layer_stride_;
+    uint16_t* kmin = reinterpret_cast<uint16_t*>(base) + ((static_cast<size_t>(page_id) * num_kv_heads_ + kv_head) * 2ULL) * head_dim_;
+    uint16_t* kmax = kmin + head_dim_;
+    if (reset_slot) {
+        for (uint32_t d = 0; d < head_dim_; ++d) {
+            kmin[d] = fp32_to_fp16_floor_enclose(dq[d]);
+            kmax[d] = fp32_to_fp16_ceil_enclose(dq[d]);
+        }
+    } else {
+        for (uint32_t d = 0; d < head_dim_; ++d) {
+            const float v = dq[d];
+            if (v < fp16_to_fp32(kmin[d])) kmin[d] = fp32_to_fp16_floor_enclose(v);
+            if (v > fp16_to_fp32(kmax[d])) kmax[d] = fp32_to_fp16_ceil_enclose(v);
+        }
+    }
+}
+
+void QuantizedKVCache::rebuild_quest_all_pages() noexcept {
+    if (!quest_mmap_ || cur_len_ == 0) return;
+    for (uint32_t l = 0; l < num_layers_; ++l) {
+        for (uint32_t pos = 0; pos < cur_len_; ++pos) {
+            const bool rst = ((pos % kQuestPageSize) == 0u);
+            for (uint32_t h = 0; h < num_kv_heads_; ++h) {
+                update_quest_token_from_turbo3(l, pos, h, rst);
+            }
+        }
+    }
 }
 
 void QuantizedKVCache::release_cons_mmap() noexcept {
@@ -360,6 +462,7 @@ bool QuantizedKVCache::init(
     release_mmap();
     release_hot_mmap();
     release_cons_mmap();
+    release_quest_mmap();
 
     num_layers_ = num_layers;
     max_seq_len_ = max_seq_len;
@@ -445,7 +548,9 @@ bool QuantizedKVCache::init(
             ? (max_hot_slots - static_cast<size_t>(def_w) * 3ULL)
             : 32ULL;
         const uint32_t def_pin = static_cast<uint32_t>(std::min<size_t>({static_cast<size_t>(max_seq_len_), 512ULL, std::max<size_t>(32ULL, rem_slots)}));
-        if (!configure_hot_ring(def_w, def_pin)) {
+        if (!configure_hot_ring(def_w, def_pin) || !init_quest_mmap()) {
+            release_quest_mmap();
+            release_hot_mmap();
             release_mmap();
             return false;
         }
@@ -910,6 +1015,19 @@ void QuantizedKVCache::rewind_to(uint32_t new_len, uint32_t new_rope_pos) noexce
         if (cons_valid_floor_ > new_len) cons_valid_floor_ = new_len;
         cons_max_written_end_ = new_len;
     }
+
+    // Re-tighten the trailing partial Quest page [page_base .. new_len) if rewound mid-page.
+    if (quest_mmap_ && (new_len % kQuestPageSize) != 0u) {
+        const uint32_t page_base = (new_len / kQuestPageSize) * kQuestPageSize;
+        for (uint32_t l = 0; l < num_layers_; ++l) {
+            for (uint32_t p = page_base; p < new_len; ++p) {
+                const bool rst = (p == page_base);
+                for (uint32_t h = 0; h < num_kv_heads_; ++h) {
+                    update_quest_token_from_turbo3(l, p, h, rst);
+                }
+            }
+        }
+    }
 }
 
 size_t QuantizedKVCache::committed_bytes() const noexcept {
@@ -966,8 +1084,9 @@ void QuantizedKVCache::trim_unused_pages() noexcept {
         }
     }
     if (qsa_mmap_ && qsa_num_layers_ > 0 && qsa_idx_dim_ > 0 && qsa_kpool_ > 0) {
-        const size_t raw_keep = (static_cast<size_t>(cur_len_) * qsa_idx_dim_ * sizeof(float) + page_size_ - 1) & ~(page_size_ - 1);
-        const size_t pool_keep = (static_cast<size_t>(cur_len_ / qsa_kpool_) * qsa_idx_dim_ * sizeof(float) + page_size_ - 1) & ~(page_size_ - 1);
+        // `qsa_k_raw` is a fixed 512-slot ring buffer: reclaim only when empty (`cur_len_ == 0`)!
+        const size_t raw_keep  = (cur_len_ == 0u) ? 0ULL : qsa_raw_layer_stride_;
+        const size_t pool_keep = (static_cast<size_t>(cur_len_ / qsa_kpool_) * qsa_idx_dim_ * sizeof(uint16_t) + page_size_ - 1) & ~(page_size_ - 1);
         for (uint32_t l = 0; l < qsa_num_layers_; ++l) {
             if (raw_keep < qsa_raw_layer_stride_) {
                 ::madvise(qsa_mmap_ + static_cast<size_t>(l) * qsa_raw_layer_stride_ + raw_keep,
@@ -976,6 +1095,16 @@ void QuantizedKVCache::trim_unused_pages() noexcept {
             if (pool_keep < qsa_pool_layer_stride_) {
                 ::madvise(qsa_mmap_ + qsa_pool_base_off_ + static_cast<size_t>(l) * qsa_pool_layer_stride_ + pool_keep,
                           qsa_pool_layer_stride_ - pool_keep, advice);
+            }
+        }
+    }
+    if (quest_mmap_ && num_layers_ > 0) {
+        const size_t active_pages = (static_cast<size_t>(cur_len_) + kQuestPageSize - 1ULL) / kQuestPageSize;
+        const size_t quest_keep = (active_pages * num_kv_heads_ * 2ULL * head_dim_ * sizeof(uint16_t) + page_size_ - 1) & ~(page_size_ - 1);
+        if (quest_keep < quest_layer_stride_) {
+            const size_t reclaim_len = quest_layer_stride_ - quest_keep;
+            for (uint32_t l = 0; l < num_layers_; ++l) {
+                ::madvise(quest_mmap_ + static_cast<size_t>(l) * quest_layer_stride_ + quest_keep, reclaim_len, advice);
             }
         }
     }
@@ -1018,6 +1147,7 @@ bool QuantizedKVCache::evict_middle(uint32_t keep_prefix, uint32_t drop_count) n
         }
         cur_len_ -= drop_count;
         total_evicted_tokens_ += drop_count;
+        if (quest_mmap_) rebuild_quest_all_pages();
         return true;
     }
 
@@ -1117,6 +1247,7 @@ bool QuantizedKVCache::evict_middle(uint32_t keep_prefix, uint32_t drop_count) n
     }
     cur_len_ = dst_pos;
     total_evicted_tokens_ += total_dropped;
+    if (quest_mmap_) rebuild_quest_all_pages();
     return true;
 }
 
@@ -1250,13 +1381,16 @@ bool QuantizedKVCache::init_qsa_indexer(uint32_t num_qsa_layers, uint32_t max_se
     qsa_idx_dim_ = idx_dim;
     qsa_kpool_ = kpool;
     const size_t ps = std::max<size_t>(page_size_, 16384ULL);
-    const size_t raw_layer = static_cast<size_t>(max_seq_len) * idx_dim * sizeof(float);
-    const size_t max_pools = std::max<size_t>(1ULL, static_cast<size_t>(max_seq_len) / kpool);
-    const size_t pool_layer = max_pools * idx_dim * sizeof(float);
-    qsa_raw_layer_stride_  = (raw_layer  + ps - 1) & ~(ps - 1);
-    qsa_pool_layer_stride_ = (pool_layer + ps - 1) & ~(ps - 1);
-    qsa_pool_base_off_     = static_cast<size_t>(num_qsa_layers) * qsa_raw_layer_stride_;
-    const size_t total     = qsa_pool_base_off_ + static_cast<size_t>(num_qsa_layers) * qsa_pool_layer_stride_;
+    // MFlashKV-style compact QSA layout:
+    //   1) `qsa_k_raw`: 512-slot power-of-2 ring buffer (256 KB/layer vs 67.1 MB/layer at 128K -> -99.6%!)
+    //   2) `qsa_k_pool`: IEEE FP16 pooled keys (-50% RAM & -50% NEON/Metal Top-K scan bandwidth!)
+    const size_t raw_layer  = static_cast<size_t>(kQsaRawRingCap) * idx_dim * sizeof(float);
+    const size_t max_pools  = std::max<size_t>(1ULL, static_cast<size_t>(max_seq_len) / kpool);
+    const size_t pool_layer = max_pools * idx_dim * sizeof(uint16_t);
+    qsa_raw_layer_stride_   = (raw_layer  + ps - 1) & ~(ps - 1);
+    qsa_pool_layer_stride_  = (pool_layer + ps - 1) & ~(ps - 1);
+    qsa_pool_base_off_      = static_cast<size_t>(num_qsa_layers) * qsa_raw_layer_stride_;
+    const size_t total      = qsa_pool_base_off_ + static_cast<size_t>(num_qsa_layers) * qsa_pool_layer_stride_;
 #if defined(__APPLE__) || defined(__linux__) || defined(__ANDROID__)
     void* ptr = ::mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (ptr == MAP_FAILED || !ptr) { release_qsa_mmap(); return false; }
@@ -1325,6 +1459,9 @@ bool QuantizedKVCache::write_kv_batch(
                 std::memcpy(rot_tmp, k_row + static_cast<size_t>(h) * head_dim_, head_dim_ * sizeof(float));
                 turbo3_rht_forward_inplace(rot_tmp, head_dim_);
                 quantize_row_turbo3(rot_tmp, reinterpret_cast<BlockTurbo3*>(kl) + blk_off, head_dim_);
+                if (quest_mmap_) {
+                    update_quest_token_from_turbo3(layer_idx, pos, h, ((pos % kQuestPageSize) == 0u));
+                }
             } else if (kv_quant_ == PRT_KV_QUANT_Q4_0) {
                 quantize_row_q4_0(k_row + static_cast<size_t>(h) * head_dim_, reinterpret_cast<BlockQ4_0*>(kl) + blk_off, head_dim_);
             } else {

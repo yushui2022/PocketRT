@@ -3312,7 +3312,7 @@ kernel void prt_qsa_kraw_store(
     const uint m = gid / p.idx_dim;
     const uint d = gid % p.idx_dim;
     device float* dst = reinterpret_cast<device float*>(qsa_mmap + p.raw_layer_off);
-    dst[ulong(p.start_pos + m) * ulong(p.idx_dim) + ulong(d)] = k_raw[gid];
+    dst[ulong((p.start_pos + m) & 511u) * ulong(p.idx_dim) + ulong(d)] = k_raw[gid];
 }
 
 struct QsaKpoolParams {
@@ -3332,14 +3332,14 @@ kernel void prt_qsa_kpool_build(
     if (tgid >= p.n_new) return;
     const uint pid = p.p_first + tgid;
     device const float* kraw = reinterpret_cast<device const float*>(qsa_mmap + p.raw_layer_off);
-    device float* kpool_out  = reinterpret_cast<device float*>(qsa_mmap + p.pool_layer_off) + ulong(pid) * ulong(p.idx_dim);
+    device half* kpool_out   = reinterpret_cast<device half*>(qsa_mmap + p.pool_layer_off) + ulong(pid) * ulong(p.idx_dim);
     device const float* knw  = reinterpret_cast<device const float*>(w_raw + p.kn_off);
     threadgroup float kbuf[256];
     const float inv_kp = 1.0f / float(p.kpool);
     float ss = 0.0f;
     for (uint i = tiisg; i < p.idx_dim; i += 32u) {
         float s = 0.0f;
-        for (uint k = 0; k < p.kpool; ++k) s += kraw[ulong(pid * p.kpool + k) * ulong(p.idx_dim) + ulong(i)];
+        for (uint k = 0; k < p.kpool; ++k) s += kraw[ulong((pid * p.kpool + k) & 511u) * ulong(p.idx_dim) + ulong(i)];
         const float v = s * inv_kp;
         kbuf[i] = v;
         ss = fma(v, v, ss);
@@ -3358,7 +3358,7 @@ kernel void prt_qsa_kpool_build(
         kbuf[i + half_rot] = x0 * sn + x1 * c;
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint i = tiisg; i < p.idx_dim; i += 32u) kpool_out[i] = kbuf[i];
+    for (uint i = tiisg; i < p.idx_dim; i += 32u) kpool_out[i] = half(kbuf[i]);
 }
 
 struct QsaQnormParams {
@@ -3428,20 +3428,20 @@ kernel void prt_qsa_score_topk(
         return;
     }
 
-    device const float* kpool_l = reinterpret_cast<device const float*>(qsa_mmap + p.pool_layer_off);
-    device uint* scores_m       = scores_all + ulong(m) * ulong(p.max_pools);
+    device const half* kpool_l = reinterpret_cast<device const half*>(qsa_mmap + p.pool_layer_off);
+    device uint* scores_m      = scores_all + ulong(m) * ulong(p.max_pools);
     threadgroup float qs[1024];
     const uint q_tot = p.idx_nh * p.idx_dim;
     device const float* qm = q_idx + ulong(m) * ulong(q_tot);
     for (uint i = tid; i < q_tot; i += 256u) qs[i] = qm[i];
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Phase A: Coalesced 8-SG pool scoring
+    // Phase A: Coalesced 8-SG FP16 pool scoring (-50% memory bandwidth!)
     const uint n_vec = p.idx_dim >> 5;
     for (uint pid = sgitg; pid < n_pool; pid += 8u) {
-        device const float* kp = kpool_l + ulong(pid) * ulong(p.idx_dim);
+        device const half* kp = kpool_l + ulong(pid) * ulong(p.idx_dim);
         float kv[8];
-        for (uint c = 0; c < n_vec; ++c) kv[c] = kp[c * 32u + tiisg];
+        for (uint c = 0; c < n_vec; ++c) kv[c] = float(kp[c * 32u + tiisg]);
         float sc = 0.0f;
         for (uint ih = 0; ih < p.idx_nh; ++ih) {
             float dl = 0.0f;
