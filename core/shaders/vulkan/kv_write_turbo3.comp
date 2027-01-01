@@ -1,0 +1,285 @@
+#version 450
+
+// Hadamard Randomized Walsh-Hadamard + 2-Pass Lloyd-Max `Turbo3` (3.50 bpe, 14B/block) & `K8V3` (6.00 bpe)
+// KV Cache Writer on GPU.
+// Grid: (n_kv_heads, batch_m, 1), local_size_x = 64.
+// Pair writes:
+//   - BlockTurbo3 pair = 2 * 14 = 28 bytes = 7 disjoint uint32 words (100% race-free!)
+//   - BlockQ8_0   pair = 2 * 34 = 68 bytes = 17 disjoint uint32 words (100% race-free!)
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer SrcKBuf  { float src_k[]; };
+layout(std430, binding = 1) readonly buffer SrcVBuf  { float src_v[]; };
+layout(std430, binding = 2) writeonly buffer DstKBuf { uint dst_k_words[]; };
+layout(std430, binding = 3) writeonly buffer DstVBuf { uint dst_v_words[]; };
+
+layout(push_constant) uniform KvWritePush {
+    uint batch_m;
+    uint start_pos;
+    uint n_kv_heads;
+    uint head_dim;
+    uint blocks_per_head;
+    uint kv_mode; // 2 = Turbo3 (K=Turbo3, V=Turbo3), 3 = K8V3 (K=Q8_0, V=Turbo3)
+} pc;
+
+shared float s_vec[512];
+
+const float kTurbo3Centroids[8] = float[8](
+    -2.1519927, -1.3439093, -0.7560052, -0.2450942,
+     0.2450942,  0.7560052,  1.3439093,  2.1519927
+);
+
+float turbo3_rht_sign(uint i) {
+    uint h = (i + 0x9E3779B9u) * 0x85EBCA6Bu;
+    h ^= h >> 13;
+    h *= 0xC2B2AE35u;
+    h ^= h >> 16;
+    return ((h & 1u) != 0u) ? -1.0 : 1.0;
+}
+
+uint turbo3_encode(float z) {
+    return uint(z >= -1.7479510) + uint(z >= -1.0499573) +
+           uint(z >= -0.5005497) + uint(z >= 0.0) +
+           uint(z >=  0.5005497) + uint(z >=  1.0499573) +
+           uint(z >=  1.7479510);
+}
+
+void rht_forward_sram(uint tid, uint hd) {
+    for (uint d = tid; d < hd; d += 64u) {
+        s_vec[d] *= turbo3_rht_sign(d);
+    }
+    memoryBarrierShared();
+    barrier();
+
+    bool pow2 = ((hd & (hd - 1u)) == 0u);
+    uint lim = pow2 ? hd : 32u;
+    uint pairs = hd >> 1;
+    for (uint st = 1u; st < lim; st <<= 1) {
+        for (uint p = tid; p < pairs; p += 64u) {
+            uint blk = p / st;
+            uint j   = p % st;
+            uint i0  = blk * (st << 1) + j;
+            uint i1  = i0 + st;
+            float a  = s_vec[i0];
+            float b  = s_vec[i1];
+            s_vec[i0] = a + b;
+            s_vec[i1] = a - b;
+        }
+        memoryBarrierShared();
+        barrier();
+    }
+
+    float inv_s = inversesqrt(float(lim));
+    for (uint d = tid; d < hd; d += 64u) {
+        s_vec[d] *= inv_s;
+    }
+    memoryBarrierShared();
+    barrier();
+}
+
+void quantize_turbo3_blk_bytes(uint s_off, out uint bytes14[14]) {
+    float ss = 0.0;
+    for (uint j = 0u; j < 32u; ++j) {
+        float v = s_vec[s_off + j];
+        ss = fma(v, v, ss);
+    }
+    float d0 = sqrt(ss * 0.03125);
+    float inv0 = (d0 > 0.0) ? (1.0 / d0) : 0.0;
+    float xc = 0.0, cc = 0.0;
+    for (uint j = 0u; j < 32u; ++j) {
+        float v = s_vec[s_off + j];
+        float c0 = kTurbo3Centroids[turbo3_encode(v * inv0)];
+        xc = fma(v, c0, xc);
+        cc = fma(c0, c0, cc);
+    }
+    float d_opt = (cc > 0.0 && xc > 0.0) ? (xc / cc) : d0;
+    uint d16 = packHalf2x16(vec2(d_opt, 0.0)) & 0xFFFFu;
+    float fd = unpackHalf2x16(d16).x;
+    float id = (fd > 0.0) ? (1.0 / fd) : 0.0;
+
+    bytes14[0] = d16 & 0xFFu;
+    bytes14[1] = (d16 >> 8) & 0xFFu;
+    for (uint g = 0u; g < 4u; ++g) {
+        uint u24 = 0u;
+        for (uint j = 0u; j < 8u; ++j) {
+            uint code = turbo3_encode(s_vec[s_off + g * 8u + j] * id);
+            u24 |= (code << (j * 3u));
+        }
+        bytes14[2u + g * 3u + 0u] = u24 & 0xFFu;
+        bytes14[2u + g * 3u + 1u] = (u24 >> 8) & 0xFFu;
+        bytes14[2u + g * 3u + 2u] = (u24 >> 16) & 0xFFu;
+    }
+}
+
+void write_turbo3_pair(uint base_word, uint s0, uint s1, bool is_v) {
+    uint b0[14], b1[14];
+    quantize_turbo3_blk_bytes(s0, b0);
+    quantize_turbo3_blk_bytes(s1, b1);
+    uint raw[28];
+    for (uint i = 0u; i < 14u; ++i) {
+        raw[i]       = b0[i];
+        raw[14u + i] = b1[i];
+    }
+    for (uint k = 0u; k < 7u; ++k) {
+        uint w = raw[k * 4u]
+               | (raw[k * 4u + 1u] << 8)
+               | (raw[k * 4u + 2u] << 16)
+               | (raw[k * 4u + 3u] << 24);
+        if (is_v) dst_v_words[base_word + k] = w;
+        else      dst_k_words[base_word + k] = w;
+    }
+}
+
+int rha_i8(float v) {
+    return (v >= 0.0) ? int(floor(v + 0.5)) : -int(floor(-v + 0.5));
+}
+
+uint quant_u8_sram(float val, float id) {
+    return uint(clamp(rha_i8(val * id), -127, 127)) & 0xFFu;
+}
+
+uint pack4_sram(uint o, float id) {
+    return quant_u8_sram(s_vec[o], id)
+         | (quant_u8_sram(s_vec[o + 1u], id) << 8)
+         | (quant_u8_sram(s_vec[o + 2u], id) << 16)
+         | (quant_u8_sram(s_vec[o + 3u], id) << 24);
+}
+
+void write_q8_k_pair(uint base_word, uint s0, uint s1) {
+    float amax0 = 0.0, amax1 = 0.0;
+    for (uint j = 0u; j < 32u; ++j) {
+        amax0 = max(amax0, abs(s_vec[s0 + j]));
+        amax1 = max(amax1, abs(s_vec[s1 + j]));
+    }
+    float d0 = amax0 / 127.0, id0 = (d0 != 0.0) ? (1.0 / d0) : 0.0;
+    float d1 = amax1 / 127.0, id1 = (d1 != 0.0) ? (1.0 / d1) : 0.0;
+    uint d0_16 = packHalf2x16(vec2(d0, 0.0)) & 0xFFFFu;
+    uint d1_16 = packHalf2x16(vec2(d1, 0.0)) & 0xFFFFu;
+
+    uint prev = pack4_sram(s0, id0);
+    dst_k_words[base_word] = d0_16 | (prev << 16);
+    for (uint k = 1u; k < 8u; ++k) {
+        uint cur = pack4_sram(s0 + k * 4u, id0);
+        dst_k_words[base_word + k] = (prev >> 16) | (cur << 16);
+        prev = cur;
+    }
+    dst_k_words[base_word + 8u] = (prev >> 16) | (d1_16 << 16);
+    for (uint k = 0u; k < 8u; ++k) {
+        dst_k_words[base_word + 9u + k] = pack4_sram(s1 + k * 4u, id1);
+    }
+}
+
+void main() {
+    uint kvh = gl_WorkGroupID.x;
+    uint m   = gl_WorkGroupID.y;
+    if (kvh >= pc.n_kv_heads || m >= pc.batch_m) return;
+
+    uint tid = gl_LocalInvocationID.x;
+    uint hd  = pc.head_dim;
+    uint pos = pc.start_pos + m;
+    uint head_base = (m * pc.n_kv_heads + kvh) * hd;
+    uint blocks_per_pos = pc.n_kv_heads * pc.blocks_per_head;
+
+    // Note: when pc.blocks_per_head is odd (e.g. hd=32, bph=1, n_kv_heads even), pairs span across adjacent heads;
+    // when bph is even (hd=64, 128, 256 -> standard LLM head_dim), pairs_per_head = bph >> 1 is per-head disjoint!
+    // Handle both cleanly:
+    if ((pc.blocks_per_head & 1u) == 0u) {
+        uint pairs_per_head = pc.blocks_per_head >> 1;
+
+        // 1. Key head
+        for (uint d = tid; d < hd; d += 64u) s_vec[d] = src_k[head_base + d];
+        memoryBarrierShared();
+        barrier();
+        if (pc.kv_mode == 2u) {
+            rht_forward_sram(tid, hd);
+            for (uint p = tid; p < pairs_per_head; p += 64u) {
+                uint b0 = kvh * pc.blocks_per_head + p * 2u;
+                uint base_w = ((pos * blocks_per_pos + b0) * 14u) >> 2;
+                write_turbo3_pair(base_w, p * 64u, p * 64u + 32u, false);
+            }
+        } else {
+            for (uint p = tid; p < pairs_per_head; p += 64u) {
+                uint b0 = kvh * pc.blocks_per_head + p * 2u;
+                uint base_w = ((pos * blocks_per_pos + b0) * 34u) >> 2;
+                write_q8_k_pair(base_w, p * 64u, p * 64u + 32u);
+            }
+        }
+        memoryBarrierShared();
+        barrier();
+
+        // 2. Value head (always Turbo3 in kv_mode == 2 and kv_mode == 3!)
+        for (uint d = tid; d < hd; d += 64u) s_vec[d] = src_v[head_base + d];
+        memoryBarrierShared();
+        barrier();
+        rht_forward_sram(tid, hd);
+        for (uint p = tid; p < pairs_per_head; p += 64u) {
+            uint b0 = kvh * pc.blocks_per_head + p * 2u;
+            uint base_w = ((pos * blocks_per_pos + b0) * 14u) >> 2;
+            write_turbo3_pair(base_w, p * 64u, p * 64u + 32u, true);
+        }
+    } else if ((kvh & 1u) == 0u && (kvh + 1u) < pc.n_kv_heads && (2u * hd) <= 512u) {
+        // Odd bph (e.g. hd=32, bph=1): even kvh workgroup processes adjacent head pair (kvh, kvh+1) together!
+        uint hd2 = 2u * hd;
+        uint pairs_2h = pc.blocks_per_head;
+        for (uint d = tid; d < hd2; d += 64u) s_vec[d] = src_k[head_base + d];
+        memoryBarrierShared();
+        barrier();
+        if (pc.kv_mode == 2u) {
+            // Each head has width=32 -> lim=32 FWHT applies independently to [0..31] and [32..63]!
+            for (uint d = tid; d < hd2; d += 64u) s_vec[d] *= turbo3_rht_sign(d % hd);
+            memoryBarrierShared();
+            barrier();
+            for (uint st = 1u; st < 32u; st <<= 1) {
+                for (uint p = tid; p < (hd2 >> 1); p += 64u) {
+                    uint blk = p / st, j = p % st;
+                    uint i0 = blk * (st << 1) + j, i1 = i0 + st;
+                    float a = s_vec[i0], b = s_vec[i1];
+                    s_vec[i0] = a + b; s_vec[i1] = a - b;
+                }
+                memoryBarrierShared();
+                barrier();
+            }
+            float inv_s = inversesqrt(32.0);
+            for (uint d = tid; d < hd2; d += 64u) s_vec[d] *= inv_s;
+            memoryBarrierShared();
+            barrier();
+            for (uint p = tid; p < pairs_2h; p += 64u) {
+                uint b0 = kvh * pc.blocks_per_head + p * 2u;
+                write_turbo3_pair(((pos * blocks_per_pos + b0) * 14u) >> 2, p * 64u, p * 64u + 32u, false);
+            }
+        } else {
+            for (uint p = tid; p < pairs_2h; p += 64u) {
+                uint b0 = kvh * pc.blocks_per_head + p * 2u;
+                write_q8_k_pair(((pos * blocks_per_pos + b0) * 34u) >> 2, p * 64u, p * 64u + 32u);
+            }
+        }
+        memoryBarrierShared();
+        barrier();
+
+        for (uint d = tid; d < hd2; d += 64u) s_vec[d] = src_v[head_base + d];
+        memoryBarrierShared();
+        barrier();
+        for (uint d = tid; d < hd2; d += 64u) s_vec[d] *= turbo3_rht_sign(d % hd);
+        memoryBarrierShared();
+        barrier();
+        for (uint st = 1u; st < 32u; st <<= 1) {
+            for (uint p = tid; p < (hd2 >> 1); p += 64u) {
+                uint blk = p / st, j = p % st;
+                uint i0 = blk * (st << 1) + j, i1 = i0 + st;
+                float a = s_vec[i0], b = s_vec[i1];
+                s_vec[i0] = a + b; s_vec[i1] = a - b;
+            }
+            memoryBarrierShared();
+            barrier();
+        }
+        float inv_s = inversesqrt(32.0);
+        for (uint d = tid; d < hd2; d += 64u) s_vec[d] *= inv_s;
+        memoryBarrierShared();
+        barrier();
+        for (uint p = tid; p < pairs_2h; p += 64u) {
+            uint b0 = kvh * pc.blocks_per_head + p * 2u;
+            write_turbo3_pair(((pos * blocks_per_pos + b0) * 14u) >> 2, p * 64u, p * 64u + 32u, true);
+        }
+    }
+}

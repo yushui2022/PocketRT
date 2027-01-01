@@ -51,7 +51,7 @@ let package = Package(
             name: "PocketRTMetal",
             dependencies: ["PocketRTCore"],
             path: "backends/metal",
-            exclude: ["pocketrt_kernels.metal", "metal_kernels_packed.inc"],
+            exclude: ["pocketrt_kernels.metal", "metal_kernels_packed.inc", "kernels"],
             sources: ["metal_backend.mm"],
             publicHeadersPath: ".",
             cxxSettings: [

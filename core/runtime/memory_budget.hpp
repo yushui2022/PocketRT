@@ -146,6 +146,9 @@ public:
         if (hot_mmap_ && pinned_len_ > 0) {
             promote_range_to_pinned_fp16(0u, pinned_len_);
         }
+        if (cons_mmap_ && pinned_len_ > cons_sink_tokens_) {
+            promote_range_to_consumer_pinned_fp16(cons_sink_tokens_, pinned_len_);
+        }
         if (rec_mmap_ && rec_floats_ > 0) rec_snapshot_.assign(rec_mmap_, rec_mmap_ + rec_floats_);
         if (ple_mmap_ && ple_floats_ > 0) {
             ple_conv_snapshot_.assign(ple_mmap_, ple_mmap_ + ple_floats_);
@@ -374,6 +377,17 @@ public:
     }
     int16_t* raw_cons_pos_to_pin() noexcept { return cons_pos_to_pin_; }
     const int16_t* raw_cons_pos_to_pin() const noexcept { return cons_pos_to_pin_; }
+    uint8_t* raw_cons_mmap_base() noexcept { return cons_mmap_; }
+    const uint8_t* raw_cons_mmap_base() const noexcept { return cons_mmap_; }
+    size_t raw_cons_mmap_bytes() const noexcept { return cons_mmap_bytes_; }
+    size_t raw_cons_k_sink_off(uint32_t c) const noexcept { return static_cast<size_t>(reinterpret_cast<const uint8_t*>(raw_cons_k_sink(c)) - cons_mmap_); }
+    size_t raw_cons_v_sink_off(uint32_t c) const noexcept { return static_cast<size_t>(reinterpret_cast<const uint8_t*>(raw_cons_v_sink(c)) - cons_mmap_); }
+    size_t raw_cons_k_ring_off(uint32_t c) const noexcept { return static_cast<size_t>(reinterpret_cast<const uint8_t*>(raw_cons_k_ring(c)) - cons_mmap_); }
+    size_t raw_cons_v_ring_off(uint32_t c) const noexcept { return static_cast<size_t>(reinterpret_cast<const uint8_t*>(raw_cons_v_ring(c)) - cons_mmap_); }
+    size_t raw_cons_k_pin_off(uint32_t c) const noexcept { return static_cast<size_t>(reinterpret_cast<const uint8_t*>(raw_cons_k_pin(c)) - cons_mmap_); }
+    size_t raw_cons_v_pin_off(uint32_t c) const noexcept { return static_cast<size_t>(reinterpret_cast<const uint8_t*>(raw_cons_v_pin(c)) - cons_mmap_); }
+    size_t raw_cons_pos_to_pin_off() const noexcept { return static_cast<size_t>(reinterpret_cast<const uint8_t*>(cons_pos_to_pin_) - cons_mmap_); }
+    void prepare_lastkv_consumer_gpu_write(uint32_t start_pos, uint32_t batch_m) noexcept;
     void restore_lastkv_consumer_cursors(
         uint32_t valid_floor, uint32_t max_written_end,
         uint32_t ckpt_end, uint32_t ckpt_len, uint32_t pin_used

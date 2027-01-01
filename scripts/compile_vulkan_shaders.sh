@@ -53,6 +53,7 @@ SHADERS=(
   vec_add_bias:vulkan1.0
   kv_write_q8:vulkan1.0
   kv_write_q4:vulkan1.0
+  kv_write_turbo3:vulkan1.0
   rope_k_kv_write_q8:vulkan1.0
   lfm2_shortconv:vulkan1.0
 )

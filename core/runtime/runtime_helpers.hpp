@@ -17,6 +17,15 @@ inline double elapsed_ms(Clock::time_point t0, Clock::time_point t1) noexcept {
     return std::chrono::duration<double, std::milli>(t1 - t0).count();
 }
 
+inline constexpr uint32_t kVisualTokenSentinel = UINT32_MAX;
+
+uint32_t build_minicpmv47_canvas_positions(
+    const VisualCanvasInfo& canvas,
+    uint32_t pos_0,
+    bool section_order_zyxt,
+    std::vector<int32_t>& out_pos_4d
+);
+
 inline void read_tensor_row_to_f32(const TensorView& tv, uint32_t row_idx, uint32_t row_elems, float* dst) noexcept {
     const size_t row_bytes = tensor_row_bytes(tv.type, row_elems);
     const uint8_t* row_ptr = static_cast<const uint8_t*>(tv.data) + static_cast<size_t>(row_idx) * row_bytes;

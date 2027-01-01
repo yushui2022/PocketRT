@@ -20,10 +20,31 @@ layout(push_constant) uniform RopeKvPush {
     uint blocks_per_head;
     float rope_theta;
     uint neox_style;
-    uint pad0;
+    uint rope_dims;
+    uint scaling_type;
+    float scaling_factor;
+    uint orig_ctx;
 } pc;
 
 shared float s_k[256];
+
+float rope_inv_freq_vk(uint i, uint rdims) {
+    float freq = pow(pc.rope_theta, -float(2u * i) / float(rdims));
+    if (pc.scaling_type != 0u && pc.scaling_factor > 1.0) {
+        if (pc.scaling_type == 1u) {
+            freq /= pc.scaling_factor;
+        } else {
+            float l_orig = float(pc.orig_ctx > 0u ? pc.orig_ctx : 4096u);
+            float log_base = 2.0 * log(pc.rope_theta);
+            float d_f = float(rdims);
+            float low = max(0.0, floor(d_f * log(l_orig / (32.0 * 6.2831853071795865)) / log_base));
+            float high = min(d_f - 1.0, ceil(d_f * log(l_orig / 6.2831853071795865) / log_base));
+            float ramp = clamp((float(i) - low) / max(high - low, 1e-3), 0.0, 1.0);
+            freq = freq * (1.0 - ramp) + (freq / pc.scaling_factor) * ramp;
+        }
+    }
+    return freq;
+}
 
 int rha(float v) {
     return (v >= 0.0) ? int(floor(v + 0.5)) : -int(floor(-v + 0.5));
@@ -50,14 +71,15 @@ void main() {
     if (kvh >= pc.n_kv_heads || m >= pc.batch_m) return;
 
     uint tid = gl_LocalInvocationID.x;
-    uint half_d = pc.head_dim >> 1;
+    uint rdims = (pc.rope_dims > 0u && pc.rope_dims <= pc.head_dim) ? (pc.rope_dims & ~1u) : pc.head_dim;
+    uint half_rot = rdims >> 1;
     uint pos = pc.start_pos + m;
     uint head_base = (m * pc.n_kv_heads + kvh) * pc.head_dim;
 
-    for (uint d = tid; d < half_d; d += 64u) {
+    for (uint d = tid; d < half_rot; d += 64u) {
         uint i0 = (pc.neox_style != 0u) ? d : (d * 2u);
-        uint i1 = (pc.neox_style != 0u) ? (d + half_d) : (d * 2u + 1u);
-        float freq = pow(pc.rope_theta, -float(2u * d) / float(pc.head_dim));
+        uint i1 = (pc.neox_style != 0u) ? (d + half_rot) : (d * 2u + 1u);
+        float freq = rope_inv_freq_vk(d, rdims);
         float ang = float(pos) * freq;
         float ca = cos(ang);
         float sa = sin(ang);
@@ -65,6 +87,9 @@ void main() {
         float x1 = src_k[head_base + i1];
         s_k[i0] = x0 * ca - x1 * sa;
         s_k[i1] = x0 * sa + x1 * ca;
+    }
+    for (uint d = rdims + tid; d < pc.head_dim; d += 64u) {
+        s_k[d] = src_k[head_base + d];
     }
     memoryBarrierShared();
     barrier();

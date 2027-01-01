@@ -1,31 +1,43 @@
 /*
- * Standalone `libpocketrt_qnn.so` plugin implementing PocketRT's fixed-shape Vision Offload ABI
- * on top of Qualcomm QAIRT / QNN Runtime (`libQnnHtp.so` + `libQnnSystem.so`).
+ * Standalone `libpocketrt_qnn.so` Dynamic Operator Module for Qualcomm Snapdragon Hexagon HTP NPU (MIT License)
  *
- * Build modes (via `scripts/build_qnn_plugin.sh`):
- *   1. Production Snapdragon Android (`-DPOCKETRT_WITH_QAIRT_SDK=1 -I$QNN_SDK_ROOT/include/QNN`):
- *      - Zero-copy read-only `mmap` of serialized Hexagon HTP context binary (`.bin`)
- *      - Auto-discovers graph name, input tensor (`FP32` / `FP16` / `UFIXED_POINT_8` / `SFIXED_POINT_8`),
- *        and output tensor (`FP32` / `FP16` / `UFIXED_POINT_8` / `SFIXED_POINT_8`) via
- *        `QnnSystemContext_getBinaryInfo`
- *      - Votes `QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_BURST` during ViT slice execution and releases
- *        power vote immediately afterward to preserve battery life.
- *   2. Deterministic Host / CI Verification (`-DPOCKETRT_QNN_MOCK_TEST=1`):
- *      - Zero external SDK headers required; verifies `.bin` magic header `"PQNN"` and produces a
- *        deterministic spatial-pooled projection for end-to-end plugin bridge testing.
+ * Implements BOTH PocketRT QNN C ABIs in a single 16KB-page-aligned plugin library:
+ *   1. v1 Fixed-Shape Multimodal Vision Offload (`prt_qnn_plugin_init/encode/shutdown`)
+ *      - Zero-copy `mmap` of serialized Hexagon HTP `.bin` context binaries
+ *      - Auto-discovers graph & tensor quantization via `QnnSystemContext_getBinaryInfo`
+ *      - DCVS v3 `BURST` -> `POWER_SAVER_MODE` power voting around ViT slices
+ *   2. v2 Dynamic LLM Dense Linear & Sparse MoE Offload (`prt_qnn_llm_*`)
+ *      - Compiles out-of-the-box with Android NDK alone (ZERO proprietary QAIRT SDK headers needed)
+ *        via `backends/qnn_plugin/qnn_minimal_abi.h` (or with `-DPOCKETRT_WITH_QAIRT_SDK=1`)
+ *      - Dynamically binds `libQnnHtp.so` + FastRPC ION/DMA-BUF `libcdsprpc.so` (`rpcmem_*`)
+ *      - Architecture-aware Hexagon HMX routing (`v68`/`v73` `W8A8` `HMX_I8ONLY`; `v75`/`v79`/`v81` `FP16`+`W8A8`)
+ *      - Bounded Segmented `rpcmem` ION DMA-BUF Exact-LRU Weight Slot Pool strictly `<= max_fastrpc_window_bytes`
+ *        (protects 16GB-32GB 35B MoE GGUF models against Xiaomi HyperOS's 1.5 GB FastRPC ceiling!)
+ *      - Shape-bucketed QNN HTP `qti.aisw::MatMul` graph cache + Counting-Sort MoE `Gate/Up + SwiGLU + Down`
+ *        with strictly 0 heap allocations on the decode hot path.
  */
+
+#include "../../backends/qnn_plugin/pocket_rt_qnn_plugin.h"
+#include "../../core/internal/quant_types.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstdint>
 #include <cstring>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <mutex>
+#include <new>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
+
+#if defined(__ANDROID__)
+#  include <sys/system_properties.h>
+#endif
 
 #if defined(__aarch64__) || defined(_M_ARM64)
 #  include <arm_neon.h>
@@ -37,359 +49,15 @@
 #  define QNN_PLUGIN_EXPORT __attribute__((visibility("default")))
 #endif
 
+#if defined(POCKETRT_QNN_MOCK_TEST)
+
+// ============================================================================
+// Deterministic Lightweight Mock Build (`./scripts/build_qnn_plugin.sh --mock`)
+// ============================================================================
 namespace {
-
-inline uint16_t f32_to_f16_scalar(float f) noexcept {
-    uint32_t x = 0;
-    std::memcpy(&x, &f, 4);
-    const uint32_t sign = (x >> 16) & 0x8000u;
-    int32_t exp = static_cast<int32_t>((x >> 23) & 0xFFu) - 127 + 15;
-    uint32_t mant = x & 0x007FFFFFu;
-    if (exp <= 0) return static_cast<uint16_t>(sign);
-    if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
-    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | (mant >> 13));
-}
-
-inline float f16_to_f32_scalar(uint16_t h) noexcept {
-#if defined(__ARM_FP16_FORMAT_IEEE)
-    __fp16 fh;
-    std::memcpy(&fh, &h, 2);
-    return static_cast<float>(fh);
-#else
-    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
-    const uint32_t exp  = (h >> 10) & 0x1Fu;
-    const uint32_t mant = h & 0x03FFu;
-    uint32_t bits = 0;
-    if (exp == 0) {
-        bits = sign;
-    } else if (exp == 31) {
-        bits = sign | 0x7F800000u | (mant << 13);
-    } else {
-        bits = sign | ((exp + (127 - 15)) << 23) | (mant << 13);
-    }
-    float out = 0.0f;
-    std::memcpy(&out, &bits, 4);
-    return out;
-#endif
-}
-
+bool  g_mock_ready = false;
+float g_mock_gain  = 1.0f;
 } // namespace
-
-#if defined(POCKETRT_WITH_QAIRT_SDK)
-
-#include "QnnInterface.h"
-#include "System/QnnSystemInterface.h"
-#include "HTP/QnnHtpDevice.h"
-#include "HTP/QnnHtpPerfInfrastructure.h"
-
-namespace {
-
-struct QnnHtpRuntimeState {
-    void* htp_so = nullptr;
-    void* sys_so = nullptr;
-    const QNN_INTERFACE_VER_TYPE* qnn = nullptr;
-    const QNN_SYSTEM_INTERFACE_VER_TYPE* sys = nullptr;
-
-    Qnn_BackendHandle_t backend = nullptr;
-    Qnn_DeviceHandle_t device = nullptr;
-    Qnn_ContextHandle_t context = nullptr;
-    Qnn_GraphHandle_t graph = nullptr;
-
-    QnnHtpDevice_PerfInfrastructure_t perf_infra {};
-    uint32_t power_cfg_id = 0;
-    bool has_power_cfg = false;
-
-    void* mmap_ptr = nullptr;
-    size_t mmap_len = 0;
-
-    Qnn_Tensor_t in_tensor {};
-    Qnn_Tensor_t out_tensor {};
-    float in_scale = 1.0f;
-    int32_t in_offset = 0;
-    float out_scale = 1.0f;
-    int32_t out_offset = 0;
-
-    std::vector<uint8_t> in_stage;
-    std::vector<uint8_t> out_stage;
-    bool initialized = false;
-
-    void teardown() noexcept {
-        if (qnn) {
-            if (has_power_cfg && perf_infra.destroyPowerConfigId) {
-                perf_infra.destroyPowerConfigId(power_cfg_id);
-                has_power_cfg = false;
-            }
-            if (context && qnn->contextFree) qnn->contextFree(context, nullptr);
-            if (device && qnn->deviceFree) qnn->deviceFree(device);
-            if (backend && qnn->backendFree) qnn->backendFree(backend);
-        }
-        context = nullptr;
-        graph = nullptr;
-        device = nullptr;
-        backend = nullptr;
-        if (mmap_ptr && mmap_ptr != MAP_FAILED) {
-            ::munmap(mmap_ptr, mmap_len);
-        }
-        mmap_ptr = nullptr;
-        mmap_len = 0;
-        if (sys_so) { ::dlclose(sys_so); sys_so = nullptr; }
-        if (htp_so) { ::dlclose(htp_so); htp_so = nullptr; }
-        initialized = false;
-    }
-};
-
-QnnHtpRuntimeState g_qnn;
-std::mutex g_qnn_mu;
-
-size_t qnn_dtype_bytes(Qnn_DataType_t dt) noexcept {
-    switch (dt) {
-        case QNN_DATATYPE_FLOAT_32:       return 4;
-        case QNN_DATATYPE_FLOAT_16:       return 2;
-        case QNN_DATATYPE_UFIXED_POINT_8:
-        case QNN_DATATYPE_SFIXED_POINT_8:
-        case QNN_DATATYPE_UINT_8:
-        case QNN_DATATYPE_INT_8:          return 1;
-        case QNN_DATATYPE_UFIXED_POINT_16:
-        case QNN_DATATYPE_SFIXED_POINT_16:return 2;
-        default:                          return 4;
-    }
-}
-
-} // namespace
-
-extern "C" QNN_PLUGIN_EXPORT int prt_qnn_plugin_init(const char* context_bin_path) {
-    std::lock_guard<std::mutex> lk(g_qnn_mu);
-    g_qnn.teardown();
-    if (!context_bin_path || context_bin_path[0] == '\0') return -1;
-
-    const int fd = ::open(context_bin_path, O_RDONLY);
-    if (fd < 0) return -2;
-    struct stat st {};
-    if (::fstat(fd, &st) != 0 || st.st_size < 64) {
-        ::close(fd);
-        return -3;
-    }
-    g_qnn.mmap_len = static_cast<size_t>(st.st_size);
-    g_qnn.mmap_ptr = ::mmap(nullptr, g_qnn.mmap_len, PROT_READ, MAP_SHARED, fd, 0);
-    ::close(fd);
-    if (g_qnn.mmap_ptr == MAP_FAILED) {
-        g_qnn.mmap_ptr = nullptr;
-        return -4;
-    }
-
-    g_qnn.htp_so = ::dlopen("libQnnHtp.so", RTLD_NOW | RTLD_LOCAL);
-    g_qnn.sys_so = ::dlopen("libQnnSystem.so", RTLD_NOW | RTLD_LOCAL);
-    if (!g_qnn.htp_so || !g_qnn.sys_so) {
-        g_qnn.teardown();
-        return -5;
-    }
-
-    using GetProvidersFn = Qnn_ErrorHandle_t (*)(const QnnInterface_t***, uint32_t*);
-    using GetSysProvidersFn = Qnn_ErrorHandle_t (*)(const QnnSystemInterface_t***, uint32_t*);
-    auto get_prov = reinterpret_cast<GetProvidersFn>(::dlsym(g_qnn.htp_so, "QnnInterface_getProviders"));
-    auto get_sys  = reinterpret_cast<GetSysProvidersFn>(::dlsym(g_qnn.sys_so, "QnnSystemInterface_getProviders"));
-    if (!get_prov || !get_sys) {
-        g_qnn.teardown();
-        return -6;
-    }
-
-    const QnnInterface_t** provs = nullptr;
-    uint32_t n_provs = 0;
-    if (get_prov(&provs, &n_provs) != QNN_SUCCESS || n_provs == 0 || !provs[0]) {
-        g_qnn.teardown();
-        return -7;
-    }
-    g_qnn.qnn = &provs[0]->QNN_INTERFACE_VER_NAME;
-
-    const QnnSystemInterface_t** sys_provs = nullptr;
-    uint32_t n_sys = 0;
-    if (get_sys(&sys_provs, &n_sys) != QNN_SUCCESS || n_sys == 0 || !sys_provs[0]) {
-        g_qnn.teardown();
-        return -8;
-    }
-    g_qnn.sys = &sys_provs[0]->QNN_SYSTEM_INTERFACE_VER_NAME;
-
-    if (g_qnn.qnn->backendCreate(nullptr, nullptr, &g_qnn.backend) != QNN_SUCCESS) {
-        g_qnn.teardown();
-        return -9;
-    }
-    if (g_qnn.qnn->deviceCreate) {
-        g_qnn.qnn->deviceCreate(nullptr, nullptr, &g_qnn.device);
-    }
-
-    // Inspect binary metadata to auto-bind graph name + input/output tensor descriptors
-    QnnSystemContext_Handle_t sys_ctx = nullptr;
-    if (g_qnn.sys->systemContextCreate(&sys_ctx) != QNN_SUCCESS) {
-        g_qnn.teardown();
-        return -10;
-    }
-    const QnnSystemContext_BinaryInfo_t* bin_info = nullptr;
-    Qnn_ContextBinarySize_t bin_info_sz = 0;
-    if (g_qnn.sys->systemContextGetBinaryInfo(sys_ctx, g_qnn.mmap_ptr, g_qnn.mmap_len, &bin_info, &bin_info_sz) != QNN_SUCCESS ||
-        !bin_info) {
-        g_qnn.sys->systemContextFree(sys_ctx);
-        g_qnn.teardown();
-        return -11;
-    }
-
-    const char* graph_name = nullptr;
-    if (bin_info->version == QNN_SYSTEM_CONTEXT_BINARY_INFO_VERSION_1 &&
-        bin_info->contextBinaryInfoV1.numGraphs > 0) {
-        const auto& gi = bin_info->contextBinaryInfoV1.graphs[0].graphInfoV1;
-        graph_name = gi.graphName;
-        if (gi.numGraphInputs > 0 && gi.numGraphOutputs > 0) {
-            g_qnn.in_tensor  = gi.graphInputs[0];
-            g_qnn.out_tensor = gi.graphOutputs[0];
-        }
-    } else if (bin_info->version == QNN_SYSTEM_CONTEXT_BINARY_INFO_VERSION_2 &&
-               bin_info->contextBinaryInfoV2.numGraphs > 0) {
-        const auto& gi = bin_info->contextBinaryInfoV2.graphs[0].graphInfoV2;
-        graph_name = gi.graphName;
-        if (gi.numGraphInputs > 0 && gi.numGraphOutputs > 0) {
-            g_qnn.in_tensor  = gi.graphInputs[0];
-            g_qnn.out_tensor = gi.graphOutputs[0];
-        }
-    }
-
-    if (!graph_name ||
-        g_qnn.qnn->contextCreateFromBinary(
-            g_qnn.backend, g_qnn.device, nullptr, g_qnn.mmap_ptr, g_qnn.mmap_len, &g_qnn.context, nullptr) != QNN_SUCCESS ||
-        g_qnn.qnn->graphRetrieve(g_qnn.context, graph_name, &g_qnn.graph) != QNN_SUCCESS) {
-        g_qnn.sys->systemContextFree(sys_ctx);
-        g_qnn.teardown();
-        return -12;
-    }
-    if (g_qnn.in_tensor.v1.quantizeParams.quantizationEncoding == QNN_QUANTIZATION_ENCODING_SCALE_OFFSET) {
-        g_qnn.in_scale  = g_qnn.in_tensor.v1.quantizeParams.scaleOffsetEncoding.scale;
-        g_qnn.in_offset = g_qnn.in_tensor.v1.quantizeParams.scaleOffsetEncoding.offset;
-    }
-    if (g_qnn.out_tensor.v1.quantizeParams.quantizationEncoding == QNN_QUANTIZATION_ENCODING_SCALE_OFFSET) {
-        g_qnn.out_scale  = g_qnn.out_tensor.v1.quantizeParams.scaleOffsetEncoding.scale;
-        g_qnn.out_offset = g_qnn.out_tensor.v1.quantizeParams.scaleOffsetEncoding.offset;
-    }
-    g_qnn.sys->systemContextFree(sys_ctx);
-
-    // Optional Hexagon HTP DCVS BURST performance power config
-    if (g_qnn.qnn->deviceGetInfrastructure) {
-        QnnDevice_Infrastructure_t dev_infra = nullptr;
-        if (g_qnn.qnn->deviceGetInfrastructure(&dev_infra) == QNN_SUCCESS && dev_infra) {
-            auto* htp_infra = reinterpret_cast<QnnHtpDevice_Infrastructure_t*>(dev_infra);
-            if (htp_infra->infraType == QNN_HTP_DEVICE_INFRASTRUCTURE_TYPE_PERF) {
-                g_qnn.perf_infra = htp_infra->perfInfra;
-                if (g_qnn.perf_infra.createPowerConfigId &&
-                    g_qnn.perf_infra.createPowerConfigId(0, 0, &g_qnn.power_cfg_id) == QNN_SUCCESS) {
-                    g_qnn.has_power_cfg = true;
-                }
-            }
-        }
-    }
-
-    g_qnn.initialized = true;
-    return 0;
-}
-
-extern "C" QNN_PLUGIN_EXPORT int prt_qnn_plugin_encode(
-    const float* chw_rgb,
-    uint32_t image_size,
-    float* out_embeds,
-    uint32_t num_visual_tokens,
-    uint32_t llm_hidden_dim
-) {
-    std::lock_guard<std::mutex> lk(g_qnn_mu);
-    if (!g_qnn.initialized || !chw_rgb || !out_embeds) return -1;
-
-    const size_t n_in  = 3ULL * image_size * image_size;
-    const size_t n_out = static_cast<size_t>(num_visual_tokens) * llm_hidden_dim;
-    const Qnn_DataType_t in_dt  = g_qnn.in_tensor.v1.dataType;
-    const Qnn_DataType_t out_dt = g_qnn.out_tensor.v1.dataType;
-
-    g_qnn.in_stage.resize(n_in * qnn_dtype_bytes(in_dt));
-    g_qnn.out_stage.resize(n_out * qnn_dtype_bytes(out_dt));
-
-    if (in_dt == QNN_DATATYPE_FLOAT_32) {
-        std::memcpy(g_qnn.in_stage.data(), chw_rgb, n_in * sizeof(float));
-    } else if (in_dt == QNN_DATATYPE_FLOAT_16) {
-        auto* dst = reinterpret_cast<uint16_t*>(g_qnn.in_stage.data());
-        for (size_t i = 0; i < n_in; ++i) dst[i] = f32_to_f16_scalar(chw_rgb[i]);
-    } else if (in_dt == QNN_DATATYPE_UFIXED_POINT_8) {
-        const float inv_s = g_qnn.in_scale != 0.0f ? (1.0f / g_qnn.in_scale) : 1.0f;
-        for (size_t i = 0; i < n_in; ++i) {
-            const int q = static_cast<int>(std::round(chw_rgb[i] * inv_s)) - g_qnn.in_offset;
-            g_qnn.in_stage[i] = static_cast<uint8_t>(std::clamp(q, 0, 255));
-        }
-    } else {
-        const float inv_s = g_qnn.in_scale != 0.0f ? (1.0f / g_qnn.in_scale) : 1.0f;
-        auto* dst = reinterpret_cast<int8_t*>(g_qnn.in_stage.data());
-        for (size_t i = 0; i < n_in; ++i) {
-            const int q = static_cast<int>(std::round(chw_rgb[i] * inv_s)) - g_qnn.in_offset;
-            dst[i] = static_cast<int8_t>(std::clamp(q, -128, 127));
-        }
-    }
-
-    Qnn_Tensor_t in_t  = g_qnn.in_tensor;
-    Qnn_Tensor_t out_t = g_qnn.out_tensor;
-    in_t.v1.memType = QNN_TENSORMEMTYPE_RAW;
-    in_t.v1.clientBuf.data = g_qnn.in_stage.data();
-    in_t.v1.clientBuf.dataSize = static_cast<uint32_t>(g_qnn.in_stage.size());
-    out_t.v1.memType = QNN_TENSORMEMTYPE_RAW;
-    out_t.v1.clientBuf.data = g_qnn.out_stage.data();
-    out_t.v1.clientBuf.dataSize = static_cast<uint32_t>(g_qnn.out_stage.size());
-
-    if (g_qnn.has_power_cfg && g_qnn.perf_infra.setPowerConfig) {
-        QnnHtpPerfInfrastructure_PowerConfig_t pcfg {};
-        pcfg.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_DCVS_V3;
-        pcfg.dcvsV3Config.contextId = g_qnn.power_cfg_id;
-        pcfg.dcvsV3Config.setDcvsEnable = 1;
-        pcfg.dcvsV3Config.dcvsEnable = 0;
-        pcfg.dcvsV3Config.powerMode = QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_BURST;
-        const QnnHtpPerfInfrastructure_PowerConfig_t* cfgs[] = { &pcfg, nullptr };
-        g_qnn.perf_infra.setPowerConfig(g_qnn.power_cfg_id, cfgs);
-    }
-
-    const Qnn_ErrorHandle_t err = g_qnn.qnn->graphExecute(g_qnn.graph, &in_t, 1, &out_t, 1, nullptr, nullptr);
-
-    if (g_qnn.has_power_cfg && g_qnn.perf_infra.setPowerConfig) {
-        QnnHtpPerfInfrastructure_PowerConfig_t pcfg {};
-        pcfg.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_DCVS_V3;
-        pcfg.dcvsV3Config.contextId = g_qnn.power_cfg_id;
-        pcfg.dcvsV3Config.setDcvsEnable = 1;
-        pcfg.dcvsV3Config.dcvsEnable = 1;
-        pcfg.dcvsV3Config.powerMode = QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_POWER_SAVER_MODE;
-        const QnnHtpPerfInfrastructure_PowerConfig_t* cfgs[] = { &pcfg, nullptr };
-        g_qnn.perf_infra.setPowerConfig(g_qnn.power_cfg_id, cfgs);
-    }
-
-    if (err != QNN_SUCCESS) return -2;
-
-    if (out_dt == QNN_DATATYPE_FLOAT_32) {
-        std::memcpy(out_embeds, g_qnn.out_stage.data(), n_out * sizeof(float));
-    } else if (out_dt == QNN_DATATYPE_FLOAT_16) {
-        const auto* src = reinterpret_cast<const uint16_t*>(g_qnn.out_stage.data());
-        for (size_t i = 0; i < n_out; ++i) out_embeds[i] = f16_to_f32_scalar(src[i]);
-    } else if (out_dt == QNN_DATATYPE_UFIXED_POINT_8) {
-        for (size_t i = 0; i < n_out; ++i) {
-            out_embeds[i] = (static_cast<int>(g_qnn.out_stage[i]) + g_qnn.out_offset) * g_qnn.out_scale;
-        }
-    } else {
-        const auto* src = reinterpret_cast<const int8_t*>(g_qnn.out_stage.data());
-        for (size_t i = 0; i < n_out; ++i) {
-            out_embeds[i] = (static_cast<int>(src[i]) + g_qnn.out_offset) * g_qnn.out_scale;
-        }
-    }
-    return 0;
-}
-
-extern "C" QNN_PLUGIN_EXPORT void prt_qnn_plugin_shutdown(void) {
-    std::lock_guard<std::mutex> lk(g_qnn_mu);
-    g_qnn.teardown();
-}
-
-#else // Deterministic Host / CI Mock Build (-DPOCKETRT_QNN_MOCK_TEST=1)
-
-namespace {
-bool g_mock_ready = false;
-float g_mock_gain = 1.0f;
-}
 
 extern "C" QNN_PLUGIN_EXPORT int prt_qnn_plugin_init(const char* context_bin_path) {
     if (!context_bin_path || context_bin_path[0] == '\0') {
@@ -416,7 +84,7 @@ extern "C" QNN_PLUGIN_EXPORT int prt_qnn_plugin_encode(
     uint32_t llm_hidden_dim
 ) {
     if (!g_mock_ready || !chw_rgb || !out_embeds || image_size == 0) return -1;
-    if (g_mock_gain < 0.0f) return -3; // simulated FastRPC DSP SSR error for circuit-breaker test
+    if (g_mock_gain < 0.0f) return -3;
     const size_t plane = static_cast<size_t>(image_size) * image_size;
     for (uint32_t t = 0; t < num_visual_tokens; ++t) {
         const size_t px = (static_cast<size_t>(t) * 17ULL) % plane;
@@ -436,4 +104,1506 @@ extern "C" QNN_PLUGIN_EXPORT void prt_qnn_plugin_shutdown(void) {
     g_mock_ready = false;
 }
 
+#else // Production Snapdragon QNN HTP + Host Provider-Driven Build
+
+#if defined(POCKETRT_WITH_QAIRT_SDK)
+#  include "QnnInterface.h"
+#  include "System/QnnSystemInterface.h"
+#  include "HTP/QnnHtpDevice.h"
+#  include "HTP/QnnHtpPerfInfrastructure.h"
+#  ifndef RPCMEM_HEAP_ID_SYSTEM
+#    define RPCMEM_HEAP_ID_SYSTEM 25
+#  endif
+#  ifndef RPCMEM_DEFAULT_FLAGS
+#    define RPCMEM_DEFAULT_FLAGS 1u
+#  endif
+typedef void  (*prt_rpcmem_init_fn)(void);
+typedef void  (*prt_rpcmem_deinit_fn)(void);
+typedef void* (*prt_rpcmem_alloc_fn)(int heapid, uint32_t flags, int size);
+typedef void  (*prt_rpcmem_free_fn)(void* po);
+typedef int   (*prt_rpcmem_to_fd_fn)(void* po);
+#else
+#  include "../../backends/qnn_plugin/qnn_minimal_abi.h"
 #endif
+
+namespace {
+
+using pocketrt::TensorType;
+using pocketrt::fp16_to_fp32;
+using pocketrt::fp32_to_fp16;
+using pocketrt::bf16_to_fp32;
+
+// ── Exported Telemetry Struct for Oracle / Diagnostics ──────────────────────
+struct PrtQnnLlmDebugStats {
+    uint64_t rpcmem_allocated_bytes;
+    uint64_t rpcmem_peak_bytes;
+    uint64_t fastrpc_window_cap_bytes;
+    uint64_t slot_hits;
+    uint64_t slot_misses;
+    uint64_t slot_evictions;
+    uint64_t mem_registrations;
+    uint64_t graphs_compiled;
+    uint64_t graph_executes;
+    uint32_t active_slots;
+    uint32_t htp_arch;
+};
+
+// ── Dynamically Resolved QNN + FastRPC `rpcmem` Function Table ──────────────
+struct QnnDynamicApi {
+    void* htp_so = nullptr;
+    void* sys_so = nullptr;
+    void* rpc_so = nullptr;
+    bool  close_htp = false;
+    bool  close_sys = false;
+    bool  close_rpc = false;
+
+    QnnBackend_CreateFn_t              backendCreate              = nullptr;
+    QnnBackend_FreeFn_t                backendFree                = nullptr;
+    QnnDevice_CreateFn_t               deviceCreate               = nullptr;
+    QnnDevice_FreeFn_t                 deviceFree                 = nullptr;
+    QnnDevice_GetInfrastructureFn_t    deviceGetInfrastructure    = nullptr;
+    QnnContext_CreateFn_t              contextCreate              = nullptr;
+    QnnContext_CreateFromBinaryFn_t    contextCreateFromBinary    = nullptr;
+    QnnContext_FreeFn_t                contextFree                = nullptr;
+    QnnGraph_CreateFn_t                graphCreate                = nullptr;
+    QnnGraph_AddNodeFn_t               graphAddNode               = nullptr;
+    QnnGraph_FinalizeFn_t              graphFinalize              = nullptr;
+    QnnGraph_RetrieveFn_t              graphRetrieve              = nullptr;
+    QnnGraph_ExecuteFn_t               graphExecute               = nullptr;
+    QnnTensor_CreateContextTensorFn_t  tensorCreateContextTensor  = nullptr;
+    QnnTensor_CreateGraphTensorFn_t    tensorCreateGraphTensor    = nullptr;
+    QnnMem_RegisterFn_t                memRegister                = nullptr;
+    QnnMem_DeRegisterFn_t              memDeRegister              = nullptr;
+
+    QnnSystemContext_CreateFn_t        systemContextCreate        = nullptr;
+    QnnSystemContext_GetBinaryInfoFn_t systemContextGetBinaryInfo = nullptr;
+    QnnSystemContext_FreeFn_t          systemContextFree          = nullptr;
+
+    prt_rpcmem_init_fn                 rpcmem_init                = nullptr;
+    prt_rpcmem_deinit_fn               rpcmem_deinit              = nullptr;
+    prt_rpcmem_alloc_fn                rpcmem_alloc               = nullptr;
+    prt_rpcmem_free_fn                 rpcmem_free                = nullptr;
+    prt_rpcmem_to_fd_fn                rpcmem_to_fd               = nullptr;
+    bool                               rpcmem_ready               = false;
+
+    bool load_htp(bool need_system_so) noexcept {
+        const char* htp_override = std::getenv("POCKETRT_QNN_PROVIDER_LIB");
+        const char* htp_name = (htp_override && htp_override[0] != '\0') ? htp_override : "libQnnHtp.so";
+        if (std::strcmp(htp_name, "@self") == 0) {
+            htp_so = ::dlopen(nullptr, RTLD_NOW);
+            close_htp = false;
+        } else {
+            htp_so = ::dlopen(htp_name, RTLD_NOW | RTLD_LOCAL);
+            close_htp = (htp_so != nullptr);
+        }
+        if (!htp_so) return false;
+
+        // 1. Resolve direct flat C symbols exported by libQnnHtp.so (version-agnostic across QAIRT 2.x!)
+        backendCreate             = reinterpret_cast<QnnBackend_CreateFn_t>(::dlsym(htp_so, "QnnBackend_create"));
+        backendFree               = reinterpret_cast<QnnBackend_FreeFn_t>(::dlsym(htp_so, "QnnBackend_free"));
+        deviceCreate              = reinterpret_cast<QnnDevice_CreateFn_t>(::dlsym(htp_so, "QnnDevice_create"));
+        deviceFree                = reinterpret_cast<QnnDevice_FreeFn_t>(::dlsym(htp_so, "QnnDevice_free"));
+        deviceGetInfrastructure   = reinterpret_cast<QnnDevice_GetInfrastructureFn_t>(::dlsym(htp_so, "QnnDevice_getInfrastructure"));
+        contextCreate             = reinterpret_cast<QnnContext_CreateFn_t>(::dlsym(htp_so, "QnnContext_create"));
+        contextCreateFromBinary   = reinterpret_cast<QnnContext_CreateFromBinaryFn_t>(::dlsym(htp_so, "QnnContext_createFromBinary"));
+        contextFree               = reinterpret_cast<QnnContext_FreeFn_t>(::dlsym(htp_so, "QnnContext_free"));
+        graphCreate               = reinterpret_cast<QnnGraph_CreateFn_t>(::dlsym(htp_so, "QnnGraph_create"));
+        graphAddNode              = reinterpret_cast<QnnGraph_AddNodeFn_t>(::dlsym(htp_so, "QnnGraph_addNode"));
+        graphFinalize             = reinterpret_cast<QnnGraph_FinalizeFn_t>(::dlsym(htp_so, "QnnGraph_finalize"));
+        graphRetrieve             = reinterpret_cast<QnnGraph_RetrieveFn_t>(::dlsym(htp_so, "QnnGraph_retrieve"));
+        graphExecute              = reinterpret_cast<QnnGraph_ExecuteFn_t>(::dlsym(htp_so, "QnnGraph_execute"));
+        tensorCreateContextTensor = reinterpret_cast<QnnTensor_CreateContextTensorFn_t>(::dlsym(htp_so, "QnnTensor_createContextTensor"));
+        tensorCreateGraphTensor   = reinterpret_cast<QnnTensor_CreateGraphTensorFn_t>(::dlsym(htp_so, "QnnTensor_createGraphTensor"));
+        memRegister               = reinterpret_cast<QnnMem_RegisterFn_t>(::dlsym(htp_so, "QnnMem_register"));
+        memDeRegister             = reinterpret_cast<QnnMem_DeRegisterFn_t>(::dlsym(htp_so, "QnnMem_deRegister"));
+
+#if defined(POCKETRT_WITH_QAIRT_SDK)
+        if (!backendCreate || !graphExecute) {
+            using GetProvidersFn = Qnn_ErrorHandle_t (*)(const QnnInterface_t***, uint32_t*);
+            if (auto get_prov = reinterpret_cast<GetProvidersFn>(::dlsym(htp_so, "QnnInterface_getProviders"))) {
+                const QnnInterface_t** provs = nullptr;
+                uint32_t n_provs = 0;
+                if (get_prov(&provs, &n_provs) == QNN_SUCCESS && n_provs > 0 && provs[0]) {
+                    const auto& q = provs[0]->QNN_INTERFACE_VER_NAME;
+                    if (!backendCreate)             backendCreate             = q.backendCreate;
+                    if (!backendFree)               backendFree               = q.backendFree;
+                    if (!deviceCreate)              deviceCreate              = q.deviceCreate;
+                    if (!deviceFree)                deviceFree                = q.deviceFree;
+                    if (!deviceGetInfrastructure)   deviceGetInfrastructure   = q.deviceGetInfrastructure;
+                    if (!contextCreate)             contextCreate             = q.contextCreate;
+                    if (!contextCreateFromBinary)   contextCreateFromBinary   = q.contextCreateFromBinary;
+                    if (!contextFree)               contextFree               = q.contextFree;
+                    if (!graphCreate)               graphCreate               = q.graphCreate;
+                    if (!graphAddNode)              graphAddNode              = q.graphAddNode;
+                    if (!graphFinalize)             graphFinalize             = q.graphFinalize;
+                    if (!graphRetrieve)             graphRetrieve             = q.graphRetrieve;
+                    if (!graphExecute)              graphExecute              = q.graphExecute;
+                    if (!tensorCreateContextTensor) tensorCreateContextTensor = q.tensorCreateContextTensor;
+                    if (!tensorCreateGraphTensor)   tensorCreateGraphTensor   = q.tensorCreateGraphTensor;
+                    if (!memRegister)               memRegister               = q.memRegister;
+                    if (!memDeRegister)             memDeRegister             = q.memDeRegister;
+                }
+            }
+        }
+#endif
+
+        if (need_system_so) {
+            const char* sys_override = std::getenv("POCKETRT_QNN_SYSTEM_LIB");
+            const char* sys_name = (sys_override && sys_override[0] != '\0') ? sys_override : "libQnnSystem.so";
+            if (std::strcmp(sys_name, "@self") == 0) {
+                sys_so = ::dlopen(nullptr, RTLD_NOW);
+                close_sys = false;
+            } else {
+                sys_so = ::dlopen(sys_name, RTLD_NOW | RTLD_LOCAL);
+                if (!sys_so && htp_override && htp_override[0] != '\0') {
+                    sys_so = (std::strcmp(htp_override, "@self") == 0)
+                        ? ::dlopen(nullptr, RTLD_NOW)
+                        : ::dlopen(htp_override, RTLD_NOW | RTLD_LOCAL);
+                    close_sys = (sys_so != nullptr && std::strcmp(htp_override, "@self") != 0);
+                } else {
+                    close_sys = (sys_so != nullptr);
+                }
+            }
+            if (!sys_so) return false;
+            systemContextCreate        = reinterpret_cast<QnnSystemContext_CreateFn_t>(::dlsym(sys_so, "QnnSystemContext_create"));
+            systemContextGetBinaryInfo = reinterpret_cast<QnnSystemContext_GetBinaryInfoFn_t>(::dlsym(sys_so, "QnnSystemContext_getBinaryInfo"));
+            systemContextFree          = reinterpret_cast<QnnSystemContext_FreeFn_t>(::dlsym(sys_so, "QnnSystemContext_free"));
+#if defined(POCKETRT_WITH_QAIRT_SDK)
+            if (!systemContextCreate || !systemContextGetBinaryInfo) {
+                using GetSysFn = Qnn_ErrorHandle_t (*)(const QnnSystemInterface_t***, uint32_t*);
+                if (auto get_sys = reinterpret_cast<GetSysFn>(::dlsym(sys_so, "QnnSystemInterface_getProviders"))) {
+                    const QnnSystemInterface_t** sp = nullptr;
+                    uint32_t ns = 0;
+                    if (get_sys(&sp, &ns) == QNN_SUCCESS && ns > 0 && sp[0]) {
+                        const auto& s = sp[0]->QNN_SYSTEM_INTERFACE_VER_NAME;
+                        if (!systemContextCreate)        systemContextCreate        = s.systemContextCreate;
+                        if (!systemContextGetBinaryInfo) systemContextGetBinaryInfo = s.systemContextGetBinaryInfo;
+                        if (!systemContextFree)          systemContextFree          = s.systemContextFree;
+                    }
+                }
+            }
+#endif
+            if (!systemContextCreate || !systemContextGetBinaryInfo || !systemContextFree) return false;
+        }
+
+        // 2. Dynamically load FastRPC ION/DMA-BUF allocator (`libcdsprpc.so`) when available
+        const char* rpc_override = std::getenv("POCKETRT_RPCMEM_LIB");
+        if (rpc_override && rpc_override[0] != '\0') {
+            if (std::strcmp(rpc_override, "@self") == 0) {
+                rpc_so = ::dlopen(nullptr, RTLD_NOW);
+                close_rpc = false;
+            } else {
+                rpc_so = ::dlopen(rpc_override, RTLD_NOW | RTLD_LOCAL);
+                close_rpc = (rpc_so != nullptr);
+            }
+        } else {
+            rpc_so = ::dlopen("libcdsprpc.so", RTLD_NOW | RTLD_LOCAL);
+            if (!rpc_so) rpc_so = ::dlopen("/vendor/lib64/libcdsprpc.so", RTLD_NOW | RTLD_LOCAL);
+            if (!rpc_so) rpc_so = ::dlopen("libadsprpc.so", RTLD_NOW | RTLD_LOCAL);
+            close_rpc = (rpc_so != nullptr);
+            if (!rpc_so && htp_override && htp_override[0] != '\0') {
+                if (std::strcmp(htp_override, "@self") == 0) {
+                    rpc_so = ::dlopen(nullptr, RTLD_NOW);
+                    close_rpc = false;
+                } else {
+                    rpc_so = ::dlopen(htp_override, RTLD_NOW | RTLD_LOCAL);
+                    close_rpc = (rpc_so != nullptr);
+                }
+            }
+        }
+        if (rpc_so) {
+            rpcmem_init   = reinterpret_cast<prt_rpcmem_init_fn>(::dlsym(rpc_so, "rpcmem_init"));
+            rpcmem_deinit = reinterpret_cast<prt_rpcmem_deinit_fn>(::dlsym(rpc_so, "rpcmem_deinit"));
+            rpcmem_alloc  = reinterpret_cast<prt_rpcmem_alloc_fn>(::dlsym(rpc_so, "rpcmem_alloc"));
+            rpcmem_free   = reinterpret_cast<prt_rpcmem_free_fn>(::dlsym(rpc_so, "rpcmem_free"));
+            rpcmem_to_fd  = reinterpret_cast<prt_rpcmem_to_fd_fn>(::dlsym(rpc_so, "rpcmem_to_fd"));
+            if (rpcmem_alloc && rpcmem_free) {
+                if (rpcmem_init) rpcmem_init();
+                rpcmem_ready = true;
+            }
+        }
+        return (backendCreate != nullptr && graphExecute != nullptr);
+    }
+
+    void unload() noexcept {
+        if (rpcmem_ready && rpcmem_deinit) {
+            rpcmem_deinit();
+        }
+        rpcmem_ready = false;
+        if (rpc_so && close_rpc) ::dlclose(rpc_so);
+        if (sys_so && close_sys) ::dlclose(sys_so);
+        if (htp_so && close_htp) ::dlclose(htp_so);
+        *this = QnnDynamicApi{};
+    }
+};
+
+size_t qnn_dtype_bytes(Qnn_DataType_t dt) noexcept {
+    switch (dt) {
+        case QNN_DATATYPE_FLOAT_32:        return 4;
+        case QNN_DATATYPE_FLOAT_16:        return 2;
+        case QNN_DATATYPE_UFIXED_POINT_8:
+        case QNN_DATATYPE_SFIXED_POINT_8:
+        case QNN_DATATYPE_UINT_8:
+        case QNN_DATATYPE_INT_8:           return 1;
+        case QNN_DATATYPE_UFIXED_POINT_16:
+        case QNN_DATATYPE_SFIXED_POINT_16: return 2;
+        default:                           return 4;
+    }
+}
+
+uint32_t detect_snapdragon_htp_arch(const char* hint_path) noexcept {
+    if (const char* env_arch = std::getenv("POCKETRT_QNN_HTP_ARCH")) {
+        const long v = std::strtol(env_arch, nullptr, 10);
+        if (v == 68 || v == 73 || v == 75 || v == 79 || v == 81) return static_cast<uint32_t>(v);
+    }
+    if (hint_path && hint_path[0] != '\0') {
+        if (std::strstr(hint_path, "v81")) return PRT_QNN_HTP_V81;
+        if (std::strstr(hint_path, "v79")) return PRT_QNN_HTP_V79;
+        if (std::strstr(hint_path, "v75")) return PRT_QNN_HTP_V75;
+        if (std::strstr(hint_path, "v73")) return PRT_QNN_HTP_V73;
+        if (std::strstr(hint_path, "v68")) return PRT_QNN_HTP_V68;
+    }
+#if defined(__ANDROID__)
+    char soc[PROP_VALUE_MAX] = {0};
+    char plat[PROP_VALUE_MAX] = {0};
+    __system_property_get("ro.soc.model", soc);
+    __system_property_get("ro.board.platform", plat);
+    if (std::strstr(soc, "SM8850") || std::strstr(plat, "canoe")) return PRT_QNN_HTP_V81;
+    if (std::strstr(soc, "SM8750") || std::strstr(plat, "sun"))   return PRT_QNN_HTP_V79;
+    if (std::strstr(soc, "SM8650") || std::strstr(plat, "pineapple")) return PRT_QNN_HTP_V75;
+    if (std::strstr(soc, "SM8550") || std::strstr(soc, "SM8635") || std::strstr(soc, "SM8735") ||
+        std::strstr(plat, "kalama") || std::strstr(plat, "cliff")) {
+        return PRT_QNN_HTP_V73;
+    }
+    if (std::strstr(soc, "SM8450") || std::strstr(soc, "SM8475") || std::strstr(soc, "SM8350") ||
+        std::strstr(plat, "taro") || std::strstr(plat, "lahaina")) {
+        return PRT_QNN_HTP_V68;
+    }
+#endif
+    // Default conservatively to v73 (`W8A8` `HMX_I8ONLY`) if SoC string is unrecognized
+    return PRT_QNN_HTP_V73;
+}
+
+// ============================================================================
+// 1. v1 Fixed-Shape Multimodal ViT Offload Runtime (`prt_qnn_plugin_*`)
+// ============================================================================
+
+struct QnnViTRuntimeState {
+    QnnDynamicApi api {};
+    Qnn_BackendHandle_t backend = nullptr;
+    Qnn_DeviceHandle_t device = nullptr;
+    Qnn_ContextHandle_t context = nullptr;
+    Qnn_GraphHandle_t graph = nullptr;
+
+    QnnHtpDevice_PerfInfrastructure_t perf_infra {};
+    uint32_t power_cfg_id = 0;
+    bool has_power_cfg = false;
+
+    void* mmap_ptr = nullptr;
+    size_t mmap_len = 0;
+
+    Qnn_Tensor_t in_tensor {};
+    Qnn_Tensor_t out_tensor {};
+    float in_scale = 1.0f;
+    int32_t in_offset = 0;
+    float out_scale = 1.0f;
+    int32_t out_offset = 0;
+
+    std::vector<uint8_t> in_stage;
+    std::vector<uint8_t> out_stage;
+    bool initialized = false;
+
+    void teardown() noexcept {
+        if (has_power_cfg && perf_infra.destroyPowerConfigId) {
+            perf_infra.destroyPowerConfigId(power_cfg_id);
+            has_power_cfg = false;
+        }
+        if (context && api.contextFree) api.contextFree(context, nullptr);
+        if (device && api.deviceFree)   api.deviceFree(device);
+        if (backend && api.backendFree) api.backendFree(backend);
+        context = nullptr;
+        graph   = nullptr;
+        device  = nullptr;
+        backend = nullptr;
+        if (mmap_ptr && mmap_ptr != MAP_FAILED) {
+            ::munmap(mmap_ptr, mmap_len);
+        }
+        mmap_ptr = nullptr;
+        mmap_len = 0;
+        api.unload();
+        initialized = false;
+    }
+};
+
+QnnViTRuntimeState g_qnn_vit;
+std::mutex         g_qnn_vit_mu;
+
+} // namespace
+
+extern "C" QNN_PLUGIN_EXPORT int prt_qnn_plugin_init(const char* context_bin_path) {
+    std::lock_guard<std::mutex> lk(g_qnn_vit_mu);
+    g_qnn_vit.teardown();
+    if (!context_bin_path || context_bin_path[0] == '\0') return -1;
+
+    const int fd = ::open(context_bin_path, O_RDONLY);
+    if (fd < 0) return -2;
+    struct stat st {};
+    if (::fstat(fd, &st) != 0 || st.st_size < 64) {
+        ::close(fd);
+        return -3;
+    }
+    g_qnn_vit.mmap_len = static_cast<size_t>(st.st_size);
+    g_qnn_vit.mmap_ptr = ::mmap(nullptr, g_qnn_vit.mmap_len, PROT_READ, MAP_SHARED, fd, 0);
+    ::close(fd);
+    if (g_qnn_vit.mmap_ptr == MAP_FAILED) {
+        g_qnn_vit.mmap_ptr = nullptr;
+        return -4;
+    }
+
+    if (!g_qnn_vit.api.load_htp(true) || !g_qnn_vit.api.contextCreateFromBinary || !g_qnn_vit.api.graphRetrieve) {
+        g_qnn_vit.teardown();
+        return -5;
+    }
+    if (g_qnn_vit.api.backendCreate(nullptr, nullptr, &g_qnn_vit.backend) != QNN_SUCCESS) {
+        g_qnn_vit.teardown();
+        return -9;
+    }
+    if (g_qnn_vit.api.deviceCreate) {
+        g_qnn_vit.api.deviceCreate(nullptr, nullptr, &g_qnn_vit.device);
+    }
+
+    QnnSystemContext_Handle_t sys_ctx = nullptr;
+    if (g_qnn_vit.api.systemContextCreate(&sys_ctx) != QNN_SUCCESS) {
+        g_qnn_vit.teardown();
+        return -10;
+    }
+    const QnnSystemContext_BinaryInfo_t* bin_info = nullptr;
+    Qnn_ContextBinarySize_t bin_info_sz = 0;
+    if (g_qnn_vit.api.systemContextGetBinaryInfo(sys_ctx, g_qnn_vit.mmap_ptr, g_qnn_vit.mmap_len, &bin_info, &bin_info_sz) != QNN_SUCCESS ||
+        !bin_info) {
+        g_qnn_vit.api.systemContextFree(sys_ctx);
+        g_qnn_vit.teardown();
+        return -11;
+    }
+
+    const char* graph_name = nullptr;
+    if ((bin_info->version == QNN_SYSTEM_CONTEXT_BINARY_INFO_VERSION_1 ||
+         bin_info->version == QNN_SYSTEM_CONTEXT_BINARY_INFO_VERSION_2) &&
+        bin_info->contextBinaryInfoV1.numGraphs > 0) {
+        const auto& gi = bin_info->contextBinaryInfoV1.graphs[0].graphInfoV1;
+        graph_name = gi.graphName;
+        if (gi.numGraphInputs > 0 && gi.numGraphOutputs > 0) {
+            g_qnn_vit.in_tensor  = gi.graphInputs[0];
+            g_qnn_vit.out_tensor = gi.graphOutputs[0];
+        }
+    }
+
+    if (!graph_name ||
+        g_qnn_vit.api.contextCreateFromBinary(
+            g_qnn_vit.backend, g_qnn_vit.device, nullptr, g_qnn_vit.mmap_ptr, g_qnn_vit.mmap_len, &g_qnn_vit.context, nullptr) != QNN_SUCCESS ||
+        g_qnn_vit.api.graphRetrieve(g_qnn_vit.context, graph_name, &g_qnn_vit.graph) != QNN_SUCCESS) {
+        g_qnn_vit.api.systemContextFree(sys_ctx);
+        g_qnn_vit.teardown();
+        return -12;
+    }
+    if (g_qnn_vit.in_tensor.v1.quantizeParams.quantizationEncoding == QNN_QUANTIZATION_ENCODING_SCALE_OFFSET) {
+        g_qnn_vit.in_scale  = g_qnn_vit.in_tensor.v1.quantizeParams.scaleOffsetEncoding.scale;
+        g_qnn_vit.in_offset = g_qnn_vit.in_tensor.v1.quantizeParams.scaleOffsetEncoding.offset;
+    }
+    if (g_qnn_vit.out_tensor.v1.quantizeParams.quantizationEncoding == QNN_QUANTIZATION_ENCODING_SCALE_OFFSET) {
+        g_qnn_vit.out_scale  = g_qnn_vit.out_tensor.v1.quantizeParams.scaleOffsetEncoding.scale;
+        g_qnn_vit.out_offset = g_qnn_vit.out_tensor.v1.quantizeParams.scaleOffsetEncoding.offset;
+    }
+    g_qnn_vit.api.systemContextFree(sys_ctx);
+
+    if (g_qnn_vit.api.deviceGetInfrastructure) {
+        QnnDevice_Infrastructure_t dev_infra = nullptr;
+        if (g_qnn_vit.api.deviceGetInfrastructure(&dev_infra) == QNN_SUCCESS && dev_infra) {
+            auto* htp_infra = reinterpret_cast<QnnHtpDevice_Infrastructure_t*>(dev_infra);
+            if (htp_infra->infraType == QNN_HTP_DEVICE_INFRASTRUCTURE_TYPE_PERF) {
+                g_qnn_vit.perf_infra = htp_infra->perfInfra;
+                if (g_qnn_vit.perf_infra.createPowerConfigId &&
+                    g_qnn_vit.perf_infra.createPowerConfigId(0, 0, &g_qnn_vit.power_cfg_id) == QNN_SUCCESS) {
+                    g_qnn_vit.has_power_cfg = true;
+                }
+            }
+        }
+    }
+    g_qnn_vit.initialized = true;
+    return 0;
+}
+
+extern "C" QNN_PLUGIN_EXPORT int prt_qnn_plugin_encode(
+    const float* chw_rgb,
+    uint32_t image_size,
+    float* out_embeds,
+    uint32_t num_visual_tokens,
+    uint32_t llm_hidden_dim
+) {
+    std::lock_guard<std::mutex> lk(g_qnn_vit_mu);
+    if (!g_qnn_vit.initialized || !chw_rgb || !out_embeds) return -1;
+
+    const size_t n_in  = 3ULL * image_size * image_size;
+    const size_t n_out = static_cast<size_t>(num_visual_tokens) * llm_hidden_dim;
+    const Qnn_DataType_t in_dt  = g_qnn_vit.in_tensor.v1.dataType;
+    const Qnn_DataType_t out_dt = g_qnn_vit.out_tensor.v1.dataType;
+
+    g_qnn_vit.in_stage.resize(n_in * qnn_dtype_bytes(in_dt));
+    g_qnn_vit.out_stage.resize(n_out * qnn_dtype_bytes(out_dt));
+
+    if (in_dt == QNN_DATATYPE_FLOAT_32) {
+        std::memcpy(g_qnn_vit.in_stage.data(), chw_rgb, n_in * sizeof(float));
+    } else if (in_dt == QNN_DATATYPE_FLOAT_16) {
+        auto* dst = reinterpret_cast<uint16_t*>(g_qnn_vit.in_stage.data());
+        for (size_t i = 0; i < n_in; ++i) dst[i] = fp32_to_fp16(chw_rgb[i]);
+    } else if (in_dt == QNN_DATATYPE_UFIXED_POINT_8) {
+        const float inv_s = g_qnn_vit.in_scale != 0.0f ? (1.0f / g_qnn_vit.in_scale) : 1.0f;
+        for (size_t i = 0; i < n_in; ++i) {
+            const int q = static_cast<int>(std::round(chw_rgb[i] * inv_s)) - g_qnn_vit.in_offset;
+            g_qnn_vit.in_stage[i] = static_cast<uint8_t>(std::clamp(q, 0, 255));
+        }
+    } else {
+        const float inv_s = g_qnn_vit.in_scale != 0.0f ? (1.0f / g_qnn_vit.in_scale) : 1.0f;
+        auto* dst = reinterpret_cast<int8_t*>(g_qnn_vit.in_stage.data());
+        for (size_t i = 0; i < n_in; ++i) {
+            const int q = static_cast<int>(std::round(chw_rgb[i] * inv_s)) - g_qnn_vit.in_offset;
+            dst[i] = static_cast<int8_t>(std::clamp(q, -128, 127));
+        }
+    }
+
+    Qnn_Tensor_t in_t  = g_qnn_vit.in_tensor;
+    Qnn_Tensor_t out_t = g_qnn_vit.out_tensor;
+    in_t.v1.memType = QNN_TENSORMEMTYPE_RAW;
+    in_t.v1.clientBuf.data = g_qnn_vit.in_stage.data();
+    in_t.v1.clientBuf.dataSize = static_cast<uint32_t>(g_qnn_vit.in_stage.size());
+    out_t.v1.memType = QNN_TENSORMEMTYPE_RAW;
+    out_t.v1.clientBuf.data = g_qnn_vit.out_stage.data();
+    out_t.v1.clientBuf.dataSize = static_cast<uint32_t>(g_qnn_vit.out_stage.size());
+
+    if (g_qnn_vit.has_power_cfg && g_qnn_vit.perf_infra.setPowerConfig) {
+        QnnHtpPerfInfrastructure_PowerConfig_t pcfg {};
+        pcfg.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_DCVS_V3;
+        pcfg.dcvsV3Config.contextId = g_qnn_vit.power_cfg_id;
+        pcfg.dcvsV3Config.setDcvsEnable = 1;
+        pcfg.dcvsV3Config.dcvsEnable = 0;
+        pcfg.dcvsV3Config.powerMode = QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_BURST;
+        const QnnHtpPerfInfrastructure_PowerConfig_t* cfgs[] = { &pcfg, nullptr };
+        g_qnn_vit.perf_infra.setPowerConfig(g_qnn_vit.power_cfg_id, cfgs);
+    }
+
+    const Qnn_ErrorHandle_t err = g_qnn_vit.api.graphExecute(g_qnn_vit.graph, &in_t, 1, &out_t, 1, nullptr, nullptr);
+
+    if (g_qnn_vit.has_power_cfg && g_qnn_vit.perf_infra.setPowerConfig) {
+        QnnHtpPerfInfrastructure_PowerConfig_t pcfg {};
+        pcfg.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_DCVS_V3;
+        pcfg.dcvsV3Config.contextId = g_qnn_vit.power_cfg_id;
+        pcfg.dcvsV3Config.setDcvsEnable = 1;
+        pcfg.dcvsV3Config.dcvsEnable = 1;
+        pcfg.dcvsV3Config.powerMode = QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_POWER_SAVER_MODE;
+        const QnnHtpPerfInfrastructure_PowerConfig_t* cfgs[] = { &pcfg, nullptr };
+        g_qnn_vit.perf_infra.setPowerConfig(g_qnn_vit.power_cfg_id, cfgs);
+    }
+    if (err != QNN_SUCCESS) return -2;
+
+    if (out_dt == QNN_DATATYPE_FLOAT_32) {
+        std::memcpy(out_embeds, g_qnn_vit.out_stage.data(), n_out * sizeof(float));
+    } else if (out_dt == QNN_DATATYPE_FLOAT_16) {
+        const auto* src = reinterpret_cast<const uint16_t*>(g_qnn_vit.out_stage.data());
+        for (size_t i = 0; i < n_out; ++i) out_embeds[i] = fp16_to_fp32(src[i]);
+    } else if (out_dt == QNN_DATATYPE_UFIXED_POINT_8) {
+        for (size_t i = 0; i < n_out; ++i) {
+            out_embeds[i] = (static_cast<int>(g_qnn_vit.out_stage[i]) + g_qnn_vit.out_offset) * g_qnn_vit.out_scale;
+        }
+    } else {
+        const auto* src = reinterpret_cast<const int8_t*>(g_qnn_vit.out_stage.data());
+        for (size_t i = 0; i < n_out; ++i) {
+            out_embeds[i] = (static_cast<int>(src[i]) + g_qnn_vit.out_offset) * g_qnn_vit.out_scale;
+        }
+    }
+    return 0;
+}
+
+extern "C" QNN_PLUGIN_EXPORT void prt_qnn_plugin_shutdown(void) {
+    std::lock_guard<std::mutex> lk(g_qnn_vit_mu);
+    g_qnn_vit.teardown();
+}
+
+// ============================================================================
+// 2. v2 Dynamic LLM Dense Linear & Sparse MoE Hexagon HTP Engine (`prt_qnn_llm_*`)
+// ============================================================================
+
+namespace {
+
+constexpr uint32_t kMaxWeightSlots  = 64u;
+constexpr uint32_t kMaxCachedGraphs = 64u;
+constexpr uint32_t kMaxDequantK     = 32768u;
+constexpr uint32_t kMaxMoEPairs     = 512u;
+constexpr uint32_t kMaxMoEExperts   = 256u;
+constexpr float    kW8A8UnitScale   = 1.0f / 127.0f;
+
+// Universal GGUF row dequantizer into pre-allocated `dst[in_dim]` (0 heap allocations!)
+bool dequant_gguf_row_to_f32(uint32_t ggml_type, const void* row_ptr, float* dst, uint32_t in_dim) noexcept {
+    switch (static_cast<TensorType>(ggml_type)) {
+        case TensorType::F32:
+            std::memcpy(dst, row_ptr, static_cast<size_t>(in_dim) * sizeof(float));
+            return true;
+        case TensorType::F16: {
+            const auto* s = static_cast<const uint16_t*>(row_ptr);
+            for (uint32_t i = 0; i < in_dim; ++i) dst[i] = fp16_to_fp32(s[i]);
+            return true;
+        }
+        case TensorType::BF16: {
+            const auto* s = static_cast<const uint16_t*>(row_ptr);
+            for (uint32_t i = 0; i < in_dim; ++i) dst[i] = bf16_to_fp32(s[i]);
+            return true;
+        }
+        case TensorType::Q4_0:
+            if ((in_dim % pocketrt::QK4_0) != 0u) return false;
+            pocketrt::dequantize_row_q4_0(static_cast<const pocketrt::BlockQ4_0*>(row_ptr), dst, in_dim);
+            return true;
+        case TensorType::Q4_1:
+            if ((in_dim % pocketrt::QK4_1) != 0u) return false;
+            pocketrt::dequantize_row_q4_1(static_cast<const pocketrt::BlockQ4_1*>(row_ptr), dst, in_dim);
+            return true;
+        case TensorType::Q5_0:
+            if ((in_dim % pocketrt::QK5_0) != 0u) return false;
+            pocketrt::dequantize_row_q5_0(static_cast<const pocketrt::BlockQ5_0*>(row_ptr), dst, in_dim);
+            return true;
+        case TensorType::Q8_0:
+            if ((in_dim % pocketrt::QK8_0) != 0u) return false;
+            pocketrt::dequantize_row_q8_0(static_cast<const pocketrt::BlockQ8_0*>(row_ptr), dst, in_dim);
+            return true;
+        case TensorType::Q2_K:
+            if ((in_dim % pocketrt::QK_K) != 0u) return false;
+            pocketrt::dequantize_row_q2_K(static_cast<const pocketrt::BlockQ2_K*>(row_ptr), dst, in_dim);
+            return true;
+        case TensorType::Q3_K:
+            if ((in_dim % pocketrt::QK_K) != 0u) return false;
+            pocketrt::dequantize_row_q3_K(static_cast<const pocketrt::BlockQ3_K*>(row_ptr), dst, in_dim);
+            return true;
+        case TensorType::Q4_K:
+            if ((in_dim % pocketrt::QK_K) != 0u) return false;
+            pocketrt::dequantize_row_q4_K(static_cast<const pocketrt::BlockQ4_K*>(row_ptr), dst, in_dim);
+            return true;
+        case TensorType::Q5_K:
+            if ((in_dim % pocketrt::QK_K) != 0u) return false;
+            pocketrt::dequantize_row_q5_K(static_cast<const pocketrt::BlockQ5_K*>(row_ptr), dst, in_dim);
+            return true;
+        case TensorType::Q6_K:
+            if ((in_dim % pocketrt::QK_K) != 0u) return false;
+            pocketrt::dequantize_row_q6_K(static_cast<const pocketrt::BlockQ6_K*>(row_ptr), dst, in_dim);
+            return true;
+        case TensorType::IQ4_NL:
+            if ((in_dim % pocketrt::QK4_0) != 0u) return false;
+            pocketrt::dequantize_row_iq4_nl(static_cast<const pocketrt::BlockIQ4_NL*>(row_ptr), dst, in_dim);
+            return true;
+        case TensorType::IQ4_XS:
+            if ((in_dim % pocketrt::QK_K) != 0u) return false;
+            pocketrt::dequantize_row_iq4_xs(static_cast<const pocketrt::BlockIQ4_XS*>(row_ptr), dst, in_dim);
+            return true;
+        default:
+            return false;
+    }
+}
+
+inline float quantize_f32_row_to_s8(const float* __restrict src, int8_t* __restrict dst, uint32_t n) noexcept {
+    float amax = 0.0f;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    float32x4_t vmax = vdupq_n_f32(0.0f);
+    uint32_t i = 0;
+    for (; i + 15u < n; i += 16u) {
+        vmax = vmaxq_f32(vmax, vabsq_f32(vld1q_f32(src + i)));
+        vmax = vmaxq_f32(vmax, vabsq_f32(vld1q_f32(src + i + 4u)));
+        vmax = vmaxq_f32(vmax, vabsq_f32(vld1q_f32(src + i + 8u)));
+        vmax = vmaxq_f32(vmax, vabsq_f32(vld1q_f32(src + i + 12u)));
+    }
+    amax = vmaxvq_f32(vmax);
+    for (; i < n; ++i) amax = std::max(amax, std::fabs(src[i]));
+    const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    const float32x4_t vinv = vdupq_n_f32(inv);
+    uint32_t j = 0;
+    for (; j + 15u < n; j += 16u) {
+        const int32x4_t q0 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(src + j),       vinv));
+        const int32x4_t q1 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(src + j + 4u),  vinv));
+        const int32x4_t q2 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(src + j + 8u),  vinv));
+        const int32x4_t q3 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(src + j + 12u), vinv));
+        const int16x8_t s01 = vcombine_s16(vqmovn_s32(q0), vqmovn_s32(q1));
+        const int16x8_t s23 = vcombine_s16(vqmovn_s32(q2), vqmovn_s32(q3));
+        int8x16_t b = vcombine_s8(vqmovn_s16(s01), vqmovn_s16(s23));
+        b = vmaxq_s8(b, vdupq_n_s8(-127));
+        vst1q_s8(dst + j, b);
+    }
+    for (; j < n; ++j) {
+        const int v = static_cast<int>(std::round(src[j] * inv));
+        dst[j] = static_cast<int8_t>(std::clamp(v, -127, 127));
+    }
+#else
+    for (uint32_t i = 0; i < n; ++i) amax = std::max(amax, std::fabs(src[i]));
+    const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    for (uint32_t j = 0; j < n; ++j) {
+        const int v = static_cast<int>(std::round(src[j] * inv));
+        dst[j] = static_cast<int8_t>(std::clamp(v, -127, 127));
+    }
+#endif
+    return amax;
+}
+
+struct RpcDmaBuffer {
+    void*    ptr        = nullptr;
+    size_t   bytes      = 0;
+    int      fd         = -1;
+    bool     via_rpcmem = false;
+
+    Qnn_MemHandle_t mem_handle = nullptr;
+    uint32_t        reg_d0     = 0;
+    uint32_t        reg_d1     = 0;
+    Qnn_DataType_t  reg_dtype  = QNN_DATATYPE_UNDEFINED;
+};
+
+struct WeightLruSlot {
+    RpcDmaBuffer dma {};
+    const void*  key_ptr    = nullptr;
+    uint32_t     key_n      = 0;
+    uint32_t     key_k      = 0;
+    uint32_t     key_type   = 0;
+    bool         key_fp16   = false;
+    uint64_t     last_touch = 0;
+    float*       row_amax   = nullptr; // points into pre-allocated `row_amax_slab_`
+};
+
+struct CachedMatMulGraph {
+    bool              used     = false;
+    uint32_t          m_bucket = 0;
+    uint32_t          n_dim    = 0;
+    uint32_t          k_dim    = 0;
+    bool              is_fp16  = false;
+    Qnn_GraphHandle_t graph    = nullptr;
+    uint32_t          dims_x[2] = {0, 0};
+    uint32_t          dims_w[2] = {0, 0};
+    uint32_t          dims_y[2] = {0, 0};
+    char              g_name[48] = {0};
+    char              x_name[32] = {0};
+    char              w_name[32] = {0};
+    char              y_name[32] = {0};
+    Qnn_Tensor_t      t_x {};
+    Qnn_Tensor_t      t_w {};
+    Qnn_Tensor_t      t_y {};
+};
+
+class QnnHtpLlmOperatorEngine {
+public:
+    int init(const char* cfg_path, uint64_t max_fastrpc_bytes, prt_qnn_llm_caps_t* out_caps) noexcept {
+        shutdown();
+        if (!out_caps) return -1;
+        if (!api_.load_htp(false) || !api_.contextCreate || !api_.graphCreate ||
+            !api_.graphAddNode || !api_.graphFinalize || !api_.graphExecute ||
+            (!api_.tensorCreateGraphTensor && !api_.tensorCreateContextTensor)) {
+            shutdown();
+            return -2;
+        }
+        if (api_.backendCreate(nullptr, nullptr, &backend_) != QNN_SUCCESS) {
+            shutdown();
+            return -3;
+        }
+        if (api_.deviceCreate) {
+            api_.deviceCreate(nullptr, nullptr, &device_);
+        }
+        if (api_.contextCreate(backend_, device_, nullptr, &context_) != QNN_SUCCESS) {
+            shutdown();
+            return -4;
+        }
+
+        // Optional DCVS v3 power voting infrastructure
+        if (api_.deviceGetInfrastructure) {
+            QnnDevice_Infrastructure_t dev_infra = nullptr;
+            if (api_.deviceGetInfrastructure(&dev_infra) == QNN_SUCCESS && dev_infra) {
+                auto* htp_infra = reinterpret_cast<QnnHtpDevice_Infrastructure_t*>(dev_infra);
+                if (htp_infra->infraType == QNN_HTP_DEVICE_INFRASTRUCTURE_TYPE_PERF) {
+                    perf_infra_ = htp_infra->perfInfra;
+                    if (perf_infra_.createPowerConfigId &&
+                        perf_infra_.createPowerConfigId(0, 0, &power_cfg_id_) == QNN_SUCCESS) {
+                        has_power_cfg_ = true;
+                        vote_power_mode(QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_BURST, 0u);
+                    }
+                }
+            }
+        }
+
+        htp_arch_ = detect_snapdragon_htp_arch(cfg_path);
+        const bool allow_fp16 = (htp_arch_ >= PRT_QNN_HTP_V75);
+        route_flags_ = PRT_QNN_ROUTE_HMX_INT8_W8A8 | (allow_fp16 ? PRT_QNN_ROUTE_HMX_FP16 : 0u);
+        if (const char* pref = std::getenv("POCKETRT_QNN_PREFER_FP16")) {
+            prefer_fp16_ = allow_fp16 && (pref[0] == '1');
+        }
+
+        uint32_t mask =
+            (1u << uint32_t(TensorType::Q4_0))   |
+            (1u << uint32_t(TensorType::Q4_1))   |
+            (1u << uint32_t(TensorType::Q5_0))   |
+            (1u << uint32_t(TensorType::Q8_0))   |
+            (1u << uint32_t(TensorType::Q2_K))   |
+            (1u << uint32_t(TensorType::Q3_K))   |
+            (1u << uint32_t(TensorType::Q4_K))   |
+            (1u << uint32_t(TensorType::IQ4_NL)) |
+            (1u << uint32_t(TensorType::IQ4_XS));
+        if (allow_fp16) {
+            mask |= (1u << uint32_t(TensorType::F16))  |
+                    (1u << uint32_t(TensorType::BF16)) |
+                    (1u << uint32_t(TensorType::F32))  |
+                    (1u << uint32_t(TensorType::Q5_K)) |
+                    (1u << uint32_t(TensorType::Q6_K));
+        }
+
+        window_cap_bytes_ = (max_fastrpc_bytes > 0) ? max_fastrpc_bytes : (900ULL * 1024ULL * 1024ULL);
+        if (!allocate_dma_pools(window_cap_bytes_)) {
+            shutdown();
+            return -5;
+        }
+
+        out_caps->abi_version              = PRT_QNN_LLM_ABI_VERSION;
+        out_caps->htp_arch                 = htp_arch_;
+        out_caps->route_flags              = route_flags_;
+        out_caps->supported_ggml_type_mask = mask;
+        out_caps->min_offload_out_dim      = 64u;
+        initialized_ = true;
+        return 0;
+    }
+
+    int register_weights(const void* mmap_base, size_t mmap_bytes, uint32_t map_mode, uint64_t max_window_bytes) noexcept {
+        if (!initialized_) return -1;
+        (void)mmap_base;
+        (void)mmap_bytes;
+        (void)map_mode;
+        if (max_window_bytes > 0 && max_window_bytes < window_cap_bytes_) {
+            if (!allocate_dma_pools(max_window_bytes)) return -2;
+        }
+        return 0;
+    }
+
+    int matmul(
+        uint32_t ggml_type,
+        const void* w_data,
+        const float* x,
+        float* y,
+        uint32_t batch_m,
+        uint32_t out_dim,
+        uint32_t in_dim
+    ) noexcept {
+        if (!initialized_ || !w_data || !x || !y || batch_m == 0 || out_dim == 0 || in_dim == 0) return -1;
+        if (in_dim > kMaxDequantK) return -2;
+
+        const TensorType tt = static_cast<TensorType>(ggml_type);
+        const bool is_float_w = (tt == TensorType::F16 || tt == TensorType::BF16 || tt == TensorType::F32);
+        const bool use_fp16 = ((route_flags_ & PRT_QNN_ROUTE_HMX_FP16) != 0u) && (is_float_w || prefer_fp16_);
+        const size_t w_elem_bytes = use_fp16 ? sizeof(uint16_t) : sizeof(int8_t);
+        const size_t w_row_src_bytes = pocketrt::tensor_row_bytes(tt, in_dim);
+        if (w_row_src_bytes == 0) return -3;
+
+        // Determine maximum rows per `rpcmem` DMA slot & maximum M tile fitting inside `act_in_dma_` / `act_out_dma_`
+        const size_t row_dma_bytes = static_cast<size_t>(in_dim) * w_elem_bytes;
+        if (row_dma_bytes > slot_bytes_) return -4;
+        uint32_t max_slot_rows = static_cast<uint32_t>(std::min<size_t>(max_rows_per_slot_, slot_bytes_ / row_dma_bytes));
+        if (max_slot_rows > 64u) max_slot_rows &= ~31u; // keep tile sizes 32-aligned for HMX tiling
+        if (max_slot_rows == 0u) return -4;
+        const uint32_t n_step_cap = std::min<uint32_t>(out_dim, max_slot_rows);
+
+        const uint32_t max_m_in  = static_cast<uint32_t>(act_in_dma_.bytes / row_dma_bytes);
+        const uint32_t max_m_out = static_cast<uint32_t>(act_out_dma_.bytes / (static_cast<size_t>(n_step_cap) * sizeof(float)));
+        const uint32_t max_m_cap = std::min<uint32_t>({64u, max_m_in, max_m_out});
+        if (max_m_cap == 0u) return -5;
+
+        for (uint32_t m_off = 0; m_off < batch_m; ) {
+            const uint32_t m_rem = std::min<uint32_t>(batch_m - m_off, max_m_cap);
+            const uint32_t m_bkt = select_m_bucket(m_rem, max_m_cap);
+            const uint32_t m_run = std::min<uint32_t>(m_rem, m_bkt);
+
+            // Pack input activations `[m_run, in_dim]` (zero-padding rows `[m_run .. m_bkt)`) into `act_in_dma_`
+            if (use_fp16) {
+                auto* dst16 = static_cast<uint16_t*>(act_in_dma_.ptr);
+                for (uint32_t m = 0; m < m_run; ++m) {
+                    const float* xm = x + static_cast<size_t>(m_off + m) * in_dim;
+                    uint16_t* dm = dst16 + static_cast<size_t>(m) * in_dim;
+                    for (uint32_t k = 0; k < in_dim; ++k) dm[k] = fp32_to_fp16(xm[k]);
+                }
+                if (m_bkt > m_run) {
+                    std::memset(dst16 + static_cast<size_t>(m_run) * in_dim, 0,
+                                static_cast<size_t>(m_bkt - m_run) * in_dim * sizeof(uint16_t));
+                }
+            } else {
+                auto* dst8 = static_cast<int8_t*>(act_in_dma_.ptr);
+                for (uint32_t m = 0; m < m_run; ++m) {
+                    const float* xm = x + static_cast<size_t>(m_off + m) * in_dim;
+                    act_amax_[m] = quantize_f32_row_to_s8(xm, dst8 + static_cast<size_t>(m) * in_dim, in_dim);
+                }
+                if (m_bkt > m_run) {
+                    std::memset(dst8 + static_cast<size_t>(m_run) * in_dim, 0,
+                                static_cast<size_t>(m_bkt - m_run) * in_dim * sizeof(int8_t));
+                }
+            }
+
+            const Qnn_DataType_t in_dt = use_fp16 ? QNN_DATATYPE_FLOAT_16 : QNN_DATATYPE_SFIXED_POINT_8;
+            ensure_dma_mem_registered(act_in_dma_, m_bkt, in_dim, in_dt);
+
+            for (uint32_t n_off = 0; n_off < out_dim; n_off += n_step_cap) {
+                const uint32_t n_tile = std::min<uint32_t>(n_step_cap, out_dim - n_off);
+                const void* tile_src = static_cast<const uint8_t*>(w_data) + static_cast<size_t>(n_off) * w_row_src_bytes;
+
+                WeightLruSlot* slot = acquire_weight_slot(ggml_type, tile_src, n_tile, in_dim, w_row_src_bytes, use_fp16);
+                if (!slot) return -6;
+
+                CachedMatMulGraph* cg = get_or_compile_matmul_graph(m_bkt, n_tile, in_dim, use_fp16);
+                if (!cg) return -7;
+
+                ensure_dma_mem_registered(slot->dma, n_tile, in_dim, in_dt);
+                ensure_dma_mem_registered(act_out_dma_, m_bkt, n_tile, QNN_DATATYPE_FLOAT_32);
+
+                Qnn_Tensor_t ins[2]  = { cg->t_x, cg->t_w };
+                Qnn_Tensor_t outs[1] = { cg->t_y };
+                bind_tensor_dma(ins[0],  act_in_dma_,  static_cast<size_t>(m_bkt) * in_dim * w_elem_bytes);
+                bind_tensor_dma(ins[1],  slot->dma,    static_cast<size_t>(n_tile) * in_dim * w_elem_bytes);
+                bind_tensor_dma(outs[0], act_out_dma_, static_cast<size_t>(m_bkt) * n_tile * sizeof(float));
+
+                if (api_.graphExecute(cg->graph, ins, 2u, outs, 1u, nullptr, nullptr) != QNN_SUCCESS) {
+                    return -8;
+                }
+                ++stats_.graph_executes;
+
+                const float* htp_out = static_cast<const float*>(act_out_dma_.ptr);
+                if (use_fp16) {
+                    for (uint32_t m = 0; m < m_run; ++m) {
+                        std::memcpy(y + static_cast<size_t>(m_off + m) * out_dim + n_off,
+                                    htp_out + static_cast<size_t>(m) * n_tile,
+                                    static_cast<size_t>(n_tile) * sizeof(float));
+                    }
+                } else {
+                    const float* w_scales = slot->row_amax;
+                    for (uint32_t m = 0; m < m_run; ++m) {
+                        const float a_sc = act_amax_[m];
+                        const float* src_row = htp_out + static_cast<size_t>(m) * n_tile;
+                        float* dst_row = y + static_cast<size_t>(m_off + m) * out_dim + n_off;
+#if defined(__aarch64__) || defined(_M_ARM64)
+                        const float32x4_t va = vdupq_n_f32(a_sc);
+                        uint32_t j = 0;
+                        for (; j + 3u < n_tile; j += 4u) {
+                            const float32x4_t vw = vld1q_f32(w_scales + j);
+                            const float32x4_t vh = vld1q_f32(src_row + j);
+                            vst1q_f32(dst_row + j, vmulq_f32(vh, vmulq_f32(va, vw)));
+                        }
+                        for (; j < n_tile; ++j) dst_row[j] = src_row[j] * (a_sc * w_scales[j]);
+#else
+                        for (uint32_t j = 0; j < n_tile; ++j) dst_row[j] = src_row[j] * (a_sc * w_scales[j]);
+#endif
+                    }
+                }
+            }
+            m_off += m_run;
+        }
+        return 0;
+    }
+
+    int moe_routed(const prt_qnn_moe_routed_desc_t* d, const float* x_in, float* y_accum) noexcept {
+        if (!initialized_ || !d || !x_in || !y_accum || d->batch_m == 0 || d->top_k == 0) return -1;
+        const uint32_t total_pairs = d->batch_m * d->top_k;
+        const uint32_t H = d->hidden_dim;
+        const uint32_t E = d->e_ffn;
+        if (total_pairs > kMaxMoEPairs || H > kMaxDequantK || (2u * E) > moe_inter_cap_elems_) return -2;
+
+        // Zero-alloc Counting-Sort style bucketing by unique active `expert_id`
+        uint32_t uniq_e[kMaxMoEExperts];
+        uint32_t uniq_cnt[kMaxMoEExperts];
+        uint32_t uniq_off[kMaxMoEExperts];
+        uint32_t pair_tok[kMaxMoEPairs];
+        float    pair_w[kMaxMoEPairs];
+        uint32_t n_uniq = 0;
+
+        for (uint32_t p = 0; p < total_pairs; ++p) {
+            const uint32_t eid = d->expert_ids[p];
+            uint32_t idx = n_uniq;
+            for (uint32_t u = 0; u < n_uniq; ++u) {
+                if (uniq_e[u] == eid) { idx = u; break; }
+            }
+            if (idx == n_uniq) {
+                if (n_uniq >= kMaxMoEExperts) return -3;
+                uniq_e[n_uniq]   = eid;
+                uniq_cnt[n_uniq] = 0;
+                ++n_uniq;
+            }
+            ++uniq_cnt[idx];
+        }
+
+        uint32_t running = 0;
+        uint32_t cursor[kMaxMoEExperts];
+        for (uint32_t u = 0; u < n_uniq; ++u) {
+            uniq_off[u] = running;
+            cursor[u]   = running;
+            running    += uniq_cnt[u];
+        }
+        for (uint32_t m = 0; m < d->batch_m; ++m) {
+            for (uint32_t k = 0; k < d->top_k; ++k) {
+                const uint32_t p   = m * d->top_k + k;
+                const uint32_t eid = d->expert_ids[p];
+                for (uint32_t u = 0; u < n_uniq; ++u) {
+                    if (uniq_e[u] == eid) {
+                        const uint32_t pos = cursor[u]++;
+                        pair_tok[pos] = m;
+                        pair_w[pos]   = d->expert_weights[p];
+                        break;
+                    }
+                }
+            }
+        }
+
+        const bool merged_gu = (d->gate_up_data != nullptr);
+        for (uint32_t u = 0; u < n_uniq; ++u) {
+            const uint32_t eid = uniq_e[u];
+            const uint32_t cnt = uniq_cnt[u];
+            const uint32_t base_pos = uniq_off[u];
+
+            // Process active expert in sub-batches fitting `moe_max_batch_` (`0` heap allocs!)
+            for (uint32_t sub = 0; sub < cnt; sub += moe_max_batch_) {
+                const uint32_t bm = std::min<uint32_t>(moe_max_batch_, cnt - sub);
+                const float* x_batch = nullptr;
+                if (bm == 1u) {
+                    x_batch = x_in + static_cast<size_t>(pair_tok[base_pos + sub]) * H;
+                } else {
+                    for (uint32_t i = 0; i < bm; ++i) {
+                        std::memcpy(moe_x_gather_ + static_cast<size_t>(i) * H,
+                                    x_in + static_cast<size_t>(pair_tok[base_pos + sub + i]) * H,
+                                    static_cast<size_t>(H) * sizeof(float));
+                    }
+                    x_batch = moe_x_gather_;
+                }
+
+                if (merged_gu) {
+                    const void* w_gu = static_cast<const uint8_t*>(d->gate_up_data) + static_cast<size_t>(eid) * d->gate_up_exp_stride;
+                    if (matmul(d->gate_up_type, w_gu, x_batch, moe_gu_buf_, bm, 2u * E, H) != 0) return -4;
+                    for (uint32_t i = 0; i < bm; ++i) {
+                        const float* gu = moe_gu_buf_ + static_cast<size_t>(i) * (2u * E);
+                        float* act = moe_act_buf_ + static_cast<size_t>(i) * E;
+                        for (uint32_t j = 0; j < E; ++j) {
+                            const float g = gu[j];
+                            act[j] = (g / (1.0f + std::exp(-g))) * gu[E + j];
+                        }
+                    }
+                } else {
+                    const void* w_g = static_cast<const uint8_t*>(d->gate_data) + static_cast<size_t>(eid) * d->gate_exp_stride;
+                    const void* w_u = static_cast<const uint8_t*>(d->up_data)   + static_cast<size_t>(eid) * d->up_exp_stride;
+                    if (matmul(d->gate_type, w_g, x_batch, moe_gu_buf_, bm, E, H) != 0) return -5;
+                    if (matmul(d->up_type,   w_u, x_batch, moe_gu_buf_ + static_cast<size_t>(bm) * E, bm, E, H) != 0) return -6;
+                    const float* g_ptr = moe_gu_buf_;
+                    const float* u_ptr = moe_gu_buf_ + static_cast<size_t>(bm) * E;
+                    const uint32_t n_elem = bm * E;
+                    for (uint32_t j = 0; j < n_elem; ++j) {
+                        const float g = g_ptr[j];
+                        moe_act_buf_[j] = (g / (1.0f + std::exp(-g))) * u_ptr[j];
+                    }
+                }
+
+                const void* w_dn = static_cast<const uint8_t*>(d->down_data) + static_cast<size_t>(eid) * d->down_exp_stride;
+                if (matmul(d->down_type, w_dn, moe_act_buf_, moe_down_buf_, bm, H, E) != 0) return -7;
+
+                for (uint32_t i = 0; i < bm; ++i) {
+                    const uint32_t tok = pair_tok[base_pos + sub + i];
+                    const float    ew  = pair_w[base_pos + sub + i];
+                    const float*   src = moe_down_buf_ + static_cast<size_t>(i) * H;
+                    float*         dst = y_accum + static_cast<size_t>(tok) * H;
+                    for (uint32_t j = 0; j < H; ++j) dst[j] += ew * src[j];
+                }
+            }
+        }
+        return 0;
+    }
+
+    void get_debug_stats(PrtQnnLlmDebugStats* out) const noexcept {
+        if (!out) return;
+        *out = stats_;
+        out->fastrpc_window_cap_bytes = window_cap_bytes_;
+        out->active_slots             = num_slots_;
+        out->htp_arch                 = htp_arch_;
+    }
+
+    void shutdown() noexcept {
+        if (has_power_cfg_ && perf_infra_.destroyPowerConfigId) {
+            vote_power_mode(QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_POWER_SAVER_MODE, 1u);
+            perf_infra_.destroyPowerConfigId(power_cfg_id_);
+            has_power_cfg_ = false;
+        }
+        release_dma_pools();
+        for (uint32_t i = 0; i < kMaxCachedGraphs; ++i) {
+            graphs_[i] = CachedMatMulGraph{};
+        }
+        if (context_ && api_.contextFree) api_.contextFree(context_, nullptr);
+        if (device_  && api_.deviceFree)  api_.deviceFree(device_);
+        if (backend_ && api_.backendFree) api_.backendFree(backend_);
+        context_ = nullptr;
+        device_  = nullptr;
+        backend_ = nullptr;
+        api_.unload();
+        std::free(dequant_row_);     dequant_row_     = nullptr;
+        std::free(row_amax_slab_);   row_amax_slab_   = nullptr;
+        std::free(moe_workspace_);   moe_workspace_   = nullptr;
+        moe_x_gather_ = moe_gu_buf_ = moe_act_buf_ = moe_down_buf_ = nullptr;
+        initialized_ = false;
+        touch_clock_ = 0;
+        stats_ = PrtQnnLlmDebugStats{};
+    }
+
+private:
+    static uint32_t select_m_bucket(uint32_t m_rem, uint32_t max_cap) noexcept {
+        static constexpr uint32_t kBuckets[] = {1u, 2u, 4u, 8u, 16u, 32u, 64u};
+        for (uint32_t b : kBuckets) {
+            if (b >= m_rem && b <= max_cap) return b;
+        }
+        return max_cap;
+    }
+
+    void vote_power_mode(QnnHtpPerfInfrastructure_PowerMode_t mode, uint32_t dcvs_enable) noexcept {
+        if (!has_power_cfg_ || !perf_infra_.setPowerConfig) return;
+        QnnHtpPerfInfrastructure_PowerConfig_t pcfg {};
+        pcfg.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_DCVS_V3;
+        pcfg.dcvsV3Config.contextId = power_cfg_id_;
+        pcfg.dcvsV3Config.setDcvsEnable = 1u;
+        pcfg.dcvsV3Config.dcvsEnable = dcvs_enable;
+        pcfg.dcvsV3Config.powerMode = mode;
+        const QnnHtpPerfInfrastructure_PowerConfig_t* cfgs[] = { &pcfg, nullptr };
+        perf_infra_.setPowerConfig(power_cfg_id_, cfgs);
+    }
+
+    bool alloc_one_dma(RpcDmaBuffer& buf, size_t bytes) noexcept {
+        buf = RpcDmaBuffer{};
+        if (bytes == 0) return false;
+        if (api_.rpcmem_ready && api_.rpcmem_alloc) {
+            void* p = api_.rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, static_cast<int>(bytes));
+            if (p) {
+                buf.ptr        = p;
+                buf.bytes      = bytes;
+                buf.fd         = api_.rpcmem_to_fd ? api_.rpcmem_to_fd(p) : -1;
+                buf.via_rpcmem = true;
+                stats_.rpcmem_allocated_bytes += bytes;
+                if (stats_.rpcmem_allocated_bytes > stats_.rpcmem_peak_bytes) {
+                    stats_.rpcmem_peak_bytes = stats_.rpcmem_allocated_bytes;
+                }
+                return true;
+            }
+        }
+        void* raw = nullptr;
+        if (::posix_memalign(&raw, 64, bytes) != 0 || !raw) return false;
+        buf.ptr        = raw;
+        buf.bytes      = bytes;
+        buf.fd         = -1;
+        buf.via_rpcmem = false;
+        return true;
+    }
+
+    void free_one_dma(RpcDmaBuffer& buf) noexcept {
+        if (buf.mem_handle && api_.memDeRegister) {
+            api_.memDeRegister(&buf.mem_handle, 1u);
+            buf.mem_handle = nullptr;
+        }
+        if (buf.ptr) {
+            if (buf.via_rpcmem && api_.rpcmem_free) {
+                api_.rpcmem_free(buf.ptr);
+                if (stats_.rpcmem_allocated_bytes >= buf.bytes) {
+                    stats_.rpcmem_allocated_bytes -= buf.bytes;
+                } else {
+                    stats_.rpcmem_allocated_bytes = 0;
+                }
+            } else {
+                std::free(buf.ptr);
+            }
+        }
+        buf = RpcDmaBuffer{};
+    }
+
+    void release_dma_pools() noexcept {
+        free_one_dma(act_in_dma_);
+        free_one_dma(act_out_dma_);
+        for (uint32_t i = 0; i < kMaxWeightSlots; ++i) {
+            free_one_dma(slots_[i].dma);
+            slots_[i] = WeightLruSlot{};
+        }
+        num_slots_ = 0;
+        slot_bytes_ = 0;
+    }
+
+    bool allocate_dma_pools(uint64_t cap_bytes) noexcept {
+        release_dma_pools();
+        window_cap_bytes_ = std::max<uint64_t>(cap_bytes, 256ULL * 1024ULL);
+
+        // Strictly cap total `rpcmem` ION allocation `<= window_cap_bytes_`!
+        const size_t in_bytes  = static_cast<size_t>(std::min<uint64_t>(4ULL * 1024ULL * 1024ULL, (window_cap_bytes_ / 8ULL) & ~4095ULL));
+        const size_t out_bytes = static_cast<size_t>(std::min<uint64_t>(8ULL * 1024ULL * 1024ULL, (window_cap_bytes_ / 8ULL) & ~4095ULL));
+        const size_t eff_in    = std::max<size_t>(in_bytes,  32ULL * 1024ULL);
+        const size_t eff_out   = std::max<size_t>(out_bytes, 32ULL * 1024ULL);
+        if (eff_in + eff_out >= window_cap_bytes_) return false;
+
+        const uint64_t rem_pool = window_cap_bytes_ - (eff_in + eff_out);
+        uint32_t want_slots = (rem_pool >= 64ULL * 1024ULL * 1024ULL) ? 64u : 32u;
+        while (want_slots > 4u && (rem_pool / want_slots) < 32ULL * 1024ULL) {
+            want_slots -= 4u;
+        }
+        const size_t per_slot = static_cast<size_t>((rem_pool / want_slots) & ~4095ULL);
+        if (per_slot < 16ULL * 1024ULL) return false;
+
+        if (!alloc_one_dma(act_in_dma_, eff_in) || !alloc_one_dma(act_out_dma_, eff_out)) {
+            release_dma_pools();
+            return false;
+        }
+        num_slots_  = want_slots;
+        slot_bytes_ = per_slot;
+        for (uint32_t i = 0; i < num_slots_; ++i) {
+            if (!alloc_one_dma(slots_[i].dma, slot_bytes_)) {
+                release_dma_pools();
+                return false;
+            }
+        }
+
+        // Pre-allocate host scratch once (`0` heap allocations during decode!)
+        max_rows_per_slot_ = static_cast<uint32_t>(std::min<size_t>(32768ULL, std::max<size_t>(256ULL, slot_bytes_ / 32ULL)));
+        std::free(dequant_row_);
+        std::free(row_amax_slab_);
+        std::free(moe_workspace_);
+        dequant_row_   = static_cast<float*>(std::malloc(kMaxDequantK * sizeof(float)));
+        row_amax_slab_ = static_cast<float*>(std::malloc(static_cast<size_t>(num_slots_) * max_rows_per_slot_ * sizeof(float)));
+
+        moe_max_batch_       = 16u;
+        moe_inter_cap_elems_ = 16384u; // supports `e_ffn` up to 8192 (`2 * e_ffn = 16384`)
+        const size_t x_fl    = static_cast<size_t>(moe_max_batch_) * 8192ULL;
+        const size_t gu_fl   = static_cast<size_t>(moe_max_batch_) * moe_inter_cap_elems_;
+        const size_t act_fl  = static_cast<size_t>(moe_max_batch_) * (moe_inter_cap_elems_ / 2ULL);
+        const size_t dn_fl   = static_cast<size_t>(moe_max_batch_) * 8192ULL;
+        moe_workspace_       = static_cast<float*>(std::malloc((x_fl + gu_fl + act_fl + dn_fl) * sizeof(float)));
+        if (!dequant_row_ || !row_amax_slab_ || !moe_workspace_) {
+            release_dma_pools();
+            return false;
+        }
+        moe_x_gather_ = moe_workspace_;
+        moe_gu_buf_   = moe_x_gather_ + x_fl;
+        moe_act_buf_  = moe_gu_buf_   + gu_fl;
+        moe_down_buf_ = moe_act_buf_  + act_fl;
+
+        for (uint32_t i = 0; i < num_slots_; ++i) {
+            slots_[i].row_amax = row_amax_slab_ + static_cast<size_t>(i) * max_rows_per_slot_;
+        }
+        return true;
+    }
+
+    void ensure_dma_mem_registered(RpcDmaBuffer& buf, uint32_t d0, uint32_t d1, Qnn_DataType_t dt) noexcept {
+        if (!buf.via_rpcmem || buf.fd < 0 || !api_.memRegister) return;
+        if (buf.mem_handle && buf.reg_d0 == d0 && buf.reg_d1 == d1 && buf.reg_dtype == dt) return;
+        if (buf.mem_handle && api_.memDeRegister) {
+            api_.memDeRegister(&buf.mem_handle, 1u);
+            buf.mem_handle = nullptr;
+        }
+        uint32_t dims[2] = { d0, d1 };
+        Qnn_MemDescriptor_t desc {};
+        desc.memShape.numDim      = 2u;
+        desc.memShape.dimSize     = dims;
+        desc.memShape.shapeConfig = nullptr;
+        desc.dataType             = dt;
+        desc.memType              = QNN_MEM_TYPE_ION;
+        desc.ionInfo.fd           = buf.fd;
+        Qnn_MemHandle_t mh = nullptr;
+        if (api_.memRegister(context_, &desc, 1u, &mh) == QNN_SUCCESS && mh) {
+            buf.mem_handle = mh;
+            buf.reg_d0     = d0;
+            buf.reg_d1     = d1;
+            buf.reg_dtype  = dt;
+            ++stats_.mem_registrations;
+        }
+    }
+
+    static void bind_tensor_dma(Qnn_Tensor_t& t, const RpcDmaBuffer& buf, size_t byte_len) noexcept {
+        if (buf.mem_handle) {
+            t.v1.memType   = QNN_TENSORMEMTYPE_MEMHANDLE;
+            t.v1.memHandle = buf.mem_handle;
+        } else {
+            t.v1.memType            = QNN_TENSORMEMTYPE_RAW;
+            t.v1.clientBuf.data     = buf.ptr;
+            t.v1.clientBuf.dataSize = static_cast<uint32_t>(byte_len);
+        }
+    }
+
+    WeightLruSlot* acquire_weight_slot(
+        uint32_t ggml_type,
+        const void* tile_src,
+        uint32_t n_tile,
+        uint32_t in_dim,
+        size_t w_row_src_bytes,
+        bool use_fp16
+    ) noexcept {
+        // 1. O(N_slots <= 16) Fast Exact-LRU Hit Check (`0` weight unpacking on cache hit!)
+        for (uint32_t i = 0; i < num_slots_; ++i) {
+            auto& s = slots_[i];
+            if (s.key_ptr == tile_src && s.key_n == n_tile && s.key_k == in_dim &&
+                s.key_type == ggml_type && s.key_fp16 == use_fp16) {
+                s.last_touch = ++touch_clock_;
+                ++stats_.slot_hits;
+                return &s;
+            }
+        }
+
+        // 2. Select empty slot or victim with oldest `last_touch`
+        uint32_t victim = 0u;
+        for (uint32_t i = 0; i < num_slots_; ++i) {
+            if (slots_[i].key_ptr == nullptr) {
+                victim = i;
+                break;
+            }
+            if (slots_[i].last_touch < slots_[victim].last_touch) {
+                victim = i;
+            }
+        }
+        auto& dst_slot = slots_[victim];
+        if (dst_slot.key_ptr != nullptr) {
+            ++stats_.slot_evictions;
+        }
+        ++stats_.slot_misses;
+
+        // 3. Unpack GGUF rows directly into pre-allocated FastRPC `rpcmem` ION DMA buffer
+        const auto* base_u8 = static_cast<const uint8_t*>(tile_src);
+        if (use_fp16) {
+            auto* out16 = static_cast<uint16_t*>(dst_slot.dma.ptr);
+            if (static_cast<TensorType>(ggml_type) == TensorType::F16) {
+                std::memcpy(out16, base_u8, static_cast<size_t>(n_tile) * in_dim * sizeof(uint16_t));
+            } else {
+                for (uint32_t r = 0; r < n_tile; ++r) {
+                    if (!dequant_gguf_row_to_f32(ggml_type, base_u8 + static_cast<size_t>(r) * w_row_src_bytes, dequant_row_, in_dim)) {
+                        dst_slot.key_ptr = nullptr;
+                        return nullptr;
+                    }
+                    uint16_t* drow = out16 + static_cast<size_t>(r) * in_dim;
+                    for (uint32_t k = 0; k < in_dim; ++k) drow[k] = fp32_to_fp16(dequant_row_[k]);
+                }
+            }
+        } else {
+            auto* out8 = static_cast<int8_t*>(dst_slot.dma.ptr);
+            for (uint32_t r = 0; r < n_tile; ++r) {
+                const uint8_t* srow = base_u8 + static_cast<size_t>(r) * w_row_src_bytes;
+                if (!dequant_gguf_row_to_f32(ggml_type, srow, dequant_row_, in_dim)) {
+                    dst_slot.key_ptr = nullptr;
+                    return nullptr;
+                }
+                dst_slot.row_amax[r] = quantize_f32_row_to_s8(
+                    dequant_row_, out8 + static_cast<size_t>(r) * in_dim, in_dim);
+            }
+        }
+
+        dst_slot.key_ptr    = tile_src;
+        dst_slot.key_n      = n_tile;
+        dst_slot.key_k      = in_dim;
+        dst_slot.key_type   = ggml_type;
+        dst_slot.key_fp16   = use_fp16;
+        dst_slot.last_touch = ++touch_clock_;
+        return &dst_slot;
+    }
+
+    static Qnn_Tensor_t make_tensor_v1(
+        uint32_t id,
+        const char* name,
+        Qnn_TensorType_t ttype,
+        Qnn_DataType_t dtype,
+        uint32_t* dims2,
+        bool is_quant_s8
+    ) noexcept {
+        Qnn_Tensor_t t {};
+        t.version       = QNN_TENSOR_VERSION_1;
+        t.v1.id         = id;
+        t.v1.name       = name;
+        t.v1.type       = ttype;
+        t.v1.dataFormat = QNN_TENSOR_DATA_FORMAT_FLAT_BUFFER;
+        t.v1.dataType   = dtype;
+        if (is_quant_s8) {
+            t.v1.quantizeParams.encodingDefinition               = QNN_DEFINITION_DEFINED;
+            t.v1.quantizeParams.quantizationEncoding             = QNN_QUANTIZATION_ENCODING_SCALE_OFFSET;
+            t.v1.quantizeParams.scaleOffsetEncoding.scale        = kW8A8UnitScale;
+            t.v1.quantizeParams.scaleOffsetEncoding.offset       = 0;
+        } else {
+            t.v1.quantizeParams.encodingDefinition               = QNN_DEFINITION_UNDEFINED;
+            t.v1.quantizeParams.quantizationEncoding             = QNN_QUANTIZATION_ENCODING_UNDEFINED;
+        }
+        t.v1.rank       = 2u;
+        t.v1.dimensions = dims2;
+        t.v1.memType    = QNN_TENSORMEMTYPE_RAW;
+        return t;
+    }
+
+    CachedMatMulGraph* get_or_compile_matmul_graph(uint32_t m_bkt, uint32_t n_dim, uint32_t k_dim, bool is_fp16) noexcept {
+        for (uint32_t i = 0; i < kMaxCachedGraphs; ++i) {
+            if (graphs_[i].used && graphs_[i].m_bucket == m_bkt &&
+                graphs_[i].n_dim == n_dim && graphs_[i].k_dim == k_dim &&
+                graphs_[i].is_fp16 == is_fp16) {
+                return &graphs_[i];
+            }
+        }
+        uint32_t slot = kMaxCachedGraphs;
+        for (uint32_t i = 0; i < kMaxCachedGraphs; ++i) {
+            if (!graphs_[i].used) { slot = i; break; }
+        }
+        if (slot >= kMaxCachedGraphs) return nullptr;
+
+        CachedMatMulGraph& cg = graphs_[slot];
+        cg = CachedMatMulGraph{};
+        cg.m_bucket  = m_bkt;
+        cg.n_dim     = n_dim;
+        cg.k_dim     = k_dim;
+        cg.is_fp16   = is_fp16;
+        cg.dims_x[0] = m_bkt; cg.dims_x[1] = k_dim;
+        cg.dims_w[0] = n_dim; cg.dims_w[1] = k_dim;
+        cg.dims_y[0] = m_bkt; cg.dims_y[1] = n_dim;
+
+        std::snprintf(cg.g_name, sizeof(cg.g_name), "prt_mm_%s_%ux%ux%u_%u",
+                      is_fp16 ? "f16" : "w8a8", m_bkt, n_dim, k_dim, slot);
+        std::snprintf(cg.x_name, sizeof(cg.x_name), "x_%u", slot);
+        std::snprintf(cg.w_name, sizeof(cg.w_name), "w_%u", slot);
+        std::snprintf(cg.y_name, sizeof(cg.y_name), "y_%u", slot);
+
+        if (api_.graphCreate(context_, cg.g_name, nullptr, &cg.graph) != QNN_SUCCESS || !cg.graph) {
+            return nullptr;
+        }
+
+        const Qnn_DataType_t in_dt = is_fp16 ? QNN_DATATYPE_FLOAT_16 : QNN_DATATYPE_SFIXED_POINT_8;
+        const uint32_t base_id = (slot + 1u) * 8u;
+        cg.t_x = make_tensor_v1(base_id + 1u, cg.x_name, QNN_TENSOR_TYPE_APP_WRITE, in_dt,                 cg.dims_x, !is_fp16);
+        cg.t_w = make_tensor_v1(base_id + 2u, cg.w_name, QNN_TENSOR_TYPE_APP_WRITE, in_dt,                 cg.dims_w, !is_fp16);
+        cg.t_y = make_tensor_v1(base_id + 3u, cg.y_name, QNN_TENSOR_TYPE_APP_READ,  QNN_DATATYPE_FLOAT_32, cg.dims_y, false);
+
+        auto create_gt = [&](Qnn_Tensor_t& t) -> bool {
+            if (api_.tensorCreateGraphTensor) {
+                return api_.tensorCreateGraphTensor(cg.graph, &t) == QNN_SUCCESS;
+            }
+            return api_.tensorCreateContextTensor(context_, &t) == QNN_SUCCESS;
+        };
+        if (!create_gt(cg.t_x) || !create_gt(cg.t_w) || !create_gt(cg.t_y)) {
+            return nullptr;
+        }
+
+        // Standard QNN `qti.aisw::MatMul` with `transpose_in0 = false, transpose_in1 = true` (`X @ W^T -> Y`)
+        Qnn_Param_t params[2] {};
+        params[0].paramType              = QNN_PARAMTYPE_SCALAR;
+        params[0].name                   = "transpose_in0";
+        params[0].scalarParam.dataType   = QNN_DATATYPE_BOOL_8;
+        params[0].scalarParam.bool8Value = 0u;
+        params[1].paramType              = QNN_PARAMTYPE_SCALAR;
+        params[1].name                   = "transpose_in1";
+        params[1].scalarParam.dataType   = QNN_DATATYPE_BOOL_8;
+        params[1].scalarParam.bool8Value = 1u;
+
+        Qnn_Tensor_t op_in[2]  = { cg.t_x, cg.t_w };
+        Qnn_Tensor_t op_out[1] = { cg.t_y };
+
+        Qnn_OpConfig_t op {};
+        op.version           = QNN_OPCONFIG_VERSION_1;
+        op.v1.name           = cg.g_name;
+        op.v1.packageName    = "qti.aisw";
+        op.v1.typeName       = "MatMul";
+        op.v1.numOfParams    = 2u;
+        op.v1.params         = params;
+        op.v1.numOfInputs    = 2u;
+        op.v1.inputTensors   = op_in;
+        op.v1.numOfOutputs   = 1u;
+        op.v1.outputTensors  = op_out;
+
+        if (api_.graphAddNode(cg.graph, op) != QNN_SUCCESS ||
+            api_.graphFinalize(cg.graph, nullptr, nullptr) != QNN_SUCCESS) {
+            return nullptr;
+        }
+        cg.used = true;
+        ++stats_.graphs_compiled;
+        return &cg;
+    }
+
+    QnnDynamicApi                     api_ {};
+    Qnn_BackendHandle_t               backend_       = nullptr;
+    Qnn_DeviceHandle_t                device_        = nullptr;
+    Qnn_ContextHandle_t               context_       = nullptr;
+    QnnHtpDevice_PerfInfrastructure_t perf_infra_    {};
+    uint32_t                          power_cfg_id_  = 0;
+    bool                              has_power_cfg_ = false;
+    bool                              initialized_   = false;
+    bool                              prefer_fp16_   = false;
+    uint32_t                          htp_arch_      = PRT_QNN_HTP_V73;
+    uint32_t                          route_flags_   = 0;
+    uint64_t                          window_cap_bytes_ = 0;
+
+    RpcDmaBuffer                      act_in_dma_  {};
+    RpcDmaBuffer                      act_out_dma_ {};
+    WeightLruSlot                     slots_[kMaxWeightSlots] {};
+    uint32_t                          num_slots_         = 0;
+    size_t                            slot_bytes_        = 0;
+    uint32_t                          max_rows_per_slot_ = 0;
+    uint64_t                          touch_clock_       = 0;
+
+    CachedMatMulGraph                 graphs_[kMaxCachedGraphs] {};
+    float                             act_amax_[64] = {0.0f};
+    float*                            dequant_row_   = nullptr;
+    float*                            row_amax_slab_ = nullptr;
+
+    uint32_t                          moe_max_batch_       = 0;
+    uint32_t                          moe_inter_cap_elems_ = 0;
+    float*                            moe_workspace_       = nullptr;
+    float*                            moe_x_gather_        = nullptr;
+    float*                            moe_gu_buf_          = nullptr;
+    float*                            moe_act_buf_         = nullptr;
+    float*                            moe_down_buf_        = nullptr;
+
+    PrtQnnLlmDebugStats               stats_ {};
+};
+
+QnnHtpLlmOperatorEngine g_qnn_llm;
+std::mutex              g_qnn_llm_mu;
+
+} // namespace
+
+extern "C" QNN_PLUGIN_EXPORT int prt_qnn_llm_init(
+    const char*         config_or_bin_path,
+    uint64_t            max_fastrpc_bytes,
+    prt_qnn_llm_caps_t* out_caps
+) {
+    std::lock_guard<std::mutex> lk(g_qnn_llm_mu);
+    return g_qnn_llm.init(config_or_bin_path, max_fastrpc_bytes, out_caps);
+}
+
+extern "C" QNN_PLUGIN_EXPORT int prt_qnn_llm_register_weights(
+    const void* mmap_base,
+    size_t      mmap_bytes,
+    uint32_t    map_mode,
+    uint64_t    max_fastrpc_window_bytes
+) {
+    std::lock_guard<std::mutex> lk(g_qnn_llm_mu);
+    return g_qnn_llm.register_weights(mmap_base, mmap_bytes, map_mode, max_fastrpc_window_bytes);
+}
+
+extern "C" QNN_PLUGIN_EXPORT int prt_qnn_llm_matmul(
+    uint32_t    ggml_type,
+    const void* w_data,
+    const float* x,
+    float*      y,
+    uint32_t    batch_m,
+    uint32_t    out_dim,
+    uint32_t    in_dim
+) {
+    std::lock_guard<std::mutex> lk(g_qnn_llm_mu);
+    return g_qnn_llm.matmul(ggml_type, w_data, x, y, batch_m, out_dim, in_dim);
+}
+
+extern "C" QNN_PLUGIN_EXPORT int prt_qnn_llm_moe_routed(
+    const prt_qnn_moe_routed_desc_t* desc,
+    const float*                     x_in,
+    float*                           y_accum
+) {
+    std::lock_guard<std::mutex> lk(g_qnn_llm_mu);
+    return g_qnn_llm.moe_routed(desc, x_in, y_accum);
+}
+
+extern "C" QNN_PLUGIN_EXPORT void prt_qnn_llm_shutdown(void) {
+    std::lock_guard<std::mutex> lk(g_qnn_llm_mu);
+    g_qnn_llm.shutdown();
+}
+
+extern "C" QNN_PLUGIN_EXPORT void prt_qnn_llm_get_debug_stats(PrtQnnLlmDebugStats* out_stats) {
+    std::lock_guard<std::mutex> lk(g_qnn_llm_mu);
+    g_qnn_llm.get_debug_stats(out_stats);
+}
+
+#endif // POCKETRT_QNN_MOCK_TEST

@@ -102,63 +102,41 @@ def write_calibration_inputs(out_dir: Path, img_size: int, n_samples: int = 8) -
 
 
 def emit_llm_plugin_skeleton(out_dir: Path, htp_arch: str, quant: str) -> None:
-    """Emit a ready-to-compile QAIRT `libpocketrt_qnn.so` v2 LLM & Sparse MoE plugin skeleton."""
-    meta = HTP_SOC_TABLE[htp_arch]
-    use_fp16 = (quant != "w8a8") and (htp_arch not in ("v68", "v73"))
+    """Emit a ready-to-compile QAIRT `libpocketrt_qnn.so` v1+v2 Hexagon HTP + rpcmem operator module."""
     write_htp_backend_config(out_dir, htp_arch, quant, f"pocketrt_llm_moe_{htp_arch}")
+    repo_root = Path(__file__).resolve().parent.parent
+    wrapper_src = repo_root / "tools" / "qnn_htp_plugin" / "pocketrt_qnn_htp_wrapper.cpp"
+    plugin_hdr = repo_root / "backends" / "qnn_plugin" / "pocket_rt_qnn_plugin.h"
+    minimal_hdr = repo_root / "backends" / "qnn_plugin" / "qnn_minimal_abi.h"
+    quant_hdr = repo_root / "core" / "internal" / "quant_types.hpp"
 
-    src_code = f"""// Auto-generated PocketRT Qualcomm QNN Hexagon HTP v2 LLM & Sparse MoE Plugin Skeleton
-// Target DSP: {meta['dsp_arch']} (soc_id={meta['soc_id']}, VTCM={meta['vtcm_mb']} MB, HMX={'FP16+W8A8' if use_fp16 else 'INT8-W8A8-ONLY'})
-#include "pocket_rt_qnn_plugin.h"
-#include <stddef.h>
-#include <stdint.h>
+    shutil.copy2(plugin_hdr, out_dir / "pocket_rt_qnn_plugin.h")
+    shutil.copy2(minimal_hdr, out_dir / "qnn_minimal_abi.h")
+    shutil.copy2(quant_hdr, out_dir / "quant_types.hpp")
 
-extern "C" {{
+    src_text = wrapper_src.read_text(encoding="utf-8")
+    src_text = src_text.replace('#include "../../backends/qnn_plugin/pocket_rt_qnn_plugin.h"',
+                                '#include "pocket_rt_qnn_plugin.h"')
+    src_text = src_text.replace('#include "../../backends/qnn_plugin/qnn_minimal_abi.h"',
+                                '#include "qnn_minimal_abi.h"')
+    src_text = src_text.replace('#include "../../core/internal/quant_types.hpp"',
+                                '#include "quant_types.hpp"')
+    (out_dir / "pocketrt_qnn_llm_plugin.cpp").write_text(src_text, encoding="utf-8")
 
-int prt_qnn_llm_init(const char* config_path, uint64_t max_fastrpc_bytes, prt_qnn_llm_caps_t* out_caps) {{
-    (void)config_path; (void)max_fastrpc_bytes;
-    if (!out_caps) return -1;
-    out_caps->abi_version = PRT_QNN_LLM_ABI_VERSION;
-    out_caps->htp_arch    = {int(meta['dsp_arch'][1:])}u;
-    out_caps->route_flags = PRT_QNN_ROUTE_HMX_INT8_W8A8{' | PRT_QNN_ROUTE_HMX_FP16' if use_fp16 else ''};
-    out_caps->supported_ggml_type_mask = (1u << 2) | (1u << 3) | (1u << 8) | (1u << 10) | (1u << 12){' | (1u << 1)' if use_fp16 else ''};
-    out_caps->min_offload_out_dim = 64u;
-    // Bind QnnInterface_getProviders("libQnnHtp.so") + segmented rpcmem DMA slot ring <= max_fastrpc_bytes here.
-    return 0;
-}}
-
-int prt_qnn_llm_register_weights(const void* base, size_t bytes, uint32_t map_mode, uint64_t max_window_bytes) {{
-    (void)base; (void)bytes; (void)map_mode; (void)max_window_bytes;
-    return 0;
-}}
-
-int prt_qnn_llm_matmul(uint32_t ggml_type, const void* w, const float* x, float* y, uint32_t m, uint32_t n, uint32_t k) {{
-    (void)ggml_type; (void)w; (void)x; (void)y; (void)m; (void)n; (void)k;
-    return -1; // Return 0 once QNN graph execute completes; non-zero cleanly falls back to Arm64 BFMMLA/SDOT.
-}}
-
-int prt_qnn_llm_moe_routed(const prt_qnn_moe_routed_desc_t* desc, const float* x_in, float* y_accum) {{
-    (void)desc; (void)x_in; (void)y_accum;
-    return -1;
-}}
-
-void prt_qnn_llm_shutdown(void) {{}}
-
-}} // extern "C"
-"""
-    (out_dir / "pocketrt_qnn_llm_plugin.cpp").write_text(src_code, encoding="utf-8")
-    cmake_code = """cmake_minimum_required(VERSION 3.22)
+    cmake_code = f"""cmake_minimum_required(VERSION 3.22)
 project(pocketrt_qnn LANGUAGES CXX)
 add_library(pocketrt_qnn SHARED pocketrt_qnn_llm_plugin.cpp)
 target_compile_features(pocketrt_qnn PRIVATE cxx_std_20)
+target_compile_definitions(pocketrt_qnn PRIVATE POCKETRT_DEFAULT_HTP_ARCH={int(htp_arch[1:])})
+if(DEFINED ENV{{QNN_SDK_ROOT}} AND EXISTS "$ENV{{QNN_SDK_ROOT}}/include/QNN")
+    target_compile_definitions(pocketrt_qnn PRIVATE POCKETRT_WITH_QAIRT_SDK=1)
+    target_include_directories(pocketrt_qnn PRIVATE "$ENV{{QNN_SDK_ROOT}}/include/QNN")
+endif()
 target_link_options(pocketrt_qnn PRIVATE "-Wl,-z,max-page-size=16384" "-Wl,--gc-sections")
 target_link_libraries(pocketrt_qnn PRIVATE dl)
 """
     (out_dir / "CMakeLists.txt").write_text(cmake_code, encoding="utf-8")
-    root_hdr = Path(__file__).resolve().parent.parent / "backends" / "qnn_plugin" / "pocket_rt_qnn_plugin.h"
-    if root_hdr.exists():
-        shutil.copy2(root_hdr, out_dir / "pocket_rt_qnn_plugin.h")
-    print(f"[OK] Emitted Qualcomm QNN Hexagon HTP v2 LLM/MoE plugin skeleton ({htp_arch}, {quant}) -> {out_dir}")
+    print(f"[OK] Emitted standalone zero-header Qualcomm QNN Hexagon HTP v1+v2 operator module ({htp_arch}, {quant}) -> {out_dir}")
 
 
 def main() -> None:

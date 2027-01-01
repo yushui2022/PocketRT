@@ -25,6 +25,8 @@ set(POCKETRT_CORE_SOURCES
     core/runtime/tokenizer.cpp
     core/runtime/vision_encoders.cpp
     core/runtime/model_runtime.cpp
+    core/runtime/session_generate.cpp
+    core/runtime/session_multimodal.cpp
     core/runtime/forward_qwen4.cpp
     core/runtime/session_kvsnap.cpp
     core/runtime/c_api.cpp
@@ -168,5 +170,17 @@ if((POCKETRT_BUILD_TESTS AND NOT IOS AND NOT ANDROID) OR (ANDROID AND POCKETRT_B
     target_link_libraries(bench_roofline PRIVATE ${_PRT_TEST_LIBS})
     if(ANDROID)
         target_link_options(bench_roofline PRIVATE "-Wl,-z,max-page-size=16384" "-Wl,--gc-sections")
+    endif()
+
+    add_executable(bench_sustained_thermal tools/bench_sustained_thermal.cpp ${_PRT_TEST_OBJS})
+    target_include_directories(bench_sustained_thermal PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/core
+        ${CMAKE_CURRENT_SOURCE_DIR}/core/include
+    )
+    target_link_libraries(bench_sustained_thermal PRIVATE ${_PRT_TEST_LIBS})
+    if(APPLE AND NOT IOS)
+        target_link_libraries(bench_sustained_thermal PRIVATE "-framework IOKit")
+    elseif(ANDROID)
+        target_link_options(bench_sustained_thermal PRIVATE "-Wl,-z,max-page-size=16384" "-Wl,--gc-sections")
     endif()
 endif()

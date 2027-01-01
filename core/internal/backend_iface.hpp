@@ -91,6 +91,20 @@ struct LlmLayerGraphDesc {
     GraphTensorRef sc_conv;
     GraphTensorRef sc_in_proj;
     GraphTensorRef sc_out_proj;
+
+    // Optional LastKV (`N -> 1L`) DualSubspaceAdapter / PartialRoPE / Cross-Head `xhdual` tensors
+    int32_t lkv_consumer_slot = -1; // -1 = Donor / standard / recurrent; >= 0 = consumer slot
+    bool lkv_xhdual = false;
+    GraphTensorRef lkv_mk_rope_a;
+    GraphTensorRef lkv_mk_rope_b;
+    GraphTensorRef lkv_mk_nope;
+    GraphTensorRef lkv_mv;
+    GraphTensorRef lkv_dynq_w1;
+    GraphTensorRef lkv_dynq_w2;
+    GraphTensorRef lkv_dynq_w3;
+    GraphTensorRef lkv_dyno_w1;
+    GraphTensorRef lkv_dyno_wq;
+    GraphTensorRef lkv_dyno_w2;
 };
 
 struct LlmModelGraphDesc {
@@ -121,6 +135,9 @@ struct LlmModelGraphDesc {
     bool is_moe = false;
     bool is_qwen4 = false;
     bool has_lastkv = false;
+    uint32_t lastkv_donor_slot = 0;
+    uint32_t lastkv_rotary_dim = 0;
+    uint32_t lastkv_dyn_rank = 0;
     bool kv_is_q4 = false;
     prt_kv_quant_t kv_quant = PRT_KV_QUANT_Q8_0;
     uint32_t n_deepstack_layers = 0;

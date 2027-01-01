@@ -68,6 +68,31 @@ struct Gqa2ZoneParamsHost {
     float scale;
     uint32_t _pad0;
 };
+struct LastKvGqaParamsHost {
+    uint64_t donor_k_off, donor_v_off;
+    uint64_t cons_k_sink_off, cons_v_sink_off;
+    uint64_t cons_k_ring_off, cons_v_ring_off;
+    uint64_t cons_k_pin_off,  cons_v_pin_off;
+    uint64_t cons_pin_map_off;
+    uint64_t hot_k_off, hot_v_off, pin_k_off, pin_v_off, hot_pin_map_off;
+    uint64_t mk_rope_a_off, mk_rope_b_off, mk_nope_off, mv_off;
+    uint64_t dynq_w1_off, dynq_w2_off, dynq_w3_off;
+    uint64_t dyno_w1_off, dyno_wq_off, dyno_w2_off;
+    uint32_t batch_m, start_pos, n_heads, n_kv_heads, head_dim;
+    uint32_t kv_mode, is_2zone, xhdual;
+    uint32_t chunk_size, sink_tokens, cons_ring_cap, cons_valid_floor, cons_max_written_end;
+    uint32_t pinned_len, max_seq_len, rotary_dim, dyn_rank, ad_types;
+    uint32_t hot_window, hot_ring_cap, hot_valid_floor, hot_max_written_end;
+    uint32_t use_donor_qsa, kpool, n_top_pool;
+    float    scale;
+};
+struct LastKvStoreParamsHost {
+    uint64_t cons_k_sink_off, cons_v_sink_off;
+    uint64_t cons_k_ring_off, cons_v_ring_off;
+    uint64_t cons_k_pin_off,  cons_v_pin_off;
+    uint64_t cons_pin_map_off;
+    uint32_t batch_m, start_pos, n_kv_heads, head_dim, sink_tokens, cons_ring_cap, _pad0, _pad1;
+};
 struct MulSigGateParamsHost { uint32_t batch_m, nh, hd; };
 struct DeepStackParamsHost { uint32_t batch_offset, count, n_layers, layer_idx, hidden_dim; };
 struct Lfm2ConvParamsHost {
@@ -333,7 +358,12 @@ public:
             return false;
         }
         if (desc.hybrid_lfm2 && desc.ssm_conv_kernel > 5u) return false;
-        if (desc.has_lastkv) return false;
+        if (desc.has_lastkv && desc.lastkv_dyn_rank > 128u) return false;
+        auto check_lkv_ad = [&](const GraphTensorRef& r) -> bool {
+            if (!r.data) return true;
+            if (r.type != TensorType::F32 && r.type != TensorType::F16 && r.type != TensorType::BF16) return false;
+            return check_ref(r, false);
+        };
         if (desc.is_moe && (desc.n_experts == 0 || desc.n_experts > 512u || desc.n_experts_used == 0 || desc.n_experts_used > 16u)) {
             return false;
         }
@@ -445,6 +475,16 @@ public:
                 mark_type(lw.wq); mark_type(lw.wk); mark_type(lw.wv); mark_type(lw.wo);
             }
 
+            if (desc.has_lastkv && lw.lkv_consumer_slot >= 0) {
+                if (lw.lkv_xhdual && nkv != 2u) return false;
+                if (!check_lkv_ad(lw.lkv_mk_rope_a) || !check_lkv_ad(lw.lkv_mk_rope_b) ||
+                    !check_lkv_ad(lw.lkv_mk_nope)   || !check_lkv_ad(lw.lkv_mv) ||
+                    !check_lkv_ad(lw.lkv_dynq_w1)   || !check_lkv_ad(lw.lkv_dynq_w2) || !check_lkv_ad(lw.lkv_dynq_w3) ||
+                    !check_lkv_ad(lw.lkv_dyno_w1)   || !check_lkv_ad(lw.lkv_dyno_wq) || !check_lkv_ad(lw.lkv_dyno_w2)) {
+                    return false;
+                }
+            }
+
             if (desc.is_moe && lw.ffn_gate_inp.data) {
                 if (!check_linear(lw.ffn_gate_inp, h, true) ||
                     !check_linear(lw.ffn_down_exps, desc.expert_ffn_dim, true)) return false;
@@ -553,6 +593,11 @@ public:
                 if (!pso_2zone_store_) pso_2zone_store_ = make_pso(@"prt_2zone_hot_fp16_store");
                 if (!pso_quest_upd_)   pso_quest_upd_   = make_pso(@"prt_quest_update_pages");
                 if (!pso_2zone_store_ || !pso_quest_upd_ || !get_gqa_2zone_pso(hd)) return false;
+            }
+            if (desc.has_lastkv) {
+                if (!pso_lkv_gqa_)   pso_lkv_gqa_   = make_pso(@"prt_lastkv_consumer_gqa");
+                if (!pso_lkv_store_) pso_lkv_store_ = make_pso(@"prt_lastkv_consumer_store");
+                if (!pso_lkv_gqa_ || !pso_lkv_store_) return false;
             }
             for (int sl = 0; sl < int(kNumSpecTypes); ++sl) {
                 if (!used_types[sl]) continue;
@@ -720,7 +765,8 @@ public:
     bool forward_llm_unified_graph(const LlmGraphRunParams& rp) override {
         if (!graph_ready_ || !is_foreground_.load(std::memory_order_relaxed)) return false;
         if (!rp.kv_cache || !rp.input_embeds || rp.batch_m == 0 || rp.batch_m > graph_max_m_) return false;
-        if (rp.kv_cache->is_lastkv_mode()) return false;
+        if (rp.kv_cache->is_lastkv_mode() != graph_desc_.has_lastkv) return false;
+        if (graph_desc_.has_lastkv && rp.kv_cache->lastkv_chunk_size() > 0 && rp.batch_m > rp.kv_cache->lastkv_chunk_size()) return false;
         const bool is_2zone = rp.kv_cache->is_turbo3_2zone_kv() && rp.kv_cache->has_hot_ring();
         if ((rp.kv_cache->is_turbo3_2zone_kv() || rp.kv_cache->has_hot_ring()) && !is_2zone) return false;
         if (rp.compute_all_logits && rp.batch_m > 4u) return false;
@@ -730,6 +776,8 @@ public:
         id<MTLBuffer> kv_buf = bind_nocopy_cached(rp.kv_cache->raw_kv_mmap_base(), rp.kv_cache->raw_kv_total_bytes());
         if (!kv_buf) return false;
 
+        const uint32_t pre_hot_floor  = (rp.start_pos > rp.kv_cache->hot_max_written_end()) ? rp.start_pos : rp.kv_cache->hot_valid_floor();
+        const uint32_t pre_hot_end    = rp.kv_cache->hot_max_written_end();
         id<MTLBuffer> hot_buf   = nil;
         id<MTLBuffer> quest_buf = nil;
         if (is_2zone) {
@@ -743,6 +791,16 @@ public:
                 if (!quest_buf) return false;
             }
             rp.kv_cache->prepare_hot_ring_gpu_write(rp.start_pos, rp.batch_m);
+        }
+
+        const uint32_t pre_cons_floor = (rp.start_pos > rp.kv_cache->lastkv_max_written_end()) ? rp.start_pos : rp.kv_cache->lastkv_valid_floor();
+        const uint32_t pre_cons_end   = rp.kv_cache->lastkv_max_written_end();
+        id<MTLBuffer> cons_buf = nil;
+        if (graph_desc_.has_lastkv && rp.kv_cache->lastkv_num_consumers() > 0u) {
+            if (!pso_lkv_gqa_ || !pso_lkv_store_) return false;
+            cons_buf = bind_nocopy_cached(rp.kv_cache->raw_cons_mmap_base(), rp.kv_cache->raw_cons_mmap_bytes());
+            if (!cons_buf) return false;
+            rp.kv_cache->prepare_lastkv_consumer_gpu_write(rp.start_pos, rp.batch_m);
         }
 
         id<MTLBuffer> rec_buf = nil;
@@ -840,12 +898,11 @@ public:
             id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
 
             id<MTLResource> res_scratch = graph_scratch_;
-            id<MTLResource> res_s_kv[4]  = {
-                graph_scratch_, kv_buf,
-                hot_buf ? hot_buf : kv_buf,
-                quest_buf ? quest_buf : (hot_buf ? hot_buf : kv_buf)
-            };
-            const NSUInteger n_res_kv    = is_2zone ? (quest_buf ? 4u : 3u) : 2u;
+            id<MTLResource> res_s_kv[5] = { graph_scratch_, kv_buf, nil, nil, nil };
+            NSUInteger n_res_kv = 2u;
+            if (hot_buf)   res_s_kv[n_res_kv++] = hot_buf;
+            if (quest_buf) res_s_kv[n_res_kv++] = quest_buf;
+            if (cons_buf)  res_s_kv[n_res_kv++] = cons_buf;
             id<MTLResource> res_s_rec[3] = { graph_scratch_, rec_buf, rec_snap_buf ? rec_snap_buf : rec_buf };
             id<MTLResource> res_s_ple[3] = { graph_scratch_, ple_buf, ple_snap_buf ? ple_snap_buf : ple_buf };
             id<MTLResource> res_s_qsa[2] = { graph_scratch_, qsa_buf };
@@ -1189,6 +1246,13 @@ public:
                 barrier();
             };
 
+            auto lkv_dt_code = [](const GraphTensorRef& r) -> uint32_t {
+                if (!r.data) return 0u;
+                if (r.type == TensorType::F32) return 1u;
+                if (r.type == TensorType::F16) return 2u;
+                return (r.type == TensorType::BF16) ? 3u : 0u;
+            };
+
             auto enc_qk_rope_kv_and_gqa = [&](uint32_t kv_slot,
                                               size_t q_src_off, size_t q_dst_off,
                                               size_t k_off, size_t v_off, size_t attn_out_off,
@@ -1196,7 +1260,10 @@ public:
                                               bool q_interleaved_gate,
                                               const LlmLayerGraphDesc* qsa_lw = nullptr,
                                               bool qsa_need_sparse = false,
-                                              float layer_rope_theta = 0.0f) {
+                                              float layer_rope_theta = 0.0f,
+                                              const LlmLayerGraphDesc* lkv_lw = nullptr,
+                                              bool lkv_donor_qsa = false) {
+                const bool is_lkv_cons = (lkv_lw != nullptr && lkv_lw->lkv_consumer_slot >= 0);
                 const uint64_t kl_off = uint64_t(kv_slot) * kv_layer_stride;
                 const uint64_t vl_off = kv_half_bytes + uint64_t(kv_slot) * kv_v_layer_stride;
                 const uint32_t rdims = gd.rope_dims ? gd.rope_dims : hd;
@@ -1211,17 +1278,19 @@ public:
                 else if (kv_mode == 2u) flg |= 64u;
                 else if (kv_mode == 3u) flg |= 128u;
                 if (q_interleaved_gate) flg |= 32u;
-                if (is_2zone) flg |= 256u;
+                if (is_2zone && !is_lkv_cons) flg |= 256u;
+                if (is_lkv_cons) flg |= 512u;
 
                 const uint64_t hot_row_f16 = uint64_t(nkv) * uint64_t(hd) * sizeof(uint16_t);
                 const uint64_t hot_ring_lstride = uint64_t(rp.kv_cache->hot_ring_capacity()) * hot_row_f16;
                 const uint64_t pin_lstride      = uint64_t(rp.kv_cache->pinned_fp16_capacity()) * hot_row_f16;
-                const uint64_t hot_k_loff  = is_2zone ? (rp.kv_cache->raw_hot_k_ring_offset_bytes() + uint64_t(kv_slot) * hot_ring_lstride) : 0ULL;
-                const uint64_t hot_v_loff  = is_2zone ? (rp.kv_cache->raw_hot_v_ring_offset_bytes() + uint64_t(kv_slot) * hot_ring_lstride) : 0ULL;
-                const uint64_t pin_k_loff  = is_2zone ? (rp.kv_cache->raw_pin_k_offset_bytes()      + uint64_t(kv_slot) * pin_lstride)      : 0ULL;
-                const uint64_t pin_v_loff  = is_2zone ? (rp.kv_cache->raw_pin_v_offset_bytes()      + uint64_t(kv_slot) * pin_lstride)      : 0ULL;
+                const uint32_t eff_hot_slot     = is_lkv_cons ? gd.lastkv_donor_slot : kv_slot;
+                const uint64_t hot_k_loff  = is_2zone ? (rp.kv_cache->raw_hot_k_ring_offset_bytes() + uint64_t(eff_hot_slot) * hot_ring_lstride) : 0ULL;
+                const uint64_t hot_v_loff  = is_2zone ? (rp.kv_cache->raw_hot_v_ring_offset_bytes() + uint64_t(eff_hot_slot) * hot_ring_lstride) : 0ULL;
+                const uint64_t pin_k_loff  = is_2zone ? (rp.kv_cache->raw_pin_k_offset_bytes()      + uint64_t(eff_hot_slot) * pin_lstride)      : 0ULL;
+                const uint64_t pin_v_loff  = is_2zone ? (rp.kv_cache->raw_pin_v_offset_bytes()      + uint64_t(eff_hot_slot) * pin_lstride)      : 0ULL;
                 const uint64_t pin_map_off = is_2zone ? rp.kv_cache->raw_pos_to_pin_offset_bytes() : 0ULL;
-                const uint64_t quest_loff  = (is_2zone && quest_buf != nil) ? (uint64_t(kv_slot) * rp.kv_cache->raw_quest_layer_stride_bytes()) : 0ULL;
+                const uint64_t quest_loff  = (is_2zone && !is_lkv_cons && quest_buf != nil) ? (uint64_t(kv_slot) * rp.kv_cache->raw_quest_layer_stride_bytes()) : 0ULL;
 
                 QkRopeKvParamsHost qkp {
                     woff(qn), woff(kn), kl_off, vl_off,
@@ -1239,8 +1308,117 @@ public:
                 [enc setBuffer:graph_scratch_ offset:L.pos4d   atIndex:5];
                 [enc setBuffer:kv_buf         offset:0         atIndex:6];
                 [enc setBytes:&qkp length:sizeof(qkp) atIndex:7];
-                [enc dispatchThreadgroups:MTLSizeMake(nh + 2u * nkv, M, 1)
+                [enc dispatchThreadgroups:MTLSizeMake(is_lkv_cons ? (nh + nkv) : (nh + 2u * nkv), M, 1)
                     threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+                if (is_lkv_cons) {
+                    const uint32_t cslot = static_cast<uint32_t>(lkv_lw->lkv_consumer_slot);
+                    const uint32_t dslot = gd.lastkv_donor_slot;
+                    if (lkv_donor_qsa && qsa_buf != nil && rp.start_pos > 0u) {
+                        QsaQnormParamsHost qnp {
+                            woff(lkv_lw->index_q_norm), 1u, gd.indexer_n_head, gd.indexer_head_size,
+                            rdims, rp.rope_base, gd.rope_theta, gd.rms_eps,
+                            gd.rope_scaling_type, gd.rope_orig_ctx, gd.rope_scaling_factor
+                        };
+                        [enc setComputePipelineState:pso_qsa_qnorm_];
+                        [enc setBuffer:graph_scratch_ offset:L.qsa_q atIndex:0];
+                        [enc setBuffer:graph_wbuf_    offset:0       atIndex:1];
+                        [enc setBytes:&qnp length:sizeof(qnp) atIndex:2];
+                        [enc dispatchThreadgroups:MTLSizeMake(gd.indexer_n_head, 1, 1)
+                            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                        barrier();
+                        const uint32_t n_top_p   = std::max<uint32_t>(1u, gd.indexer_top_k / gd.indexer_kpool);
+                        const uint32_t max_pools = std::max<uint32_t>(1u, graph_max_ctx_ / gd.indexer_kpool);
+                        const uint64_t d_pool_off = rp.kv_cache->raw_qsa_pool_base_offset_bytes() +
+                                                    uint64_t(dslot) * rp.kv_cache->raw_qsa_pool_layer_stride_bytes();
+                        QsaTopkParamsHost tkp {
+                            d_pool_off, 1u, rp.start_pos - 1u, gd.indexer_n_head, gd.indexer_head_size,
+                            gd.indexer_kpool, n_top_p, max_pools,
+                            1.0f / std::sqrt(static_cast<float>(gd.indexer_head_size))
+                        };
+                        [enc setComputePipelineState:pso_qsa_topk_];
+                        [enc setBuffer:graph_scratch_ offset:L.qsa_q         atIndex:0];
+                        [enc setBuffer:qsa_buf        offset:0               atIndex:1];
+                        [enc setBuffer:graph_scratch_ offset:L.qsa_scores    atIndex:2];
+                        [enc setBuffer:graph_scratch_ offset:L.qsa_sel_pools atIndex:3];
+                        [enc setBuffer:graph_scratch_ offset:L.qsa_sel_cnt   atIndex:4];
+                        [enc setBytes:&tkp length:sizeof(tkp) atIndex:5];
+                        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+                            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    }
+                    barrier_kv();
+
+                    const uint32_t ad_types =
+                        (lkv_dt_code(lkv_lw->lkv_mk_rope_a) <<  0) |
+                        (lkv_dt_code(lkv_lw->lkv_mk_rope_b) <<  2) |
+                        (lkv_dt_code(lkv_lw->lkv_mk_nope)   <<  4) |
+                        (lkv_dt_code(lkv_lw->lkv_mv)        <<  6) |
+                        (lkv_dt_code(lkv_lw->lkv_dynq_w1)   <<  8) |
+                        (lkv_dt_code(lkv_lw->lkv_dynq_w2)   << 10) |
+                        (lkv_dt_code(lkv_lw->lkv_dynq_w3)   << 12) |
+                        (lkv_dt_code(lkv_lw->lkv_dyno_w1)   << 14) |
+                        (lkv_dt_code(lkv_lw->lkv_dyno_wq)   << 16) |
+                        (lkv_dt_code(lkv_lw->lkv_dyno_w2)   << 18);
+                    const uint32_t n_top_p = (gd.indexer_kpool > 0u) ? std::max<uint32_t>(1u, gd.indexer_top_k / gd.indexer_kpool) : 0u;
+                    LastKvGqaParamsHost lkp {
+                        uint64_t(dslot) * kv_layer_stride,
+                        kv_half_bytes + uint64_t(dslot) * kv_v_layer_stride,
+                        rp.kv_cache->raw_cons_k_sink_off(cslot), rp.kv_cache->raw_cons_v_sink_off(cslot),
+                        rp.kv_cache->raw_cons_k_ring_off(cslot), rp.kv_cache->raw_cons_v_ring_off(cslot),
+                        rp.kv_cache->raw_cons_k_pin_off(cslot),  rp.kv_cache->raw_cons_v_pin_off(cslot),
+                        rp.kv_cache->raw_cons_pos_to_pin_off(),
+                        hot_k_loff, hot_v_loff, pin_k_loff, pin_v_loff, pin_map_off,
+                        woff(lkv_lw->lkv_mk_rope_a), woff(lkv_lw->lkv_mk_rope_b),
+                        woff(lkv_lw->lkv_mk_nope),   woff(lkv_lw->lkv_mv),
+                        woff(lkv_lw->lkv_dynq_w1),   woff(lkv_lw->lkv_dynq_w2), woff(lkv_lw->lkv_dynq_w3),
+                        woff(lkv_lw->lkv_dyno_w1),   woff(lkv_lw->lkv_dyno_wq), woff(lkv_lw->lkv_dyno_w2),
+                        M, rp.start_pos, nh, nkv, hd,
+                        kv_mode, is_2zone ? 1u : 0u, lkv_lw->lkv_xhdual ? 1u : 0u,
+                        rp.kv_cache->lastkv_chunk_size(), rp.kv_cache->lastkv_sink_tokens(),
+                        rp.kv_cache->lastkv_ring_capacity(), pre_cons_floor, pre_cons_end,
+                        rp.kv_cache->pinned_len(), rp.kv_cache->max_seq_len(),
+                        gd.lastkv_rotary_dim, gd.lastkv_dyn_rank, ad_types,
+                        is_2zone ? rp.kv_cache->hot_window_tokens() : 0u,
+                        is_2zone ? rp.kv_cache->hot_ring_capacity() : 0u,
+                        pre_hot_floor, pre_hot_end,
+                        lkv_donor_qsa ? 1u : 0u, gd.indexer_kpool, n_top_p,
+                        attn_scale
+                    };
+                    [enc setComputePipelineState:pso_lkv_gqa_];
+                    [enc setBuffer:graph_scratch_ offset:q_dst_off atIndex:0];
+                    [enc setBuffer:graph_scratch_ offset:k_off     atIndex:1];
+                    [enc setBuffer:graph_scratch_ offset:v_off     atIndex:2];
+                    [enc setBuffer:kv_buf         offset:0         atIndex:3];
+                    [enc setBuffer:cons_buf       offset:0         atIndex:4];
+                    [enc setBuffer:graph_wbuf_    offset:0         atIndex:5];
+                    [enc setBuffer:(hot_buf ? hot_buf : cons_buf) offset:0 atIndex:6];
+                    [enc setBuffer:graph_scratch_ offset:(lkv_donor_qsa ? L.qsa_sel_pools : 0) atIndex:7];
+                    [enc setBuffer:graph_scratch_ offset:(lkv_donor_qsa ? L.qsa_sel_cnt   : 0) atIndex:8];
+                    [enc setBuffer:graph_scratch_ offset:attn_out_off atIndex:9];
+                    [enc setBytes:&lkp length:sizeof(lkp) atIndex:10];
+                    [enc setThreadgroupMemoryLength:(8u * hd * sizeof(float)) atIndex:0];
+                    [enc dispatchThreadgroups:MTLSizeMake(nh, M, 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    barrier_kv();
+
+                    LastKvStoreParamsHost lsp {
+                        rp.kv_cache->raw_cons_k_sink_off(cslot), rp.kv_cache->raw_cons_v_sink_off(cslot),
+                        rp.kv_cache->raw_cons_k_ring_off(cslot), rp.kv_cache->raw_cons_v_ring_off(cslot),
+                        rp.kv_cache->raw_cons_k_pin_off(cslot),  rp.kv_cache->raw_cons_v_pin_off(cslot),
+                        rp.kv_cache->raw_cons_pos_to_pin_off(),
+                        M, rp.start_pos, nkv, hd,
+                        rp.kv_cache->lastkv_sink_tokens(), rp.kv_cache->lastkv_ring_capacity(), 0u, 0u
+                    };
+                    [enc setComputePipelineState:pso_lkv_store_];
+                    [enc setBuffer:graph_scratch_ offset:k_off atIndex:0];
+                    [enc setBuffer:graph_scratch_ offset:v_off atIndex:1];
+                    [enc setBuffer:cons_buf       offset:0     atIndex:2];
+                    [enc setBytes:&lsp length:sizeof(lsp) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(nkv, M, 1)
+                        threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    barrier_kv();
+                    return;
+                }
 
                 if (is_2zone) {
                     barrier_kv();
@@ -1529,10 +1707,15 @@ public:
                     if (lw.is_recurrent) {
                         enc_deltanet_layer(lw, L.x, GraphTensorRef{}, L.xn, 0u, /*use_sigmoid_gate=*/true);
                     } else {
-                        const bool has_qsa = (qsa_buf != nil && lw.index_k_proj.data && lw.index_q_proj.data &&
+                        const bool is_lkv_c = (gd.has_lastkv && lw.lkv_consumer_slot >= 0);
+                        const bool has_qsa = (!is_lkv_c && qsa_buf != nil && lw.index_k_proj.data && lw.index_q_proj.data &&
                                               gd.indexer_kpool > 1u && lw.slot < rp.kv_cache->qsa_num_layers());
                         const uint32_t n_top_pool = (gd.indexer_kpool > 0) ? std::max<uint32_t>(1u, gd.indexer_top_k / gd.indexer_kpool) : 0u;
                         const bool need_qsa_sparse = has_qsa && ((rp.start_pos + M) / gd.indexer_kpool > n_top_pool);
+                        const bool need_lkv_dqsa = (is_lkv_c && M == 1u && qsa_buf != nil &&
+                                                    lw.index_q_proj.data && lw.index_q_norm.data &&
+                                                    gd.indexer_kpool > 1u && rp.kv_cache->qsa_num_layers() > 0u &&
+                                                    (rp.start_pos / gd.indexer_kpool) > n_top_pool);
                         enc_linear(lw.wq, L.x, L.big,  M, 2u * q_dim, h, 0u, 1.0f);
                         enc_linear(lw.wk, L.x, L.kbuf, M, kv_dim,     h, 0u, 1.0f);
                         enc_linear(lw.wv, L.x, L.vbuf, M, kv_dim,     h, 0u, 1.0f);
@@ -1541,11 +1724,14 @@ public:
                             if (need_qsa_sparse) {
                                 enc_linear(lw.index_q_proj, L.x, L.qsa_q, M, gd.indexer_n_head * gd.indexer_head_size, h, 0u, 1.0f);
                             }
+                        } else if (need_lkv_dqsa) {
+                            enc_linear(lw.index_q_proj, L.x, L.qsa_q, 1u, gd.indexer_n_head * gd.indexer_head_size, h, 0u, 1.0f);
                         }
                         barrier();
                         enc_qk_rope_kv_and_gqa(lw.slot, L.big, L.mid2, L.kbuf, L.vbuf, L.mid1,
                                                lw.q_norm, lw.k_norm, /*q_interleaved_gate=*/true,
-                                               has_qsa ? &lw : nullptr, need_qsa_sparse);
+                                               has_qsa ? &lw : nullptr, need_qsa_sparse, 0.0f,
+                                               is_lkv_c ? &lw : nullptr, need_lkv_dqsa);
                         MulSigGateParamsHost msg { M, nh, hd };
                         [enc setComputePipelineState:pso_mul_sig_ig_];
                         [enc setBuffer:graph_scratch_ offset:L.mid1 atIndex:0];
@@ -1600,7 +1786,9 @@ public:
                         barrier();
 
                         enc_qk_rope_kv_and_gqa(lw.slot, L.big, L.mid2, L.kbuf, L.vbuf, L.mid1,
-                                               lw.q_norm, lw.k_norm, /*q_interleaved_gate=*/true);
+                                               lw.q_norm, lw.k_norm, /*q_interleaved_gate=*/true,
+                                               nullptr, false, 0.0f,
+                                               (gd.has_lastkv && lw.lkv_consumer_slot >= 0) ? &lw : nullptr);
 
                         MulSigGateParamsHost msg { M, nh, hd };
                         [enc setComputePipelineState:pso_mul_sig_ig_];
@@ -1650,7 +1838,8 @@ public:
                         enc_linear(lw.wv, att_in, L.vbuf, M, kv_dim, h, 0u, 1.0f, {}, att_rms);
                         barrier();
                         enc_qk_rope_kv_and_gqa(lw.slot, L.big, L.big, L.kbuf, L.vbuf, L.mid1,
-                                               lw.q_norm, lw.k_norm, false);
+                                               lw.q_norm, lw.k_norm, false, nullptr, false, 0.0f,
+                                               (gd.has_lastkv && lw.lkv_consumer_slot >= 0) ? &lw : nullptr);
                         enc_linear(lw.wo, L.mid1, L.x, M, h, q_dim, 1u, 1.0f);
                         barrier();
                     }
@@ -1661,8 +1850,9 @@ public:
                     enc_linear(lw.wv, att_in, L.vbuf, M, kv_dim, h, lw.bv.data ? 2u : 0u, 1.0f, lw.bv, att_rms);
                     barrier();
 
-                    enc_qk_rope_kv_and_gqa(l, L.big, L.big, L.kbuf, L.vbuf, L.mid1,
-                                           lw.q_norm, lw.k_norm, false, nullptr, false, lw.rope_theta);
+                    enc_qk_rope_kv_and_gqa(lw.slot, L.big, L.big, L.kbuf, L.vbuf, L.mid1,
+                                           lw.q_norm, lw.k_norm, false, nullptr, false, lw.rope_theta,
+                                           (gd.has_lastkv && lw.lkv_consumer_slot >= 0) ? &lw : nullptr);
 
                     if (lw.post_attn_norm.data) {
                         enc_linear(lw.wo, L.mid1, L.xn, M, h, q_dim, 0u, 1.0f);
@@ -3333,7 +3523,7 @@ private:
                                                           options:(MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked)
                                                       deallocator:nil];
             if (!buf) return nil;
-            if (nocopy_cache_.size() >= 16) nocopy_cache_.erase(nocopy_cache_.begin());
+            if (nocopy_cache_.size() >= 32) nocopy_cache_.erase(nocopy_cache_.begin());
             nocopy_cache_.push_back({ptr, byte_len, buf});
             return buf;
         }
@@ -3378,6 +3568,8 @@ private:
     id<MTLComputePipelineState> pso_gqa_flash_[3]                 = { nil };
     id<MTLComputePipelineState> pso_2zone_store_      = nil;
     id<MTLComputePipelineState> pso_quest_upd_        = nil;
+    id<MTLComputePipelineState> pso_lkv_gqa_          = nil;
+    id<MTLComputePipelineState> pso_lkv_store_        = nil;
     id<MTLComputePipelineState> pso_rmsnorm_          = nil;
     id<MTLComputePipelineState> pso_qk_rope_kv_       = nil;
     id<MTLComputePipelineState> pso_swiglu_           = nil;

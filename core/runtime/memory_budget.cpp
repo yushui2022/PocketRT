@@ -355,6 +355,29 @@ void QuantizedKVCache::prepare_hot_ring_gpu_write(uint32_t start_pos, uint32_t b
     }
 }
 
+void QuantizedKVCache::prepare_lastkv_consumer_gpu_write(uint32_t start_pos, uint32_t batch_m) noexcept {
+    if (!cons_mmap_ || cons_num_layers_ == 0 || batch_m == 0 || start_pos + batch_m > max_seq_len_) return;
+    if (start_pos > cons_max_written_end_) {
+        cons_valid_floor_ = start_pos;
+    }
+    for (uint32_t m = 0; m < batch_m; ++m) {
+        const uint32_t pos = start_pos + m;
+        if (pos >= cons_sink_tokens_ && cons_pos_to_pin_[pos] < 0 && is_pos_pinned(pos) && cons_pin_used_ < cons_pin_cap_) {
+            cons_pos_to_pin_[pos] = static_cast<int16_t>(cons_pin_used_++);
+        }
+    }
+    if (start_pos + batch_m > high_water_len_) {
+        high_water_len_ = start_pos + batch_m;
+    }
+    if (start_pos + batch_m > cons_max_written_end_) {
+        cons_max_written_end_ = start_pos + batch_m;
+        if (cons_max_written_end_ > cons_ring_cap_) {
+            const uint32_t min_valid = cons_max_written_end_ - cons_ring_cap_;
+            if (min_valid > cons_valid_floor_) cons_valid_floor_ = min_valid;
+        }
+    }
+}
+
 void QuantizedKVCache::release_cons_mmap() noexcept {
     if (cons_mmap_ && cons_mmap_bytes_ > 0) {
 #if defined(__APPLE__) || defined(__linux__) || defined(__ANDROID__)
