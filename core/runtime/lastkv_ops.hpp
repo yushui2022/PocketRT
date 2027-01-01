@@ -553,14 +553,16 @@ inline void lastkv_project_output_head(
     }
 }
 
-// Cross-Head Dual Donor (`xhdual`, `H_kv == 2`) Query Projection: `q_head [D] -> (q_hi0 [D], q_hi1 [D])`.
+// Cross-Head Dual Donor (`xhdual`, `H_kv == 2`) Query Projection: `q_head [D] -> (q_hi0 [D], q_hi1 [D])` (with optional SwiGLU `dynq`).
 inline void lastkv_project_query_xhdual_head(
     const float* __restrict q_head,
+    uint32_t hq,
     uint32_t own_kvh, // 0 or 1
     uint32_t head_dim,
     const LastKVAdapterViews& ad,
     float* __restrict q_hi0,
-    float* __restrict q_hi1
+    float* __restrict q_hi1,
+    float* __restrict scratch_vec = nullptr
 ) noexcept {
     const uint32_t rot_d  = std::min(ad.rotary_dim, head_dim);
     const uint32_t half_r = rot_d / 2u;
@@ -598,29 +600,106 @@ inline void lastkv_project_query_xhdual_head(
             }
         }
     }
+
+    if (nope_d > 0 && ad.dyn_rank > 0 && ad.dynq_w1 && ad.dynq_w2 && ad.dynq_w3 && scratch_vec) {
+        const uint32_t R = ad.dyn_rank;
+        const uint32_t nope2 = 2u * nope_d;
+        const float* qn = q_head + rot_d;
+        float* qn_u = scratch_vec;
+        float* h1   = qn_u + nope_d;
+        float* h3   = h1 + R;
+        float* dq   = h3 + R;
+
+        const float inv_rms_qn = 1.0f / lkv_rms_scalar(qn, nope_d);
+        for (uint32_t i = 0; i < nope_d; ++i) qn_u[i] = qn[i] * inv_rms_qn;
+
+        const size_t up_off = static_cast<size_t>(hq) * nope_d * R;
+        const size_t dn_off = static_cast<size_t>(hq) * R * nope2;
+        lkv_matvec_x_mul_w(qn_u, ad.dynq_w1, up_off, nope_d, R, h1);
+        lkv_matvec_x_mul_w(qn_u, ad.dynq_w3, up_off, nope_d, R, h3);
+        for (uint32_t r = 0; r < R; ++r) {
+            const float s = h1[r] / (1.0f + std::exp(-h1[r]));
+            h1[r] = s * h3[r];
+        }
+        lkv_matvec_x_mul_w(h1, ad.dynq_w2, dn_off, R, nope2, dq);
+
+        float ss_flat = 0.0f;
+        for (uint32_t i = 0; i < nope_d; ++i) {
+            const float v0 = q_hi0[rot_d + i];
+            const float v1 = q_hi1[rot_d + i];
+            ss_flat += v0 * v0 + v1 * v1;
+        }
+        const float rms_flat = std::sqrt(ss_flat / static_cast<float>(nope2) + 1e-6f);
+        for (uint32_t i = 0; i < nope_d; ++i) {
+            q_hi0[rot_d + i] += std::tanh(dq[i]) * rms_flat;
+            q_hi1[rot_d + i] += std::tanh(dq[nope_d + i]) * rms_flat;
+        }
+    }
 }
 
-// Cross-Head Dual Donor (`xhdual`, `H_kv == 2`) Output Projection: `[o_h0 (D) | o_h1 (D)] -> o_proj [D]`.
+// Cross-Head Dual Donor (`xhdual`, `H_kv == 2`) Output Projection: `[o_h0 (D) | o_h1 (D)] -> o_proj [D]` (with optional SwiGLU `dyno`).
 inline void lastkv_project_output_xhdual_head(
     const float* __restrict o_h0,
     const float* __restrict o_h1,
+    const float* __restrict q_head,
+    uint32_t hq,
     uint32_t own_kvh, // 0 or 1
     uint32_t head_dim,
     const LastKVAdapterViews& ad,
-    float* __restrict o_proj
+    float* __restrict o_proj,
+    float* __restrict scratch_vec = nullptr
 ) noexcept {
     if (!ad.mv) {
         std::memcpy(o_proj, (own_kvh == 0u) ? o_h0 : o_h1, static_cast<size_t>(head_dim) * sizeof(float));
-        return;
+    } else {
+        std::memset(o_proj, 0, static_cast<size_t>(head_dim) * sizeof(float));
+        const size_t stride = 2ULL * head_dim;
+        const size_t col_off = static_cast<size_t>(own_kvh) * head_dim;
+        for (uint32_t i = 0; i < head_dim; ++i) {
+            lkv_axpy_row(o_proj, ad.mv, static_cast<size_t>(i) * stride + col_off, o_h0[i], head_dim);
+        }
+        for (uint32_t i = 0; i < head_dim; ++i) {
+            lkv_axpy_row(o_proj, ad.mv, static_cast<size_t>(head_dim + i) * stride + col_off, o_h1[i], head_dim);
+        }
     }
-    std::memset(o_proj, 0, static_cast<size_t>(head_dim) * sizeof(float));
-    const size_t stride = 2ULL * head_dim;
-    const size_t col_off = static_cast<size_t>(own_kvh) * head_dim;
-    for (uint32_t i = 0; i < head_dim; ++i) {
-        lkv_axpy_row(o_proj, ad.mv, static_cast<size_t>(i) * stride + col_off, o_h0[i], head_dim);
-    }
-    for (uint32_t i = 0; i < head_dim; ++i) {
-        lkv_axpy_row(o_proj, ad.mv, static_cast<size_t>(head_dim + i) * stride + col_off, o_h1[i], head_dim);
+
+    if (ad.dyn_rank > 0 && ad.dyno_w1 && ad.dyno_w2 && ad.dyno_wq && q_head && scratch_vec) {
+        const uint32_t R = ad.dyn_rank;
+        const uint32_t rot_d  = std::min(ad.rotary_dim, head_dim);
+        const uint32_t nope_d = head_dim - rot_d;
+        const uint32_t q_in_d = (nope_d > 0) ? nope_d : head_dim;
+        const float* q_sub    = (nope_d > 0) ? (q_head + rot_d) : q_head;
+        const uint32_t hd2    = 2u * head_dim;
+
+        float* oh_u = scratch_vec;
+        float* qn_u = oh_u + hd2;
+        float* g1   = qn_u + q_in_d;
+        float* gq   = g1 + R;
+        float* do_v = gq + R;
+
+        float ss_oh = 0.0f;
+        for (uint32_t i = 0; i < head_dim; ++i) {
+            ss_oh += o_h0[i] * o_h0[i] + o_h1[i] * o_h1[i];
+        }
+        const float inv_rms_oh = 1.0f / std::sqrt(ss_oh / static_cast<float>(hd2) + 1e-6f);
+        for (uint32_t i = 0; i < head_dim; ++i) {
+            oh_u[i]            = o_h0[i] * inv_rms_oh;
+            oh_u[head_dim + i] = o_h1[i] * inv_rms_oh;
+        }
+        const float inv_rms_qn = 1.0f / lkv_rms_scalar(q_sub, q_in_d);
+        for (uint32_t i = 0; i < q_in_d; ++i) qn_u[i] = q_sub[i] * inv_rms_qn;
+
+        lkv_matvec_x_mul_w(oh_u, ad.dyno_w1, static_cast<size_t>(hq) * hd2 * R,    hd2,    R, g1);
+        lkv_matvec_x_mul_w(qn_u, ad.dyno_wq, static_cast<size_t>(hq) * q_in_d * R, q_in_d, R, gq);
+        for (uint32_t r = 0; r < R; ++r) {
+            const float s = g1[r] / (1.0f + std::exp(-g1[r]));
+            g1[r] = s * gq[r];
+        }
+        lkv_matvec_x_mul_w(g1, ad.dyno_w2, static_cast<size_t>(hq) * R * head_dim, R, head_dim, do_v);
+        const float rms_ol = lkv_rms_scalar(o_proj, head_dim);
+        for (uint32_t i = 0; i < head_dim; ++i) {
+            o_proj[i] += std::tanh(do_v[i]) * rms_ol;
+        }
     }
 }
 
@@ -758,7 +837,7 @@ inline void lastkv_consumer_gqa_attention(
     float* q_p0_rot   = need_q_rot ? scratch.alloc_array<float>(head_dim) : nullptr;
     float* q_p1       = use_xhdual ? scratch.alloc_array<float>(head_dim) : nullptr;
     float* q_p1_rot   = (use_xhdual && need_q_rot) ? scratch.alloc_array<float>(head_dim) : nullptr;
-    const size_t ad_scratch_floats = 3ULL * std::max<size_t>(head_dim, ad.dyn_rank) + 2ULL * head_dim + 16ULL;
+    const size_t ad_scratch_floats = 4ULL * std::max<size_t>(2ULL * head_dim, ad.dyn_rank) + 4ULL * head_dim + 16ULL;
     float* ad_scratch = scratch.alloc_array<float>(ad_scratch_floats);
 
     if (!own_pos || !don_pos || !scores || !o_own || !o_don0 || !o_don0_t3 || !o_don_proj ||
@@ -892,7 +971,7 @@ inline void lastkv_consumer_gqa_attention(
                     lastkv_project_output_head(o_don0, qh, h, kvh, head_dim, ad, o_don_proj, ad_scratch);
                 }
             } else {
-                lastkv_project_query_xhdual_head(qh, kvh, head_dim, ad, q_p0, q_p1);
+                lastkv_project_query_xhdual_head(qh, h, kvh, head_dim, ad, q_p0, q_p1, ad_scratch);
                 if (need_q_rot && q_p0_rot && q_p1_rot) {
                     std::memcpy(q_p0_rot, q_p0, static_cast<size_t>(head_dim) * sizeof(float));
                     std::memcpy(q_p1_rot, q_p1, static_cast<size_t>(head_dim) * sizeof(float));
@@ -935,7 +1014,7 @@ inline void lastkv_consumer_gqa_attention(
                         turbo3_rht_inverse_inplace(o_don1_t3, head_dim);
                         for (uint32_t d = 0; d < head_dim; ++d) o_don1[d] += o_don1_t3[d];
                     }
-                    lastkv_project_output_xhdual_head(o_don0, o_don1, kvh, head_dim, ad, o_don_proj);
+                    lastkv_project_output_xhdual_head(o_don0, o_don1, qh, h, kvh, head_dim, ad, o_don_proj, ad_scratch);
                 }
             }
 
