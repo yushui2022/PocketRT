@@ -7,6 +7,15 @@ constant uint ATTN_HD   [[function_constant(1)]];
 constant bool RMS_FUSED [[function_constant(2)]];
 constant uint W_TYPE_B  [[function_constant(3)]];
 
+constant char kIQ4NL[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10,
+       1,   13,  25,  38,  53,  69,  89, 113
+};
+
+inline float4 iq4nl_lut4(uchar4 idx) {
+    return float4(float(kIQ4NL[idx.x]), float(kIQ4NL[idx.y]), float(kIQ4NL[idx.z]), float(kIQ4NL[idx.w]));
+}
+
 struct MvParams {
     ulong w_off;
     ulong b_off;
@@ -541,6 +550,8 @@ inline ulong type_rstride_wt(uint in_dim, uint wt) {
     else if (wt == 12u) return ulong(in_dim >> 8) * 144ul;
     else if (wt == 13u) return ulong(in_dim >> 8) * 176ul;
     else if (wt == 14u) return ulong(in_dim >> 8) * 210ul;
+    else if (wt == 20u) return ulong(in_dim >> 5) * 18ul;
+    else if (wt == 23u) return ulong(in_dim >> 8) * 136ul;
     else if (wt == 1u || wt == 30u) return ulong(in_dim) * 2ul;
     return ulong(in_dim) * 4ul;
 }
@@ -673,6 +684,118 @@ kernel void prt_q3_k_mv2(
         }
         acc0 = fma(d0 * sc0, dp0, acc0);
         acc1 = fma(d1 * sc1, dp1, acc1);
+    }
+    const float inv = RMS_FUSED ? rsqrt(simd_sum(ss) / float(p.in_dim) + p.rms_eps) : 1.0f;
+    const float t0 = simd_sum(acc0) * inv;
+    const float t1 = simd_sum(acc1) * inv;
+    if (tiisg == 0) {
+        store_mv_out(y, w_raw, p, m, row0, t0);
+        if (has1) store_mv_out(y, w_raw, p, m, row0 + 1u, t1);
+    }
+}
+
+kernel void prt_iq4_nl_mv2(
+    device const uchar* w_raw [[buffer(0)]],
+    device const float* x     [[buffer(1)]],
+    device float* y           [[buffer(2)]],
+    constant MvParams& p      [[buffer(3)]],
+    uint3 tgid                [[threadgroup_position_in_grid]],
+    uint tiisg                [[thread_index_in_simdgroup]]
+) {
+    const uint row0 = tgid.x * 2u;
+    const uint m    = tgid.y;
+    if (row0 >= p.out_dim || m >= p.batch_m) return;
+    const uint nb = p.in_dim >> 5;
+    const ulong rstride = ulong(nb) * 18ul;
+    const bool has1 = (row0 + 1u) < p.out_dim;
+    device const uchar* base0 = w_raw + p.w_off + ulong(row0) * rstride;
+    device const uchar* base1 = has1 ? (base0 + rstride) : base0;
+    device const float* xm = x + ulong(m) * ulong(p.in_dim);
+    device const float* rw = RMS_FUSED ? reinterpret_cast<device const float*>(w_raw + p.rms_off) : nullptr;
+
+    const uint bl = tiisg >> 2;
+    const uint sl = tiisg & 3u;
+    const uint xs = sl * 4u;
+    const ulong qs = 2ul + ulong(sl) * 4ul;
+
+    float acc0 = 0.0f, acc1 = 0.0f, ss = 0.0f;
+    for (uint b = bl; b < nb; b += 8u) {
+        const uint off_l = (b << 5) + xs;
+        float4 xl = *reinterpret_cast<device const packed_float4*>(xm + off_l);
+        float4 xh = *reinterpret_cast<device const packed_float4*>(xm + off_l + 16u);
+        if (RMS_FUSED) {
+            ss += dot(xl, xl) + dot(xh, xh);
+            xl *= *reinterpret_cast<device const packed_float4*>(rw + off_l);
+            xh *= *reinterpret_cast<device const packed_float4*>(rw + off_l + 16u);
+        }
+        const ulong boff = ulong(b) * 18ul;
+        device const uchar* rp0 = base0 + boff;
+        const float  d0 = float(*reinterpret_cast<device const half*>(rp0));
+        const uchar4 q0 = *reinterpret_cast<device const packed_uchar4*>(rp0 + qs);
+        acc0 = fma(d0, dot(iq4nl_lut4(q0 & 0x0Fu), xl) + dot(iq4nl_lut4(q0 >> 4), xh), acc0);
+
+        device const uchar* rp1 = base1 + boff;
+        const float  d1 = float(*reinterpret_cast<device const half*>(rp1));
+        const uchar4 q1 = *reinterpret_cast<device const packed_uchar4*>(rp1 + qs);
+        acc1 = fma(d1, dot(iq4nl_lut4(q1 & 0x0Fu), xl) + dot(iq4nl_lut4(q1 >> 4), xh), acc1);
+    }
+    const float inv = RMS_FUSED ? rsqrt(simd_sum(ss) / float(p.in_dim) + p.rms_eps) : 1.0f;
+    const float t0 = simd_sum(acc0) * inv;
+    const float t1 = simd_sum(acc1) * inv;
+    if (tiisg == 0) {
+        store_mv_out(y, w_raw, p, m, row0, t0);
+        if (has1) store_mv_out(y, w_raw, p, m, row0 + 1u, t1);
+    }
+}
+
+kernel void prt_iq4_xs_mv2(
+    device const uchar* w_raw [[buffer(0)]],
+    device const float* x     [[buffer(1)]],
+    device float* y           [[buffer(2)]],
+    constant MvParams& p      [[buffer(3)]],
+    uint3 tgid                [[threadgroup_position_in_grid]],
+    uint tiisg                [[thread_index_in_simdgroup]]
+) {
+    const uint row0 = tgid.x * 2u;
+    const uint m    = tgid.y;
+    if (row0 >= p.out_dim || m >= p.batch_m) return;
+    const uint nb = p.in_dim >> 8;
+    const ulong rstride = ulong(nb) * 136ul;
+    const bool has1 = (row0 + 1u) < p.out_dim;
+    device const uchar* base0 = w_raw + p.w_off + ulong(row0) * rstride;
+    device const uchar* base1 = has1 ? (base0 + rstride) : base0;
+    device const float* xm = x + ulong(m) * ulong(p.in_dim);
+    device const float* rw = RMS_FUSED ? reinterpret_cast<device const float*>(w_raw + p.rms_off) : nullptr;
+
+    const uint ib = tiisg >> 2;  // 0..7 sub-blocks of 32
+    const uint sl = tiisg & 3u;  // 0..3 (4 packed bytes = 8 elems per lane)
+    const uint xs = sl * 4u;
+    const ulong q_off = 8ul + ulong(ib * 16u + xs);
+
+    float acc0 = 0.0f, acc1 = 0.0f, ss = 0.0f;
+    for (uint b = 0; b < nb; ++b) {
+        const uint off_l = (b << 8) + (ib << 5) + xs;
+        float4 xl = *reinterpret_cast<device const packed_float4*>(xm + off_l);
+        float4 xh = *reinterpret_cast<device const packed_float4*>(xm + off_l + 16u);
+        if (RMS_FUSED) {
+            ss += dot(xl, xl) + dot(xh, xh);
+            xl *= *reinterpret_cast<device const packed_float4*>(rw + off_l);
+            xh *= *reinterpret_cast<device const packed_float4*>(rw + off_l + 16u);
+        }
+        const ulong boff = ulong(b) * 136ul;
+        device const uchar* blk0 = base0 + boff;
+        const float  d0  = float(*reinterpret_cast<device const half*>(blk0));
+        const ushort sh0 = *reinterpret_cast<device const ushort*>(blk0 + 2ul);
+        const int    ls0 = int((blk0[4u + (ib >> 1)] >> (4u * (ib & 1u))) & 0x0Fu) | int(((sh0 >> (2u * ib)) & 3u) << 4);
+        const uchar4 q0  = *reinterpret_cast<device const packed_uchar4*>(blk0 + q_off);
+        acc0 = fma(d0 * float(ls0 - 32), dot(iq4nl_lut4(q0 & 0x0Fu), xl) + dot(iq4nl_lut4(q0 >> 4), xh), acc0);
+
+        device const uchar* blk1 = base1 + boff;
+        const float  d1  = float(*reinterpret_cast<device const half*>(blk1));
+        const ushort sh1 = *reinterpret_cast<device const ushort*>(blk1 + 2ul);
+        const int    ls1 = int((blk1[4u + (ib >> 1)] >> (4u * (ib & 1u))) & 0x0Fu) | int(((sh1 >> (2u * ib)) & 3u) << 4);
+        const uchar4 q1  = *reinterpret_cast<device const packed_uchar4*>(blk1 + q_off);
+        acc1 = fma(d1 * float(ls1 - 32), dot(iq4nl_lut4(q1 & 0x0Fu), xl) + dot(iq4nl_lut4(q1 >> 4), xh), acc1);
     }
     const float inv = RMS_FUSED ? rsqrt(simd_sum(ss) / float(p.in_dim) + p.rms_eps) : 1.0f;
     const float t0 = simd_sum(acc0) * inv;
@@ -1042,6 +1165,32 @@ inline float dot_row_typed(device const uchar* rp, device const float* x, uint i
                 dp += dot(float4(((ql >> nsh) & uchar(0x0Fu)) | (((qh >> qsh) & uchar(3u)) << 4)), v);
             }
             acc = fma(d * sc, fma(-32.0f, sx, dp), acc);
+        }
+    } else if (wt == 20u) {
+        const uint nb = in_dim >> 5, bl = tiisg >> 2, sl = tiisg & 3u, xs = sl * 4u;
+        const ulong qs = 2ul + ulong(sl) * 4ul;
+        for (uint b = bl; b < nb; b += 8u) {
+            device const float* xb = x + (b << 5) + xs;
+            const float4 xl = *reinterpret_cast<device const packed_float4*>(xb);
+            const float4 xh = *reinterpret_cast<device const packed_float4*>(xb + 16);
+            device const uchar* blk = rp + ulong(b) * 18ul;
+            const float d = float(*reinterpret_cast<device const half*>(blk));
+            const uchar4 q = *reinterpret_cast<device const packed_uchar4*>(blk + qs);
+            acc = fma(d, dot(iq4nl_lut4(q & 0x0Fu), xl) + dot(iq4nl_lut4(q >> 4), xh), acc);
+        }
+    } else if (wt == 23u) {
+        const uint nb = in_dim >> 8, ib = tiisg >> 2, sl = tiisg & 3u, xs = sl * 4u;
+        const ulong q_off = 8ul + ulong(ib * 16u + xs);
+        for (uint b = 0; b < nb; ++b) {
+            device const float* xb = x + (b << 8) + (ib << 5) + xs;
+            const float4 xl = *reinterpret_cast<device const packed_float4*>(xb);
+            const float4 xh = *reinterpret_cast<device const packed_float4*>(xb + 16);
+            device const uchar* blk = rp + ulong(b) * 136ul;
+            const float  d  = float(*reinterpret_cast<device const half*>(blk));
+            const ushort sh = *reinterpret_cast<device const ushort*>(blk + 2ul);
+            const int    ls = int((blk[4u + (ib >> 1)] >> (4u * (ib & 1u))) & 0x0Fu) | int(((sh >> (2u * ib)) & 3u) << 4);
+            const uchar4 q  = *reinterpret_cast<device const packed_uchar4*>(blk + q_off);
+            acc = fma(d * float(ls - 32), dot(iq4nl_lut4(q & 0x0Fu), xl) + dot(iq4nl_lut4(q >> 4), xh), acc);
         }
     } else if (wt == 1u) {
         device const half* wr = reinterpret_cast<device const half*>(rp);
@@ -1563,6 +1712,22 @@ inline void dequant_row32_4lanes(
             const half4 q6  = half4(((ql >> nsh) & uchar(0x0Fu)) | (((qh >> qsh) & uchar(3u)) << 4));
             *reinterpret_cast<threadgroup half4*>(dst32 + c0 + j) = fma(q6, dsc, m32);
         }
+    } else if (W_TYPE == 20u) {
+        device const uchar* blk = w_row + ulong(k0 >> 5) * 18ul;
+        const float d  = float(*reinterpret_cast<device const half*>(blk));
+        const uchar4 q = *reinterpret_cast<device const packed_uchar4*>(blk + 2u + sl * 4u);
+        *reinterpret_cast<threadgroup half4*>(dst32 + sl * 4u)       = half4(iq4nl_lut4(q & 0x0Fu) * d);
+        *reinterpret_cast<threadgroup half4*>(dst32 + 16u + sl * 4u) = half4(iq4nl_lut4(q >> 4)    * d);
+    } else if (W_TYPE == 23u) {
+        device const uchar* blk = w_row + ulong(k0 >> 8) * 136ul;
+        const uint ib  = (k0 >> 5) & 7u;
+        const float d  = float(*reinterpret_cast<device const half*>(blk));
+        const ushort sh = *reinterpret_cast<device const ushort*>(blk + 2ul);
+        const int ls   = int((blk[4u + (ib >> 1)] >> (4u * (ib & 1u))) & 0x0Fu) | int(((sh >> (2u * ib)) & 3u) << 4);
+        const float dl = d * float(ls - 32);
+        const uchar4 q = *reinterpret_cast<device const packed_uchar4*>(blk + 8ul + ulong(ib * 16u + sl * 4u));
+        *reinterpret_cast<threadgroup half4*>(dst32 + sl * 4u)       = half4(iq4nl_lut4(q & 0x0Fu) * dl);
+        *reinterpret_cast<threadgroup half4*>(dst32 + 16u + sl * 4u) = half4(iq4nl_lut4(q >> 4)    * dl);
     } else if (W_TYPE == 1u) {
         const uint c0 = sl * 8u;
         device const half* hp = reinterpret_cast<device const half*>(w_row) + k0 + c0;

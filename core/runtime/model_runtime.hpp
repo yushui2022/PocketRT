@@ -631,6 +631,18 @@ public:
         prt_perf_metrics_t& out_metrics
     );
 
+    prt_status_t generate_images(
+        const char* prompt_utf8,
+        const prt_image_view_t* images,
+        size_t num_images,
+        const prt_generation_options_t& opts,
+        bool is_tool_catalog_schema,
+        prt_token_callback_fn callback,
+        void* user_data,
+        std::string& out_text,
+        prt_perf_metrics_t& out_metrics
+    );
+
 private:
     bool maybe_evict_sliding_window(uint32_t needed_slots) noexcept;
 

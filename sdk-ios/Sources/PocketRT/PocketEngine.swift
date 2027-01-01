@@ -378,14 +378,18 @@ public final class PocketEngine: @unchecked Sendable {
         }
     }
 
-    /// General text / multimodal generation (set `continueConversation: true` for incremental multi-turn KV reuse!).
+    /// General text / multi-image multimodal generation (set `continueConversation: true` for incremental multi-turn KV reuse!).
     public func generate(
         prompt: String,
+        images: [CGImage] = [],
         maxNewTokens: UInt32 = 256,
         temperature: Float = 0.0,
         continueConversation: Bool = false
     ) async throws -> (text: String, metrics: PocketPerfMetrics) {
-        try await withCheckedThrowingContinuation { cont in
+        let rgbas: [(data: [UInt8], width: UInt32, height: UInt32)] = try images.map { cg in
+            (data: try Self.makeRGBABuffer(from: cg), width: UInt32(cg.width), height: UInt32(cg.height))
+        }
+        return try await withCheckedThrowingContinuation { cont in
             queue.async {
                 do {
                     let sess = try self.ensureSharedSessionLocked()
@@ -400,8 +404,13 @@ public final class PocketEngine: @unchecked Sendable {
                     var outLen: Int = 0
                     var cMetrics = prt_perf_metrics_t()
 
-                    let code = prompt.withCString { pCStr in
-                        prt_session_generate(sess, pCStr, nil, &opts, nil, nil, &outBuf, outBuf.count, &outLen, &cMetrics)
+                    let code = Self.withCImageViews(rgbas) { imgPtr, imgCount in
+                        prompt.withCString { pCStr in
+                            prt_session_generate_images(
+                                sess, pCStr, imgPtr, imgCount, &opts, nil, nil,
+                                &outBuf, outBuf.count, &outLen, &cMetrics
+                            )
+                        }
                     }
                     if code == PRT_OK {
                         cont.resume(returning: (String(cString: outBuf), PocketPerfMetrics(cMetrics)))
@@ -413,6 +422,34 @@ public final class PocketEngine: @unchecked Sendable {
                 }
             }
         }
+    }
+
+    private static func withCImageViews<R>(
+        _ rgbas: [(data: [UInt8], width: UInt32, height: UInt32)],
+        _ body: (UnsafePointer<prt_image_view_t>?, Int) -> R
+    ) -> R {
+        if rgbas.isEmpty {
+            return body(nil, 0)
+        }
+        var views = [prt_image_view_t](repeating: prt_image_view_t(), count: rgbas.count)
+        func pin(_ idx: Int) -> R {
+            if idx == rgbas.count {
+                return views.withUnsafeBufferPointer { buf in
+                    body(buf.baseAddress, buf.count)
+                }
+            }
+            return rgbas[idx].data.withUnsafeBytes { raw in
+                var v = prt_image_view_t()
+                v.format = PRT_PIXEL_RGBA8888
+                v.width = rgbas[idx].width
+                v.height = rgbas[idx].height
+                v.stride_bytes = rgbas[idx].width * 4
+                v.plane0_data = raw.bindMemory(to: UInt8.self).baseAddress
+                views[idx] = v
+                return pin(idx + 1)
+            }
+        }
+        return pin(0)
     }
 
     /// Token-by-token streaming text generation via Swift Concurrency `AsyncThrowingStream`.

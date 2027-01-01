@@ -1785,6 +1785,18 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
         const bool smol_bos = add_bos && (pre_s.compare(0, 12, "<|im_start|>") != 0);
         prefix_toks = tok.encode(pre_s, smol_bos);
         suffix_toks = tok.encode(suf_s, false);
+    } else if (num_visual_tokens > 0 && optional_visual_embeds != nullptr) {
+        std::string pre_s, suf_s;
+        if (split_media_placeholder(prompt_str, pre_s, suf_s)) {
+            if (!pre_s.empty()) {
+                prefix_toks = tok.encode(pre_s, add_bos);
+                suffix_toks = tok.encode(suf_s, false);
+            } else {
+                suffix_toks = tok.encode(suf_s, add_bos);
+            }
+        } else {
+            suffix_toks = tok.encode(prompt_str, add_bos);
+        }
     } else if (lcp_reused) {
         suffix_toks = std::move(lcp_suffix_toks);
     } else {
@@ -2728,6 +2740,272 @@ prt_status_t SessionImpl::generate(
         out_metrics,
         (canvas.projector != VisionProjectorType::None || canvas.is_minicpmv47_canvas) ? &canvas : nullptr
     );
+    engine_.record_session_mem_telemetry(kv_cache_.committed_bytes(), arena_.peak_used(), arena_.capacity());
+    return st;
+}
+
+prt_status_t SessionImpl::generate_images(
+    const char* prompt_utf8,
+    const prt_image_view_t* images,
+    size_t num_images,
+    const prt_generation_options_t& opts,
+    bool is_tool_catalog_schema,
+    prt_token_callback_fn callback,
+    void* user_data,
+    std::string& out_text,
+    prt_perf_metrics_t& out_metrics
+) {
+    if (num_images > 0 && !images) return PRT_ERR_INVALID_ARGUMENT;
+    if (num_images <= 1) {
+        return generate(
+            prompt_utf8,
+            num_images == 1 ? &images[0] : nullptr,
+            opts,
+            is_tool_catalog_schema,
+            callback,
+            user_data,
+            out_text,
+            out_metrics
+        );
+    }
+
+    std::memset(&out_metrics, 0, sizeof(out_metrics));
+    if (is_cancelled()) return PRT_ERR_CANCELLED;
+    const auto& hp = engine_.hparams();
+    if (!hp.has_vision) return PRT_ERR_INVALID_ARGUMENT;
+
+    struct EncodedImg {
+        std::vector<float> embeds;
+        VisualCanvasInfo canvas;
+        uint32_t n_toks = 0;
+    };
+    std::vector<EncodedImg> enc(num_images);
+    for (size_t i = 0; i < num_images; ++i) {
+        uint32_t pt = 0, pc = 0;
+        double pp_ms = 0.0, enc_ms = 0.0;
+        prt_status_t vst = engine_.encode_image(
+            images[i], arena_, enc[i].embeds, enc[i].n_toks, pt, pc, pp_ms, enc_ms, &enc[i].canvas
+        );
+        if (vst != PRT_OK) return vst;
+        if (is_cancelled()) return PRT_ERR_CANCELLED;
+        out_metrics.visual_patches_total += pt;
+        out_metrics.visual_patches_cached += pc;
+        out_metrics.vision_preprocess_ms += pp_ms;
+        out_metrics.vision_encode_ms += enc_ms;
+    }
+
+    if (!opts.continue_conversation) {
+        reset(true);
+    }
+
+    // Split prompt along `<|image_pad|>`, `<__media__>`, or `<image>` markers; if fewer markers exist
+    // than `num_images`, synthesize sequential `<image>` slots at the user turn start.
+    std::string raw_prompt = prompt_utf8 ? prompt_utf8 : "";
+    std::vector<std::string> segs;
+    {
+        size_t pos = 0;
+        while (segs.size() < num_images) {
+            size_t best_p = std::string::npos;
+            size_t best_l = 0;
+            for (const char* marker : {"<|image_pad|>", "<__media__>", "<image>"}) {
+                const size_t mp = raw_prompt.find(marker, pos);
+                if (mp != std::string::npos && (best_p == std::string::npos || mp < best_p)) {
+                    best_p = mp;
+                    best_l = std::strlen(marker);
+                }
+            }
+            if (best_p == std::string::npos) break;
+            segs.push_back(raw_prompt.substr(pos, best_p - pos));
+            pos = best_p + best_l;
+        }
+        segs.push_back(raw_prompt.substr(pos));
+    }
+    if (segs.size() < num_images + 1) {
+        // Insert missing image slots right after user header (or at start of prompt)
+        const std::string tail = segs.back();
+        segs.pop_back();
+        if (segs.empty()) {
+            const std::string uhdr = "<|im_start|>user\n";
+            const size_t up = tail.find(uhdr);
+            if (up != std::string::npos) {
+                segs.push_back(tail.substr(0, up + uhdr.size()));
+                while (segs.size() < num_images) segs.emplace_back("\n");
+                segs.push_back("\n" + tail.substr(up + uhdr.size()));
+            } else {
+                segs.emplace_back("");
+                while (segs.size() < num_images) segs.emplace_back("\n");
+                segs.push_back(tail);
+            }
+        } else {
+            while (segs.size() < num_images) segs.emplace_back("\n");
+            segs.push_back(tail);
+        }
+    }
+
+    const auto& tok = engine_.tokenizer();
+    const VisionProjectorType vproj = enc[0].canvas.projector;
+    const bool is_mcpm47  = (vproj == VisionProjectorType::MiniCPMV47) || enc[0].canvas.is_minicpmv47_canvas;
+    const bool is_qwen3vl = (vproj == VisionProjectorType::Qwen3VL);
+    const bool is_lfm2    = (vproj == VisionProjectorType::LFM2);
+    const bool is_idefics = (vproj == VisionProjectorType::Idefics3);
+
+    uint32_t acc_prompt_toks = 0;
+    uint32_t acc_vis_toks = 0;
+    double acc_prefill_ms = 0.0;
+
+    // Prefill images 0 .. num_images - 2 sequentially into KV cache with exact model-native tags & IMRoPE
+    for (size_t i = 0; i + 1 < num_images; ++i) {
+        auto t0 = Clock::now();
+        const bool first_seg = (i == 0) && (kv_cache_.current_len() == 0);
+        std::string pre = segs[i];
+        std::string post;
+        if (is_mcpm47) {
+            pre += "<image_id>" + std::to_string(i) + "</image_id><image>";
+        } else if (is_qwen3vl) {
+            if (pre.find("<|vision_start|>") == std::string::npos) pre += "<|vision_start|>";
+            post = "<|vision_end|>";
+        } else if (is_lfm2) {
+            if (pre.find("<|image_start|>") == std::string::npos) pre += "<|image_start|>";
+            post = "<|image_end|>";
+        } else if (is_idefics) {
+            if (i == 0 && raw_prompt.find("User:") == std::string::npos && pre.find("User:") == std::string::npos) {
+                pre = "User:" + pre;
+            }
+            pre += "<fake_token_around_image><global-img>";
+            post = "<fake_token_around_image>";
+        }
+
+        const bool add_bos = tok.should_add_bos() && first_seg &&
+                             !(is_idefics && pre.compare(0, 12, "<|im_start|>") == 0);
+        std::vector<uint32_t> pre_toks = pre.empty() && !add_bos ? std::vector<uint32_t>{} : tok.encode(pre, add_bos);
+        std::vector<uint32_t> post_toks = post.empty() ? std::vector<uint32_t>{} : tok.encode(post, false);
+
+        const uint32_t n_vis = enc[i].n_toks;
+        const uint32_t span_len = static_cast<uint32_t>(pre_toks.size()) + n_vis + static_cast<uint32_t>(post_toks.size());
+        if (kv_cache_.current_len() + span_len >= kv_cache_.max_seq_len() &&
+            engine_.config().sliding_window_sink_tokens == 0) {
+            return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+        }
+
+        std::vector<float> span_embeds(static_cast<size_t>(span_len) * hp.hidden_dim);
+        std::vector<int32_t> span_pos_4d;
+        uint32_t rope_pos = kv_cache_.current_rope_pos();
+        const uint32_t vis_off_in_span = static_cast<uint32_t>(pre_toks.size());
+
+        size_t cur = 0;
+        if (!pre_toks.empty()) {
+            engine_.embed_tokens(pre_toks.data(), static_cast<uint32_t>(pre_toks.size()), span_embeds.data());
+            cur += pre_toks.size();
+        }
+        if (n_vis > 0) {
+            std::memcpy(span_embeds.data() + cur * hp.hidden_dim, enc[i].embeds.data(),
+                        static_cast<size_t>(n_vis) * hp.hidden_dim * sizeof(float));
+            cur += n_vis;
+        }
+        if (!post_toks.empty()) {
+            engine_.embed_tokens(post_toks.data(), static_cast<uint32_t>(post_toks.size()),
+                                 span_embeds.data() + cur * hp.hidden_dim);
+            cur += post_toks.size();
+        }
+
+        if (is_mcpm47 || is_qwen3vl) {
+            span_pos_4d.reserve(static_cast<size_t>(span_len) * 4);
+            for (size_t t = 0; t < pre_toks.size(); ++t) {
+                const int32_t p = static_cast<int32_t>(rope_pos++);
+                span_pos_4d.insert(span_pos_4d.end(), {p, p, p, 0});
+            }
+            if (is_mcpm47) {
+                rope_pos += build_minicpmv47_canvas_positions(
+                    enc[i].canvas, rope_pos, hp.rope_section_order_zyxt, span_pos_4d
+                );
+            } else {
+                const uint32_t tw = enc[i].canvas.ref_nx, th = enc[i].canvas.ref_ny;
+                const int32_t p0 = static_cast<int32_t>(rope_pos);
+                for (uint32_t r = 0; r < th; ++r) {
+                    for (uint32_t c = 0; c < tw; ++c) {
+                        span_pos_4d.insert(span_pos_4d.end(), {p0, p0 + static_cast<int32_t>(r), p0 + static_cast<int32_t>(c), 0});
+                    }
+                }
+                rope_pos += std::max(tw, th);
+            }
+            for (size_t t = 0; t < post_toks.size(); ++t) {
+                const int32_t p = static_cast<int32_t>(rope_pos++);
+                span_pos_4d.insert(span_pos_4d.end(), {p, p, p, 0});
+            }
+        } else {
+            rope_pos += span_len;
+        }
+
+        const bool has_ds = (is_qwen3vl && enc[i].canvas.n_deepstack_layers > 0 && !enc[i].canvas.deepstack_embeds.empty());
+        const uint32_t chunk_lim = std::max(1u, prefill_chunk_limit_);
+        for (uint32_t off = 0; off < span_len; off += chunk_lim) {
+            if (is_cancelled()) return PRT_ERR_CANCELLED;
+            const uint32_t cnt = std::min(chunk_lim, span_len - off);
+            if (kv_cache_.current_len() + cnt > kv_cache_.max_seq_len() && !maybe_evict_sliding_window(cnt)) {
+                return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+            }
+            const int32_t* pos_ptr = span_pos_4d.empty() ? nullptr : (span_pos_4d.data() + static_cast<size_t>(off) * 4);
+            DeepStackBatchView ds_view {};
+            const DeepStackBatchView* ds_ptr = nullptr;
+            if (has_ds) {
+                const uint32_t ov_lo = std::max(off, vis_off_in_span);
+                const uint32_t ov_hi = std::min(off + cnt, vis_off_in_span + n_vis);
+                if (ov_lo < ov_hi) {
+                    const uint32_t vidx = ov_lo - vis_off_in_span;
+                    ds_view.data = enc[i].canvas.deepstack_embeds.data() +
+                                   static_cast<size_t>(vidx) * enc[i].canvas.n_deepstack_layers * hp.hidden_dim;
+                    ds_view.batch_offset = ov_lo - off;
+                    ds_view.count = ov_hi - ov_lo;
+                    ds_view.n_layers = enc[i].canvas.n_deepstack_layers;
+                    ds_ptr = &ds_view;
+                }
+            }
+            prt_status_t fst = engine_.forward_llm_embeddings(
+                span_embeds.data() + static_cast<size_t>(off) * hp.hidden_dim,
+                cnt, kv_cache_.current_len(), kv_cache_, arena_, /*out_last_logits=*/nullptr,
+                pos_ptr, nullptr, 0u, ds_ptr
+            );
+            if (fst != PRT_OK) return fst;
+        }
+        kv_cache_.set_rope_pos(rope_pos);
+        cached_tokens_.clear();
+        acc_prompt_toks += static_cast<uint32_t>(pre_toks.size() + post_toks.size());
+        acc_vis_toks += n_vis;
+        acc_prefill_ms += elapsed_ms(t0, Clock::now());
+    }
+
+    // Hand the final image (N - 1) and remaining prompt tail into generate_with_preencoded_vision
+    const size_t last_idx = num_images - 1;
+    std::string final_seg = segs[last_idx];
+    if (is_mcpm47) {
+        final_seg += "<image_id>" + std::to_string(last_idx) + "</image_id><image>" + segs[num_images];
+    } else {
+        final_seg += "<image>" + segs[num_images];
+    }
+    if (is_idefics && segs[num_images].find("Assistant:") == std::string::npos &&
+        raw_prompt.find("Assistant:") == std::string::npos) {
+        final_seg += "<end_of_utterance>\nAssistant:";
+    }
+
+    prt_generation_options_t cont_opts = opts;
+    cont_opts.continue_conversation = true;
+    const prt_status_t st = generate_with_preencoded_vision(
+        final_seg.c_str(),
+        enc[last_idx].n_toks > 0 ? enc[last_idx].embeds.data() : nullptr,
+        enc[last_idx].n_toks,
+        cont_opts,
+        is_tool_catalog_schema,
+        callback,
+        user_data,
+        out_text,
+        out_metrics,
+        (enc[last_idx].canvas.projector != VisionProjectorType::None || enc[last_idx].canvas.is_minicpmv47_canvas)
+            ? &enc[last_idx].canvas
+            : nullptr
+    );
+    out_metrics.prompt_tokens += acc_prompt_toks;
+    out_metrics.visual_tokens += acc_vis_toks;
+    out_metrics.prefill_ms += acc_prefill_ms;
     engine_.record_session_mem_telemetry(kv_cache_.committed_bytes(), arena_.peak_used(), arena_.capacity());
     return st;
 }

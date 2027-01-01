@@ -194,6 +194,17 @@ internal object PocketNative {
         callback: TokenCallback?,
         outMetrics: DoubleArray
     ): String?
+    @JvmStatic external fun nativeGenerateBitmaps(
+        engineHandle: Long,
+        sessionHandle: Long,
+        bitmaps: Array<Bitmap>?,
+        prompt: String,
+        maxNewTokens: Int,
+        temperature: Float,
+        continueConversation: Boolean,
+        callback: TokenCallback?,
+        outMetrics: DoubleArray
+    ): String?
     @JvmStatic external fun nativeExtractJsonBitmap(
         engineHandle: Long,
         sessionHandle: Long,
@@ -418,6 +429,28 @@ class PocketEngine(
             val text = PocketNative.nativeGenerateBitmap(
                 handle, sessionHandle, bitmap, prompt, maxNewTokens, temperature, continueConversation, rawMetrics
             ) ?: error("PocketRT nativeGenerateBitmap failed")
+            text to parseMetrics(rawMetrics)
+        }
+    }
+
+    /** Multi-image multimodal comparison & document Q&A (`bitmaps` interleaved at `<image>` placeholders or user turn start). */
+    suspend fun generateMultiImage(
+        prompt: String,
+        bitmaps: List<Bitmap>,
+        maxNewTokens: Int = 256,
+        temperature: Float = 0.0f,
+        continueConversation: Boolean = false
+    ): Pair<String, PocketPerfMetrics> = withContext(Dispatchers.Default) {
+        callMutex.withLock {
+            check(!closed.get() && handle != 0L && sessionHandle != 0L) { "PocketEngine is closed" }
+            PocketNative.nativeClearCancelSession(sessionHandle)
+            val rawMetrics = DoubleArray(13)
+            val arr = bitmaps.map {
+                if (it.config == Bitmap.Config.ARGB_8888) it else it.copy(Bitmap.Config.ARGB_8888, false)
+            }.toTypedArray()
+            val text = PocketNative.nativeGenerateBitmaps(
+                handle, sessionHandle, arr, prompt, maxNewTokens, temperature, continueConversation, null, rawMetrics
+            ) ?: error("PocketRT nativeGenerateBitmaps failed")
             text to parseMetrics(rawMetrics)
         }
     }

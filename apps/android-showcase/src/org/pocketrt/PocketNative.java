@@ -84,6 +84,16 @@ public final class PocketNative {
             boolean continueConversation,
             TokenCallback callback,
             double[] outMetrics);
+    public static native String nativeGenerateBitmaps(
+            long engineHandle,
+            long sessionHandle,
+            Bitmap[] bitmaps,
+            String prompt,
+            int maxNewTokens,
+            float temperature,
+            boolean continueConversation,
+            TokenCallback callback,
+            double[] outMetrics);
     public static native String nativeExtractJsonBitmap(
             long engineHandle,
             long sessionHandle,

@@ -130,26 +130,28 @@ struct LayerNormParamsHost { uint64_t w_off, b_off; uint32_t batch_m, dim; float
 struct VitQkvRope2DParamsHost { uint32_t n_tok, n_heads, head_dim, pos_w, merge, use_rope_2d; };
 struct VitAttnParamsHost { uint32_t n_tok, n_heads, head_dim; float scale; };
 
-static constexpr uint32_t kNumSpecTypes = 12u;
+static constexpr uint32_t kNumSpecTypes = 14u;
 static int tensor_type_to_slot(TensorType t) noexcept {
     switch (t) {
-        case TensorType::F32:  return 0;
-        case TensorType::F16:  return 1;
-        case TensorType::Q4_0: return 2;
-        case TensorType::Q8_0: return 3;
-        case TensorType::Q4_K: return 4;
-        case TensorType::Q6_K: return 5;
-        case TensorType::BF16: return 6;
-        case TensorType::Q4_1: return 7;
-        case TensorType::Q5_0: return 8;
-        case TensorType::Q5_K: return 9;
-        case TensorType::Q2_K: return 10;
-        case TensorType::Q3_K: return 11;
+        case TensorType::F32:    return 0;
+        case TensorType::F16:    return 1;
+        case TensorType::Q4_0:   return 2;
+        case TensorType::Q8_0:   return 3;
+        case TensorType::Q4_K:   return 4;
+        case TensorType::Q6_K:   return 5;
+        case TensorType::BF16:   return 6;
+        case TensorType::Q4_1:   return 7;
+        case TensorType::Q5_0:   return 8;
+        case TensorType::Q5_K:   return 9;
+        case TensorType::Q2_K:   return 10;
+        case TensorType::Q3_K:   return 11;
+        case TensorType::IQ4_NL: return 12;
+        case TensorType::IQ4_XS: return 13;
     }
     return -1;
 }
 static uint32_t slot_to_wt_code(int slot) noexcept {
-    static constexpr uint32_t kCodes[kNumSpecTypes] = { 0u, 1u, 2u, 8u, 12u, 14u, 30u, 3u, 6u, 13u, 10u, 11u };
+    static constexpr uint32_t kCodes[kNumSpecTypes] = { 0u, 1u, 2u, 8u, 12u, 14u, 30u, 3u, 6u, 13u, 10u, 11u, 20u, 23u };
     return (slot >= 0 && slot < int(kNumSpecTypes)) ? kCodes[slot] : 0u;
 }
 
@@ -547,6 +549,8 @@ public:
                 else if (sl == 9) { if (!get_q5_k_mv_pso(false) || !get_q5_k_mv_pso(true)) return false; }
                 else if (sl == 10) { if (!get_q2_k_mv_pso(false) || !get_q2_k_mv_pso(true)) return false; }
                 else if (sl == 11) { if (!get_q3_k_mv_pso(false) || !get_q3_k_mv_pso(true)) return false; }
+                else if (sl == 12) { if (!get_iq4_nl_mv_pso(false) || !get_iq4_nl_mv_pso(true)) return false; }
+                else if (sl == 13) { if (!get_iq4_xs_mv_pso(false) || !get_iq4_xs_mv_pso(true)) return false; }
                 else if (sl == 0 || sl == 1 || sl == 6) {
                     if (!get_float_mv_pso(sl, false) || !get_float_mv_pso(sl, true)) return false;
                 }
@@ -867,10 +871,12 @@ public:
                     else if (w.type == TensorType::Q8_0) pso = pso_q8_0_mv_[ri];
                     else if (w.type == TensorType::Q2_K) pso = pso_q2_k_mv_[ri];
                     else if (w.type == TensorType::Q3_K) pso = pso_q3_k_mv_[ri];
-                    else if (w.type == TensorType::Q4_K) pso = pso_q4_k_mv_[ri];
-                    else if (w.type == TensorType::Q5_K) pso = pso_q5_k_mv_[ri];
-                    else if (w.type == TensorType::Q6_K) pso = pso_q6_k_mv_[ri];
-                    else                                 pso = pso_float_mv_[ri][slot];
+                    else if (w.type == TensorType::Q4_K)   pso = pso_q4_k_mv_[ri];
+                    else if (w.type == TensorType::Q5_K)   pso = pso_q5_k_mv_[ri];
+                    else if (w.type == TensorType::Q6_K)   pso = pso_q6_k_mv_[ri];
+                    else if (w.type == TensorType::IQ4_NL) pso = pso_iq4_nl_mv_[ri];
+                    else if (w.type == TensorType::IQ4_XS) pso = pso_iq4_xs_mv_[ri];
+                    else                                   pso = pso_float_mv_[ri][slot];
                     [enc setComputePipelineState:pso];
                     [enc setBuffer:graph_wbuf_    offset:0     atIndex:0];
                     [enc setBuffer:graph_scratch_ offset:x_off atIndex:1];
@@ -1817,10 +1823,12 @@ public:
                     else if (w.type == TensorType::Q8_0) pso = pso_q8_0_mv_[0];
                     else if (w.type == TensorType::Q2_K) pso = pso_q2_k_mv_[0];
                     else if (w.type == TensorType::Q3_K) pso = pso_q3_k_mv_[0];
-                    else if (w.type == TensorType::Q4_K) pso = pso_q4_k_mv_[0];
-                    else if (w.type == TensorType::Q5_K) pso = pso_q5_k_mv_[0];
-                    else if (w.type == TensorType::Q6_K) pso = pso_q6_k_mv_[0];
-                    else                                 pso = pso_float_mv_[0][slot];
+                    else if (w.type == TensorType::Q4_K)   pso = pso_q4_k_mv_[0];
+                    else if (w.type == TensorType::Q5_K)   pso = pso_q5_k_mv_[0];
+                    else if (w.type == TensorType::Q6_K)   pso = pso_q6_k_mv_[0];
+                    else if (w.type == TensorType::IQ4_NL) pso = pso_iq4_nl_mv_[0];
+                    else if (w.type == TensorType::IQ4_XS) pso = pso_iq4_xs_mv_[0];
+                    else                                   pso = pso_float_mv_[0][slot];
                     [enc setComputePipelineState:pso];
                     [enc setBuffer:graph_wbuf_    offset:0     atIndex:0];
                     [enc setBuffer:graph_scratch_ offset:x_off atIndex:1];
@@ -2261,9 +2269,11 @@ public:
                 case TensorType::Q8_0: return pso_q8_0_mv_[0];
                 case TensorType::Q2_K: return get_q2_k_mv_pso(false);
                 case TensorType::Q3_K: return get_q3_k_mv_pso(false);
-                case TensorType::Q4_K: return pso_q4_k_mv_[0];
-                case TensorType::Q5_K: return get_q5_k_mv_pso(false);
-                case TensorType::Q6_K: return pso_q6_k_mv_[0];
+                case TensorType::Q4_K:   return pso_q4_k_mv_[0];
+                case TensorType::Q5_K:   return get_q5_k_mv_pso(false);
+                case TensorType::Q6_K:   return pso_q6_k_mv_[0];
+                case TensorType::IQ4_NL: return get_iq4_nl_mv_pso(false);
+                case TensorType::IQ4_XS: return get_iq4_xs_mv_pso(false);
                 case TensorType::F16:
                 case TensorType::BF16:
                 case TensorType::F32:  return get_float_mv_pso(tensor_type_to_slot(t), false);
@@ -2685,10 +2695,12 @@ public:
                 else if (w_type == TensorType::Q8_0) pso = pso_q8_0_mv_[0];
                 else if (w_type == TensorType::Q2_K) pso = get_q2_k_mv_pso(false);
                 else if (w_type == TensorType::Q3_K) pso = get_q3_k_mv_pso(false);
-                else if (w_type == TensorType::Q4_K) pso = pso_q4_k_mv_[0];
-                else if (w_type == TensorType::Q5_K) pso = get_q5_k_mv_pso(false);
-                else if (w_type == TensorType::Q6_K) pso = pso_q6_k_mv_[0];
-                else                                 pso = get_float_mv_pso(slot, false);
+                else if (w_type == TensorType::Q4_K)   pso = pso_q4_k_mv_[0];
+                else if (w_type == TensorType::Q5_K)   pso = get_q5_k_mv_pso(false);
+                else if (w_type == TensorType::Q6_K)   pso = pso_q6_k_mv_[0];
+                else if (w_type == TensorType::IQ4_NL) pso = get_iq4_nl_mv_pso(false);
+                else if (w_type == TensorType::IQ4_XS) pso = get_iq4_xs_mv_pso(false);
+                else                                   pso = get_float_mv_pso(slot, false);
                 if (!pso) { fallback_->matmul(w_type, w_data, x, y, batch_m, out_dim, in_dim, scratch); return; }
                 [enc setComputePipelineState:pso];
                 [enc setBuffer:w_buf    offset:0 atIndex:0];
@@ -3025,6 +3037,8 @@ private:
     id<MTLComputePipelineState> get_q8_0_gu_rms() { if (!pso_q8_0_gu_[1]) pso_q8_0_gu_[1] = make_pso_rms(@"prt_q8_0_gate_up_swiglu", true); return pso_q8_0_gu_[1]; }
     id<MTLComputePipelineState> get_q2_k_mv_pso(bool rms) { int i = rms ? 1 : 0; if (!pso_q2_k_mv_[i]) pso_q2_k_mv_[i] = make_pso_rms(@"prt_q2_k_mv2", rms); return pso_q2_k_mv_[i]; }
     id<MTLComputePipelineState> get_q3_k_mv_pso(bool rms) { int i = rms ? 1 : 0; if (!pso_q3_k_mv_[i]) pso_q3_k_mv_[i] = make_pso_rms(@"prt_q3_k_mv2", rms); return pso_q3_k_mv_[i]; }
+    id<MTLComputePipelineState> get_iq4_nl_mv_pso(bool rms) { int i = rms ? 1 : 0; if (!pso_iq4_nl_mv_[i]) pso_iq4_nl_mv_[i] = make_pso_rms(@"prt_iq4_nl_mv2", rms); return pso_iq4_nl_mv_[i]; }
+    id<MTLComputePipelineState> get_iq4_xs_mv_pso(bool rms) { int i = rms ? 1 : 0; if (!pso_iq4_xs_mv_[i]) pso_iq4_xs_mv_[i] = make_pso_rms(@"prt_iq4_xs_mv2", rms); return pso_iq4_xs_mv_[i]; }
     id<MTLComputePipelineState> get_q4_k_mv_rms() { if (!pso_q4_k_mv_[1]) pso_q4_k_mv_[1] = make_pso_rms(@"prt_q4_k_mv2", true); return pso_q4_k_mv_[1]; }
     id<MTLComputePipelineState> get_q4_k_gu_rms() { if (!pso_q4_k_gu_[1]) pso_q4_k_gu_[1] = make_pso_rms(@"prt_q4_k_gate_up_swiglu", true); return pso_q4_k_gu_[1]; }
     id<MTLComputePipelineState> get_q5_k_mv_pso(bool rms) { int i = rms ? 1 : 0; if (!pso_q5_k_mv_[i]) pso_q5_k_mv_[i] = make_pso_rms(@"prt_q5_k_mv2", rms); return pso_q5_k_mv_[i]; }
@@ -3122,12 +3136,14 @@ private:
             case TensorType::Q4_0:
             case TensorType::Q4_1:
             case TensorType::Q5_0:
-            case TensorType::Q8_0: return (in_dim % 32u == 0);
+            case TensorType::Q8_0:
+            case TensorType::IQ4_NL: return (in_dim % 32u == 0);
             case TensorType::Q2_K:
             case TensorType::Q3_K:
             case TensorType::Q4_K:
             case TensorType::Q5_K:
-            case TensorType::Q6_K: return (in_dim % 256u == 0);
+            case TensorType::Q6_K:
+            case TensorType::IQ4_XS: return (in_dim % 256u == 0);
             case TensorType::F16:
             case TensorType::BF16:
             case TensorType::F32:  return true;
@@ -3192,8 +3208,10 @@ private:
     id<MTLComputePipelineState> pso_q5_0_mv_[2]  = { nil };
     id<MTLComputePipelineState> pso_q8_0_mv_[2]  = { nil };
     id<MTLComputePipelineState> pso_q8_0_gu_[2]  = { nil };
-    id<MTLComputePipelineState> pso_q2_k_mv_[2]  = { nil };
-    id<MTLComputePipelineState> pso_q3_k_mv_[2]  = { nil };
+    id<MTLComputePipelineState> pso_q2_k_mv_[2]   = { nil };
+    id<MTLComputePipelineState> pso_q3_k_mv_[2]   = { nil };
+    id<MTLComputePipelineState> pso_iq4_nl_mv_[2] = { nil };
+    id<MTLComputePipelineState> pso_iq4_xs_mv_[2] = { nil };
     id<MTLComputePipelineState> pso_q4_k_mv_[2]  = { nil };
     id<MTLComputePipelineState> pso_q4_k_gu_[2]  = { nil };
     id<MTLComputePipelineState> pso_q5_k_mv_[2]  = { nil };
