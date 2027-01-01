@@ -3187,6 +3187,155 @@ void test_iq4_quants_and_multi_image_vlm_oracle() {
 
 } // namespace
 
+// Exported mock QNN HTP plugin entrypoints resolved via `@self:<bin>` dlopen(nullptr) in Suite 20
+namespace {
+std::atomic<uint32_t> g_qnn_test_encode_calls{0};
+float g_qnn_test_gain = 1.0f;
+bool g_qnn_test_ready = false;
+} // namespace
+
+extern "C" PRT_API int prt_qnn_plugin_init(const char* context_bin_path) {
+    if (!context_bin_path || context_bin_path[0] == '\0') return -1;
+    FILE* f = std::fopen(context_bin_path, "rb");
+    if (!f) return -2;
+    uint8_t hdr[64] = {};
+    const size_t n = std::fread(hdr, 1, sizeof(hdr), f);
+    std::fclose(f);
+    if (n < 64 || std::memcmp(hdr, "PQNN", 4) != 0) return -3;
+    std::memcpy(&g_qnn_test_gain, hdr + 4, sizeof(float));
+    g_qnn_test_ready = true;
+    return 0;
+}
+
+extern "C" PRT_API int prt_qnn_plugin_encode(
+    const float* chw_rgb,
+    uint32_t image_size,
+    float* out_embeds,
+    uint32_t num_visual_tokens,
+    uint32_t llm_hidden_dim
+) {
+    if (!g_qnn_test_ready || !chw_rgb || !out_embeds || image_size == 0) return -1;
+    g_qnn_test_encode_calls.fetch_add(1, std::memory_order_relaxed);
+    if (g_qnn_test_gain < 0.0f) return -4; // simulate FastRPC DSP SSR fault
+    const size_t plane = static_cast<size_t>(image_size) * image_size;
+    for (uint32_t t = 0; t < num_visual_tokens; ++t) {
+        const size_t px = (static_cast<size_t>(t) * 13ULL) % plane;
+        const float v = (0.3f * chw_rgb[px] + 0.5f * chw_rgb[plane + px] + 0.2f * chw_rgb[2 * plane + px]) * g_qnn_test_gain;
+        float* row = out_embeds + static_cast<size_t>(t) * llm_hidden_dim;
+        for (uint32_t d = 0; d < llm_hidden_dim; ++d) {
+            row[d] = v * (0.05f + 0.01f * static_cast<float>(d & 7u));
+        }
+    }
+    return 0;
+}
+
+extern "C" PRT_API void prt_qnn_plugin_shutdown(void) {
+    g_qnn_test_ready = false;
+}
+
+namespace {
+
+void test_qnn_htp_bridge_and_hyperos_guard_oracle() {
+    std::printf("\n[Suite 20/20] Qualcomm QNN HTP Bridge, HyperOS NPU Budget Guard & DSP Circuit Breaker...\n");
+
+    register_qnn_htp_inproc_callbacks_for_test(&prt_qnn_plugin_init, &prt_qnn_plugin_encode, &prt_qnn_plugin_shutdown);
+
+    const std::string vlm_gguf = get_tmp_path("pocketrt_suite20_qnn.gguf");
+    const std::string valid_bin = get_tmp_path("pocketrt_suite20_valid.bin");
+    const std::string fault_bin = get_tmp_path("pocketrt_suite20_fault.bin");
+    const std::string huge_bin  = get_tmp_path("pocketrt_suite20_huge.bin");
+    CHECK(build_test_multimodal_gguf(vlm_gguf, "qwen3"), "Suite 20 VLM build failed");
+
+    auto write_mock_bin = [](const std::string& path, float gain, size_t total_bytes) {
+        std::vector<uint8_t> buf(std::max<size_t>(64, total_bytes), 0);
+        std::memcpy(buf.data(), "PQNN", 4);
+        std::memcpy(buf.data() + 4, &gain, sizeof(float));
+        FILE* f = std::fopen(path.c_str(), "wb");
+        if (f) {
+            std::fwrite(buf.data(), 1, buf.size(), f);
+            std::fclose(f);
+        }
+    };
+    write_mock_bin(valid_bin, 1.0f, 256);
+    write_mock_bin(fault_bin, -1.0f, 256);
+    write_mock_bin(huge_bin,  1.0f, 2 * 1024 * 1024); // 2 MB > POCKETRT_QNN_MAX_MB=1 guard!
+
+    // 1. HyperOS / OEM NPU mapping size guard rejects oversized .bin cleanly without crashing
+    ::setenv("POCKETRT_QNN_MAX_MB", "1", 1);
+    ::setenv("POCKETRT_QNN_SYNC_INIT", "1", 1);
+    {
+        const std::string huge_spec = "@inproc:" + huge_bin;
+        auto rejected = create_qnn_htp_plugin_accelerator(huge_spec.c_str());
+        CHECK(rejected == nullptr, "Expected HyperOS NPU budget guard to reject 2MB > 1MB context binary");
+    }
+    ::setenv("POCKETRT_QNN_MAX_MB", "900", 1);
+
+    // 2. End-to-End VLM offload via `@inproc:<valid.bin>` synchronous QNN HTP bridge (0 decode allocs)
+    std::vector<uint8_t> rgba(56 * 56 * 4, 160);
+    prt_image_view_t img {};
+    img.format = PRT_PIXEL_RGBA8888; img.width = 56; img.height = 56; img.stride_bytes = 56 * 4; img.plane0_data = rgba.data();
+    {
+        g_qnn_test_encode_calls.store(0);
+        const std::string ok_spec = "@inproc:" + valid_bin;
+        prt_engine_config_t cfg = prt_default_engine_config();
+        cfg.backend = PRT_BACKEND_KLEIDIAI_CPU;
+        cfg.vision_accel = PRT_VISION_ACCEL_QNN_HTP;
+        cfg.qnn_plugin_lib_path = ok_spec.c_str();
+        prt_engine_t* e = nullptr;
+        prt_session_t* s = nullptr;
+        CHECK(prt_engine_create(vlm_gguf.c_str(), &cfg, &e) == PRT_OK, "Suite 20 QNN engine create failed");
+        CHECK(prt_session_create(e, &s) == PRT_OK, "Suite 20 QNN session create failed");
+        DecodeAllocationTracker::reset_violations();
+        prt_generation_options_t opts = prt_default_generation_options();
+        opts.max_new_tokens = 8;
+        opts.temperature = 0.0f;
+        char out[256] = {};
+        size_t len = 0;
+        prt_perf_metrics_t m {};
+        if (e && s) {
+            CHECK(prt_session_generate(s, "Describe receipt", &img, &opts, nullptr, nullptr, out, sizeof(out), &len, &m) == PRT_OK,
+                  "Suite 20 QNN generate failed");
+            CHECK(g_qnn_test_encode_calls.load() == 1u, "Expected QNN HTP encode call=1, got %u", g_qnn_test_encode_calls.load());
+            prt_memory_stats_t ms {};
+            prt_engine_get_memory_stats(e, &ms);
+            CHECK(ms.decode_heap_alloc_count == 0, "Suite 20 QNN decode allocs=%llu",
+                  static_cast<unsigned long long>(ms.decode_heap_alloc_count));
+        }
+        prt_session_destroy(s);
+        prt_engine_destroy(e);
+        std::printf("  PASS QNN HTP Offload : slices_offloaded=%u | out=%zu B | Allocs=0\n",
+                    g_qnn_test_encode_calls.load(), len);
+    }
+
+    // 3. 2-Strike DSP SSR Fault Circuit Breaker -> seamless CPU/GPU ViT fallback with 0 crashes!
+    {
+        g_qnn_test_encode_calls.store(0);
+        const std::string bad_spec = "@inproc:" + fault_bin;
+        auto acc = create_qnn_htp_plugin_accelerator(bad_spec.c_str());
+        CHECK(acc != nullptr && acc->is_available(), "Suite 20 fault plugin init failed");
+        if (acc) {
+            std::vector<float> chw(3 * 56 * 56, 0.2f), emb(4 * 128, 0.0f);
+            CHECK(!acc->encode_fixed_slice(chw.data(), 56, emb.data(), 4, 128), "Strike 1 must return false");
+            CHECK(acc->is_available(), "Accelerator should stay available after 1 transient DSP fault");
+            CHECK(!acc->encode_fixed_slice(chw.data(), 56, emb.data(), 4, 128), "Strike 2 must return false");
+            CHECK(!acc->is_available(), "Circuit breaker must trip after 2 consecutive DSP faults");
+            CHECK(!acc->encode_fixed_slice(chw.data(), 56, emb.data(), 4, 128), "Post-trip call must short-circuit");
+            CHECK(g_qnn_test_encode_calls.load() == 2u, "Circuit breaker failed to short-circuit 3rd call");
+        }
+        std::printf("  PASS HyperOS & SSR   : oversized .bin blocked + 2-strike DSP circuit breaker verified\n");
+    }
+
+    register_qnn_htp_inproc_callbacks_for_test(nullptr, nullptr, nullptr);
+    ::unsetenv("POCKETRT_QNN_MAX_MB");
+    ::unsetenv("POCKETRT_QNN_SYNC_INIT");
+    ::unlink(vlm_gguf.c_str());
+    ::unlink(valid_bin.c_str());
+    ::unlink(fault_bin.c_str());
+    ::unlink(huge_bin.c_str());
+}
+
+} // namespace
+
 int main() {
     std::printf("=== PocketRT v%s Verification & Numerical Oracle Suite ===\n", prt_version_string());
     test_kernel_differential_oracle();
@@ -3208,9 +3357,10 @@ int main() {
     test_universal_model_architectures_oracle();
     test_on_device_rag_embeddings_oracle();
     test_iq4_quants_and_multi_image_vlm_oracle();
+    test_qnn_htp_bridge_and_hyperos_guard_oracle();
 
     if (g_failures == 0) {
-        std::printf("\nALL 19 POCKETRT ORACLE & RUNTIME SUITES PASSED (0 failures).\n");
+        std::printf("\nALL 20 POCKETRT ORACLE & RUNTIME SUITES PASSED (0 failures).\n");
         return 0;
     }
     std::fprintf(stderr, "\nFAILED with %d error(s).\n", g_failures);

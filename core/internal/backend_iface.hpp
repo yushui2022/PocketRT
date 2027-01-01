@@ -705,5 +705,10 @@ std::unique_ptr<ComputeBackend> create_vulkan_backend(ComputeBackend* cpu_fallba
 
 std::unique_ptr<VisionAccelerator> create_coreml_ane_accelerator(const char* mlmodelc_path);
 std::unique_ptr<VisionAccelerator> create_qnn_htp_plugin_accelerator(const char* plugin_so_path);
+void register_qnn_htp_inproc_callbacks_for_test(
+    int (*init_fn)(const char*),
+    int (*encode_fn)(const float*, uint32_t, float*, uint32_t, uint32_t),
+    void (*shutdown_fn)(void)
+) noexcept;
 
 } // namespace pocketrt
