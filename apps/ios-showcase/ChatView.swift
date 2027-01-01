@@ -9,8 +9,19 @@ private struct ChatMessageItem: Identifiable, Equatable {
     var modelName: String
     var attachedImage: UIImage?
     var tokPerSec: Double = 0
+    var prefillTokPerSec: Double = 0
+    var totalElapsedSec: Double = 0
+    var backendSummary: String = ""
+    var forwardSteps: UInt32 = 0
+    var specDrafted: UInt32 = 0
+    var specAccepted: UInt32 = 0
+    var visionEncodeMs: Double = 0
+    var peakMemoryMB: Double = 0
+    var contextUsedTokens: UInt32 = 0
+    var contextMaxTokens: UInt32 = 0
     var generatedTokens: UInt32 = 0
     var ttftMs: Double = 0
+    var streamStartedAt: Date = Date()
     var isStreaming: Bool = false
     var wasCancelled: Bool = false
 
@@ -20,6 +31,9 @@ private struct ChatMessageItem: Identifiable, Equatable {
         lhs.text == rhs.text &&
         lhs.modelName == rhs.modelName &&
         lhs.tokPerSec == rhs.tokPerSec &&
+        lhs.prefillTokPerSec == rhs.prefillTokPerSec &&
+        lhs.totalElapsedSec == rhs.totalElapsedSec &&
+        lhs.contextUsedTokens == rhs.contextUsedTokens &&
         lhs.generatedTokens == rhs.generatedTokens &&
         lhs.isStreaming == rhs.isStreaming &&
         lhs.wasCancelled == rhs.wasCancelled &&
@@ -62,6 +76,7 @@ struct ChatView: View {
                         welcomeView
                     } else {
                         LazyVStack(spacing: AppSpacing.s16) {
+                            hardwareChipBanner
                             ForEach(messages) { msg in
                                 messageRow(msg)
                                     .id(msg.id)
@@ -71,7 +86,7 @@ struct ChatView: View {
                                 .id("chat_bottom_anchor")
                         }
                         .padding(.horizontal, AppSpacing.s16)
-                        .padding(.vertical, AppSpacing.s16)
+                        .padding(.vertical, AppSpacing.s12)
                     }
                 }
                 .background(AppColors.bg)
@@ -230,9 +245,34 @@ struct ChatView: View {
         .background(AppColors.surface)
     }
 
+    private var hardwareChipBanner: some View {
+        let chipName = engine.gpuName.isEmpty ? engine.machineID : engine.gpuName
+        let kvMode = engine.activeKVLabel == "AUTO" ? "自适应 KV" : "\(engine.activeKVLabel) KV"
+        return HStack(spacing: 4) {
+            Text("当前芯片")
+                .foregroundColor(AppColors.onSurfaceVariant)
+            Text(chipName)
+                .fontWeight(.medium)
+                .foregroundColor(AppColors.primary)
+            Text("·")
+                .foregroundColor(AppColors.onSurfaceVariant)
+            Text(engine.activeAcceleratorShortLabel)
+                .fontWeight(.medium)
+                .foregroundColor(AppColors.success)
+            Text("· \(kvMode) 混合推理")
+                .foregroundColor(AppColors.onSurfaceVariant)
+        }
+        .font(AppType.caption)
+        .lineLimit(1)
+        .frame(maxWidth: .infinity, alignment: .center)
+        .padding(.vertical, AppSpacing.s4)
+    }
+
     private var welcomeView: some View {
         VStack(spacing: AppSpacing.s24) {
-            Spacer(minLength: AppSpacing.s32)
+            hardwareChipBanner
+                .padding(.top, AppSpacing.s8)
+            Spacer(minLength: AppSpacing.s16)
 
             VStack(spacing: AppSpacing.s12) {
                 AppBrandLogo(size: 48)
@@ -329,24 +369,8 @@ struct ChatView: View {
                     Text(msg.modelName)
                         .font(AppType.caption)
                         .foregroundColor(AppColors.onSurfaceVariant)
+                        .lineLimit(1)
                     Spacer()
-                    if !msg.isStreaming && !parsed.answer.isEmpty {
-                        Button {
-                            UIPasteboard.general.string = parsed.answer
-                            copiedMessageID = msg.id
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) {
-                                if copiedMessageID == msg.id { copiedMessageID = nil }
-                            }
-                        } label: {
-                            HStack(spacing: AppSpacing.s4) {
-                                Image(systemName: copiedMessageID == msg.id ? "checkmark" : "doc.on.doc")
-                                    .font(.system(size: 11, weight: .medium))
-                                Text(copiedMessageID == msg.id ? "Copied" : "Copy")
-                                    .font(AppType.caption)
-                            }
-                            .foregroundColor(copiedMessageID == msg.id ? AppColors.success : AppColors.onSurfaceVariant)
-                        }
-                    }
                 }
 
                 VStack(alignment: .leading, spacing: AppSpacing.s12) {
@@ -387,17 +411,107 @@ struct ChatView: View {
                         .stroke(AppColors.outline, lineWidth: 1)
                 )
 
-                if !msg.isStreaming && msg.generatedTokens > 0 {
-                    Text(msg.wasCancelled
-                         ? "Stopped · \(msg.generatedTokens) tok"
-                         : String(format: "%.1f tok/s · %u tok · %.0f ms TTFT", msg.tokPerSec, msg.generatedTokens, msg.ttftMs))
-                        .font(Font.system(size: 12, weight: .regular).monospacedDigit())
-                        .foregroundColor(AppColors.onSurfaceVariant)
-                        .padding(.leading, AppSpacing.s4)
+                if msg.isStreaming {
+                    TimelineView(.periodic(from: msg.streamStartedAt, by: 0.2)) { timeline in
+                        let elapsed = max(0.0, timeline.date.timeIntervalSince(msg.streamStartedAt))
+                        let ctxStr = engine.maxContextTokens > 0
+                            ? " · 上下文 \(EngineManager.formatContextUsage(used: engine.currentContextTokens, maxTokens: engine.maxContextTokens))"
+                            : ""
+                        Text(String(format: "正在本地推理 · 已用 %.1fs%@", elapsed, ctxStr))
+                            .font(Font.system(size: 12, weight: .regular).monospacedDigit())
+                            .foregroundColor(AppColors.onSurfaceVariant)
+                            .padding(.leading, AppSpacing.s4)
+                    }
+                } else if msg.generatedTokens > 0 {
+                    assistantTelemetryFooter(msg, cleanAnswer: parsed.answer)
                 }
             }
             .padding(.trailing, AppSpacing.s16)
         }
+    }
+
+    @ViewBuilder
+    private func assistantTelemetryFooter(_ msg: ChatMessageItem, cleanAnswer: String) -> some View {
+        let monoFont = Font.system(size: 12, weight: .regular).monospacedDigit()
+        let line1: String = {
+            if msg.wasCancelled {
+                return String(format: "已终止 · Decode %.1f tok/s · 已生成 %u tok", msg.tokPerSec, msg.generatedTokens)
+            }
+            if msg.prefillTokPerSec > 0 || msg.totalElapsedSec > 0 {
+                let preStr = msg.prefillTokPerSec > 0 ? String(format: "Prefill %.1f tok/s · ", msg.prefillTokPerSec) : ""
+                let totStr = msg.totalElapsedSec > 0 ? String(format: " · 总耗时 %.1fs", msg.totalElapsedSec) : ""
+                return preStr + String(format: "Decode %.1f tok/s", msg.tokPerSec) + totStr
+            }
+            return String(format: "Decode %.1f tok/s · %u tok · 首字 %.0f ms", msg.tokPerSec, msg.generatedTokens, msg.ttftMs)
+        }()
+
+        let line2: String = {
+            let be = msg.backendSummary.isEmpty ? engine.activeExecutionSummary : msg.backendSummary
+            let steps = msg.forwardSteps > 0 ? msg.forwardSteps : msg.generatedTokens
+            var s = "\(be) · 成功执行 \(steps) 步算子"
+            if msg.specAccepted > 0 && msg.specDrafted > 0 {
+                s += " · 投机 \(msg.specAccepted)/\(msg.specDrafted)"
+            }
+            if msg.visionEncodeMs > 0.5 {
+                s += String(format: " · 视觉 %.0fms", msg.visionEncodeMs)
+            }
+            return s
+        }()
+
+        let line3: String = {
+            let memMB = msg.peakMemoryMB > 0 ? msg.peakMemoryMB : engine.dirtyRamMB
+            let usedCtx = msg.contextUsedTokens > 0 ? msg.contextUsedTokens : engine.currentContextTokens
+            let maxCtx = msg.contextMaxTokens > 0 ? msg.contextMaxTokens : engine.maxContextTokens
+            let memPart = "峰值内存 \(EngineManager.formatMemoryFootprint(memMB))"
+            if maxCtx > 0 {
+                return "\(memPart) · 上下文 \(EngineManager.formatContextUsage(used: usedCtx, maxTokens: maxCtx))"
+            }
+            return "\(memPart) · 生成 \(msg.generatedTokens) tok"
+        }()
+
+        VStack(alignment: .leading, spacing: 3) {
+            Text(line1)
+                .font(monoFont)
+                .foregroundColor(AppColors.onSurfaceVariant)
+            Text(line2)
+                .font(monoFont)
+                .foregroundColor(AppColors.onSurfaceVariant)
+            Text(line3)
+                .font(monoFont)
+                .foregroundColor(AppColors.onSurfaceVariant)
+
+            if !cleanAnswer.isEmpty {
+                HStack(spacing: AppSpacing.s16) {
+                    Button {
+                        UIPasteboard.general.string = cleanAnswer
+                        copiedMessageID = msg.id
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) {
+                            if copiedMessageID == msg.id { copiedMessageID = nil }
+                        }
+                    } label: {
+                        HStack(spacing: AppSpacing.s4) {
+                            Image(systemName: copiedMessageID == msg.id ? "checkmark" : "doc.on.doc")
+                                .font(.system(size: 12, weight: .medium))
+                            Text(copiedMessageID == msg.id ? "已复制" : "复制回复")
+                                .font(AppType.caption)
+                        }
+                        .foregroundColor(copiedMessageID == msg.id ? AppColors.success : AppColors.primary)
+                    }
+
+                    ShareLink(item: cleanAnswer) {
+                        HStack(spacing: AppSpacing.s4) {
+                            Image(systemName: "square.and.arrow.up")
+                                .font(.system(size: 12, weight: .medium))
+                            Text("分享")
+                                .font(AppType.caption)
+                        }
+                        .foregroundColor(AppColors.primary)
+                    }
+                }
+                .padding(.top, AppSpacing.s4)
+            }
+        }
+        .padding(.leading, AppSpacing.s4)
     }
 
     private var composerDock: some View {
@@ -535,6 +649,16 @@ struct ChatView: View {
                 modelName: pm.modelName,
                 attachedImage: nil,
                 tokPerSec: pm.tokPerSec,
+                prefillTokPerSec: pm.prefillTokPerSec,
+                totalElapsedSec: pm.totalElapsedSec,
+                backendSummary: pm.backendSummary,
+                forwardSteps: pm.forwardSteps,
+                specDrafted: pm.specDrafted,
+                specAccepted: pm.specAccepted,
+                visionEncodeMs: pm.visionEncodeMs,
+                peakMemoryMB: pm.peakMemoryMB,
+                contextUsedTokens: pm.contextUsedTokens,
+                contextMaxTokens: pm.contextMaxTokens,
                 generatedTokens: pm.generatedTokens,
                 ttftMs: pm.ttftMs,
                 isStreaming: false,
@@ -553,7 +677,17 @@ struct ChatView: View {
                 tokPerSec: m.tokPerSec,
                 generatedTokens: m.generatedTokens,
                 ttftMs: m.ttftMs,
-                wasCancelled: m.wasCancelled
+                wasCancelled: m.wasCancelled,
+                prefillTokPerSec: m.prefillTokPerSec,
+                totalElapsedSec: m.totalElapsedSec,
+                backendSummary: m.backendSummary,
+                forwardSteps: m.forwardSteps,
+                specDrafted: m.specDrafted,
+                specAccepted: m.specAccepted,
+                visionEncodeMs: m.visionEncodeMs,
+                peakMemoryMB: m.peakMemoryMB,
+                contextUsedTokens: m.contextUsedTokens,
+                contextMaxTokens: m.contextMaxTokens
             )
         }
         store.updateSession(
@@ -611,12 +745,15 @@ struct ChatView: View {
             attachedImage: img
         )
         let assistantID = UUID()
+        let speakerTitle = engine.formattedSpeakerTitle(for: model)
+        let sendStartedAt = Date()
         let placeholder = ChatMessageItem(
             id: assistantID,
             isUser: false,
             text: "",
-            modelName: model.displayName,
+            modelName: speakerTitle,
             attachedImage: nil,
+            streamStartedAt: sendStartedAt,
             isStreaming: true
         )
         messages.append(userMsg)
@@ -679,10 +816,26 @@ struct ChatView: View {
             if store.activeSessionID == targetSessionID,
                let idx = messages.firstIndex(where: { $0.id == assistantID }) {
                 let finalBody = res.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                let tel = res.telemetry
+                let prefillTps = (tel.prefillMs > 0 && tel.promptTokens > 0)
+                    ? (Double(tel.promptTokens) / (tel.prefillMs / 1000.0))
+                    : 0.0
+                let measuredSec = (tel.visionPreprocessMs + tel.visionEncodeMs + tel.prefillMs + tel.decodeMs) / 1000.0
+                let wallSec = max(0.05, Date().timeIntervalSince(sendStartedAt))
                 messages[idx].text = finalBody.isEmpty ? (engine.streamedText.isEmpty ? "(No output)" : engine.streamedText) : finalBody
-                messages[idx].tokPerSec = res.telemetry.effectiveTokPerSec
-                messages[idx].generatedTokens = res.telemetry.generatedTokens
-                messages[idx].ttftMs = res.telemetry.ttftMs
+                messages[idx].tokPerSec = tel.effectiveTokPerSec
+                messages[idx].prefillTokPerSec = prefillTps
+                messages[idx].totalElapsedSec = measuredSec > 0.01 ? measuredSec : wallSec
+                messages[idx].backendSummary = tel.usedANE ? "CPU + Metal GPU + 16核 ANE" : "CPU + Metal Unified GPU"
+                messages[idx].forwardSteps = tel.forwardSteps
+                messages[idx].specDrafted = tel.specDrafted
+                messages[idx].specAccepted = tel.specAccepted
+                messages[idx].visionEncodeMs = tel.visionPreprocessMs + tel.visionEncodeMs
+                messages[idx].peakMemoryMB = max(tel.dirtyRamMB, engine.dirtyRamMB)
+                messages[idx].contextUsedTokens = tel.contextUsedTokens > 0 ? tel.contextUsedTokens : engine.currentContextTokens
+                messages[idx].contextMaxTokens = tel.contextMaxTokens > 0 ? tel.contextMaxTokens : engine.maxContextTokens
+                messages[idx].generatedTokens = tel.generatedTokens
+                messages[idx].ttftMs = tel.ttftMs
                 messages[idx].isStreaming = false
                 messages[idx].wasCancelled = engine.statusLine.contains("Cancelled")
                 persistCurrentMessages(for: targetSessionID, modelName: model.displayName)

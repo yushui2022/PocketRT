@@ -9,6 +9,78 @@ struct PersistedChatMessage: Codable, Identifiable, Equatable {
     var generatedTokens: UInt32
     var ttftMs: Double
     var wasCancelled: Bool
+    var prefillTokPerSec: Double = 0
+    var totalElapsedSec: Double = 0
+    var backendSummary: String = ""
+    var forwardSteps: UInt32 = 0
+    var specDrafted: UInt32 = 0
+    var specAccepted: UInt32 = 0
+    var visionEncodeMs: Double = 0
+    var peakMemoryMB: Double = 0
+    var contextUsedTokens: UInt32 = 0
+    var contextMaxTokens: UInt32 = 0
+
+    init(
+        id: UUID,
+        isUser: Bool,
+        text: String,
+        modelName: String,
+        tokPerSec: Double,
+        generatedTokens: UInt32,
+        ttftMs: Double,
+        wasCancelled: Bool,
+        prefillTokPerSec: Double = 0,
+        totalElapsedSec: Double = 0,
+        backendSummary: String = "",
+        forwardSteps: UInt32 = 0,
+        specDrafted: UInt32 = 0,
+        specAccepted: UInt32 = 0,
+        visionEncodeMs: Double = 0,
+        peakMemoryMB: Double = 0,
+        contextUsedTokens: UInt32 = 0,
+        contextMaxTokens: UInt32 = 0
+    ) {
+        self.id = id
+        self.isUser = isUser
+        self.text = text
+        self.modelName = modelName
+        self.tokPerSec = tokPerSec
+        self.generatedTokens = generatedTokens
+        self.ttftMs = ttftMs
+        self.wasCancelled = wasCancelled
+        self.prefillTokPerSec = prefillTokPerSec
+        self.totalElapsedSec = totalElapsedSec
+        self.backendSummary = backendSummary
+        self.forwardSteps = forwardSteps
+        self.specDrafted = specDrafted
+        self.specAccepted = specAccepted
+        self.visionEncodeMs = visionEncodeMs
+        self.peakMemoryMB = peakMemoryMB
+        self.contextUsedTokens = contextUsedTokens
+        self.contextMaxTokens = contextMaxTokens
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        isUser = try c.decode(Bool.self, forKey: .isUser)
+        text = try c.decode(String.self, forKey: .text)
+        modelName = try c.decode(String.self, forKey: .modelName)
+        tokPerSec = try c.decodeIfPresent(Double.self, forKey: .tokPerSec) ?? 0
+        generatedTokens = try c.decodeIfPresent(UInt32.self, forKey: .generatedTokens) ?? 0
+        ttftMs = try c.decodeIfPresent(Double.self, forKey: .ttftMs) ?? 0
+        wasCancelled = try c.decodeIfPresent(Bool.self, forKey: .wasCancelled) ?? false
+        prefillTokPerSec = try c.decodeIfPresent(Double.self, forKey: .prefillTokPerSec) ?? 0
+        totalElapsedSec = try c.decodeIfPresent(Double.self, forKey: .totalElapsedSec) ?? 0
+        backendSummary = try c.decodeIfPresent(String.self, forKey: .backendSummary) ?? ""
+        forwardSteps = try c.decodeIfPresent(UInt32.self, forKey: .forwardSteps) ?? 0
+        specDrafted = try c.decodeIfPresent(UInt32.self, forKey: .specDrafted) ?? 0
+        specAccepted = try c.decodeIfPresent(UInt32.self, forKey: .specAccepted) ?? 0
+        visionEncodeMs = try c.decodeIfPresent(Double.self, forKey: .visionEncodeMs) ?? 0
+        peakMemoryMB = try c.decodeIfPresent(Double.self, forKey: .peakMemoryMB) ?? 0
+        contextUsedTokens = try c.decodeIfPresent(UInt32.self, forKey: .contextUsedTokens) ?? 0
+        contextMaxTokens = try c.decodeIfPresent(UInt32.self, forKey: .contextMaxTokens) ?? 0
+    }
 }
 
 struct ChatSessionRecord: Codable, Identifiable, Equatable {
