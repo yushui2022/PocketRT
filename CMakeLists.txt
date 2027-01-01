@@ -139,6 +139,7 @@ if((POCKETRT_BUILD_TESTS AND NOT IOS AND NOT ANDROID) OR (ANDROID AND POCKETRT_B
     if(ANDROID)
         target_link_options(test_oracle_and_runtime PRIVATE "-Wl,-z,max-page-size=16384" "-Wl,--gc-sections")
     else()
+        set_target_properties(test_oracle_and_runtime PROPERTIES ENABLE_EXPORTS ON)
         add_test(NAME PocketRTOracleAndRuntime COMMAND test_oracle_and_runtime)
     endif()
 
