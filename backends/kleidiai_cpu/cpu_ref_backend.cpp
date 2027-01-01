@@ -298,15 +298,17 @@ public:
         bool neox_style,
         uint32_t rope_scaling_type = 0,
         float rope_scaling_factor = 1.0f,
-        uint32_t rope_orig_ctx = 0
+        uint32_t rope_orig_ctx = 0,
+        uint32_t rope_dims = 0
     ) override {
-        const uint32_t half = head_dim / 2;
+        const uint32_t rdims = (rope_dims > 0 && rope_dims <= head_dim) ? (rope_dims & ~1u) : head_dim;
+        const uint32_t half = rdims / 2;
         for (uint32_t m = 0; m < batch_m; ++m) {
             const float pos = static_cast<float>(pos_ids[m]);
             for (uint32_t h = 0; h < num_heads; ++h) {
                 float* vec = qk + (static_cast<size_t>(m) * num_heads + h) * head_dim;
                 for (uint32_t i = 0; i < half; ++i) {
-                    const float freq = rope_inv_freq(i, head_dim, rope_theta,
+                    const float freq = rope_inv_freq(i, rdims, rope_theta,
                                                      rope_scaling_type, rope_scaling_factor, rope_orig_ctx);
                     const float angle = pos * freq;
                     const float c = std::cos(angle);

@@ -433,6 +433,8 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
             gl[l].w_up           = ref(lw.w_up);
             gl[l].w_down         = ref(lw.w_down);
             gl[l].post_attn_norm = ref(lw.post_attn_norm);
+            gl[l].post_ffn_norm  = ref(lw.post_ffn_norm);
+            gl[l].rope_theta     = lw.rope_theta;
             gl[l].ssm_qkv        = ref(lw.ssm_qkv);
             gl[l].ssm_z          = ref(lw.ssm_z);
             gl[l].ssm_qkv_gate   = ref(lw.ssm_qkv_gate);
@@ -497,6 +499,9 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
         for (int k = 0; k < 4; ++k) gd.mrope_sections[k] = hp_.mrope_sections[k];
         gd.scale_depth_factor = hp_.scale_depth_factor;
         gd.logit_scale        = hp_.logit_scale;
+        gd.attn_scale_override= hp_.attn_scale_override;
+        gd.final_logit_softcap= hp_.final_logit_softcap;
+        gd.ffn_gelu           = hp_.ffn_gelu;
         gd.hybrid_qwen35      = hp_.hybrid_qwen35;
         gd.hybrid_lfm2        = hp_.hybrid_lfm2;
         gd.is_moe             = hp_.is_moe;
@@ -847,8 +852,10 @@ prt_status_t EngineImpl::forward_llm_embeddings(
         return PRT_ERR_BACKEND_UNAVAILABLE;
     }
 
-    const float attn_scale = (hp_.rope_yarn_attn_factor * hp_.rope_yarn_attn_factor) /
-                             std::sqrt(static_cast<float>(hp_.head_dim));
+    const float base_attn_scale = (hp_.attn_scale_override > 0.0f)
+        ? hp_.attn_scale_override
+        : (1.0f / std::sqrt(static_cast<float>(hp_.head_dim)));
+    const float attn_scale = (hp_.rope_yarn_attn_factor * hp_.rope_yarn_attn_factor) * base_attn_scale;
 
     auto linear_op = [&](const TensorView* w, const float* in, float* out, uint32_t out_d, uint32_t in_d) {
         if (batch_m == 1) {
@@ -896,18 +903,19 @@ prt_status_t EngineImpl::forward_llm_embeddings(
             backend_->rmsnorm(k_buf, static_cast<const float*>(lw.k_norm->data), k_buf, batch_m * hp_.n_kv_heads, hp_.head_dim, hp_.rms_eps);
         }
 
+        const float layer_theta = (lw.rope_theta > 0.0f) ? lw.rope_theta : hp_.rope_theta;
         if (hp_.use_imrope && pos_4d) {
             apply_interleaved_mrope(q_buf, batch_m, hp_.n_heads, hp_.head_dim, hp_.rope_dims,
-                                    hp_.rope_theta, hp_.mrope_sections, pos_4d, rope_base,
+                                    layer_theta, hp_.mrope_sections, pos_4d, rope_base,
                                     hp_.rope_scaling_type, hp_.rope_scaling_factor, hp_.rope_orig_ctx);
             apply_interleaved_mrope(k_buf, batch_m, hp_.n_kv_heads, hp_.head_dim, hp_.rope_dims,
-                                    hp_.rope_theta, hp_.mrope_sections, pos_4d, rope_base,
+                                    layer_theta, hp_.mrope_sections, pos_4d, rope_base,
                                     hp_.rope_scaling_type, hp_.rope_scaling_factor, hp_.rope_orig_ctx);
         } else {
-            backend_->rope_inplace(q_buf, batch_m, hp_.n_heads, hp_.head_dim, pos_ids, hp_.rope_theta, hp_.rope_neox,
-                                   hp_.rope_scaling_type, hp_.rope_scaling_factor, hp_.rope_orig_ctx);
-            backend_->rope_inplace(k_buf, batch_m, hp_.n_kv_heads, hp_.head_dim, pos_ids, hp_.rope_theta, hp_.rope_neox,
-                                   hp_.rope_scaling_type, hp_.rope_scaling_factor, hp_.rope_orig_ctx);
+            backend_->rope_inplace(q_buf, batch_m, hp_.n_heads, hp_.head_dim, pos_ids, layer_theta, hp_.rope_neox,
+                                   hp_.rope_scaling_type, hp_.rope_scaling_factor, hp_.rope_orig_ctx, hp_.rope_dims);
+            backend_->rope_inplace(k_buf, batch_m, hp_.n_kv_heads, hp_.head_dim, pos_ids, layer_theta, hp_.rope_neox,
+                                   hp_.rope_scaling_type, hp_.rope_scaling_factor, hp_.rope_orig_ctx, hp_.rope_dims);
         }
 
         backend_->gqa_attention_q8kv(
@@ -917,12 +925,22 @@ prt_status_t EngineImpl::forward_llm_embeddings(
         );
 
         linear_op(lw.wo, attn_out, proj_out, h, q_dim);
+        if (lw.post_attn_norm && lw.post_attn_norm->type == TensorType::F32) {
+            backend_->rmsnorm(proj_out, static_cast<const float*>(lw.post_attn_norm->data), proj_out, batch_m, h, hp_.rms_eps);
+        }
         vec_add_scaled_inplace(x, proj_out, hp_.scale_depth_factor, static_cast<size_t>(batch_m) * h);
 
         backend_->rmsnorm(x, static_cast<const float*>(lw.ffn_norm->data), x_norm, batch_m, h, hp_.rms_eps);
         linear_pair_op(lw.w_gate, lw.w_up, x_norm, gate_buf, up_buf, ffn, ffn, h);
-        backend_->swiglu(gate_buf, up_buf, act_buf, batch_m * ffn);
+        if (hp_.ffn_gelu) {
+            backend_->geglu(gate_buf, up_buf, act_buf, batch_m * ffn);
+        } else {
+            backend_->swiglu(gate_buf, up_buf, act_buf, batch_m * ffn);
+        }
         linear_op(lw.w_down, act_buf, proj_out, h, ffn);
+        if (lw.post_ffn_norm && lw.post_ffn_norm->type == TensorType::F32) {
+            backend_->rmsnorm(proj_out, static_cast<const float*>(lw.post_ffn_norm->data), proj_out, batch_m, h, hp_.rms_eps);
+        }
         vec_add_scaled_inplace(x, proj_out, hp_.scale_depth_factor, static_cast<size_t>(batch_m) * h);
 
         // Qwen3-VL DeepStack visual injection into early LLM layers (l = 0..n_deepstack_layers-1)
@@ -941,6 +959,8 @@ prt_status_t EngineImpl::forward_llm_embeddings(
     if (!pos_4d) kv_cache.advance_rope_pos(batch_m);
 
     if (out_last_logits) {
+        const float softcap = hp_.final_logit_softcap;
+        const float inv_softcap = (softcap > 0.0f) ? (1.0f / softcap) : 0.0f;
         if (compute_all_logits && batch_m > 1u) {
             backend_->rmsnorm(x, static_cast<const float*>(output_norm_->data), x_norm, batch_m, h, hp_.rms_eps);
             backend_->matmul(output_weight_->type, output_weight_->data, x_norm, out_last_logits,
@@ -948,6 +968,10 @@ prt_status_t EngineImpl::forward_llm_embeddings(
             if (hp_.logit_scale != 1.0f) {
                 const size_t total_v = static_cast<size_t>(batch_m) * hp_.vocab_size;
                 for (size_t i = 0; i < total_v; ++i) out_last_logits[i] *= hp_.logit_scale;
+            }
+            if (softcap > 0.0f) {
+                const size_t total_v = static_cast<size_t>(batch_m) * hp_.vocab_size;
+                for (size_t i = 0; i < total_v; ++i) out_last_logits[i] = softcap * std::tanh(out_last_logits[i] * inv_softcap);
             }
         } else {
             const float* last_hidden = x + static_cast<size_t>(batch_m - 1) * h;
@@ -957,16 +981,25 @@ prt_status_t EngineImpl::forward_llm_embeddings(
                 tokenizer_.vocab_size() <= hp_.vocab_size) {
                 backend_->matvec_rows(output_weight_->type, output_weight_->data, last_norm, out_last_logits,
                                       active_logit_rows, num_active_logit_rows, h, arena);
-                if (hp_.logit_scale != 1.0f) {
+                if (hp_.logit_scale != 1.0f || softcap > 0.0f) {
                     for (uint32_t k = 0; k < num_active_logit_rows; ++k) {
                         const uint32_t v = active_logit_rows[k];
-                        if (v < hp_.vocab_size) out_last_logits[v] *= hp_.logit_scale;
+                        if (v < hp_.vocab_size) {
+                            float lv = out_last_logits[v] * hp_.logit_scale;
+                            if (softcap > 0.0f) lv = softcap * std::tanh(lv * inv_softcap);
+                            out_last_logits[v] = lv;
+                        }
                     }
                 }
             } else {
                 backend_->matvec(output_weight_->type, output_weight_->data, last_norm, out_last_logits, hp_.vocab_size, h, arena);
                 if (hp_.logit_scale != 1.0f) {
                     for (uint32_t v = 0; v < hp_.vocab_size; ++v) out_last_logits[v] *= hp_.logit_scale;
+                }
+                if (softcap > 0.0f) {
+                    for (uint32_t v = 0; v < hp_.vocab_size; ++v) {
+                        out_last_logits[v] = softcap * std::tanh(out_last_logits[v] * inv_softcap);
+                    }
                 }
             }
         }

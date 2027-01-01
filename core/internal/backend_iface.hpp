@@ -35,8 +35,10 @@ struct LlmLayerGraphDesc {
     GraphTensorRef w_up;
     GraphTensorRef w_down;
 
-    // Optional Qwen3.5 / Qwen4 Gated DeltaNet hybrid tensors (separate or merged)
+    // Optional Qwen3.5 / Qwen4 Gated DeltaNet hybrid & Gemma-2/3 4-Norm tensors
     GraphTensorRef post_attn_norm;
+    GraphTensorRef post_ffn_norm;
+    float rope_theta = 0.0f; // optional per-layer RoPE theta override (Gemma-3 local/global layers)
     GraphTensorRef ssm_qkv;
     GraphTensorRef ssm_z;
     GraphTensorRef ssm_qkv_gate;
@@ -110,6 +112,9 @@ struct LlmModelGraphDesc {
     int32_t mrope_sections[4] = {11, 11, 10, 0};
     float scale_depth_factor = 1.0f;
     float logit_scale = 1.0f;
+    float attn_scale_override = 0.0f;
+    float final_logit_softcap = 0.0f;
+    bool ffn_gelu = false;
     bool hybrid_qwen35 = false;
     bool hybrid_lfm2 = false;
     bool is_moe = false;
@@ -383,7 +388,8 @@ public:
         bool neox_style,
         uint32_t rope_scaling_type = 0,
         float rope_scaling_factor = 1.0f,
-        uint32_t rope_orig_ctx = 0
+        uint32_t rope_orig_ctx = 0,
+        uint32_t rope_dims = 0
     ) = 0;
 
     // out[i] = silu(gate[i]) * up[i]
@@ -393,6 +399,18 @@ public:
         float* out,
         uint32_t n
     ) = 0;
+
+    // out[i] = gelu_tanh(gate[i]) * up[i] (Gemma / Gemma-2 / Gemma-3 GeGLU)
+    virtual void geglu(
+        const float* gate,
+        const float* up,
+        float* out,
+        uint32_t n
+    ) {
+        if (out != gate) std::memcpy(out, gate, static_cast<size_t>(n) * sizeof(float));
+        gelu_inplace(out, n);
+        for (uint32_t i = 0; i < n; ++i) out[i] *= up[i];
+    }
 
     virtual void gelu_inplace(
         float* x,

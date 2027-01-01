@@ -694,22 +694,24 @@ public:
 
     void rope_inplace(float* qk, uint32_t batch_m, uint32_t num_heads, uint32_t head_dim,
                       const uint32_t* pos_ids, float rope_theta, bool neox_style,
-                      uint32_t rope_scaling_type = 0, float rope_scaling_factor = 1.0f, uint32_t rope_orig_ctx = 0) override {
+                      uint32_t rope_scaling_type = 0, float rope_scaling_factor = 1.0f, uint32_t rope_orig_ctx = 0,
+                      uint32_t rope_dims = 0) override {
         const uint32_t half = head_dim >> 1;
         const size_t total_pairs = static_cast<size_t>(batch_m) * num_heads * half;
         const VkDeviceSize qk_bytes = static_cast<VkDeviceSize>(batch_m) * num_heads * head_dim * sizeof(float);
         const VkDeviceSize pos_bytes = static_cast<VkDeviceSize>(batch_m) * sizeof(uint32_t);
         if (hybrid_dispatch_ || !gpu_usable() || pipe_rope_ == VK_NULL_HANDLE || total_pairs == 0 || (head_dim & 1u) != 0 ||
+            (rope_dims > 0 && rope_dims < head_dim) ||
             (rope_scaling_type != 0u && rope_scaling_factor > 1.0f)) {
             fallback_->rope_inplace(qk, batch_m, num_heads, head_dim, pos_ids, rope_theta, neox_style,
-                                    rope_scaling_type, rope_scaling_factor, rope_orig_ctx);
+                                    rope_scaling_type, rope_scaling_factor, rope_orig_ctx, rope_dims);
             return;
         }
         std::lock_guard<std::mutex> lk(gpu_mu_);
         const uint32_t gx = static_cast<uint32_t>((total_pairs + 127u) / 128u);
         if (qk_bytes > out_buf_.size || pos_bytes > aux_buf_.size || gx > max_wg_count_[0]) {
             fallback_->rope_inplace(qk, batch_m, num_heads, head_dim, pos_ids, rope_theta, neox_style,
-                                    rope_scaling_type, rope_scaling_factor, rope_orig_ctx);
+                                    rope_scaling_type, rope_scaling_factor, rope_orig_ctx, rope_dims);
             return;
         }
         std::memcpy(aux_buf_.mapped, pos_ids, static_cast<size_t>(pos_bytes));
@@ -971,6 +973,8 @@ public:
             return false;
         }
         if (desc.kv_quant == PRT_KV_QUANT_TURBO3 || desc.kv_quant == PRT_KV_QUANT_K8V3) return false;
+        if (desc.ffn_gelu || desc.final_logit_softcap > 0.0f || desc.attn_scale_override > 0.0f) return false;
+        if (desc.rope_dims > 0u && desc.rope_dims != desc.head_dim) return false;
         if (desc.rope_scaling_type != 0u && desc.rope_scaling_factor > 1.0f) return false;
         if (desc.kv_is_q4 && (pipe_kv_write_q4_ == VK_NULL_HANDLE || pipe_gqa_sg_ == VK_NULL_HANDLE || desc.head_dim > 256u)) {
             return false;
@@ -1010,6 +1014,7 @@ public:
         uint32_t n_rec_layers = 0;
         for (uint32_t l = 0; l < desc.n_layers; ++l) {
             const auto& lw = desc.layers[l];
+            if (lw.post_attn_norm.data || lw.post_ffn_norm.data || lw.rope_theta > 0.0f) return false;
             if (!lw.attn_norm.data || lw.attn_norm.type != TensorType::F32 ||
                 !lw.ffn_norm.data || lw.ffn_norm.type != TensorType::F32 ||
                 !supported_w(lw.w_gate) || !supported_w(lw.w_up) || !supported_w(lw.w_down)) {
