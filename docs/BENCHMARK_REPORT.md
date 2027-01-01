@@ -392,3 +392,37 @@ Empirical Layer-0 activation probing on real dense 24–28 layer small models un
   - Restores **100% exact** output on `Qwen3-0.6B` (`[Paris]` on Metal & NEON, `8K [VORTEX-3179]`, `48K Auto-YaRN [ZENITH-8842]`), `Qwen2.5-0.5B` (`[Paris]`), and `Qwen3-VL-2B` (`[Paris]`).
   - `PRT_KV_QUANT_AUTO` is now **architecture-aware**: Hybrid models (`MiniCPM-V-4.7`, `LFM2.5-VL`, `Qwen4-35B`) auto-upgrade at `>=64K` to symmetric **`Turbo3`** (`3.50 bpe`, `-58.8%` RAM); Dense models (`Qwen3`, `Qwen2.5`, `Qwen3-VL`) auto-upgrade to asymmetric **`K8V3`** (`6.00 bpe`, zero Key softmax collapse).
   - Arm64 NEON `Turbo3`/`K8V3` Value accumulation was also upgraded from an int8 LUT (`3.2%` inner-centroid rounding error) to exact FP32 `kTurbo3Centroids` vector FMA, raising `Ref == NEON` 128K cosine to `0.999997` and achieving bit-exact `Ref == NEON == Metal` parity on all `15/15` Oracle suites.
+
+---
+
+## 9. 15-Minute Sustained Thermal Decay & Battery Power (`mAh / 1K tokens`) Benchmark Protocol (`./scripts/run_sustained_thermal_bench.sh`)
+
+Short 10-second cold benchmarks mask mobile thermal throttling and battery drain. PocketRT ships a dedicated cross-platform 15-minute (`900 s`, 30-second bucketed) sustained thermal & Coulomb-counted battery harness ([`tools/bench_sustained_thermal.cpp`](../tools/bench_sustained_thermal.cpp) + [`scripts/run_sustained_thermal_bench.sh`](../scripts/run_sustained_thermal_bench.sh), plus live `BatteryManager` `°C / W / mAh per 1K tok` telemetry inside the Android Showcase Profiler):
+
+```bash
+# 1. CI pipeline validation (< 2s synthetic Q4_0 GGUF self-test):
+./scripts/run_sustained_thermal_bench.sh --self-test
+
+# 2. Physical Android phone over Wi-Fi ADB (unplugged for exact fuel-gauge Coulomb delta!):
+./scripts/run_sustained_thermal_bench.sh --android \
+    --model /data/local/tmp/Qwen3.5-35B-A3B-Q4_0.gguf \
+    --backend auto --qnn --kv-quant 2zone --duration-sec 900 --window-sec 30 \
+    --out-dir build-android/thermal-report
+
+# 3. Host Apple Silicon / Linux workstation sustained run:
+./scripts/run_sustained_thermal_bench.sh \
+    --model models/Qwen3-0.6B-Q8_0.gguf --backend metal --kv-quant k8v3 --duration-sec 900
+```
+
+### Standardized Sensor & Energy Methodology
+- **Energy (`mAh / 1K tokens`)**: Prefers hardware fuel-gauge Coulomb counter delta (`|/sys/class/power_supply/battery/charge_counter(t_end) - charge_counter(t_start)| / 1000` on Android, `BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER` in APK), falling back to time-integrated discharge current $\int |I(t)|\,dt / 3600$ from `current_now` (`libIOReport` / `AppleSmartBattery` `InstantAmperage` on macOS laptops). Phones MUST be unplugged (Wi-Fi `adb connect <ip>:5555`) during measurement.
+- **Thermal Retention (`%`)**: $\text{Retention}_{15\text{m}} = 100 \times (\text{Decode tok/s}_{870..900\text{s}} \mathbin{/} \text{Decode tok/s}_{0..30\text{s}})$, reported alongside peak battery temperature (`°C`) and peak SoC die `thermal_zone*` temperature (`°C`).
+- **Standardized Reporting Schema** (emitted directly by `bench_sustained_thermal --out-md` and `--out-json`):
+
+| Device (SoC · RAM · OS) | Model & KV Mode | Backend | Cold Peak (`tok/s`) | `5m / 10m / 15m` (`tok/s`) | 15m Retention | Bat / SoC Peak (`°C`) | Avg Power (`W`) | Energy (`mAh / 1K tok`) | Peak Dirty RAM |
+| :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Apple M5 Max** (64 GB, macOS, CI Self-Test) | `Synthetic-Qwen3-Q4_0` · `Auto` | `Unified Metal` | `3,899.9` | `3,899.9 / 4,068.4 / 4,067.6` | **`104.3%`** | `AC / Host` | `AC-Powered` | `AC-Powered` | **`141.8 MB`** |
+| *Target Slot: Snapdragon 8 Elite / 8 Gen 5* | `Qwen3.5-35B-A3B Q4_0` · `2Zone` | `QNN HTP v79 + NEON` | *(run `--android --qnn`)* | — | — | — | — | — | — |
+| *Target Slot: Xiaomi Redmi K70 (`SM8550`)* | `Qwen3.5-35B-A3B Q2_K` · `Turbo3` | `QNN HTP v73 W8A8` | *(run `--android --qnn`)* | — | — | — | — | — | — |
+| *Target Slot: Dimensity 9400 / 9500 (Mali)* | `Qwen3-VL-2B Q4_K_M` · `K8V3` | `Vulkan 1.1 (39 SPIR-V)` | *(run `--android`)* | — | — | — | — | — | — |
+| *Target Slot: 4GB iPhone 13 (`A15 Bionic`)* | `MiniCPM-V-4.7-1B Q4_0` · `2Zone` | `Unified Metal + ANE` | *(Showcase Profiler)* | — | — | — | — | — | — |

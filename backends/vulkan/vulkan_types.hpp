@@ -1,0 +1,298 @@
+namespace {
+
+constexpr uint32_t kNumDescSets = 4;
+constexpr VkDeviceSize kPushConstBytes = 64;
+constexpr VkDeviceSize kMinStorageAlignFallback = 256;
+
+struct GpuBuffer {
+    VkBuffer buf = VK_NULL_HANDLE;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    void* mapped = nullptr;
+    VkDeviceSize size = 0;
+    VkDeviceSize alloc_size = 0;
+    bool coherent = true;
+    bool imported_host = false;
+};
+
+struct VkFnTable {
+    PFN_vkGetInstanceProcAddr get_instance_proc_addr = nullptr;
+    PFN_vkEnumerateInstanceVersion enum_instance_version = nullptr;
+    PFN_vkCreateInstance create_instance = nullptr;
+    PFN_vkDestroyInstance destroy_instance = nullptr;
+    PFN_vkEnumeratePhysicalDevices enum_phys_devs = nullptr;
+    PFN_vkGetPhysicalDeviceProperties get_phys_props = nullptr;
+    PFN_vkGetPhysicalDeviceProperties2 get_phys_props2 = nullptr;
+    PFN_vkGetPhysicalDeviceFeatures2 get_phys_feats2 = nullptr;
+    PFN_vkGetPhysicalDeviceMemoryProperties get_phys_mem_props = nullptr;
+    PFN_vkGetPhysicalDeviceQueueFamilyProperties get_queue_fam_props = nullptr;
+    PFN_vkEnumerateDeviceExtensionProperties enum_dev_exts = nullptr;
+    PFN_vkCreateDevice create_device = nullptr;
+    PFN_vkGetDeviceProcAddr get_device_proc_addr = nullptr;
+
+    // Device-level
+    PFN_vkDestroyDevice destroy_device = nullptr;
+    PFN_vkGetDeviceQueue get_device_queue = nullptr;
+    PFN_vkCreateCommandPool create_cmd_pool = nullptr;
+    PFN_vkDestroyCommandPool destroy_cmd_pool = nullptr;
+    PFN_vkAllocateCommandBuffers alloc_cmd_bufs = nullptr;
+    PFN_vkBeginCommandBuffer begin_cmd_buf = nullptr;
+    PFN_vkEndCommandBuffer end_cmd_buf = nullptr;
+    PFN_vkResetCommandBuffer reset_cmd_buf = nullptr;
+    PFN_vkCreateFence create_fence = nullptr;
+    PFN_vkDestroyFence destroy_fence = nullptr;
+    PFN_vkResetFences reset_fences = nullptr;
+    PFN_vkWaitForFences wait_for_fences = nullptr;
+    PFN_vkQueueSubmit queue_submit = nullptr;
+    PFN_vkCreateBuffer create_buffer = nullptr;
+    PFN_vkDestroyBuffer destroy_buffer = nullptr;
+    PFN_vkGetBufferMemoryRequirements get_buf_mem_reqs = nullptr;
+    PFN_vkAllocateMemory alloc_memory = nullptr;
+    PFN_vkFreeMemory free_memory = nullptr;
+    PFN_vkBindBufferMemory bind_buf_mem = nullptr;
+    PFN_vkMapMemory map_memory = nullptr;
+    PFN_vkUnmapMemory unmap_memory = nullptr;
+    PFN_vkFlushMappedMemoryRanges flush_mem_ranges = nullptr;
+    PFN_vkInvalidateMappedMemoryRanges invalidate_mem_ranges = nullptr;
+    PFN_vkCreateShaderModule create_shader = nullptr;
+    PFN_vkDestroyShaderModule destroy_shader = nullptr;
+    PFN_vkCreateDescriptorSetLayout create_ds_layout = nullptr;
+    PFN_vkDestroyDescriptorSetLayout destroy_ds_layout = nullptr;
+    PFN_vkCreateDescriptorPool create_desc_pool = nullptr;
+    PFN_vkDestroyDescriptorPool destroy_desc_pool = nullptr;
+    PFN_vkAllocateDescriptorSets alloc_desc_sets = nullptr;
+    PFN_vkUpdateDescriptorSets update_desc_sets = nullptr;
+    PFN_vkCreatePipelineLayout create_pipe_layout = nullptr;
+    PFN_vkDestroyPipelineLayout destroy_pipe_layout = nullptr;
+    PFN_vkCreateComputePipelines create_compute_pipes = nullptr;
+    PFN_vkDestroyPipeline destroy_pipeline = nullptr;
+    PFN_vkCmdBindPipeline cmd_bind_pipe = nullptr;
+    PFN_vkCmdBindDescriptorSets cmd_bind_ds = nullptr;
+    PFN_vkCmdPushConstants cmd_push_consts = nullptr;
+    PFN_vkCmdDispatch cmd_dispatch = nullptr;
+    PFN_vkCmdPipelineBarrier cmd_barrier = nullptr;
+    PFN_vkCreateQueryPool create_query_pool = nullptr;
+    PFN_vkDestroyQueryPool destroy_query_pool = nullptr;
+    PFN_vkCmdResetQueryPool cmd_reset_query_pool = nullptr;
+    PFN_vkCmdWriteTimestamp cmd_write_ts = nullptr;
+    PFN_vkGetQueryPoolResults get_query_results = nullptr;
+};
+
+struct MatmulPushHost {
+    uint32_t w_byte_off;
+    uint32_t batch_m;
+    uint32_t out_dim;
+    uint32_t in_dim;
+    uint32_t x_elem_off;
+    uint32_t y_elem_off;
+};
+
+struct NormPushHost {
+    uint32_t batch_m;
+    uint32_t dim;
+    float eps;
+    uint32_t has_bias;
+};
+
+struct RopePushHost {
+    uint32_t batch_m;
+    uint32_t num_heads;
+    uint32_t head_dim;
+    float rope_theta;
+    uint32_t neox_style;
+    uint32_t rope_dims;
+    uint32_t scaling_type;
+    float scaling_factor;
+    uint32_t orig_ctx;
+};
+
+struct ImRopePushHost {
+    uint32_t batch_m;
+    uint32_t num_heads;
+    uint32_t head_dim;
+    uint32_t rope_dims;
+    float rope_theta;
+    uint32_t has_pos4d;
+    uint32_t rope_base;
+    int32_t sec0;
+    int32_t sec1;
+    int32_t sec2;
+    int32_t sec3;
+};
+
+struct ShortConvPushHost {
+    uint32_t batch_m;
+    uint32_t H;
+    uint32_t Kc;
+    uint32_t pad0;
+};
+
+struct ElemPushHost {
+    uint32_t n;
+    uint32_t mode;
+};
+
+struct AttnPushHost {
+    uint32_t batch_m;
+    uint32_t start_pos;
+    uint32_t n_heads;
+    uint32_t n_kv_heads;
+    uint32_t head_dim;
+    uint32_t blocks_per_head;
+    float scale;
+    uint32_t kv_mode; // 0: Q8_0, 1: Q4_0, 2: Turbo3, 3: K8V3
+};
+
+struct PreprocessPushHost {
+    uint32_t src_w, src_h, src_stride, uv_stride;
+    uint32_t dst_w, dst_h, format;
+    float mean_r, mean_g, mean_b;
+    float inv_std_r, inv_std_g, inv_std_b;
+};
+
+struct HashPushHost {
+    uint32_t target_w, target_h, patch_size, grid_x, grid_y;
+};
+
+struct AddPushHost {
+    uint32_t total_elems;
+    uint32_t src_mod;
+    float scale;
+};
+
+struct KvWritePushHost {
+    uint32_t batch_m;
+    uint32_t start_pos;
+    uint32_t n_kv_heads;
+    uint32_t head_dim;
+    uint32_t blocks_per_head;
+    uint32_t kv_mode;
+};
+
+struct QuantXPushHost {
+    uint32_t batch_m;
+    uint32_t in_dim;
+    uint32_t x_elem_off;
+    uint32_t pad0;
+};
+
+struct AddNormPushHost {
+    uint32_t batch_m;
+    uint32_t dim;
+    float eps;
+    float scale;
+};
+
+struct RopeKvPushHost {
+    uint32_t batch_m;
+    uint32_t start_pos;
+    uint32_t n_kv_heads;
+    uint32_t head_dim;
+    uint32_t blocks_per_head;
+    float rope_theta;
+    uint32_t neox_style;
+    uint32_t rope_dims;
+    uint32_t scaling_type;
+    float scaling_factor;
+    uint32_t orig_ctx;
+};
+
+struct NormQ8PushHost {
+    uint32_t batch_m;
+    uint32_t dim;
+    float eps;
+    float scale;
+    uint32_t meta_word_off;
+    uint32_t pad0;
+};
+
+struct SwigluQ8PushHost {
+    uint32_t batch_m;
+    uint32_t ffn_dim;
+    uint32_t meta_word_off;
+    uint32_t pad0;
+};
+
+struct SlabSlice {
+    uint32_t slab_idx = UINT32_MAX;
+    VkDeviceSize offset = 0;
+    VkDeviceSize range = 0;
+    TensorType type = TensorType::F32;
+    bool valid() const noexcept { return slab_idx != UINT32_MAX; }
+};
+
+struct OutWeightChunk {
+    SlabSlice slice {};
+    uint32_t row_start = 0;
+    uint32_t row_count = 0;
+    VkDescriptorSet ds = VK_NULL_HANDLE;
+    VkDescriptorSet ds_dp4a = VK_NULL_HANDLE;
+};
+
+struct GraphLayerState {
+    uint8_t is_recurrent = 0;
+    uint32_t slot = 0;
+    float rope_theta = 0.0f;
+    SlabSlice attn_norm, wq, wk, wv, bq, bk, bv, q_norm, k_norm, wo, post_attn_norm;
+    SlabSlice sc_in_proj, sc_conv, sc_out_proj;
+    SlabSlice ffn_norm, w_gate, w_up, w_down, post_ffn_norm;
+    VkDeviceSize kv_layer_off = 0;
+    VkDeviceSize kv_layer_range = 0;
+    VkDeviceSize kv_v_layer_off = 0;
+    VkDeviceSize kv_v_layer_range = 0;
+    VkDeviceSize sc_state_off = 0;
+    VkDeviceSize sc_state_range = 0;
+
+    VkDescriptorSet ds_attn_norm = VK_NULL_HANDLE;
+    VkDescriptorSet ds_wq = VK_NULL_HANDLE;
+    VkDescriptorSet ds_wk = VK_NULL_HANDLE;
+    VkDescriptorSet ds_wv = VK_NULL_HANDLE;
+    VkDescriptorSet ds_bq = VK_NULL_HANDLE;
+    VkDescriptorSet ds_bk = VK_NULL_HANDLE;
+    VkDescriptorSet ds_bv = VK_NULL_HANDLE;
+    VkDescriptorSet ds_q_norm = VK_NULL_HANDLE;
+    VkDescriptorSet ds_k_norm = VK_NULL_HANDLE;
+    VkDescriptorSet ds_rope_q = VK_NULL_HANDLE;
+    VkDescriptorSet ds_rope_k = VK_NULL_HANDLE;
+    VkDescriptorSet ds_kv_write = VK_NULL_HANDLE;
+    VkDescriptorSet ds_rope_k_kv_w = VK_NULL_HANDLE;
+    VkDescriptorSet ds_gqa = VK_NULL_HANDLE;
+    VkDescriptorSet ds_wo = VK_NULL_HANDLE;
+    VkDescriptorSet ds_post_attn_norm = VK_NULL_HANDLE;
+    VkDescriptorSet ds_sc_in = VK_NULL_HANDLE;
+    VkDescriptorSet ds_sc_conv = VK_NULL_HANDLE;
+    VkDescriptorSet ds_sc_out = VK_NULL_HANDLE;
+    VkDescriptorSet ds_res1 = VK_NULL_HANDLE;
+    VkDescriptorSet ds_ffn_norm = VK_NULL_HANDLE;
+    VkDescriptorSet ds_res1_rms2 = VK_NULL_HANDLE;
+    VkDescriptorSet ds_w_gate = VK_NULL_HANDLE;
+    VkDescriptorSet ds_w_up = VK_NULL_HANDLE;
+    VkDescriptorSet ds_swiglu = VK_NULL_HANDLE;
+    VkDescriptorSet ds_w_down = VK_NULL_HANDLE;
+    VkDescriptorSet ds_post_ffn_norm = VK_NULL_HANDLE;
+    VkDescriptorSet ds_res2 = VK_NULL_HANDLE;
+    VkDescriptorSet ds_res2_next_rms = VK_NULL_HANDLE;
+    VkDescriptorSet ds_deepstack = VK_NULL_HANDLE;
+
+    bool use_dp4a_qkv = false;
+    bool use_dp4a_gu = false;
+    bool use_dp4a_down = false;
+    VkDescriptorSet ds_attn_norm_q8 = VK_NULL_HANDLE;
+    VkDescriptorSet ds_wq_dp4a = VK_NULL_HANDLE;
+    VkDescriptorSet ds_wk_dp4a = VK_NULL_HANDLE;
+    VkDescriptorSet ds_wv_dp4a = VK_NULL_HANDLE;
+    VkDescriptorSet ds_res1_rms2_q8 = VK_NULL_HANDLE;
+    VkDescriptorSet ds_w_gate_dp4a = VK_NULL_HANDLE;
+    VkDescriptorSet ds_w_up_dp4a = VK_NULL_HANDLE;
+    VkDescriptorSet ds_swiglu_q8 = VK_NULL_HANDLE;
+    VkDescriptorSet ds_w_down_dp4a = VK_NULL_HANDLE;
+    VkDescriptorSet ds_res2_next_rms_q8 = VK_NULL_HANDLE;
+};
+
+} // namespace
+
+// Zero-hard-dependency dynamic Khronos Vulkan 1.1+ Compute Backend for Android (Adreno + Mali) & Linux.
+// - Loads libvulkan.so via dlopen at runtime (0 bytes of linked Vulkan SDK).
+// - Executes pure Vulkan 1.0/1.1 subgroup-agnostic SPIR-V compute shaders (~64 KB embedded).
+// - Pre-allocates persistent coherent unified-memory I/O buffers for 0 decode-loop heap allocs.
+// - Runs a mini Q4_0 self-test at init and falls back cleanly to Arm64 NEON on broken drivers,
+//   VK_ERROR_DEVICE_LOST, or backgrounded app states.

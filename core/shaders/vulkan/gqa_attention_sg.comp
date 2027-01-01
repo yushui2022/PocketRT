@@ -2,7 +2,7 @@
 #extension GL_KHR_shader_subgroup_basic : enable
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 
-// Subgroup-Accelerated Causal GQA Attention reading Q8_0 OR Q4_0 KV Cache directly with online softmax.
+// Subgroup-Accelerated Causal GQA Attention supporting Q8_0 (0), Q4_0 (1), Turbo3 (2), & K8V3 (3) KV Caches!
 // On 64-lane Adreno waves, executes ZERO workgroup barriers across the entire KV loop!
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -19,10 +19,55 @@ layout(push_constant) uniform AttnPush {
     uint head_dim;
     uint blocks_per_head;
     float scale;
-    uint kv_is_q4;
+    uint kv_mode; // 0: Q8_0, 1: Q4_0, 2: Turbo3 (3.50 bpe), 3: K8V3 (6.00 bpe)
 } pc;
 
 shared float s_sg[8];
+shared float s_rht[256];
+
+const float kTurbo3Centroids[8] = float[8](
+    -2.1519927, -1.3439093, -0.7560052, -0.2450942,
+     0.2450942,  0.7560052,  1.3439093,  2.1519927
+);
+
+float turbo3_rht_sign(uint i) {
+    uint h = (i + 0x9E3779B9u) * 0x85EBCA6Bu;
+    h ^= h >> 13;
+    h *= 0xC2B2AE35u;
+    h ^= h >> 16;
+    return ((h & 1u) != 0u) ? -1.0 : 1.0;
+}
+
+void rht_sram_64(uint tid, uint hd, bool inverse) {
+    if (!inverse) {
+        for (uint d = tid; d < hd; d += 64u) s_rht[d] *= turbo3_rht_sign(d);
+    }
+    memoryBarrierShared();
+    barrier();
+    bool pow2 = ((hd & (hd - 1u)) == 0u);
+    uint lim = pow2 ? hd : 32u;
+    uint pairs = hd >> 1;
+    for (uint st = 1u; st < lim; st <<= 1) {
+        for (uint p = tid; p < pairs; p += 64u) {
+            uint blk = p / st;
+            uint j   = p % st;
+            uint i0  = blk * (st << 1) + j;
+            uint i1  = i0 + st;
+            float a  = s_rht[i0];
+            float b  = s_rht[i1];
+            s_rht[i0] = a + b;
+            s_rht[i1] = a - b;
+        }
+        memoryBarrierShared();
+        barrier();
+    }
+    float inv_s = inversesqrt(float(lim));
+    for (uint d = tid; d < hd; d += 64u) {
+        s_rht[d] *= inverse ? (inv_s * turbo3_rht_sign(d)) : inv_s;
+    }
+    memoryBarrierShared();
+    barrier();
+}
 
 float read_f16_k(uint byte_off) {
     uint w = k_words[byte_off >> 2];
@@ -51,8 +96,27 @@ uint read_u8_v(uint byte_off) {
     return (w >> ((byte_off & 3u) * 8u)) & 0xFFu;
 }
 
+float dequant_turbo3_k(uint boff, uint elem) {
+    float sc = read_f16_k(boff);
+    uint g = elem >> 3;
+    uint j = elem & 7u;
+    uint b = boff + 2u + g * 3u;
+    uint u24 = read_u8_k(b) | (read_u8_k(b + 1u) << 8) | (read_u8_k(b + 2u) << 16);
+    return sc * kTurbo3Centroids[(u24 >> (j * 3u)) & 7u];
+}
+float dequant_turbo3_v(uint boff, uint elem) {
+    float sc = read_f16_v(boff);
+    uint g = elem >> 3;
+    uint j = elem & 7u;
+    uint b = boff + 2u + g * 3u;
+    uint u24 = read_u8_v(b) | (read_u8_v(b + 1u) << 8) | (read_u8_v(b + 2u) << 16);
+    return sc * kTurbo3Centroids[(u24 >> (j * 3u)) & 7u];
+}
+
 float dequant_k(uint row_byte, uint d) {
-    if (pc.kv_is_q4 != 0u) {
+    if (pc.kv_mode == 2u) {
+        return dequant_turbo3_k(row_byte + (d >> 5) * 14u, d & 31u);
+    } else if (pc.kv_mode == 1u) {
         uint boff = row_byte + (d >> 5) * 18u;
         float sc = read_f16_k(boff);
         uint j = d & 31u;
@@ -66,7 +130,9 @@ float dequant_k(uint row_byte, uint d) {
 }
 
 float dequant_v(uint row_byte, uint d) {
-    if (pc.kv_is_q4 != 0u) {
+    if (pc.kv_mode == 2u || pc.kv_mode == 3u) {
+        return dequant_turbo3_v(row_byte + (d >> 5) * 14u, d & 31u);
+    } else if (pc.kv_mode == 1u) {
         uint boff = row_byte + (d >> 5) * 18u;
         float sc = read_f16_v(boff);
         uint j = d & 31u;
@@ -89,28 +155,45 @@ void main() {
     uint kvh = h / group_ratio;
     uint causal_len = pc.start_pos + m + 1u;
     uint q_base = (m * pc.n_heads + h) * pc.head_dim;
-    uint blk_bytes = (pc.kv_is_q4 != 0u) ? 18u : 34u;
-    uint kv_head_bytes = pc.blocks_per_head * blk_bytes;
-    uint kv_pos_stride = pc.n_kv_heads * kv_head_bytes;
+    uint k_blk_bytes = (pc.kv_mode == 2u) ? 14u : ((pc.kv_mode == 1u) ? 18u : 34u);
+    uint v_blk_bytes = (pc.kv_mode == 2u || pc.kv_mode == 3u) ? 14u : ((pc.kv_mode == 1u) ? 18u : 34u);
+    uint k_head_bytes = pc.blocks_per_head * k_blk_bytes;
+    uint v_head_bytes = pc.blocks_per_head * v_blk_bytes;
+    uint k_pos_stride = pc.n_kv_heads * k_head_bytes;
+    uint v_pos_stride = pc.n_kv_heads * v_head_bytes;
 
     // Supports head_dim <= 256 (4 regs/thread on local_size=64)
     float q_reg[4];
     float o_reg[4];
-    for (int k = 0; k < 4; ++k) {
-        uint d = tid + uint(k) * 64u;
-        q_reg[k] = (d < pc.head_dim) ? q_data[q_base + d] : 0.0;
-        o_reg[k] = 0.0;
+    if (pc.kv_mode == 2u) {
+        for (int k = 0; k < 4; ++k) {
+            uint d = tid + uint(k) * 64u;
+            if (d < pc.head_dim) s_rht[d] = q_data[q_base + d];
+        }
+        rht_sram_64(tid, pc.head_dim, false);
+        for (int k = 0; k < 4; ++k) {
+            uint d = tid + uint(k) * 64u;
+            q_reg[k] = (d < pc.head_dim) ? s_rht[d] : 0.0;
+            o_reg[k] = 0.0;
+        }
+    } else {
+        for (int k = 0; k < 4; ++k) {
+            uint d = tid + uint(k) * 64u;
+            q_reg[k] = (d < pc.head_dim) ? q_data[q_base + d] : 0.0;
+            o_reg[k] = 0.0;
+        }
     }
 
     float m_prev = -1e30;
     float l_acc = 0.0;
 
     for (uint t = 0u; t < causal_len; ++t) {
-        uint row_byte = t * kv_pos_stride + kvh * kv_head_bytes;
+        uint k_row_byte = t * k_pos_stride + kvh * k_head_bytes;
+        uint v_row_byte = t * v_pos_stride + kvh * v_head_bytes;
         float dot_p = 0.0;
         for (int k = 0; k < 4; ++k) {
             uint d = tid + uint(k) * 64u;
-            if (d < pc.head_dim) dot_p = fma(q_reg[k], dequant_k(row_byte, d), dot_p);
+            if (d < pc.head_dim) dot_p = fma(q_reg[k], dequant_k(k_row_byte, d), dot_p);
         }
         float sg_s = subgroupAdd(dot_p);
         float total = sg_s;
@@ -131,13 +214,25 @@ void main() {
 
         for (int k = 0; k < 4; ++k) {
             uint d = tid + uint(k) * 64u;
-            if (d < pc.head_dim) o_reg[k] = o_reg[k] * corr + p * dequant_v(row_byte, d);
+            if (d < pc.head_dim) o_reg[k] = o_reg[k] * corr + p * dequant_v(v_row_byte, d);
         }
     }
 
     float inv_l = (l_acc > 0.0) ? (1.0 / l_acc) : 0.0;
-    for (int k = 0; k < 4; ++k) {
-        uint d = tid + uint(k) * 64u;
-        if (d < pc.head_dim) out_data[q_base + d] = o_reg[k] * inv_l;
+    if (pc.kv_mode == 2u || pc.kv_mode == 3u) {
+        for (int k = 0; k < 4; ++k) {
+            uint d = tid + uint(k) * 64u;
+            if (d < pc.head_dim) s_rht[d] = o_reg[k] * inv_l;
+        }
+        rht_sram_64(tid, pc.head_dim, true);
+        for (int k = 0; k < 4; ++k) {
+            uint d = tid + uint(k) * 64u;
+            if (d < pc.head_dim) out_data[q_base + d] = s_rht[d];
+        }
+    } else {
+        for (int k = 0; k < 4; ++k) {
+            uint d = tid + uint(k) * 64u;
+            if (d < pc.head_dim) out_data[q_base + d] = o_reg[k] * inv_l;
+        }
     }
 }

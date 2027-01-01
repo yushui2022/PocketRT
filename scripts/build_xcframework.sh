@@ -22,6 +22,8 @@ CORE_SRCS=(
     "${ROOT_DIR}/core/runtime/tokenizer.cpp"
     "${ROOT_DIR}/core/runtime/vision_encoders.cpp"
     "${ROOT_DIR}/core/runtime/model_runtime.cpp"
+    "${ROOT_DIR}/core/runtime/session_generate.cpp"
+    "${ROOT_DIR}/core/runtime/session_multimodal.cpp"
     "${ROOT_DIR}/core/runtime/forward_qwen4.cpp"
     "${ROOT_DIR}/core/runtime/session_kvsnap.cpp"
     "${ROOT_DIR}/core/runtime/c_api.cpp"

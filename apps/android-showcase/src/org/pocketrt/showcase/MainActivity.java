@@ -3,6 +3,7 @@ package org.pocketrt.showcase;
 import android.app.Activity;
 import android.app.Dialog;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -10,6 +11,7 @@ import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.pdf.PdfRenderer;
 import android.net.Uri;
+import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -160,6 +162,7 @@ public final class MainActivity extends Activity {
         double p50Ms, p95Ms, p99Ms;
         int kvUsed, kvMax;
         double kvMb, arenaMb, dirtyMb, budgetMb, mmapMb;
+        double batTempC, avgWatts, mahPer1kTok;
         long allocs;
         double[] tpsSeries = new double[0];
     }
@@ -489,6 +492,31 @@ public final class MainActivity extends Activity {
     }
 
     private int dp(int v) { return DesignSystem.dp(this, v); }
+
+    private double[] sampleBatteryTelemetry() {
+        // Returns { tempC, voltageV, currentMa, chargeUah }
+        double tempC = 0.0, voltV = 3.85, curMa = 0.0, chgUah = 0.0;
+        try {
+            Intent bi = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+            if (bi != null) {
+                int t10 = bi.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0);
+                if (t10 > 0) tempC = t10 / 10.0;
+                int mv = bi.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 0);
+                if (mv > 100) voltV = mv / 1000.0;
+            }
+            BatteryManager bm = (BatteryManager) getSystemService(BATTERY_SERVICE);
+            if (bm != null) {
+                long curRaw = bm.getLongProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW);
+                if (curRaw != Long.MIN_VALUE && curRaw != 0) {
+                    double absC = Math.abs((double) curRaw);
+                    curMa = (absC > 25000.0) ? (absC / 1000.0) : absC;
+                }
+                long chg = bm.getLongProperty(BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER);
+                if (chg != Long.MIN_VALUE && chg != 0) chgUah = (double) chg;
+            }
+        } catch (Throwable ignored) {}
+        return new double[]{ tempC, voltV, curMa, chgUah };
+    }
 
     private String queryThermalLabel() {
         if (Build.VERSION.SDK_INT >= 29) {
@@ -1570,7 +1598,7 @@ public final class MainActivity extends Activity {
                     sr.budgetMb = Math.max(1.0, j.optDouble("budget_mb", 350.0));
                     sr.mmapMb = j.optDouble("mmap_mb", sr.mmapMb);
                     int resolvedKv = j.optInt("kv_quant", 1);
-                    sr.kvLabel = (resolvedKv == 4) ? "K8V3" : ((resolvedKv == 3) ? "Turbo3" : ((resolvedKv == 2) ? "Q4_0" : "Q8_0"));
+                    sr.kvLabel = (resolvedKv == 5) ? "2Zone" : ((resolvedKv == 4) ? "K8V3" : ((resolvedKv == 3) ? "Turbo3" : ((resolvedKv == 2) ? "Q4_0" : "Q8_0")));
                 }
                 sr.thermal = queryThermalLabel();
                 if (sr.points.size() >= 2 && sr.points.get(0).decodeTps > 0) {
@@ -1625,6 +1653,12 @@ public final class MainActivity extends Activity {
                 double firstPassTps = 0.0;
                 JSONObject lastJson = null;
                 List<Double> combinedSeries = new ArrayList<>();
+                final double[] bat0 = sampleBatteryTelemetry();
+                final long tProfStartNs = System.nanoTime();
+                int totalGenAllPasses = 0;
+                double peakBatTempC = bat0[0];
+                double wattsSum = 0.0;
+                int wattsSamples = 0;
 
                 for (int p = 0; p < passes; ++p) {
                     final int passNum = p + 1;
@@ -1639,6 +1673,13 @@ public final class MainActivity extends Activity {
                         return;
                     }
                     lastJson = new JSONObject(raw);
+                    totalGenAllPasses += lastJson.optInt("gen_tok", 0);
+                    double[] batSample = sampleBatteryTelemetry();
+                    if (batSample[0] > peakBatTempC) peakBatTempC = batSample[0];
+                    if (batSample[2] > 0.5) {
+                        wattsSum += (batSample[2] * batSample[1]) / 1000.0;
+                        ++wattsSamples;
+                    }
                     if (p == 0) firstPassTps = lastJson.optDouble("eff_tps", 0);
                     JSONArray arr = lastJson.optJSONArray("tps_series");
                     if (arr != null) {
@@ -1646,13 +1687,25 @@ public final class MainActivity extends Activity {
                     }
                 }
                 if (lastJson == null) return;
+                final double elapsedSec = Math.max(1e-3, (System.nanoTime() - tProfStartNs) / 1e9);
+                final double[] bat1 = sampleBatteryTelemetry();
 
                 ModelProfileRun run = new ModelProfileRun();
                 run.id = nextRunSeq++;
                 run.modelLabel = entry.label;
                 run.backendName = backendLabel(PocketNative.nativeActiveBackend(engineHandle));
                 int resolvedKv = lastJson.optInt("kv_quant", 1);
-                run.kvLabel = (resolvedKv == 4) ? "K8V3" : ((resolvedKv == 3) ? "Turbo3" : ((resolvedKv == 2) ? "Q4_0" : "Q8_0"));
+                run.kvLabel = (resolvedKv == 5) ? "2Zone" : ((resolvedKv == 4) ? "K8V3" : ((resolvedKv == 3) ? "Turbo3" : ((resolvedKv == 2) ? "Q4_0" : "Q8_0")));
+                run.batTempC = Math.max(peakBatTempC, bat1[0]);
+                run.avgWatts = (wattsSamples > 0) ? (wattsSum / wattsSamples) : 0.0;
+                double usedMah = 0.0;
+                if (bat0[3] != 0.0 && bat1[3] != 0.0 && Math.abs(bat0[3] - bat1[3]) > 10.0) {
+                    usedMah = Math.abs(bat0[3] - bat1[3]) / 1000.0;
+                } else if (run.avgWatts > 0.0 && bat1[1] > 0.5) {
+                    double avgMa = (run.avgWatts * 1000.0) / bat1[1];
+                    usedMah = (avgMa * elapsedSec) / 3600.0;
+                }
+                run.mahPer1kTok = (totalGenAllPasses > 0 && usedMah > 0.0) ? (usedMah * 1000.0 / totalGenAllPasses) : 0.0;
                 run.specOn = specOn;
                 run.promptTier = tier;
                 run.maxTokens = maxToks;
@@ -1792,16 +1845,21 @@ public final class MainActivity extends Activity {
                             + "- Model: **%s** (%s · %s KV · Spec %s)\n"
                             + "- Decode: **%.1f tok/s** (%d tok in %.0f ms) · TTFT: **%.0f ms**\n"
                             + "- ITL P50/P95/P99: **%.1f / %.1f / %.1f ms**\n"
-                            + "- Memory: **%.1f MB Dirty** (KV %.1f MB · Arena %.1f MB · mmap %.1f MB) · Allocs: **%d**\n\n"
+                            + "- Memory: **%.1f MB Dirty** (KV %.1f MB · Arena %.1f MB · mmap %.1f MB) · Allocs: **%d**\n"
+                            + "- Thermal & Energy: **%.1f °C** · **%.2f W** · **%.2f mAh / 1K tok** (Retention %.1f%%)\n\n"
                             + "```json\n{\"version\":\"%s\",\"mode\":\"model_profiler\",\"device\":\"%s\",\"model\":\"%s\",\"backend\":\"%s\",\"kv\":\"%s\",\"spec\":%s,"
                             + "\"decode_tps\":%.2f,\"ttft_ms\":%.1f,\"itl_p50_ms\":%.2f,\"itl_p95_ms\":%.2f,\"itl_p99_ms\":%.2f,"
+                            + "\"retention_pct\":%.1f,\"peak_battery_temp_c\":%.1f,\"avg_watts\":%.2f,\"mah_per_1k_tokens\":%.3f,"
                             + "\"dirty_mb\":%.1f,\"mmap_mb\":%.1f,\"decode_allocs\":%d,\"tps_series\":%s}\n```",
                     PocketNative.nativeVersion(), devName, Build.VERSION.RELEASE, r.thermal,
                     r.modelLabel, r.backendName, r.kvLabel, r.specOn ? "On" : "Off",
                     r.effTps, r.genTok, r.decodeMs, r.ttftMs, r.p50Ms, r.p95Ms, r.p99Ms,
                     r.dirtyMb, r.kvMb, r.arenaMb, r.mmapMb, r.allocs,
+                    r.batTempC, r.avgWatts, r.mahPer1kTok, r.retentionPct,
                     PocketNative.nativeVersion(), devName, r.modelLabel, r.backendName, r.kvLabel, r.specOn ? "true" : "false",
-                    r.effTps, r.ttftMs, r.p50Ms, r.p95Ms, r.p99Ms, r.dirtyMb, r.mmapMb, r.allocs, tsJson.toString());
+                    r.effTps, r.ttftMs, r.p50Ms, r.p95Ms, r.p95Ms > 0 ? r.p99Ms : 0.0,
+                    r.retentionPct, r.batTempC, r.avgWatts, r.mahPer1kTok,
+                    r.dirtyMb, r.mmapMb, r.allocs, tsJson.toString());
         } else {
             return;
         }

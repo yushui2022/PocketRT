@@ -13,6 +13,8 @@ CORE_SRCS=(
     "${ROOT_DIR}/core/runtime/tokenizer.cpp"
     "${ROOT_DIR}/core/runtime/vision_encoders.cpp"
     "${ROOT_DIR}/core/runtime/model_runtime.cpp"
+    "${ROOT_DIR}/core/runtime/session_generate.cpp"
+    "${ROOT_DIR}/core/runtime/session_multimodal.cpp"
     "${ROOT_DIR}/core/runtime/forward_qwen4.cpp"
     "${ROOT_DIR}/core/runtime/session_kvsnap.cpp"
     "${ROOT_DIR}/core/runtime/c_api.cpp"
@@ -65,18 +67,32 @@ else
     clang++ -shared "${OBJS[@]}" "${LINK_FLAGS[@]}" -o "${BUILD_DIR}/libpocketrt.so"
 fi
 
-echo "==> [2/4] Running PocketRT Numerical Oracle & Runtime Verification Suite..."
+echo "==> [2/4] Building Host QNN HTP Operator Module & Running 32 Numerical Oracle Suites..."
+"${ROOT_DIR}/scripts/build_qnn_plugin.sh" --host
+FAKE_EXT="so"
+FAKE_LDFLAGS=(-ldl)
+if [[ "$(uname -s)" == "Darwin" ]]; then
+    FAKE_EXT="dylib"
+    FAKE_LDFLAGS=()
+fi
+clang++ -std=c++20 -O3 -shared -fPIC -fvisibility=hidden \
+    -I"${ROOT_DIR}/core" -I"${ROOT_DIR}/core/include" -I"${ROOT_DIR}/core/internal" \
+    "${ROOT_DIR}/tests/oracle/fake_qnn_htp_provider.cpp" \
+    ${FAKE_LDFLAGS[@]+"${FAKE_LDFLAGS[@]}"} \
+    -o "${BUILD_DIR}/libfake_qnn_htp.${FAKE_EXT}"
+
 clang++ -std=c++20 -O2 -I"${ROOT_DIR}/core" -I"${ROOT_DIR}/core/include" \
     "${ROOT_DIR}/tests/oracle/test_oracle_and_runtime.cpp" "${BUILD_DIR}/libpocketrt.a" \
     "${LINK_FLAGS[@]}" -o "${BUILD_DIR}/test_oracle_and_runtime"
 "${BUILD_DIR}/test_oracle_and_runtime"
 
 echo
-echo "==> [3/4] Running PocketRT Hardware Roofline & Jump-Ahead Benchmark..."
+echo "==> [3/4] Running PocketRT Hardware Roofline, Jump-Ahead & Sustained Thermal Self-Test..."
 clang++ -std=c++20 -O3 -I"${ROOT_DIR}/core" -I"${ROOT_DIR}/core/include" \
     "${ROOT_DIR}/tests/bench/bench_roofline.cpp" "${BUILD_DIR}/libpocketrt.a" \
     "${LINK_FLAGS[@]}" -o "${BUILD_DIR}/bench_roofline"
 "${BUILD_DIR}/bench_roofline"
+"${ROOT_DIR}/scripts/run_sustained_thermal_bench.sh" --self-test
 
 if command -v swift >/dev/null 2>&1 && [[ "$(uname -s)" == "Darwin" ]]; then
     echo

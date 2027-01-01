@@ -29,12 +29,26 @@ def minify_msl(src: str) -> bytes:
     return ("\n".join(out_lines) + "\n").encode("utf-8")
 
 
+def expand_local_includes(src_path: pathlib.Path) -> str:
+    out: list[str] = []
+    inc_re = re.compile(r'^\s*#include\s+"([^"]+)"\s*$')
+    for line in src_path.read_text(encoding="utf-8").splitlines():
+        m = inc_re.match(line)
+        if m:
+            child = (src_path.parent / m.group(1)).resolve()
+            if child.exists():
+                out.append(expand_local_includes(child))
+                continue
+        out.append(line)
+    return "\n".join(out) + "\n"
+
+
 def main() -> int:
     root = pathlib.Path(__file__).resolve().parent.parent
     src_path = root / "backends" / "metal" / "pocketrt_kernels.metal"
     inc_path = root / "backends" / "metal" / "metal_kernels_packed.inc"
 
-    raw_text = src_path.read_text(encoding="utf-8")
+    raw_text = expand_local_includes(src_path)
     minified = minify_msl(raw_text)
     compressed = zlib.compress(minified, level=9)
 

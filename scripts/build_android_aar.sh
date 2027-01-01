@@ -68,6 +68,8 @@ CORE_SRCS=(
     "${ROOT_DIR}/core/runtime/tokenizer.cpp"
     "${ROOT_DIR}/core/runtime/vision_encoders.cpp"
     "${ROOT_DIR}/core/runtime/model_runtime.cpp"
+    "${ROOT_DIR}/core/runtime/session_generate.cpp"
+    "${ROOT_DIR}/core/runtime/session_multimodal.cpp"
     "${ROOT_DIR}/core/runtime/forward_qwen4.cpp"
     "${ROOT_DIR}/core/runtime/session_kvsnap.cpp"
     "${ROOT_DIR}/core/runtime/c_api.cpp"
@@ -143,7 +145,16 @@ ROOFLINE_BIN="${ABI_DIR}/bench_roofline"
     -o "${ROOFLINE_BIN}"
 "${STRIP}" --strip-unneeded "${ROOFLINE_BIN}"
 
-echo "==> [4/4] Packaging PocketRT-arm64-v8a.aar (JNI classes.jar + Prefab v2) + Running Android Binary Size Audit..."
+THERMAL_BIN="${ABI_DIR}/bench_sustained_thermal"
+"${CXX}" -std=c++20 -O3 -static-libstdc++ -Wl,--gc-sections -Wl,-z,max-page-size=16384 \
+    "${ARCH_FLAGS[@]}" "${INC_FLAGS[@]}" \
+    "${ROOT_DIR}/tools/bench_sustained_thermal.cpp" \
+    "${ABI_DIR}/libpocketrt.a" -ldl -llog -landroid \
+    -o "${THERMAL_BIN}"
+"${STRIP}" --strip-unneeded "${THERMAL_BIN}"
+
+echo "==> [4/4] Building Companion 16KB QNN HTP Plugin & Packaging PocketRT-arm64-v8a.aar (Prefab v2)..."
+"${ROOT_DIR}/scripts/build_qnn_plugin.sh"
 AAR_STAGE="${OUT_ROOT}/aar-stage"
 AAR_CLASSES="${OUT_ROOT}/aar-classes"
 PREFAB_MOD="${AAR_STAGE}/prefab/modules/pocketrt"
