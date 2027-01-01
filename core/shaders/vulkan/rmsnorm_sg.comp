@@ -3,9 +3,8 @@
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 
 // Subgroup-accelerated RMSNorm (local_size_x = 64):
-//   - On Adreno (wave=64): gl_NumSubgroups == 1 -> ZERO shared memory & ZERO barriers!
-//   - On Mali-G52 (wave=8): 1 barrier across 8 subgroup partials instead of 8 tree-reduction barriers.
-
+//   - On Adreno (wave=64): num_sg == 1 -> ZERO shared memory & ZERO barriers!
+//   - On Mali-G52 (wave=8): 1 barrier across 8 subgroup partials (immune to Adreno gl_NumSubgroups bug).
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, binding = 0) readonly buffer InputBuf  { float x_data[]; };
@@ -32,18 +31,18 @@ void main() {
         float v = x_data[base + i];
         ss = fma(v, v, ss);
     }
-
-    float sum = subgroupAdd(ss);
-    if (gl_NumSubgroups > 1u) {
-        if (subgroupElect()) s_sg[gl_SubgroupID] = sum;
+    float sg_sum = subgroupAdd(ss);
+    float total = sg_sum;
+    uint num_sg = 64u / gl_SubgroupSize;
+    if (num_sg > 1u) {
+        if (subgroupElect()) s_sg[tid / gl_SubgroupSize] = sg_sum;
         memoryBarrierShared();
         barrier();
-        float total = 0.0;
-        for (uint s = 0u; s < gl_NumSubgroups; ++s) total += s_sg[s];
-        sum = total;
+        total = 0.0;
+        for (uint s = 0u; s < num_sg; ++s) total += s_sg[s];
     }
 
-    float inv_rms = inversesqrt(sum / float(pc.dim) + pc.eps);
+    float inv_rms = inversesqrt(total / float(pc.dim) + pc.eps);
     for (uint i = tid; i < pc.dim; i += 64u) {
         y_data[base + i] = x_data[base + i] * inv_rms * w_data[i];
     }

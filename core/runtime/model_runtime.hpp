@@ -4,10 +4,12 @@
 #include "../internal/backend_iface.hpp"
 #include "gguf_loader.hpp"
 #include "memory_budget.hpp"
+#include "speculative_decoder.hpp"
 #include "tokenizer.hpp"
 #include "../structured/json_schema_fsm.hpp"
 #include "../vision/image_pipeline.hpp"
 
+#include <deque>
 #include <memory>
 #include <string>
 #include <vector>
@@ -65,12 +67,22 @@ struct ModelHyperparams {
     uint32_t n_heads = 0;
     uint32_t n_kv_heads = 0;
     uint32_t head_dim = 0;
+    uint32_t n_ctx_train = 0;        // GGUF `<arch>.context_length` (0 if synthetic fixture)
     float rms_eps = 1e-5f;
     float rope_theta = 10000.0f;
     bool rope_neox = true;
+    uint32_t rope_scaling_type = 0;  // 0 = none, 1 = linear, 2 = yarn
+    float rope_scaling_factor = 1.0f;
+    uint32_t rope_orig_ctx = 0;
+    float rope_yarn_attn_factor = 1.0f;
     float scale_emb = 1.0f;
     float scale_depth_factor = 1.0f; // MiniCPM muP residual scale: scale_depth / sqrt(n_layers)
     float logit_scale = 1.0f;        // MiniCPM muP output scale: 1 / (hidden_dim / dim_model_base)
+    float attn_scale_override = 0.0f;// Optional explicit `<arch>.attention.scale`
+    float final_logit_softcap = 0.0f;// Gemma-2 final logit tanh softcap (`cap * tanh(x / cap)`)
+    bool is_gemma = false;           // Google Gemma / Gemma-2 / Gemma-3
+    bool ffn_gelu = false;           // GeGLU (`gelu_tanh(gate) * up`) vs SwiGLU (`silu(gate) * up`)
+    uint32_t default_pooling_type = 0; // GGUF `<arch>.pooling_type` (0=unset->MEAN, 1=MEAN, 2=CLS, 3=LAST)
     uint32_t rope_dims = 0;          // partial rotary dims (0 = full head_dim)
     int32_t mrope_sections[4] = {11, 11, 10, 0}; // IMRoPE / MRoPE dimension sections
     bool rope_section_order_zyxt = false;        // MiniCPM-V 4.7 sets "zyxt" (time last)
@@ -80,6 +92,41 @@ struct ModelHyperparams {
     // Hybrid stack flags (Qwen3.5 Gated DeltaNet OR LiquidAI LFM2 ShortConv + GQA)
     bool hybrid_qwen35 = false;
     bool hybrid_lfm2 = false;
+    bool is_moe = false;
+    bool is_qwen4 = false;               // Qwen4-35B-A3B (`qwen4exp`: HC + PLE Engram + DeltaNet/QSA + MoE)
+    uint32_t n_experts = 0;
+    uint32_t n_experts_used = 0;
+    uint32_t expert_ffn_dim = 0;
+    uint32_t shared_ffn_dim = 0;
+    float expert_weights_scale = 1.0f;
+
+    // Qwen4 Hyper-Connections (hc parallel residual streams)
+    uint32_t hc_mult = 1;
+    uint32_t hc_low_rank = 0;
+
+    // Qwen4 PLE (Per-Layer N-gram Hash Embeddings / Engram)
+    bool has_ple = false;
+    uint32_t ple_layer = 0;
+    uint32_t ple_ngram_size = 0;
+    uint32_t ple_heads_per_ngram = 0;
+    uint32_t ple_n_heads = 0;
+    uint32_t ple_head_dim = 0;
+    uint32_t ple_conv_kernel = 0;
+    int32_t ple_eos_token_id = 0;
+    int32_t ple_image_token_id = 0;
+    uint64_t ple_multipliers[4] = {0, 0, 0, 0};
+    uint32_t ple_head_offsets[32] = {};
+    uint32_t ple_head_vocab_sizes[32] = {};
+
+    // Qwen4 QSA sparse attention indexer metadata
+    uint32_t indexer_n_head = 0;
+    uint32_t indexer_head_size = 0;
+    uint32_t indexer_top_k = 0;
+    uint32_t indexer_kpool = 0;
+    // Qwen4 native blk.40 MTP (Multi-Token Prediction) speculative draft block
+    bool has_mtp = false;
+    uint32_t mtp_layer_idx = 0;
+    uint32_t mtp_kv_slot = 0;
     std::vector<uint8_t> is_recurrent;   // per layer: 1 = DeltaNet/ShortConv, 0 = full GQA attention
     std::vector<uint32_t> layer_slot;    // per layer: index into recurrent state or KV cache
     uint32_t n_rec_layers = 0;
@@ -137,22 +184,73 @@ struct LLMLayerWeights {
     const TensorView* w_up = nullptr;
     const TensorView* w_down = nullptr;
 
-    // Qwen3.5 hybrid extras
-    const TensorView* post_attn_norm = nullptr; // pre-FFN RMSNorm ("post_attention_norm")
+    // Qwen3.5 / Qwen4 hybrid & Gemma-2/3 4-Norm extras
+    const TensorView* post_attn_norm = nullptr; // post-attention (Gemma-2/3) or pre-FFN (Qwen3.5) RMSNorm
+    const TensorView* post_ffn_norm = nullptr;  // Gemma-2/3 post-FFN RMSNorm ("post_ffw_norm")
+    float rope_theta = 0.0f;                    // optional per-layer RoPE freq_base (Gemma-3 local/global)
     const TensorView* ssm_qkv = nullptr;        // attn_qkv  [n_embd -> 2*key_dim + value_dim]
     const TensorView* ssm_z = nullptr;          // attn_gate [n_embd -> value_dim]
+    const TensorView* ssm_qkv_gate = nullptr;   // merged attn_qkv_gate [n_embd -> 2*key_dim + 2*value_dim]
     const TensorView* ssm_alpha = nullptr;      // [n_embd -> n_v_heads]
     const TensorView* ssm_beta = nullptr;       // [n_embd -> n_v_heads]
+    const TensorView* ssm_beta_alpha = nullptr; // merged ssm_beta_alpha [n_embd -> 2*n_v_heads]
     const TensorView* ssm_a = nullptr;          // [n_v_heads] = -exp(A_log)
     const TensorView* ssm_dt_bias = nullptr;    // [n_v_heads]
     const TensorView* ssm_conv1d = nullptr;     // [conv_channels x conv_kernel] F32
     const TensorView* ssm_norm = nullptr;       // [head_v_dim] gated RMSNorm weight
     const TensorView* ssm_out = nullptr;        // [value_dim -> n_embd]
 
+    // Sparse MoE + Gated Shared Expert (Qwen3.5-35B-A3B / Qwen4-35B-A3B)
+    const TensorView* ffn_gate_inp = nullptr;       // [n_embd, n_experts]
+    const TensorView* ffn_gate_exps = nullptr;      // [n_embd, expert_ffn, n_experts]
+    const TensorView* ffn_up_exps = nullptr;        // [n_embd, expert_ffn, n_experts]
+    const TensorView* ffn_gate_up_exps = nullptr;   // optional merged [n_embd, 2*expert_ffn, n_experts]
+    const TensorView* ffn_down_exps = nullptr;      // [expert_ffn, n_embd, n_experts]
+    const TensorView* ffn_gate_inp_shexp = nullptr; // [n_embd]
+    const TensorView* ffn_gate_shexp = nullptr;     // [n_embd, shared_ffn]
+    const TensorView* ffn_up_shexp = nullptr;       // [n_embd, shared_ffn]
+    const TensorView* ffn_down_shexp = nullptr;     // [shared_ffn, n_embd]
+
+    // Qwen4 Hyper-Connections (pre-attn & pre-FFN mixers)
+    const TensorView* hc_attn_norm = nullptr;        // [hc * n_embd] F32
+    const TensorView* hc_attn_down = nullptr;        // [hc * n_embd, hc_lr]
+    const TensorView* hc_attn_up = nullptr;          // [hc_lr, hc * n_embd]
+    const TensorView* hc_attn_inject = nullptr;      // [hc * n_embd, hc]
+    const TensorView* hc_attn_down_inject = nullptr; // merged [hc * n_embd, hc_lr + hc]
+    const TensorView* hc_ffn_norm = nullptr;         // [hc * n_embd] F32
+    const TensorView* hc_ffn_down = nullptr;         // [hc * n_embd, hc_lr]
+    const TensorView* hc_ffn_up = nullptr;           // [hc_lr, hc * n_embd]
+    const TensorView* hc_ffn_inject = nullptr;       // [hc * n_embd, hc]
+    const TensorView* hc_ffn_down_inject = nullptr;  // merged [hc * n_embd, hc_lr + hc]
+
+    // Qwen4 PLE (layer 1 Engram mixer)
+    const TensorView* ple_key = nullptr;             // [ple_dim, hc * n_embd]
+    const TensorView* ple_value = nullptr;           // [ple_dim, n_embd]
+    const TensorView* ple_norm_key = nullptr;        // [hc * n_embd] F32
+    const TensorView* ple_norm_query = nullptr;      // [hc * n_embd] F32
+    const TensorView* ple_norm_conv = nullptr;       // [hc * n_embd] F32
+    const TensorView* ple_conv1d = nullptr;          // [ple_kern, hc * n_embd] F16/F32
+
+    // Qwen4 QSA Indexer (full attention layers)
+    const TensorView* index_q_proj = nullptr;        // [n_embd, idx_n_head * idx_dim]
+    const TensorView* index_k_proj = nullptr;        // [n_embd, idx_dim]
+    const TensorView* index_q_norm = nullptr;        // [idx_dim] F32
+    const TensorView* index_k_norm = nullptr;        // [idx_dim] F32
+
     // LiquidAI LFM2 ShortConv extras
     const TensorView* sc_conv = nullptr;        // shortconv.conv.weight [l_cache, n_embd] F32
     const TensorView* sc_in_proj = nullptr;     // shortconv.in_proj.weight [n_embd, 3*n_embd]
     const TensorView* sc_out_proj = nullptr;    // shortconv.out_proj.weight [n_embd, n_embd]
+};
+
+struct Qwen4MtpWeights {
+    const TensorView* enorm = nullptr;         // blk.40.nextn.enorm.weight [n_embd] F32
+    const TensorView* hnorm = nullptr;         // blk.40.nextn.hnorm.weight [hc * n_embd] F32
+    const TensorView* eh_proj = nullptr;       // blk.40.nextn.eh_proj.weight [2*n_embd, n_embd]
+    const TensorView* hc_head_norm = nullptr;  // blk.40.nextn.hc_head_norm.weight [hc * n_embd] F32
+    const TensorView* hc_head_down = nullptr;  // blk.40.nextn.hc_head_down.weight [hc * n_embd, hc_lr]
+    const TensorView* hc_head_up = nullptr;    // blk.40.nextn.hc_head_up.weight [hc_lr, hc * n_embd]
+    LLMLayerWeights layer {};
 };
 
 struct VisionLayerWeights {
@@ -216,6 +314,7 @@ public:
     const Tokenizer& tokenizer() const noexcept { return tokenizer_; }
     const ResolvedMemoryPolicy& memory_policy() const noexcept { return mem_policy_; }
     prt_kv_quant_t resolved_kv_quant() const noexcept { return resolved_kv_quant_; }
+    uint32_t resolved_max_context_tokens() const noexcept { return resolved_max_context_tokens_; }
     ComputeBackend& backend() noexcept { return *backend_; }
     const ComputeBackend& backend() const noexcept { return *backend_; }
     VisionAccelerator* vision_accel() noexcept { return vision_accel_.get(); }
@@ -251,9 +350,11 @@ public:
 
     // Run Transformer LLM backbone on [batch_m, hidden_dim] input embeddings,
     // updating `kv_cache` at `start_pos..start_pos + batch_m - 1`, and writing
-    // next-token logits [vocab_size] for the final position (`batch_m - 1`).
-    // Optional `pos_4d` supplies [batch_m, 4] section-mapped IMRoPE positions; if nullptr,
-    // scalar positions `kv_cache.current_rope_pos() + t` are used.
+    // next-token logits [vocab_size] for the final position (`batch_m - 1`), OR
+    // when `compute_all_logits == true`, all `[batch_m, vocab_size]` logits in one
+    // batched 4-M weight sweep for lossless speculative decoding verification!
+    // Optional `out_rec_step_snapshots` ([batch_m, kv.recurrent_floats()]) captures
+    // per-token LFM2 ShortConv states for O(1) zero-replay speculative rollback.
     prt_status_t forward_llm_embeddings(
         const float* input_embeds,
         uint32_t batch_m,
@@ -264,7 +365,31 @@ public:
         const int32_t* pos_4d = nullptr,
         const uint32_t* active_logit_rows = nullptr,
         uint32_t num_active_logit_rows = 0,
-        const DeepStackBatchView* deepstack = nullptr
+        const DeepStackBatchView* deepstack = nullptr,
+        bool compute_all_logits = false,
+        float* out_rec_step_snapshots = nullptr,
+        uint32_t* out_argmax_token = nullptr,
+        bool* out_argmax_computed = nullptr,
+        const uint32_t* batch_token_ids = nullptr,
+        float* out_h_nextn = nullptr,
+        bool out_argmax_all_m = false,
+        float* rec_step0_snap_buf = nullptr,
+        float* ple_step0_snap_buf = nullptr,
+        float* out_normed_hidden = nullptr
+    );
+
+    // Run Qwen4 native blk.40 MTP (Multi-Token Prediction) 1-layer draft / KV catch-up pass.
+    prt_status_t forward_qwen4_mtp(
+        const float* tok_embeds,
+        const float* h_in,
+        uint32_t batch_m,
+        uint32_t start_pos,
+        QuantizedKVCache& kv_cache,
+        StaticArena& arena,
+        float* out_h_nextn,
+        bool compute_last_argmax,
+        uint32_t* out_argmax_token,
+        float* out_last_logits = nullptr
     );
 
 private:
@@ -277,8 +402,40 @@ private:
         float* out_last_logits,
         const int32_t* pos_4d = nullptr,
         const uint32_t* active_logit_rows = nullptr,
-        uint32_t num_active_logit_rows = 0
+        uint32_t num_active_logit_rows = 0,
+        bool compute_all_logits = false,
+        float* out_normed_hidden = nullptr
     );
+    prt_status_t forward_qwen4_moe(
+        const float* input_embeds,
+        uint32_t batch_m,
+        uint32_t start_pos,
+        QuantizedKVCache& kv_cache,
+        StaticArena& arena,
+        float* out_last_logits,
+        const int32_t* pos_4d = nullptr,
+        const uint32_t* active_logit_rows = nullptr,
+        uint32_t num_active_logit_rows = 0,
+        bool compute_all_logits = false,
+        const uint32_t* batch_token_ids = nullptr,
+        float* out_h_nextn = nullptr,
+        float* rec_step0_snap_buf = nullptr,
+        float* ple_step0_snap_buf = nullptr,
+        float* out_normed_hidden = nullptr
+    );
+    void run_moe_ffn(
+        const LLMLayerWeights& lw,
+        const float* x_in,
+        float* out_ffn,
+        uint32_t batch_m,
+        StaticArena& arena
+    );
+    void gather_ple_embeddings(
+        const uint32_t* batch_token_ids,
+        uint32_t batch_m,
+        QuantizedKVCache& kv_cache,
+        float* out_ple_emb
+    ) const noexcept;
     prt_status_t forward_lfm2_hybrid(
         const float* input_embeds,
         uint32_t batch_m,
@@ -287,12 +444,17 @@ private:
         StaticArena& arena,
         float* out_last_logits,
         const uint32_t* active_logit_rows = nullptr,
-        uint32_t num_active_logit_rows = 0
+        uint32_t num_active_logit_rows = 0,
+        bool compute_all_logits = false,
+        float* out_rec_step_snapshots = nullptr,
+        float* out_normed_hidden = nullptr
     );
-    prt_status_t bind_qwen35_hybrid_layers();
+    prt_status_t bind_qwen35_hybrid_layers(const std::string& arch_prefix, bool is_moe);
+    prt_status_t bind_qwen4_moe_layers();
     prt_status_t bind_lfm2_hybrid_layers();
     prt_status_t bind_external_mmproj();
     prt_status_t parse_hyperparams_and_bind_weights();
+    const TensorView* slice_tensor_rows(const TensorView* src, uint32_t row_offset, uint32_t row_count);
     void encode_single_slice_vit(
         const float* chw_rgb,
         const uint64_t* patch_hashes,
@@ -345,6 +507,7 @@ private:
     prt_engine_config_t config_{};
     ResolvedMemoryPolicy mem_policy_{};
     prt_kv_quant_t resolved_kv_quant_ = PRT_KV_QUANT_Q8_0;
+    uint32_t resolved_max_context_tokens_ = 2048;
     GGUFModelFile gguf_;
     GGUFModelFile mmproj_gguf_;
     Tokenizer tokenizer_;
@@ -354,7 +517,16 @@ private:
     const TensorView* tok_embd_ = nullptr;
     const TensorView* output_norm_ = nullptr;
     const TensorView* output_weight_ = nullptr;
+    const TensorView* hc_head_norm_ = nullptr;
+    const TensorView* hc_head_down_ = nullptr;
+    const TensorView* hc_head_up_ = nullptr;
+    const TensorView* per_layer_tok_embd_ = nullptr;
+    float per_layer_tok_embd_scale_ = 1.0f;
+    std::vector<float> ple_conv1d_f32_; // pre-decoded F32 copy of 32 KB F16 ple_conv1d.weight
+    std::deque<TensorView> synthetic_views_; // zero-copy row slices for fused QKV / Gate-Up weights (Phi-3/4)
+    bool flash_streaming_moe_ = false;  // enable madvise WILLNEED/DONTNEED expert paging on tight RAM
     std::vector<LLMLayerWeights> llm_layers_;
+    Qwen4MtpWeights mtp_weights_{};
 
     // Bound Vision tensors (either embedded in gguf_ or external mmproj_gguf_)
     const TensorView* vis_patch_w_ = nullptr;
@@ -381,14 +553,41 @@ private:
     std::unique_ptr<VisionAccelerator> vision_accel_;
     SharedTemplatePatchCache patch_cache_{2048};
     std::atomic<bool> is_foreground_{true};
+    std::atomic<uint64_t> last_kv_committed_bytes_{0};
+    std::atomic<uint64_t> last_arena_peak_bytes_{0};
+    std::atomic<uint64_t> last_arena_capacity_bytes_{0};
+public:
+    prt_chat_template_t detected_chat_template() const noexcept;
+    void record_session_mem_telemetry(uint64_t kv_committed, uint64_t arena_peak, uint64_t arena_cap = 0) noexcept {
+        last_kv_committed_bytes_.store(kv_committed, std::memory_order_relaxed);
+        last_arena_peak_bytes_.store(arena_peak, std::memory_order_relaxed);
+        if (arena_cap > 0) last_arena_capacity_bytes_.store(arena_cap, std::memory_order_relaxed);
+    }
+    uint64_t last_kv_committed_bytes() const noexcept {
+        return last_kv_committed_bytes_.load(std::memory_order_relaxed);
+    }
+    uint64_t last_arena_peak_bytes() const noexcept {
+        return last_arena_peak_bytes_.load(std::memory_order_relaxed);
+    }
+    uint64_t last_arena_capacity_bytes() const noexcept {
+        return last_arena_capacity_bytes_.load(std::memory_order_relaxed);
+    }
 };
 
 class SessionImpl {
 public:
     explicit SessionImpl(EngineImpl& engine);
+    ~SessionImpl();
+
+    SessionImpl(const SessionImpl&) = delete;
+    SessionImpl& operator=(const SessionImpl&) = delete;
 
     prt_status_t init();
     void reset(bool keep_pinned_prefix) noexcept;
+    void trim_unused_kv() noexcept {
+        kv_cache_.trim_unused_pages();
+        engine_.record_session_mem_telemetry(kv_cache_.committed_bytes(), arena_.peak_used(), arena_.capacity());
+    }
     void cancel() noexcept { cancel_requested_.store(true, std::memory_order_release); }
     void clear_cancel() noexcept { cancel_requested_.store(false, std::memory_order_release); }
     bool is_cancelled() const noexcept { return cancel_requested_.load(std::memory_order_acquire); }
@@ -397,6 +596,18 @@ public:
     const StaticArena& arena() const noexcept { return arena_; }
 
     prt_status_t pin_system_prefix(const char* system_prompt_utf8);
+    prt_status_t prefill_context_suffix(const char* text_utf8);
+    void ensure_compaction_headroom(uint32_t needed_tokens) noexcept;
+    prt_status_t save_kv_snapshot(const char* snapshot_path) const;
+    prt_status_t load_kv_snapshot(const char* snapshot_path);
+    prt_status_t embed_text(
+        const char* text_utf8,
+        prt_pooling_type_t pooling,
+        bool l2_normalize,
+        float* out_embedding,
+        size_t out_embedding_cap,
+        uint32_t* out_prompt_tokens
+    );
 
     prt_status_t generate_with_preencoded_vision(
         const char* prompt_utf8,
@@ -422,12 +633,36 @@ public:
         prt_perf_metrics_t& out_metrics
     );
 
+    prt_status_t generate_images(
+        const char* prompt_utf8,
+        const prt_image_view_t* images,
+        size_t num_images,
+        const prt_generation_options_t& opts,
+        bool is_tool_catalog_schema,
+        prt_token_callback_fn callback,
+        void* user_data,
+        std::string& out_text,
+        prt_perf_metrics_t& out_metrics
+    );
+
 private:
+    bool maybe_evict_sliding_window(uint32_t needed_slots) noexcept;
+
     EngineImpl& engine_;
     QuantizedKVCache kv_cache_;
     StaticArena arena_;
     JumpAheadJsonDecoder json_fsm_;
+    PromptLookupDraftProvider draft_provider_;
+    float* rec_verify_save_mmap_ = nullptr; // demand-paged anonymous mmap for qwen35/qwen4 DeltaNet rollback
+    size_t rec_verify_save_bytes_ = 0;
+    float* ple_verify_save_mmap_ = nullptr; // step-0 PLE conv snapshot for Qwen4 MTP O(1) rollback
+    size_t ple_verify_save_bytes_ = 0;
+    std::vector<float> mtp_pending_h_;      // [hc * hidden_dim] carryover hidden state for Qwen4 blk.40 MTP
+    bool mtp_kv_synced_ = false;
     uint32_t prefill_chunk_limit_ = 128;
+    bool has_pending_unfed_token_ = false;
+    uint32_t pending_unfed_token_ = 0;
+    std::vector<uint32_t> cached_tokens_;   // Exact token IDs resident in kv_cache_[0..cur_len-1] for O(1) LCP reuse
     std::atomic<bool> cancel_requested_{false};
 };
 

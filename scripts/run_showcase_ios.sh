@@ -29,7 +29,7 @@ ENT_PLIST="${OUT_ROOT}/showcase_entitlements.plist"
 rm -rf "${APP_DIR}" "${OBJ_DIR}"
 mkdir -p "${APP_DIR}" "${OBJ_DIR}"
 
-echo "==> [1/4] Compiling PocketRTShowcase SwiftUI App (arm64-apple-ios16.4, linking +303 KB libpocketrt.a)..."
+echo "==> [1/4] Compiling PocketRTShowcase SwiftUI App (arm64-apple-ios16.4, linking +416 KB libpocketrt.a)..."
 xcrun clang++ -target arm64-apple-ios16.4 -isysroot "${IOS_SDK}" \
     -std=c++20 -O3 -fobjc-arc \
     -I"${ROOT_DIR}/core" -I"${ROOT_DIR}/core/include" -I"${ROOT_DIR}/core/internal" \
@@ -40,22 +40,28 @@ xcrun clang++ -target arm64-apple-ios16.4 -isysroot "${IOS_SDK}" \
 xcrun swiftc -target arm64-apple-ios16.4 -sdk "${IOS_SDK}" -O \
     -import-objc-header "${ROOT_DIR}/apps/ios-showcase/PocketRTBridge.h" \
     -I "${ROOT_DIR}/core/include" \
+    "${ROOT_DIR}/apps/ios-showcase/DesignSystem.swift" \
     "${ROOT_DIR}/apps/ios-showcase/ModelCatalog.swift" \
+    "${ROOT_DIR}/apps/ios-showcase/ChatStore.swift" \
+    "${ROOT_DIR}/apps/ios-showcase/LocalApiServer.swift" \
+    "${ROOT_DIR}/apps/ios-showcase/ChatView.swift" \
     "${ROOT_DIR}/apps/ios-showcase/CameraHUDView.swift" \
     "${ROOT_DIR}/apps/ios-showcase/ReceiptExtractorView.swift" \
     "${ROOT_DIR}/apps/ios-showcase/RooflineBenchView.swift" \
     "${ROOT_DIR}/apps/ios-showcase/PocketRTShowcaseApp.swift" \
     "${OBJ_DIR}/PocketRTBenchBridge.o" \
     "${OUT_ROOT}/ios-arm64/libpocketrt.a" \
-    -lc++ -Xlinker -dead_strip \
+    -lc++ -lz -Xlinker -dead_strip \
     -framework SwiftUI -framework UIKit -framework Foundation -framework Combine \
-    -framework AVFoundation -framework PhotosUI -framework UniformTypeIdentifiers \
+    -framework AVFoundation -framework PhotosUI -framework UniformTypeIdentifiers -framework Network \
     -framework CoreGraphics -framework CoreVideo -framework Metal -framework CoreML -framework Accelerate \
     -o "${APP_DIR}/PocketRTShowcase"
 
 xcrun strip -x "${APP_DIR}/PocketRTShowcase"
 APP_BIN_KB=$(($(stat -f%z "${APP_DIR}/PocketRTShowcase") / 1024))
 echo "    Compiled PocketRTShowcase stripped Mach-O binary: ${APP_BIN_KB} KB"
+
+bash "${ROOT_DIR}/scripts/build_ios_appicon.sh" "${APP_DIR}"
 
 cat > "${APP_DIR}/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -70,10 +76,38 @@ cat > "${APP_DIR}/Info.plist" <<EOF
     <string>PocketRT</string>
     <key>CFBundleDisplayName</key>
     <string>PocketRT</string>
+    <key>CFBundleIconName</key>
+    <string>AppIcon</string>
+    <key>CFBundleIcons</key>
+    <dict>
+        <key>CFBundlePrimaryIcon</key>
+        <dict>
+            <key>CFBundleIconFiles</key>
+            <array>
+                <string>AppIcon60x60</string>
+            </array>
+            <key>CFBundleIconName</key>
+            <string>AppIcon</string>
+        </dict>
+    </dict>
+    <key>CFBundleIcons~ipad</key>
+    <dict>
+        <key>CFBundlePrimaryIcon</key>
+        <dict>
+            <key>CFBundleIconFiles</key>
+            <array>
+                <string>AppIcon60x60</string>
+                <string>AppIcon76x76</string>
+                <string>AppIcon83.5x83.5</string>
+            </array>
+            <key>CFBundleIconName</key>
+            <string>AppIcon</string>
+        </dict>
+    </dict>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.1.0</string>
+    <string>0.2.0</string>
     <key>CFBundleVersion</key>
     <string>1</string>
     <key>LSRequiresIPhoneOS</key>

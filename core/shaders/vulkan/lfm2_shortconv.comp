@@ -1,0 +1,51 @@
+#version 450
+
+// LiquidAI LFM2 Causal Depthwise ShortConv (runs sequential tokens t=0..batch_m-1 per channel c in parallel!)
+// binding 0: bcx [batch_m, 3*H], binding 1: cw [H, Kc], binding 2: cs [(Kc-1)*H] (in-place!), binding 3: y_out [batch_m, H]
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer BcxBuf  { float bcx[]; };
+layout(std430, binding = 1) readonly buffer CwBuf   { float cw[]; };
+layout(std430, binding = 2) buffer StateBuf         { float cs[]; };
+layout(std430, binding = 3) writeonly buffer OutBuf { float y_out[]; };
+
+layout(push_constant) uniform ShortConvPush {
+    uint batch_m;
+    uint H;
+    uint Kc;
+    uint pad0;
+} pc;
+
+void main() {
+    uint c = gl_GlobalInvocationID.x;
+    if (c >= pc.H) return;
+
+    uint d_conv = pc.Kc - 1u;
+    uint w_base = c * pc.Kc;
+    float st[7];
+    for (uint k = 0u; k < d_conv && k < 7u; ++k) {
+        st[k] = cs[k * pc.H + c];
+    }
+
+    for (uint m = 0u; m < pc.batch_m; ++m) {
+        uint mb = m * 3u * pc.H;
+        float b_v = bcx[mb + c];
+        float c_v = bcx[mb + pc.H + c];
+        float x_v = bcx[mb + 2u * pc.H + c];
+        float bx  = b_v * x_v;
+
+        float acc = cw[w_base + d_conv] * bx;
+        for (uint k = 0u; k < d_conv && k < 7u; ++k) {
+            acc = fma(cw[w_base + k], st[k], acc);
+        }
+        for (uint k = 0u; k + 1u < d_conv && k < 6u; ++k) {
+            st[k] = st[k + 1u];
+        }
+        if (d_conv > 0u) st[d_conv - 1u] = bx;
+        y_out[m * pc.H + c] = c_v * acc;
+    }
+
+    for (uint k = 0u; k < d_conv && k < 7u; ++k) {
+        cs[k * pc.H + c] = st[k];
+    }
+}

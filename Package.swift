@@ -1,6 +1,7 @@
 // swift-tools-version: 5.9
 import PackageDescription
 
+// Clean SwiftPM manifest — fully compatible with remote versioned Xcode Swift Package dependencies.
 let package = Package(
     name: "PocketRT",
     platforms: [
@@ -27,8 +28,7 @@ let package = Package(
             cxxSettings: [
                 .headerSearchPath("."),
                 .headerSearchPath("include"),
-                .headerSearchPath("internal"),
-                .unsafeFlags(["-std=c++20", "-Oz", "-ffunction-sections", "-fdata-sections"])
+                .headerSearchPath("internal")
             ]
         ),
         .target(
@@ -41,8 +41,7 @@ let package = Package(
             cxxSettings: [
                 .headerSearchPath("../core"),
                 .headerSearchPath("../core/include"),
-                .headerSearchPath("../core/internal"),
-                .unsafeFlags(["-std=c++20", "-O3"])
+                .headerSearchPath("../core/internal")
             ],
             linkerSettings: [
                 .linkedFramework("Accelerate", .when(platforms: [.iOS, .macOS]))
@@ -52,15 +51,16 @@ let package = Package(
             name: "PocketRTMetal",
             dependencies: ["PocketRTCore"],
             path: "backends/metal",
+            exclude: ["pocketrt_kernels.metal", "metal_kernels_packed.inc"],
             sources: ["metal_backend.mm"],
             publicHeadersPath: ".",
             cxxSettings: [
                 .headerSearchPath("../../core"),
                 .headerSearchPath("../../core/include"),
-                .headerSearchPath("../../core/internal"),
-                .unsafeFlags(["-std=c++20", "-O3", "-fobjc-arc"])
+                .headerSearchPath("../../core/internal")
             ],
             linkerSettings: [
+                .linkedLibrary("z", .when(platforms: [.iOS, .macOS])),
                 .linkedFramework("Foundation", .when(platforms: [.iOS, .macOS])),
                 .linkedFramework("Metal", .when(platforms: [.iOS, .macOS])),
                 .linkedFramework("CoreVideo", .when(platforms: [.iOS, .macOS]))
@@ -75,8 +75,7 @@ let package = Package(
             cxxSettings: [
                 .headerSearchPath("../../core"),
                 .headerSearchPath("../../core/include"),
-                .headerSearchPath("../../core/internal"),
-                .unsafeFlags(["-std=c++20", "-O3", "-fobjc-arc"])
+                .headerSearchPath("../../core/internal")
             ],
             linkerSettings: [
                 .linkedFramework("Foundation", .when(platforms: [.iOS, .macOS])),

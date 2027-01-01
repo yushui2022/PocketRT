@@ -56,12 +56,101 @@ float dot_row_ref(TensorType w_type, const uint8_t* row_ptr, const float* x, uin
             }
             break;
         }
+        case TensorType::Q4_1: {
+            const auto* blks = reinterpret_cast<const BlockQ4_1*>(row_ptr);
+            const uint32_t nb = in_dim / QK4_1;
+            for (uint32_t b = 0; b < nb; ++b) {
+                const float d = fp16_to_fp32(blks[b].d);
+                const float m = fp16_to_fp32(blks[b].m);
+                float sub_d = 0.0f, sub_x = 0.0f;
+                for (uint32_t j = 0; j < QK4_1 / 2; ++j) {
+                    const int v0 = (blks[b].qs[j] & 0x0F);
+                    const int v1 = (blks[b].qs[j] >> 4);
+                    const float x0 = x[b * QK4_1 + j];
+                    const float x1 = x[b * QK4_1 + j + QK4_1 / 2];
+                    sub_d += static_cast<float>(v0) * x0 + static_cast<float>(v1) * x1;
+                    sub_x += x0 + x1;
+                }
+                acc += static_cast<double>(d * sub_d + m * sub_x);
+            }
+            break;
+        }
+        case TensorType::Q5_0: {
+            const auto* blks = reinterpret_cast<const BlockQ5_0*>(row_ptr);
+            const uint32_t nb = in_dim / QK5_0;
+            for (uint32_t b = 0; b < nb; ++b) {
+                const float d = fp16_to_fp32(blks[b].d);
+                uint32_t qh = 0;
+                std::memcpy(&qh, blks[b].qh, sizeof(qh));
+                float sub = 0.0f;
+                for (uint32_t j = 0; j < QK5_0 / 2; ++j) {
+                    const uint8_t xh0 = static_cast<uint8_t>(((qh >> (j +  0)) << 4) & 0x10u);
+                    const uint8_t xh1 = static_cast<uint8_t>(((qh >> (j + 12))     ) & 0x10u);
+                    const int32_t v0  = static_cast<int32_t>((blks[b].qs[j] & 0x0Fu) | xh0) - 16;
+                    const int32_t v1  = static_cast<int32_t>((blks[b].qs[j] >> 4)    | xh1) - 16;
+                    sub += static_cast<float>(v0) * x[b * QK5_0 + j];
+                    sub += static_cast<float>(v1) * x[b * QK5_0 + j + QK5_0 / 2];
+                }
+                acc += static_cast<double>(d * sub);
+            }
+            break;
+        }
+        case TensorType::Q2_K: {
+            const auto* blks = reinterpret_cast<const BlockQ2_K*>(row_ptr);
+            const uint32_t nb = in_dim / QK_K;
+            float tmp[QK_K];
+            for (uint32_t b = 0; b < nb; ++b) {
+                dequantize_row_q2_K(blks + b, tmp, QK_K);
+                for (uint32_t j = 0; j < QK_K; ++j) acc += static_cast<double>(tmp[j]) * x[b * QK_K + j];
+            }
+            break;
+        }
+        case TensorType::Q3_K: {
+            const auto* blks = reinterpret_cast<const BlockQ3_K*>(row_ptr);
+            const uint32_t nb = in_dim / QK_K;
+            float tmp[QK_K];
+            for (uint32_t b = 0; b < nb; ++b) {
+                dequantize_row_q3_K(blks + b, tmp, QK_K);
+                for (uint32_t j = 0; j < QK_K; ++j) acc += static_cast<double>(tmp[j]) * x[b * QK_K + j];
+            }
+            break;
+        }
+        case TensorType::Q5_K: {
+            const auto* blks = reinterpret_cast<const BlockQ5_K*>(row_ptr);
+            const uint32_t nb = in_dim / QK_K;
+            float tmp[QK_K];
+            for (uint32_t b = 0; b < nb; ++b) {
+                dequantize_row_q5_K(blks + b, tmp, QK_K);
+                for (uint32_t j = 0; j < QK_K; ++j) acc += static_cast<double>(tmp[j]) * x[b * QK_K + j];
+            }
+            break;
+        }
         case TensorType::Q6_K: {
             const auto* blks = reinterpret_cast<const BlockQ6_K*>(row_ptr);
             const uint32_t nb = in_dim / QK_K;
             float tmp[QK_K];
             for (uint32_t b = 0; b < nb; ++b) {
                 dequantize_row_q6_K(blks + b, tmp, QK_K);
+                for (uint32_t j = 0; j < QK_K; ++j) acc += static_cast<double>(tmp[j]) * x[b * QK_K + j];
+            }
+            break;
+        }
+        case TensorType::IQ4_NL: {
+            const auto* blks = reinterpret_cast<const BlockIQ4_NL*>(row_ptr);
+            const uint32_t nb = in_dim / QK4_0;
+            float tmp[QK4_0];
+            for (uint32_t b = 0; b < nb; ++b) {
+                dequantize_row_iq4_nl(blks + b, tmp, QK4_0);
+                for (uint32_t j = 0; j < QK4_0; ++j) acc += static_cast<double>(tmp[j]) * x[b * QK4_0 + j];
+            }
+            break;
+        }
+        case TensorType::IQ4_XS: {
+            const auto* blks = reinterpret_cast<const BlockIQ4_XS*>(row_ptr);
+            const uint32_t nb = in_dim / QK_K;
+            float tmp[QK_K];
+            for (uint32_t b = 0; b < nb; ++b) {
+                dequantize_row_iq4_xs(blks + b, tmp, QK_K);
                 for (uint32_t j = 0; j < QK_K; ++j) acc += static_cast<double>(tmp[j]) * x[b * QK_K + j];
             }
             break;
@@ -226,15 +315,21 @@ public:
         uint32_t head_dim,
         const uint32_t* pos_ids,
         float rope_theta,
-        bool neox_style
+        bool neox_style,
+        uint32_t rope_scaling_type = 0,
+        float rope_scaling_factor = 1.0f,
+        uint32_t rope_orig_ctx = 0,
+        uint32_t rope_dims = 0
     ) override {
-        const uint32_t half = head_dim / 2;
+        const uint32_t rdims = (rope_dims > 0 && rope_dims <= head_dim) ? (rope_dims & ~1u) : head_dim;
+        const uint32_t half = rdims / 2;
         for (uint32_t m = 0; m < batch_m; ++m) {
             const float pos = static_cast<float>(pos_ids[m]);
             for (uint32_t h = 0; h < num_heads; ++h) {
                 float* vec = qk + (static_cast<size_t>(m) * num_heads + h) * head_dim;
                 for (uint32_t i = 0; i < half; ++i) {
-                    const float freq = 1.0f / std::pow(rope_theta, static_cast<float>(2 * i) / static_cast<float>(head_dim));
+                    const float freq = rope_inv_freq(i, rdims, rope_theta,
+                                                     rope_scaling_type, rope_scaling_factor, rope_orig_ctx);
                     const float angle = pos * freq;
                     const float c = std::cos(angle);
                     const float s = std::sin(angle);
@@ -286,6 +381,11 @@ public:
         const uint32_t max_seq = start_pos + batch_m;
         float* scores = scratch.alloc_array<float>(max_seq);
         float* kv_tmp = scratch.alloc_array<float>(head_dim);
+        const bool is_turbo3 = kv_cache.is_turbo3_kv();
+        const bool is_k8v3 = kv_cache.is_k8v3_kv();
+        const bool is_q4 = kv_cache.is_q4_kv();
+        const bool v_turbo3 = is_turbo3 || is_k8v3;
+        float* q_rot = is_turbo3 ? scratch.alloc_array<float>(head_dim) : nullptr;
         const uint32_t group_ratio = n_heads / n_kv_heads;
 
         for (uint32_t m = 0; m < batch_m; ++m) {
@@ -293,12 +393,17 @@ public:
             for (uint32_t h = 0; h < n_heads; ++h) {
                 const uint32_t kvh = h / group_ratio;
                 const float* qh = q + (static_cast<size_t>(m) * n_heads + h) * head_dim;
+                if (is_turbo3 && q_rot) {
+                    std::memcpy(q_rot, qh, head_dim * sizeof(float));
+                    turbo3_rht_forward_inplace(q_rot, head_dim);
+                    qh = q_rot;
+                }
                 float max_s = -1e30f;
 
-                const bool is_q4 = kv_cache.is_q4_kv();
                 for (uint32_t t = 0; t < causal_len; ++t) {
-                    if (is_q4) dequantize_row_q4_0(kv_cache.k_blocks_q4(layer_idx, t, kvh), kv_tmp, head_dim);
-                    else       dequantize_row_q8_0(kv_cache.k_blocks(layer_idx, t, kvh), kv_tmp, head_dim);
+                    if (is_turbo3)  dequantize_row_turbo3(kv_cache.k_blocks_turbo3(layer_idx, t, kvh), kv_tmp, head_dim);
+                    else if (is_q4) dequantize_row_q4_0(kv_cache.k_blocks_q4(layer_idx, t, kvh), kv_tmp, head_dim);
+                    else            dequantize_row_q8_0(kv_cache.k_blocks(layer_idx, t, kvh), kv_tmp, head_dim);
                     float dot = 0.0f;
                     for (uint32_t d = 0; d < head_dim; ++d) dot += qh[d] * kv_tmp[d];
                     scores[t] = dot * scale;
@@ -316,9 +421,13 @@ public:
                 std::memset(out_h, 0, head_dim * sizeof(float));
                 for (uint32_t t = 0; t < causal_len; ++t) {
                     const float w = scores[t] * inv_sum;
-                    if (is_q4) dequantize_row_q4_0(kv_cache.v_blocks_q4(layer_idx, t, kvh), kv_tmp, head_dim);
-                    else       dequantize_row_q8_0(kv_cache.v_blocks(layer_idx, t, kvh), kv_tmp, head_dim);
+                    if (v_turbo3)   dequantize_row_turbo3(kv_cache.v_blocks_turbo3(layer_idx, t, kvh), kv_tmp, head_dim);
+                    else if (is_q4) dequantize_row_q4_0(kv_cache.v_blocks_q4(layer_idx, t, kvh), kv_tmp, head_dim);
+                    else            dequantize_row_q8_0(kv_cache.v_blocks(layer_idx, t, kvh), kv_tmp, head_dim);
                     for (uint32_t d = 0; d < head_dim; ++d) out_h[d] += w * kv_tmp[d];
+                }
+                if (v_turbo3) {
+                    turbo3_rht_inverse_inplace(out_h, head_dim);
                 }
             }
         }

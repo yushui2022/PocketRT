@@ -13,6 +13,9 @@ CORE_SRCS=(
     "${ROOT_DIR}/core/runtime/tokenizer.cpp"
     "${ROOT_DIR}/core/runtime/vision_encoders.cpp"
     "${ROOT_DIR}/core/runtime/model_runtime.cpp"
+    "${ROOT_DIR}/core/runtime/forward_qwen4.cpp"
+    "${ROOT_DIR}/core/runtime/session_kvsnap.cpp"
+    "${ROOT_DIR}/core/runtime/c_api.cpp"
     "${ROOT_DIR}/core/structured/json_schema_fsm.cpp"
     "${ROOT_DIR}/core/vision/image_pipeline.cpp"
 )
@@ -20,6 +23,7 @@ KERNEL_CPP_SRCS=(
     "${ROOT_DIR}/backends/kleidiai_cpu/cpu_ref_backend.cpp"
     "${ROOT_DIR}/backends/kleidiai_cpu/kleidiai_cpu_backend.cpp"
     "${ROOT_DIR}/backends/kleidiai_cpu/kleidiai_cpu_dotprod.cpp"
+    "${ROOT_DIR}/backends/kleidiai_cpu/kleidiai_cpu_bf16.cpp"
     "${ROOT_DIR}/backends/vulkan/vulkan_backend.cpp"
     "${ROOT_DIR}/backends/qnn_plugin/qnn_htp_plugin.cpp"
 )
@@ -27,7 +31,7 @@ KERNEL_CPP_SRCS=(
 OBJS=()
 for src in "${CORE_SRCS[@]}"; do
     obj="${BUILD_DIR}/$(basename "${src}").o"
-    clang++ -std=c++20 -Oz -ffunction-sections -fdata-sections -fvisibility=hidden \
+    clang++ -std=c++20 -Oz -fPIC -ffunction-sections -fdata-sections -fvisibility=hidden \
         -I"${ROOT_DIR}/core" -I"${ROOT_DIR}/core/include" -I"${ROOT_DIR}/core/internal" \
         -c "${src}" -o "${obj}"
     OBJS+=("${obj}")
@@ -35,7 +39,7 @@ done
 
 for src in "${KERNEL_CPP_SRCS[@]}"; do
     obj="${BUILD_DIR}/$(basename "${src}").o"
-    clang++ -std=c++20 -O3 -ffunction-sections -fdata-sections -fvisibility=hidden \
+    clang++ -std=c++20 -O3 -fPIC -ffunction-sections -fdata-sections -fvisibility=hidden \
         -I"${ROOT_DIR}/core" -I"${ROOT_DIR}/core/include" -I"${ROOT_DIR}/core/internal" \
         -c "${src}" -o "${obj}"
     OBJS+=("${obj}")
@@ -49,12 +53,17 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
             -c "${mm_src}" -o "${obj}"
         OBJS+=("${obj}")
     done
-    LINK_FLAGS=(-Wl,-dead_strip -framework Foundation -framework Metal -framework CoreVideo -framework CoreML -framework Accelerate)
+    LINK_FLAGS=(-Wl,-dead_strip -lz -framework Foundation -framework Metal -framework CoreVideo -framework CoreML -framework Accelerate)
 else
     LINK_FLAGS=(-Wl,--gc-sections -lpthread -ldl)
 fi
 
 libtool -static -o "${BUILD_DIR}/libpocketrt.a" "${OBJS[@]}" 2>/dev/null || ar rcs "${BUILD_DIR}/libpocketrt.a" "${OBJS[@]}"
+if [[ "$(uname -s)" == "Darwin" ]]; then
+    clang++ -dynamiclib "${OBJS[@]}" "${LINK_FLAGS[@]}" -o "${BUILD_DIR}/libpocketrt.dylib"
+else
+    clang++ -shared "${OBJS[@]}" "${LINK_FLAGS[@]}" -o "${BUILD_DIR}/libpocketrt.so"
+fi
 
 echo "==> [2/4] Running PocketRT Numerical Oracle & Runtime Verification Suite..."
 clang++ -std=c++20 -O2 -I"${ROOT_DIR}/core" -I"${ROOT_DIR}/core/include" \

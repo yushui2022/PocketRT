@@ -50,9 +50,10 @@ OBJ_DIR="${ABI_DIR}/objs"
 SYM_DIR="${OUT_ROOT}/symbols"
 mkdir -p "${OBJ_DIR}" "${SYM_DIR}"
 
-# Baseline arm64-v8a flags (ARMv8.0-safe, zero SIGILL); runtime AT_HWCAP dotprod TU adds +dotprod separately!
+# Baseline arm64-v8a flags (ARMv8.0-safe, zero SIGILL); runtime AT_HWCAP TUs add +dotprod and +bf16+fp16 separately!
 ARCH_FLAGS=(-march=armv8-a -fPIC -ffunction-sections -fdata-sections -fvisibility=hidden -DPOCKETRT_SLIM=1)
 DOTPROD_FLAGS=(-march=armv8.2-a+dotprod -fPIC -ffunction-sections -fdata-sections -fvisibility=hidden -DPOCKETRT_SLIM=1)
+BF16_FLAGS=(-march=armv8.6-a+bf16+fp16 -fPIC -ffunction-sections -fdata-sections -fvisibility=hidden -DPOCKETRT_SLIM=1)
 INC_FLAGS=(-I"${ROOT_DIR}/core" -I"${ROOT_DIR}/core/include" -I"${ROOT_DIR}/core/internal")
 
 CORE_SRCS=(
@@ -62,6 +63,9 @@ CORE_SRCS=(
     "${ROOT_DIR}/core/runtime/tokenizer.cpp"
     "${ROOT_DIR}/core/runtime/vision_encoders.cpp"
     "${ROOT_DIR}/core/runtime/model_runtime.cpp"
+    "${ROOT_DIR}/core/runtime/forward_qwen4.cpp"
+    "${ROOT_DIR}/core/runtime/session_kvsnap.cpp"
+    "${ROOT_DIR}/core/runtime/c_api.cpp"
     "${ROOT_DIR}/core/structured/json_schema_fsm.cpp"
     "${ROOT_DIR}/core/vision/image_pipeline.cpp"
 )
@@ -72,8 +76,9 @@ KERNEL_SRCS=(
     "${ROOT_DIR}/backends/qnn_plugin/qnn_htp_plugin.cpp"
 )
 DOTPROD_SRC="${ROOT_DIR}/backends/kleidiai_cpu/kleidiai_cpu_dotprod.cpp"
+BF16_SRC="${ROOT_DIR}/backends/kleidiai_cpu/kleidiai_cpu_bf16.cpp"
 
-echo "==> [1/4] Compiling PocketRTCore (-Oz) & Arm64 NEON/DotProd/Vulkan1.1 Kernels (-O3) for arm64-v8a..."
+echo "==> [1/4] Compiling PocketRTCore (-Oz) & Arm64 NEON/DotProd/BFMMLA/Vulkan1.1 Kernels (-O3) for arm64-v8a..."
 OBJS=()
 for src in "${CORE_SRCS[@]}"; do
     obj="${OBJ_DIR}/$(basename "${src}").o"
@@ -88,6 +93,9 @@ done
 DOTPROD_OBJ="${OBJ_DIR}/kleidiai_cpu_dotprod.cpp.o"
 "${CXX}" -std=c++20 -O3 -g "${DOTPROD_FLAGS[@]}" "${INC_FLAGS[@]}" -c "${DOTPROD_SRC}" -o "${DOTPROD_OBJ}"
 OBJS+=("${DOTPROD_OBJ}")
+BF16_OBJ="${OBJ_DIR}/kleidiai_cpu_bf16.cpp.o"
+"${CXX}" -std=c++20 -O3 -g "${BF16_FLAGS[@]}" "${INC_FLAGS[@]}" -c "${BF16_SRC}" -o "${BF16_OBJ}"
+OBJS+=("${BF16_OBJ}")
 
 "${AR}" rcs "${ABI_DIR}/libpocketrt.a" "${OBJS[@]}"
 

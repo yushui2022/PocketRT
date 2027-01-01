@@ -22,6 +22,9 @@ CORE_SRCS=(
     "${ROOT_DIR}/core/runtime/tokenizer.cpp"
     "${ROOT_DIR}/core/runtime/vision_encoders.cpp"
     "${ROOT_DIR}/core/runtime/model_runtime.cpp"
+    "${ROOT_DIR}/core/runtime/forward_qwen4.cpp"
+    "${ROOT_DIR}/core/runtime/session_kvsnap.cpp"
+    "${ROOT_DIR}/core/runtime/c_api.cpp"
     "${ROOT_DIR}/core/structured/json_schema_fsm.cpp"
     "${ROOT_DIR}/core/vision/image_pipeline.cpp"
 )
@@ -29,6 +32,7 @@ KERNEL_CPP_SRCS=(
     "${ROOT_DIR}/backends/kleidiai_cpu/cpu_ref_backend.cpp"
     "${ROOT_DIR}/backends/kleidiai_cpu/kleidiai_cpu_backend.cpp"
     "${ROOT_DIR}/backends/kleidiai_cpu/kleidiai_cpu_dotprod.cpp"
+    "${ROOT_DIR}/backends/kleidiai_cpu/kleidiai_cpu_bf16.cpp"
     "${ROOT_DIR}/backends/vulkan/vulkan_backend.cpp"
     "${ROOT_DIR}/backends/qnn_plugin/qnn_htp_plugin.cpp"
 )
@@ -77,7 +81,7 @@ build_slice() {
     for mm_src in "${APPLE_MM_SRCS[@]}"; do
         local obj="${obj_dir}/$(basename "${mm_src}").o"
         xcrun clang++ -target "${target_triple}" -isysroot "${sdk_path}" \
-            -std=c++20 -O3 -g -fobjc-arc -ffunction-sections -fdata-sections -fvisibility=hidden \
+            -std=c++20 -Oz -g -fobjc-arc -ffunction-sections -fdata-sections -fvisibility=hidden \
             -DPOCKETRT_SLIM=1 \
             -I"${ROOT_DIR}/core" -I"${ROOT_DIR}/core/include" -I"${ROOT_DIR}/core/internal" \
             -c "${mm_src}" -o "${obj}"
@@ -87,7 +91,7 @@ build_slice() {
     # 1. Produce dynamic framework binary to extract external .dSYM, then strip!
     local dylib_out="${slice_dir}/libpocketrt.dylib"
     xcrun clang++ -target "${target_triple}" -isysroot "${sdk_path}" -dynamiclib \
-        -Wl,-dead_strip -install_name "@rpath/PocketRT.framework/PocketRT" \
+        -Wl,-dead_strip -install_name "@rpath/PocketRT.framework/PocketRT" -lz \
         -framework Foundation -framework Metal -framework CoreVideo -framework CoreML -framework Accelerate \
         "${objs[@]}" -o "${dylib_out}"
 

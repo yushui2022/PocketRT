@@ -78,7 +78,8 @@ float eval_q4k_subblock(uint boff, uint sub, uint grp, uint is_hi, float x_sum,
 }
 
 void main() {
-    uint sg_idx = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
+    uint num_sg = 64u / gl_SubgroupSize;
+    uint sg_idx = gl_WorkGroupID.x * num_sg + (gl_LocalInvocationID.x / gl_SubgroupSize);
     uint row_base = sg_idx * 2u;
     uint m = gl_WorkGroupID.y;
     if (row_base >= pc.out_dim || m >= pc.batch_m) return;

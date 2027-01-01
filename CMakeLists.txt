@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(PocketRT VERSION 0.1.0 LANGUAGES C CXX)
+project(PocketRT VERSION 0.2.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -25,6 +25,9 @@ set(POCKETRT_CORE_SOURCES
     core/runtime/tokenizer.cpp
     core/runtime/vision_encoders.cpp
     core/runtime/model_runtime.cpp
+    core/runtime/forward_qwen4.cpp
+    core/runtime/session_kvsnap.cpp
+    core/runtime/c_api.cpp
     core/structured/json_schema_fsm.cpp
     core/vision/image_pipeline.cpp
 )
@@ -33,6 +36,7 @@ set(POCKETRT_KERNEL_SOURCES
     backends/kleidiai_cpu/cpu_ref_backend.cpp
     backends/kleidiai_cpu/kleidiai_cpu_backend.cpp
     backends/kleidiai_cpu/kleidiai_cpu_dotprod.cpp
+    backends/kleidiai_cpu/kleidiai_cpu_bf16.cpp
     backends/vulkan/vulkan_backend.cpp
     backends/qnn_plugin/qnn_htp_plugin.cpp
 )
@@ -73,6 +77,11 @@ if(POCKETRT_SLIM)
         set_source_files_properties(backends/kleidiai_cpu/kleidiai_cpu_dotprod.cpp PROPERTIES
             COMPILE_OPTIONS "-O3;-march=armv8.2-a+dotprod;-ffunction-sections;-fdata-sections;-fvisibility=hidden"
         )
+        if(NOT APPLE)
+            set_source_files_properties(backends/kleidiai_cpu/kleidiai_cpu_bf16.cpp PROPERTIES
+                COMPILE_OPTIONS "-O3;-march=armv8.6-a+bf16+fp16;-ffunction-sections;-fdata-sections;-fvisibility=hidden"
+            )
+        endif()
     endif()
 else()
     if((ANDROID AND ANDROID_ABI STREQUAL "arm64-v8a") OR
@@ -80,6 +89,11 @@ else()
         set_source_files_properties(backends/kleidiai_cpu/kleidiai_cpu_dotprod.cpp PROPERTIES
             COMPILE_OPTIONS "-O3;-march=armv8.2-a+dotprod"
         )
+        if(NOT APPLE)
+            set_source_files_properties(backends/kleidiai_cpu/kleidiai_cpu_bf16.cpp PROPERTIES
+                COMPILE_OPTIONS "-O3;-march=armv8.6-a+bf16+fp16"
+            )
+        endif()
     endif()
 endif()
 
@@ -125,6 +139,7 @@ if((POCKETRT_BUILD_TESTS AND NOT IOS AND NOT ANDROID) OR (ANDROID AND POCKETRT_B
     if(ANDROID)
         target_link_options(test_oracle_and_runtime PRIVATE "-Wl,-z,max-page-size=16384" "-Wl,--gc-sections")
     else()
+        set_target_properties(test_oracle_and_runtime PROPERTIES ENABLE_EXPORTS ON)
         add_test(NAME PocketRTOracleAndRuntime COMMAND test_oracle_and_runtime)
     endif()
 

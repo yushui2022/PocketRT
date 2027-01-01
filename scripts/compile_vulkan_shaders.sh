@@ -21,15 +21,20 @@ SHADERS=(
   patch_hash:vulkan1.0
   q4_0_matmul:vulkan1.0
   q4_0_matmul_sg:vulkan1.1
+  q4_0_matmul_fp16:vulkan1.1
   q4_0_matmul_dp4a:vulkan1.1
   q4_0_gemm_sg:vulkan1.1
   q8_0_matmul:vulkan1.0
   q8_0_matmul_sg:vulkan1.1
+  q8_0_matmul_fp16:vulkan1.1
   q8_0_matmul_dp4a:vulkan1.1
   q8_0_gemm_sg:vulkan1.1
   q4_k_matmul:vulkan1.0
   q4_k_matmul_sg:vulkan1.1
+  q4_k_matmul_fp16:vulkan1.1
   q4_k_gemm_sg:vulkan1.1
+  q6_k_matmul:vulkan1.0
+  q6_k_matmul_fp16:vulkan1.1
   quantize_x_q8:vulkan1.0
   f32_matmul:vulkan1.0
   rmsnorm:vulkan1.0
@@ -39,13 +44,16 @@ SHADERS=(
   add_rmsnorm_q8_sg:vulkan1.1
   layernorm:vulkan1.0
   rope:vulkan1.0
+  imrope:vulkan1.0
   elementwise:vulkan1.0
   swiglu_q8:vulkan1.1
   gqa_attention_q8kv:vulkan1.0
-  gqa_attention_q8kv_sg:vulkan1.1
+  gqa_attention_sg:vulkan1.1
   vec_add_bias:vulkan1.0
   kv_write_q8:vulkan1.0
+  kv_write_q4:vulkan1.0
   rope_k_kv_write_q8:vulkan1.0
+  lfm2_shortconv:vulkan1.0
 )
 
 {

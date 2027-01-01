@@ -107,6 +107,9 @@ public:
     void add_f32(const std::string& key, float val);
     void add_string_array(const std::string& key, const std::vector<std::string>& vals);
     void add_f32_array(const std::string& key, const std::vector<float>& vals);
+    void add_i32_array(const std::string& key, const std::vector<int32_t>& vals);
+    void add_u64_array(const std::string& key, const std::vector<uint64_t>& vals);
+    void add_bool_array(const std::string& key, const std::vector<uint8_t>& vals);
 
     void add_tensor(
         const std::string& name,

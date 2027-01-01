@@ -39,13 +39,62 @@ public enum PocketMemoryTier: UInt32, Sendable {
 }
 
 public enum PocketKVQuant: UInt32, Sendable {
-    case auto = 0 // Auto: Q4_0 on 4GB Strict for >=2B models, Q8_0 otherwise
-    case q8_0 = 1
-    case q4_0 = 2
+    case auto   = 0 // Auto: Turbo3 (hybrid) or K8V3 (dense) at >=64K/overflow, else Q8_0
+    case q8_0   = 1
+    case q4_0   = 2
+    case turbo3 = 3 // Hadamard-rotated 3.5-bit Lloyd-Max KV (-59% RAM vs Q8_0)
+    case k8v3   = 4 // Asymmetric K=Q8_0 + V=Turbo3 (6.00 bpe, zero Key outlier collapse)
+}
+
+public enum PocketChatTemplate: UInt32, Sendable {
+    case auto       = 0
+    case chatML     = 1
+    case llama3     = 2
+    case gemma      = 3
+    case phi3       = 4
+    case mistral    = 5
+    case deepSeekR1 = 6
+    case smolVLM    = 7
+}
+
+public enum PocketPoolingType: UInt32, Sendable {
+    case auto = 0
+    case mean = 1
+    case cls  = 2
+    case last = 3
+}
+
+public struct PocketChatMessage: Codable, Sendable, Equatable {
+    public let role: String
+    public let content: String
+
+    public init(role: String, content: String) {
+        self.role = role
+        self.content = content
+    }
+
+    public static func system(_ content: String) -> PocketChatMessage {
+        PocketChatMessage(role: "system", content: content)
+    }
+
+    public static func user(_ content: String) -> PocketChatMessage {
+        PocketChatMessage(role: "user", content: content)
+    }
+
+    public static func assistant(_ content: String) -> PocketChatMessage {
+        PocketChatMessage(role: "assistant", content: content)
+    }
+
+    public static func tool(_ content: String) -> PocketChatMessage {
+        PocketChatMessage(role: "tool", content: content)
+    }
 }
 
 public struct PocketMemoryStats: Sendable {
     public let mmapCleanWeightBytes: UInt64
+    public let arenaCapacityBytes: UInt64
+    public let arenaPeakUsedBytes: UInt64
+    public let kvCacheAllocatedBytes: UInt64
     public let osPhysFootprintBytes: UInt64
     public let budgetLimitBytes: UInt64
     public let decodeHeapAllocCount: UInt64
@@ -66,6 +115,8 @@ public struct PocketPerfMetrics: Sendable {
     public let effectiveTokensPerSec: Double
     public let singleStepTokensPerSec: Double
     public let effectiveBandwidthGBps: Double
+    public let speculativeTokensDrafted: UInt32
+    public let speculativeTokensAccepted: UInt32
 
     init(_ c: prt_perf_metrics_t) {
         self.visionPreprocessMs = c.vision_preprocess_ms
@@ -82,6 +133,8 @@ public struct PocketPerfMetrics: Sendable {
         self.effectiveTokensPerSec = c.effective_tokens_per_sec
         self.singleStepTokensPerSec = c.single_step_tokens_per_sec
         self.effectiveBandwidthGBps = c.effective_bandwidth_gbps
+        self.speculativeTokensDrafted = c.speculative_tokens_drafted
+        self.speculativeTokensAccepted = c.speculative_tokens_accepted
     }
 }
 
@@ -93,6 +146,7 @@ public struct PocketToolCall: Codable, Sendable, Equatable {
 /// Thread-safe, ultra-lightweight (<6 MB app binary delta) multimodal & structured inference engine.
 public final class PocketEngine: @unchecked Sendable {
     private let handle: OpaquePointer
+    private var sharedSession: OpaquePointer?
     private let queue = DispatchQueue(label: "org.pocketrt.engine", qos: .userInitiated)
 
     public static var version: String {
@@ -106,13 +160,15 @@ public final class PocketEngine: @unchecked Sendable {
         memoryTier: PocketMemoryTier = .auto,
         maxContextTokens: UInt32 = 0,
         coreMLViTBundleURL: URL? = nil,
-        kvQuant: PocketKVQuant = .auto
+        kvQuant: PocketKVQuant = .auto,
+        slidingWindowSinkTokens: UInt32 = 0
     ) throws {
         var cfg = prt_default_engine_config()
         cfg.backend = prt_backend_type_t(rawValue: backend.rawValue)
         cfg.memory_tier = prt_memory_tier_t(rawValue: memoryTier.rawValue)
         cfg.max_context_tokens = maxContextTokens
         cfg.kv_quant = prt_kv_quant_t(rawValue: kvQuant.rawValue)
+        cfg.sliding_window_sink_tokens = slidingWindowSinkTokens
 
         var rawEngine: OpaquePointer?
         let status: prt_status_t = modelURL.path.withCString { modelCStr in
@@ -142,7 +198,422 @@ public final class PocketEngine: @unchecked Sendable {
     }
 
     deinit {
+        if let s = sharedSession { prt_session_destroy(s) }
         prt_engine_destroy(handle)
+    }
+
+    private func ensureSharedSessionLocked() throws -> OpaquePointer {
+        if let s = sharedSession { return s }
+        var s: OpaquePointer?
+        let sc = prt_session_create(handle, &s)
+        guard sc == PRT_OK, let valid = s else {
+            throw PocketRTError.status(sc, String(cString: prt_status_message(sc)))
+        }
+        sharedSession = valid
+        return valid
+    }
+
+    /// Auto-detected chat template family from GGUF metadata.
+    public var chatTemplate: PocketChatTemplate {
+        let raw = prt_engine_chat_template(handle).rawValue
+        return PocketChatTemplate(rawValue: raw) ?? .chatML
+    }
+
+    /// Dense semantic embedding dimension (`hidden_dim`) of the loaded model.
+    public var embeddingDimension: Int {
+        Int(prt_engine_embedding_dim(handle))
+    }
+
+    /// Compute a dense semantic embedding vector for on-device RAG, semantic search, and deduplication.
+    public func embed(
+        _ text: String,
+        pooling: PocketPoolingType = .auto,
+        normalize: Bool = true
+    ) async throws -> [Float] {
+        try await withCheckedThrowingContinuation { cont in
+            queue.async {
+                do {
+                    let sess = try self.ensureSharedSessionLocked()
+                    prt_session_clear_cancel(sess)
+                    let dim = Int(prt_engine_embedding_dim(self.handle))
+                    guard dim > 0 else {
+                        throw PocketRTError.status(PRT_ERR_INVALID_ARGUMENT, "Invalid embedding dimension")
+                    }
+                    var vec = [Float](repeating: 0.0, count: dim)
+                    var promptToks: UInt32 = 0
+                    let cPool = prt_pooling_type_t(rawValue: pooling.rawValue)
+                    let code = text.withCString { tCStr in
+                        prt_session_embed_text(sess, tCStr, cPool, normalize, &vec, vec.count, &promptToks)
+                    }
+                    if code == PRT_OK {
+                        cont.resume(returning: vec)
+                    } else {
+                        cont.resume(throwing: PocketRTError.status(code, String(cString: prt_status_message(code))))
+                    }
+                } catch {
+                    cont.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    /// SIMD-accelerated cosine similarity between two equal-length embedding vectors.
+    public static func cosineSimilarity(_ a: [Float], _ b: [Float]) -> Float {
+        let n = min(a.count, b.count)
+        guard n > 0 else { return 0.0 }
+        return a.withUnsafeBufferPointer { ap in
+            b.withUnsafeBufferPointer { bp in
+                prt_cosine_similarity(ap.baseAddress, bp.baseAddress, n)
+            }
+        }
+    }
+
+    /// Resolved maximum context capacity (tokens) of the active reusable session.
+    public var maxContextTokens: UInt32 {
+        queue.sync {
+            guard let s = try? ensureSharedSessionLocked() else { return 0 }
+            return prt_session_max_context_tokens(s)
+        }
+    }
+
+    /// Number of tokens currently resident in the active session's KV cache.
+    public var currentContextTokens: UInt32 {
+        queue.sync {
+            guard let s = sharedSession else { return 0 }
+            return prt_session_current_context_tokens(s)
+        }
+    }
+
+    /// Resolved KV cache quantization format of the active reusable session.
+    public var activeKVQuant: PocketKVQuant {
+        queue.sync {
+            guard let s = try? ensureSharedSessionLocked() else { return .q8_0 }
+            return PocketKVQuant(rawValue: prt_session_kv_quant(s).rawValue) ?? .q8_0
+        }
+    }
+
+    /// Format OpenAI-style chat messages using the model's GGUF chat template (or an explicit template override).
+    public func formatChatPrompt(
+        messages: [PocketChatMessage],
+        template: PocketChatTemplate = .auto,
+        addGenerationPrompt: Bool = true,
+        enableThinking: Bool = false
+    ) throws -> String {
+        try Self.withCMessages(messages) { cMsgs, count in
+            let cTmpl = prt_chat_template_t(rawValue: template.rawValue)
+            var needed: Int = 0
+            let qCode = prt_format_chat_prompt(
+                handle, cTmpl, cMsgs, count, addGenerationPrompt, enableThinking, nil, 0, &needed
+            )
+            guard qCode == PRT_OK else {
+                throw PocketRTError.status(qCode, String(cString: prt_status_message(qCode)))
+            }
+            var buf = [CChar](repeating: 0, count: needed + 1)
+            let code = prt_format_chat_prompt(
+                handle, cTmpl, cMsgs, count, addGenerationPrompt, enableThinking, &buf, buf.count, &needed
+            )
+            guard code == PRT_OK else {
+                throw PocketRTError.status(code, String(cString: prt_status_message(code)))
+            }
+            return String(cString: buf)
+        }
+    }
+
+    /// Reset the reusable multi-turn conversation session and reclaim unused KV pages.
+    public func resetConversation(keepPinnedPrefix: Bool = false) {
+        queue.sync {
+            if let s = sharedSession {
+                prt_session_reset(s, keepPinnedPrefix)
+                prt_session_trim_unused_kv(s)
+            }
+        }
+    }
+
+    /// Summarize the active resident KV context, rewind while preserving any pinned system prefix,
+    /// re-seed the compacted memory exchange, and reclaim unused physical KV RAM pages via `madvise`.
+    public func compactContext(
+        instruction: String? = nil,
+        maxSummaryTokens: UInt32 = 128
+    ) async throws -> (summary: String, metrics: PocketPerfMetrics) {
+        try await withCheckedThrowingContinuation { cont in
+            queue.async {
+                do {
+                    let sess = try self.ensureSharedSessionLocked()
+                    prt_session_clear_cancel(sess)
+                    let cap = max(16384, Int(maxSummaryTokens) * 16)
+                    var outBuf = [CChar](repeating: 0, count: cap)
+                    var outLen: Int = 0
+                    var cMetrics = prt_perf_metrics_t()
+                    let code: prt_status_t
+                    if let inst = instruction, !inst.isEmpty {
+                        code = inst.withCString { iCStr in
+                            prt_session_compact_context(
+                                sess, iCStr, maxSummaryTokens, &outBuf, outBuf.count, &outLen, &cMetrics
+                            )
+                        }
+                    } else {
+                        code = prt_session_compact_context(
+                            sess, nil, maxSummaryTokens, &outBuf, outBuf.count, &outLen, &cMetrics
+                        )
+                    }
+                    if code == PRT_OK {
+                        cont.resume(returning: (String(cString: outBuf), PocketPerfMetrics(cMetrics)))
+                    } else {
+                        cont.resume(throwing: PocketRTError.status(code, String(cString: prt_status_message(code))))
+                    }
+                } catch {
+                    cont.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    /// Persist active quantized KV cache & recurrent/PLE/QSA state to a compact `.kvsnap` file.
+    public func saveKVSnapshot(to url: URL) async throws {
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            queue.async {
+                guard let s = self.sharedSession else {
+                    cont.resume(throwing: PocketRTError.status(PRT_ERR_INVALID_ARGUMENT, "No active session"))
+                    return
+                }
+                let st = url.path.withCString { prt_session_save_kv_snapshot(s, $0) }
+                if st == PRT_OK {
+                    cont.resume(returning: ())
+                } else {
+                    cont.resume(throwing: PocketRTError.status(st, String(cString: prt_status_message(st))))
+                }
+            }
+        }
+    }
+
+    /// Restore a saved `.kvsnap` file into the active conversation session (0 re-prefill on next turn).
+    public func loadKVSnapshot(from url: URL) async throws {
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            queue.async {
+                if self.sharedSession == nil {
+                    var s: OpaquePointer?
+                    let sc = prt_session_create(self.handle, &s)
+                    guard sc == PRT_OK, let valid = s else {
+                        cont.resume(throwing: PocketRTError.status(sc, String(cString: prt_status_message(sc))))
+                        return
+                    }
+                    self.sharedSession = valid
+                }
+                guard let s = self.sharedSession else { return }
+                let st = url.path.withCString { prt_session_load_kv_snapshot(s, $0) }
+                if st == PRT_OK {
+                    cont.resume(returning: ())
+                } else {
+                    cont.resume(throwing: PocketRTError.status(st, String(cString: prt_status_message(st))))
+                }
+            }
+        }
+    }
+
+    /// Thread-safe atomic cancellation for an active `generate` call.
+    public func cancelActive() {
+        if let s = sharedSession {
+            prt_session_cancel(s)
+        }
+    }
+
+    /// General text / multi-image multimodal generation (set `continueConversation: true` for incremental multi-turn KV reuse!).
+    public func generate(
+        prompt: String,
+        images: [CGImage] = [],
+        maxNewTokens: UInt32 = 256,
+        temperature: Float = 0.0,
+        continueConversation: Bool = false
+    ) async throws -> (text: String, metrics: PocketPerfMetrics) {
+        let rgbas: [(data: [UInt8], width: UInt32, height: UInt32)] = try images.map { cg in
+            (data: try Self.makeRGBABuffer(from: cg), width: UInt32(cg.width), height: UInt32(cg.height))
+        }
+        return try await withCheckedThrowingContinuation { cont in
+            queue.async {
+                do {
+                    let sess = try self.ensureSharedSessionLocked()
+                    prt_session_clear_cancel(sess)
+
+                    var opts = prt_default_generation_options()
+                    opts.max_new_tokens = maxNewTokens
+                    opts.temperature = temperature
+                    opts.continue_conversation = continueConversation
+
+                    var outBuf = [CChar](repeating: 0, count: 65536)
+                    var outLen: Int = 0
+                    var cMetrics = prt_perf_metrics_t()
+
+                    let code = Self.withCImageViews(rgbas) { imgPtr, imgCount in
+                        prompt.withCString { pCStr in
+                            prt_session_generate_images(
+                                sess, pCStr, imgPtr, imgCount, &opts, nil, nil,
+                                &outBuf, outBuf.count, &outLen, &cMetrics
+                            )
+                        }
+                    }
+                    if code == PRT_OK {
+                        cont.resume(returning: (String(cString: outBuf), PocketPerfMetrics(cMetrics)))
+                    } else {
+                        cont.resume(throwing: PocketRTError.status(code, String(cString: prt_status_message(code))))
+                    }
+                } catch {
+                    cont.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    private static func withCImageViews<R>(
+        _ rgbas: [(data: [UInt8], width: UInt32, height: UInt32)],
+        _ body: (UnsafePointer<prt_image_view_t>?, Int) -> R
+    ) -> R {
+        if rgbas.isEmpty {
+            return body(nil, 0)
+        }
+        var views = [prt_image_view_t](repeating: prt_image_view_t(), count: rgbas.count)
+        func pin(_ idx: Int) -> R {
+            if idx == rgbas.count {
+                return views.withUnsafeBufferPointer { buf in
+                    body(buf.baseAddress, buf.count)
+                }
+            }
+            return rgbas[idx].data.withUnsafeBytes { raw in
+                var v = prt_image_view_t()
+                v.format = PRT_PIXEL_RGBA8888
+                v.width = rgbas[idx].width
+                v.height = rgbas[idx].height
+                v.stride_bytes = rgbas[idx].width * 4
+                v.plane0_data = raw.bindMemory(to: UInt8.self).baseAddress
+                views[idx] = v
+                return pin(idx + 1)
+            }
+        }
+        return pin(0)
+    }
+
+    /// Token-by-token streaming text generation via Swift Concurrency `AsyncThrowingStream`.
+    public func generateStream(
+        prompt: String,
+        maxNewTokens: UInt32 = 256,
+        temperature: Float = 0.0,
+        continueConversation: Bool = false
+    ) -> AsyncThrowingStream<String, Error> {
+        AsyncThrowingStream { continuation in
+            let box = TokenStreamBox(continuation: continuation)
+            continuation.onTermination = { [weak self] _ in
+                box.cancel()
+                self?.cancelActive()
+            }
+            queue.async {
+                do {
+                    let sess = try self.ensureSharedSessionLocked()
+                    prt_session_clear_cancel(sess)
+
+                    var opts = prt_default_generation_options()
+                    opts.max_new_tokens = maxNewTokens
+                    opts.temperature = temperature
+                    opts.continue_conversation = continueConversation
+
+                    var outLen: Int = 0
+                    var cMetrics = prt_perf_metrics_t()
+                    let rawBox = Unmanaged.passUnretained(box).toOpaque()
+                    let code = prompt.withCString { pCStr in
+                        prt_session_generate(sess, pCStr, nil, &opts, pocketSwiftTokenCallback, rawBox, nil, 0, &outLen, &cMetrics)
+                    }
+                    if code == PRT_OK || (code == PRT_ERR_CANCELLED && box.isCancelled) {
+                        continuation.finish()
+                    } else {
+                        continuation.finish(throwing: PocketRTError.status(code, String(cString: prt_status_message(code))))
+                    }
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+        }
+    }
+
+    /// High-level multi-turn chat with automatic GGUF chat template formatting and O(1) Auto-LCP KV prefix reuse.
+    public func chat(
+        messages: [PocketChatMessage],
+        maxNewTokens: UInt32 = 256,
+        temperature: Float = 0.0,
+        enableThinking: Bool = false
+    ) async throws -> (text: String, metrics: PocketPerfMetrics) {
+        try await withCheckedThrowingContinuation { cont in
+            queue.async {
+                do {
+                    let sess = try self.ensureSharedSessionLocked()
+                    prt_session_clear_cancel(sess)
+
+                    var opts = prt_default_generation_options()
+                    opts.max_new_tokens = maxNewTokens
+                    opts.temperature = temperature
+                    opts.continue_conversation = false // Auto-LCP reuses shared prefix across multi-turn messages!
+
+                    var outBuf = [CChar](repeating: 0, count: 65536)
+                    var outLen: Int = 0
+                    var cMetrics = prt_perf_metrics_t()
+
+                    let code = Self.withCMessages(messages) { cMsgs, count in
+                        prt_session_chat(
+                            sess, cMsgs, count, nil, &opts, enableThinking,
+                            nil, nil, &outBuf, outBuf.count, &outLen, &cMetrics
+                        )
+                    }
+                    if code == PRT_OK {
+                        cont.resume(returning: (String(cString: outBuf), PocketPerfMetrics(cMetrics)))
+                    } else {
+                        cont.resume(throwing: PocketRTError.status(code, String(cString: prt_status_message(code))))
+                    }
+                } catch {
+                    cont.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    /// Streaming multi-turn chat with automatic GGUF chat template formatting and O(1) Auto-LCP KV prefix reuse.
+    public func chatStream(
+        messages: [PocketChatMessage],
+        maxNewTokens: UInt32 = 256,
+        temperature: Float = 0.0,
+        enableThinking: Bool = false
+    ) -> AsyncThrowingStream<String, Error> {
+        AsyncThrowingStream { continuation in
+            let box = TokenStreamBox(continuation: continuation)
+            continuation.onTermination = { [weak self] _ in
+                box.cancel()
+                self?.cancelActive()
+            }
+            queue.async {
+                do {
+                    let sess = try self.ensureSharedSessionLocked()
+                    prt_session_clear_cancel(sess)
+
+                    var opts = prt_default_generation_options()
+                    opts.max_new_tokens = maxNewTokens
+                    opts.temperature = temperature
+                    opts.continue_conversation = false
+
+                    var outLen: Int = 0
+                    var cMetrics = prt_perf_metrics_t()
+                    let rawBox = Unmanaged.passUnretained(box).toOpaque()
+                    let code = Self.withCMessages(messages) { cMsgs, count in
+                        prt_session_chat(
+                            sess, cMsgs, count, nil, &opts, enableThinking,
+                            pocketSwiftTokenCallback, rawBox, nil, 0, &outLen, &cMetrics
+                        )
+                    }
+                    if code == PRT_OK || (code == PRT_ERR_CANCELLED && box.isCancelled) {
+                        continuation.finish()
+                    } else {
+                        continuation.finish(throwing: PocketRTError.status(code, String(cString: prt_status_message(code))))
+                    }
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+        }
     }
 
     /// Notify foreground/background transitions on iOS so Metal GPU never submits in background.
@@ -158,6 +629,9 @@ public final class PocketEngine: @unchecked Sendable {
         }
         return PocketMemoryStats(
             mmapCleanWeightBytes: st.mmap_clean_weight_bytes,
+            arenaCapacityBytes: st.arena_capacity_bytes,
+            arenaPeakUsedBytes: st.arena_peak_used_bytes,
+            kvCacheAllocatedBytes: st.kv_cache_allocated_bytes,
             osPhysFootprintBytes: st.os_phys_footprint_bytes,
             budgetLimitBytes: st.budget_limit_bytes,
             decodeHeapAllocCount: st.decode_heap_alloc_count
@@ -312,4 +786,73 @@ public final class PocketEngine: @unchecked Sendable {
         ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
         return buf
     }
+
+    private static func withCMessages<R>(
+        _ messages: [PocketChatMessage],
+        _ body: (UnsafePointer<prt_chat_message_t>?, Int) throws -> R
+    ) rethrows -> R {
+        guard !messages.isEmpty else {
+            return try body(nil, 0)
+        }
+        var roleDuplicated: [UnsafeMutablePointer<CChar>] = []
+        var contentDuplicated: [UnsafeMutablePointer<CChar>] = []
+        roleDuplicated.reserveCapacity(messages.count)
+        contentDuplicated.reserveCapacity(messages.count)
+        defer {
+            for p in roleDuplicated { free(p) }
+            for p in contentDuplicated { free(p) }
+        }
+        var cMsgs: [prt_chat_message_t] = []
+        cMsgs.reserveCapacity(messages.count)
+        for m in messages {
+            let rPtr = strdup(m.role)!
+            let cPtr = strdup(m.content)!
+            roleDuplicated.append(rPtr)
+            contentDuplicated.append(cPtr)
+            cMsgs.append(prt_chat_message_t(role: UnsafePointer(rPtr), content: UnsafePointer(cPtr)))
+        }
+        return try cMsgs.withUnsafeBufferPointer { buf in
+            try body(buf.baseAddress, buf.count)
+        }
+    }
+}
+
+private final class TokenStreamBox: @unchecked Sendable {
+    private let continuation: AsyncThrowingStream<String, Error>.Continuation
+    private let lock = NSLock()
+    private var cancelled = false
+
+    init(continuation: AsyncThrowingStream<String, Error>.Continuation) {
+        self.continuation = continuation
+    }
+
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        lock.unlock()
+    }
+
+    func yield(_ piece: String) -> Bool {
+        lock.lock()
+        let isCanc = cancelled
+        lock.unlock()
+        if isCanc { return false }
+        if !piece.isEmpty {
+            continuation.yield(piece)
+        }
+        return true
+    }
+}
+
+private let pocketSwiftTokenCallback: prt_token_callback_fn = { tokenUTF8, _, _, userData in
+    guard let userData = userData else { return true }
+    let box = Unmanaged<TokenStreamBox>.fromOpaque(userData).takeUnretainedValue()
+    let piece = tokenUTF8.map { String(cString: $0) } ?? ""
+    return box.yield(piece)
 }

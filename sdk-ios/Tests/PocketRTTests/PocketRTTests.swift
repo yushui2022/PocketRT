@@ -13,7 +13,7 @@ struct SampleReceipt: Codable, Equatable {
 final class PocketRTTests: XCTestCase {
 
     func testCapabilitiesProbeAndVersion() {
-        XCTAssertEqual(PocketEngine.version, "0.1.0")
+        XCTAssertEqual(PocketEngine.version, "0.2.0")
         var caps = prt_capabilities_t()
         XCTAssertEqual(prt_probe_capabilities(&caps), PRT_OK)
         XCTAssertGreaterThan(caps.total_physical_ram_bytes, 0)
@@ -88,6 +88,74 @@ final class PocketRTTests: XCTestCase {
 
         let statsAfter = try engine.memoryStats()
         XCTAssertEqual(statsAfter.decodeHeapAllocCount, 0, "Zero dynamic heap allocations allowed inside decode loop!")
+    }
+
+    func testUniversalChatTemplatesAndStreamingChat() async throws {
+        let tmpPath = FileManager.default.temporaryDirectory
+            .appendingPathComponent("pocketrt_swift_chat_\(UUID().uuidString).gguf")
+        defer { try? FileManager.default.removeItem(at: tmpPath) }
+
+        try Self.writeCompactMultimodalGGUF(to: tmpPath)
+
+        let engine = try PocketEngine(
+            modelURL: tmpPath,
+            backend: .metal,
+            memoryTier: .strict4GB,
+            maxContextTokens: 512,
+            kvQuant: .k8v3
+        )
+        XCTAssertEqual(engine.maxContextTokens, 512)
+        XCTAssertEqual(engine.activeKVQuant, .k8v3)
+
+        let msgs: [PocketChatMessage] = [
+            .system("You are PocketRT, an offline mobile AI runtime."),
+            .user("Hello")
+        ]
+
+        let chatML = try engine.formatChatPrompt(messages: msgs, template: .chatML)
+        XCTAssertTrue(chatML.contains("<|im_start|>system\nYou are PocketRT"))
+        XCTAssertTrue(chatML.hasSuffix("<|im_start|>assistant\n"))
+
+        let gemma = try engine.formatChatPrompt(messages: msgs, template: .gemma)
+        XCTAssertTrue(gemma.contains("<start_of_turn>user\nYou are PocketRT"))
+        XCTAssertTrue(gemma.hasSuffix("<start_of_turn>model\n"))
+
+        let phi3 = try engine.formatChatPrompt(messages: msgs, template: .phi3)
+        XCTAssertTrue(phi3.contains("<|system|>\n"))
+        XCTAssertTrue(phi3.hasSuffix("<|assistant|>\n"))
+
+        // Multi-turn chat with Auto-LCP KV reuse + streaming
+        let (reply1, m1) = try await engine.chat(messages: msgs, maxNewTokens: 8)
+        XCTAssertGreaterThan(m1.promptTokens, 10)
+        XCTAssertGreaterThan(engine.currentContextTokens, 0)
+
+        var turn2 = msgs
+        turn2.append(.assistant(reply1))
+        turn2.append(.user("Hi"))
+        var streamed = ""
+        for try await piece in engine.chatStream(messages: turn2, maxNewTokens: 8) {
+            streamed += piece
+        }
+        engine.resetConversation()
+        let (cold, _) = try await engine.chat(messages: turn2, maxNewTokens: 8)
+        XCTAssertEqual(streamed, cold)
+
+        let mem = try engine.memoryStats()
+        XCTAssertGreaterThan(mem.arenaCapacityBytes, 0)
+        XCTAssertGreaterThan(mem.kvCacheAllocatedBytes, 0)
+        XCTAssertEqual(mem.decodeHeapAllocCount, 0)
+
+        // Scenario 3: On-Device RAG Embeddings
+        XCTAssertEqual(engine.embeddingDimension, 64)
+        let e1 = try await engine.embed("Offline mobile invoice OCR", pooling: .mean)
+        let e2 = try await engine.embed("Offline mobile invoice OCR", pooling: .mean)
+        let e3 = try await engine.embed("Quantum chromodynamics lattice gauge", pooling: .last)
+        XCTAssertEqual(e1.count, 64)
+        XCTAssertEqual(e3.count, 64)
+        XCTAssertGreaterThan(PocketEngine.cosineSimilarity(e1, e2), 0.9999)
+        let normSq = e1.reduce(Float(0)) { $0 + $1 * $1 }
+        XCTAssertEqual(normSq, 1.0, accuracy: 1e-4)
+        XCTAssertEqual(try engine.memoryStats().decodeHeapAllocCount, 0)
     }
 
     // MARK: - Minimal Pure-Swift GGUF v3 Fixture Writer (Zero External Dependencies)

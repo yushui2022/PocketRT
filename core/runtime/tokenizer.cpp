@@ -98,8 +98,12 @@ std::string decode_sp_piece(const std::string& raw) {
 bool looks_like_control_token(const std::string& raw) {
     if (raw.size() >= 3 && raw.front() == '<' && raw.back() == '>') {
         if (raw.rfind("<0x", 0) == 0 && raw.size() == 6) return false;
-        if (raw.find('|') != std::string::npos || raw == "<s>" || raw == "</s>" ||
-            raw == "<unk>" || raw == "<pad>" || raw == "<bos>" || raw == "<eos>") {
+        if (raw.find('|') != std::string::npos ||
+            raw.find("\xEF\xBD\x9C") != std::string::npos || // DeepSeek fullwidth '｜'
+            raw == "<s>" || raw == "</s>" ||
+            raw == "<unk>" || raw == "<pad>" || raw == "<bos>" || raw == "<eos>" ||
+            raw == "<start_of_turn>" || raw == "<end_of_turn>" ||
+            raw == "<end_of_utterance>") {
             return true;
         }
     }
@@ -266,13 +270,24 @@ bool Tokenizer::load_from_gguf(const GGUFModelFile& gguf) {
         style_ = Style::RAW_UTF8;
     }
 
-    bos_id_ = static_cast<uint32_t>(gguf.get_u64("tokenizer.ggml.bos_token_id", 1));
-    eos_id_ = static_cast<uint32_t>(gguf.get_u64("tokenizer.ggml.eos_token_id", 2));
-    should_add_bos_ = gguf.get_bool("tokenizer.ggml.add_bos_token", style_ == Style::SENTENCEPIECE);
+    const bool has_bos = gguf.has_meta("tokenizer.ggml.bos_token_id");
+    const bool has_eos = gguf.has_meta("tokenizer.ggml.eos_token_id");
+    bos_id_ = has_bos
+        ? static_cast<uint32_t>(gguf.get_u64("tokenizer.ggml.bos_token_id", UINT32_MAX))
+        : (style_ == Style::SENTENCEPIECE ? 1u : UINT32_MAX);
+    eos_id_ = has_eos
+        ? static_cast<uint32_t>(gguf.get_u64("tokenizer.ggml.eos_token_id", UINT32_MAX))
+        : (style_ == Style::SENTENCEPIECE ? 2u : UINT32_MAX);
+    should_add_bos_ = gguf.get_bool("tokenizer.ggml.add_bos_token",
+                                    style_ == Style::SENTENCEPIECE && bos_id_ != UINT32_MAX);
+    raw_chat_template_ = gguf.get_string("tokenizer.chat_template", "");
+    bos_token_raw_ = (bos_id_ < tokens->size()) ? (*tokens)[bos_id_] : std::string();
+    has_think_token_ = false;
     {
         const std::string pre = gguf.get_string("tokenizer.ggml.pre", "");
-        // Qwen2-family splits every digit; Llama-3 / llama-bpe / MiniCPM5 groups up to 3 digits
+        // Qwen2/Qwen3.5/Qwen4-family splits every digit; Llama-3 / llama-bpe / MiniCPM5 groups up to 3 digits
         max_digit_group_ = (pre.rfind("qwen", 0) == 0 || pre == "deepseek-llm") ? 1u : 3u;
+        ignore_merges_   = (pre == "qwen4");
     }
     // GGUF llama_token_type: 1=NORMAL 2=UNKNOWN 3=CONTROL 4=USER_DEFINED 5=UNUSED 6=BYTE
     const auto* token_types = gguf.get_int_array("tokenizer.ggml.token_type");
@@ -301,14 +316,25 @@ bool Tokenizer::load_from_gguf(const GGUFModelFile& gguf) {
             raw_to_id.emplace(raw, id);
         }
 
-        if (raw == "<|im_end|>" || raw == "<|endoftext|>" || raw == "<|eot_id|>" || raw == "</s>") {
+        if (raw == "<think>") has_think_token_ = true;
+
+        if (raw == "<|im_end|>" || raw == "<|endoftext|>" || raw == "<|eot_id|>" || raw == "</s>" ||
+            raw == "<end_of_turn>" || raw == "<|end|>" || raw == "<end_of_utterance>" ||
+            raw == "<\xEF\xBD\x9C" "end\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>") {
             extra_eos_ids_.push_back(id);
             is_special_[i] = true;
             special_tokens_.emplace_back(raw, id);
             continue;
         }
         const int64_t ttype = (token_types && i < token_types->size()) ? (*token_types)[i] : 1;
-        if (ttype == 3 || looks_like_control_token(raw) || i == bos_id_ || i == eos_id_) {
+        if (raw == "<think>" || raw == "</think>" || raw == "<tool_call>" || raw == "</tool_call>") {
+            special_tokens_.emplace_back(raw, id);
+            id_to_decoded_[i] = raw;
+            continue;
+        }
+        if (ttype == 3 || looks_like_control_token(raw) ||
+            (bos_id_ != UINT32_MAX && i == bos_id_) ||
+            (eos_id_ != UINT32_MAX && i == eos_id_)) {
             is_special_[i] = true;
             if (!raw.empty()) special_tokens_.emplace_back(raw, id);
             continue;
@@ -368,8 +394,9 @@ bool Tokenizer::load_from_gguf(const GGUFModelFile& gguf) {
         }
     }
 
-    // When true BPE merges are available, drop the redundant 151k-entry string hash map to save ~18 MB Dirty RAM!
-    if (!bpe_merges_.empty()) {
+    // When true BPE merges are available (and ignore_merges is false), drop the redundant 151k-entry
+    // string hash map to save ~18 MB Dirty RAM on 4GB devices!
+    if (!bpe_merges_.empty() && !ignore_merges_) {
         std::unordered_map<std::string, uint32_t>().swap(decoded_to_id_);
     }
     return true;
@@ -380,6 +407,9 @@ void Tokenizer::init_fallback_ascii_vocab() {
     bos_id_ = 1;
     eos_id_ = 2;
     should_add_bos_ = true;
+    has_think_token_ = false;
+    raw_chat_template_.clear();
+    bos_token_raw_ = "<bos>";
     extra_eos_ids_.clear();
     special_tokens_.clear();
     id_to_decoded_.clear();
@@ -426,10 +456,28 @@ bool Tokenizer::is_eos(uint32_t id) const noexcept {
     return false;
 }
 
+bool Tokenizer::has_special_token(const char* literal) const noexcept {
+    if (!literal || literal[0] == '\0') return false;
+    const size_t n = std::strlen(literal);
+    for (const auto& sp : special_tokens_) {
+        if (sp.first.size() == n && std::memcmp(sp.first.data(), literal, n) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void Tokenizer::encode_bpe_segment(const std::string& seg, std::vector<uint32_t>& out) const {
     auto chunks = pretokenize_bpe(seg, max_digit_group_);
     std::vector<uint32_t> syms;
     for (const auto& chunk : chunks) {
+        if (ignore_merges_) {
+            auto exact_it = decoded_to_id_.find(chunk);
+            if (exact_it != decoded_to_id_.end()) {
+                out.push_back(exact_it->second);
+                continue;
+            }
+        }
         syms.clear();
         syms.reserve(chunk.size());
         for (unsigned char ch : chunk) {
@@ -489,8 +537,10 @@ void Tokenizer::encode_greedy_segment(const std::string& seg, std::vector<uint32
 
 std::vector<uint32_t> Tokenizer::encode(const std::string& text, bool add_bos) const {
     std::vector<uint32_t> out;
-    if (add_bos) out.push_back(bos_id_);
-    if (text.empty()) return out;
+    if (text.empty()) {
+        if (add_bos && bos_id_ < id_to_decoded_.size()) out.push_back(bos_id_);
+        return out;
+    }
 
     // Split on special tokens verbatim first (e.g. <|im_start|>, <|im_end|>)
     size_t pos = 0;
@@ -520,6 +570,11 @@ std::vector<uint32_t> Tokenizer::encode(const std::string& text, bool add_bos) c
         if (!hit_special) ++pos;
     }
     flush_plain(text.size());
+
+    // Prepend BOS if requested and not already present at token 0 (prevents duplicate BOS on pre-templated prompts)
+    if (add_bos && bos_id_ < id_to_decoded_.size() && (out.empty() || out[0] != bos_id_)) {
+        out.insert(out.begin(), bos_id_);
+    }
     return out;
 }
 

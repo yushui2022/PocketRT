@@ -774,15 +774,15 @@ static void bench_printf(BenchAppDelegate* app, NSMutableString* fullLog, const 
             {"SmolVLM2-500M-Video-Instruct (HuggingFaceTB · llama + idefics3)",
              "SmolVLM2-500M-Video-Instruct-Q8_0.gguf",
              "mmproj-SmolVLM2-500M-Video-Instruct-f16.gguf",
-             "SmolVLM2_ViT_512_ANE.mlmodelc", 512},
+             "SmolVLM2_ViT_512_ANE.mlmodelc", 0},
             {"LiquidAI/LFM2.5-VL-450M (LiquidAI · lfm2 ShortConv + SigLIP2)",
              "LFM2.5-VL-450M-Q4_0.gguf",
              "mmproj-LFM2.5-VL-450m-F16.gguf",
-             "LFM25_ViT_512_ANE.mlmodelc", 512},
+             "LFM25_ViT_512_ANE.mlmodelc", 0},
             {"Qwen/Qwen3-VL-2B-Instruct (Alibaba Qwen · qwen3vl Q4_K_M + DeepStack + 2D-RoPE ViT)",
              "Qwen3VL-2B-Instruct-Q4_K_M.gguf",
              "mmproj-Qwen3VL-2B-Instruct-F16.gguf",
-             "Qwen3VL_2B_ViT_448_ANE.mlmodelc", 512},
+             "Qwen3VL_2B_ViT_448_ANE.mlmodelc", 0},
         };
         auto load_uiimage_rgba_multi = [](NSString* path, std::vector<uint8_t>& out, uint32_t& w, uint32_t& h) -> bool {
             UIImage* ui = [UIImage imageWithContentsOfFile:path];
@@ -849,8 +849,10 @@ static void bench_printf(BenchAppDelegate* app, NSMutableString* fullLog, const 
                     }
                     prt_memory_stats_t mms0 {};
                     prt_engine_get_memory_stats(meng, &mms0);
-                    bench_printf(self, report, "  Loaded in %.1f ms | Clean mmap: %.1f MB | Post-load Dirty RAM: %.2f MB / %.1f MB",
-                                 mload, mms0.mmap_clean_weight_bytes / 1048576.0,
+                    bench_printf(self, report, "  Loaded in %.1f ms | Ctx: %u tok (%s) | Clean mmap: %.1f MB | Post-load Dirty RAM: %.2f MB / %.1f MB",
+                                 mload, prt_session_max_context_tokens(msess),
+                                 prt_session_kv_quant(msess) == PRT_KV_QUANT_Q4_0 ? "Q4_0" : "Q8_0",
+                                 mms0.mmap_clean_weight_bytes / 1048576.0,
                                  mms0.os_phys_footprint_bytes / 1048576.0, mms0.budget_limit_bytes / 1048576.0);
 
                     char obuf[4096] = {0};
@@ -889,6 +891,158 @@ static void bench_printf(BenchAppDelegate* app, NSMutableString* fullLog, const 
                     prt_session_destroy(msess);
                     prt_engine_destroy(meng);
                 }
+            }
+        }
+
+        // 9. Long-Context Demand-Paged KV + 32K Auto-Context + 2.5K Document Needle Test on 4GB iPhone 13!
+        {
+            NSString* mcPath = [docsDir stringByAppendingPathComponent:@"MiniCPM-V-4_7-1B-Q4_0.gguf"];
+            if ([[NSFileManager defaultManager] fileExistsAtPath:mcPath]) {
+                bench_printf(self, report, "");
+                bench_printf(self, report, "[LONG-CONTEXT 16K/32K] MiniCPM-V-4.7-1B Demand-Paged KV & Needle Retrieval on 4GB iPhone 13:");
+                DecodeAllocationTracker::reset_violations();
+
+                prt_engine_config_t lc = prt_default_engine_config();
+                lc.backend = PRT_BACKEND_KLEIDIAI_CPU;
+                lc.memory_tier = PRT_MEM_TIER_AUTO;
+                lc.max_context_tokens = 0; // Auto: 16K in Q8_0, 32K in Q4_0!
+                lc.kv_quant = PRT_KV_QUANT_Q4_0;
+                lc.sliding_window_sink_tokens = 16;
+
+                prt_engine_t* leng = nullptr;
+                prt_session_t* lsess = nullptr;
+                prt_status_t lst = prt_engine_create([mcPath UTF8String], &lc, &leng);
+                if (lst == PRT_OK && leng) lst = prt_session_create(leng, &lsess);
+                if (lst != PRT_OK || !lsess) {
+                    bench_printf(self, report, "  FAIL: long-context init status %d", int(lst));
+                    all_pass = false;
+                } else {
+                    prt_memory_stats_t lms0 {};
+                    prt_engine_get_memory_stats(leng, &lms0);
+                    const uint32_t max_ctx = prt_session_max_context_tokens(lsess);
+                    bench_printf(self, report, "  Resolved Context: %u tok (%s) | Post-load Dirty RAM: %.2f MB / %.1f MB (demand-paged!)",
+                                 max_ctx, prt_session_kv_quant(lsess) == PRT_KV_QUANT_Q4_0 ? "Q4_0" : "Q8_0",
+                                 lms0.os_phys_footprint_bytes / 1048576.0, lms0.budget_limit_bytes / 1048576.0);
+                    if (max_ctx < 16384u) all_pass = false;
+
+                    // Build a ~2,400-token structured document with a hidden needle near the beginning!
+                    std::string doc = "<|im_start|>user\nHere is a long technical log. Remember the secret project code: POCKETRT-9482.\n";
+                    for (int i = 1; i <= 110; ++i) {
+                        doc += "Log entry " + std::to_string(i) + ": sensor telemetry nominal across cluster node A" +
+                               std::to_string(i % 7) + " with temperature 34.2C and voltage 3.81V.\n";
+                    }
+                    doc += "Question: What is the exact secret project code mentioned at the start? Reply with ONLY the code.<|im_end|>\n"
+                           "<|im_start|>assistant\n<think>\n\n</think>\n\n";
+
+                    char lbuf[512] = {0};
+                    prt_perf_metrics_t lm {};
+                    prt_generation_options_t lo = prt_default_generation_options();
+                    lo.max_new_tokens = 24;
+                    lo.temperature = 0.0f;
+                    prt_status_t gst = prt_session_generate(lsess, doc.c_str(), nullptr, &lo, nullptr, nullptr, lbuf, sizeof(lbuf), nullptr, &lm);
+                    prt_memory_stats_t lms_peak {};
+                    prt_engine_get_memory_stats(leng, &lms_peak);
+                    const uint32_t used_toks = prt_session_current_context_tokens(lsess);
+                    const bool needle_ok = (gst == PRT_OK) && (std::string(lbuf).find("9482") != std::string::npos);
+                    if (!needle_ok || lms_peak.decode_heap_alloc_count != 0 || lms_peak.os_phys_footprint_bytes >= lms_peak.budget_limit_bytes) {
+                        all_pass = false;
+                    }
+                    prt_session_reset(lsess, false);
+                    prt_session_trim_unused_kv(lsess);
+                    prt_memory_stats_t lms_trim {};
+                    prt_engine_get_memory_stats(leng, &lms_trim);
+
+                    bench_printf(self, report, "  [Needle Retrieval] Prompt=%u tok | Prefill %.1f ms (%.0f tok/s) | Decode %.1f tok/s | Out: %s (%s)",
+                                 lm.prompt_tokens, lm.prefill_ms,
+                                 lm.prefill_ms > 0 ? (lm.prompt_tokens * 1000.0 / lm.prefill_ms) : 0.0,
+                                 lm.effective_tokens_per_sec, lbuf, needle_ok ? "EXACT HIT" : "MISS");
+                    bench_printf(self, report, "  [Demand-Paged RAM] Active=%u/%u tok | Peak Dirty: %.2f MB -> Post-Trim: %.2f MB | Decode Allocs: %llu",
+                                 used_toks, max_ctx,
+                                 lms_peak.os_phys_footprint_bytes / 1048576.0,
+                                 lms_trim.os_phys_footprint_bytes / 1048576.0,
+                                 (unsigned long long)lms_peak.decode_heap_alloc_count);
+
+                    prt_session_destroy(lsess);
+                    prt_engine_destroy(leng);
+                }
+            }
+        }
+
+        // 10. Lossless Speculative Decoding A/B Ablation (Standard M=1 vs M=4 SDOT Verify) LIVE ON 4GB IPHONE 13!
+        {
+            struct SpecModelBench {
+                const char* label;
+                const char* file;
+                const char* prompt;
+            };
+            const SpecModelBench spec_models[] = {
+                {"Qwen2.5-0.5B-Instruct (Pure Attention · Q4_0)",
+                 "qwen2.5-0.5b-instruct-q4_0.gguf",
+                 "<|im_start|>user\nCopy the exact following invoice record verbatim without changing any word:\n"
+                 "Store: STARBUCKS COFFEE Shanghai Xuhui Store #042 | Date: 2026-12-29 14:35 | Items: Iced Americano Grande 36.00 CNY, Matcha Latte Grande 49.50 CNY | Total: 85.50 CNY | Status: PAID.<|im_end|>\n"
+                 "<|im_start|>assistant\n"},
+                {"LiquidAI/LFM2.5-VL-450M (Hybrid ShortConv · Q4_0)",
+                 "LFM2.5-VL-450M-Q4_0.gguf",
+                 "<|im_start|>user\nRepeat the exact following receipt text word for word:\n"
+                 "Store: STARBUCKS COFFEE Shanghai Xuhui Store #042 | Date: 2026-12-29 14:35 | Items: Iced Americano Grande 36.00 CNY, Matcha Latte Grande 49.50 CNY | Total: 85.50 CNY | Status: PAID.<|im_end|>\n"
+                 "<|im_start|>assistant\n"},
+                {"MiniCPM-V-4.7-1B (Hybrid DeltaNet · Q4_0)",
+                 "MiniCPM-V-4_7-1B-Q4_0.gguf",
+                 "<|im_start|>user\nRepeat the exact following receipt record word for word:\n"
+                 "Store: STARBUCKS COFFEE Shanghai Xuhui Store #042 | Date: 2026-12-29 14:35 | Items: Iced Americano Grande 36.00 CNY, Matcha Latte Grande 49.50 CNY | Total: 85.50 CNY | Status: PAID.<|im_end|>\n"
+                 "<|im_start|>assistant\n<think>\n\n</think>\n\n"},
+            };
+
+            bench_printf(self, report, "");
+            bench_printf(self, report, "[SPECULATIVE DECODE A/B] Lossless M=4 SDOT Verify vs Standard M=1 LIVE ON 4GB IPHONE 13:");
+            for (const auto& sm : spec_models) {
+                NSString* mp = [docsDir stringByAppendingPathComponent:[NSString stringWithUTF8String:sm.file]];
+                if (![[NSFileManager defaultManager] fileExistsAtPath:mp]) continue;
+
+                prt_engine_config_t sc = prt_default_engine_config();
+                sc.backend = PRT_BACKEND_KLEIDIAI_CPU;
+                sc.memory_tier = PRT_MEM_TIER_AUTO;
+                prt_engine_t* seng = nullptr;
+                prt_session_t* ssess = nullptr;
+                if (prt_engine_create([mp UTF8String], &sc, &seng) != PRT_OK ||
+                    prt_session_create(seng, &ssess) != PRT_OK) {
+                    if (seng) prt_engine_destroy(seng);
+                    all_pass = false;
+                    continue;
+                }
+
+                char b_std[2048] = {0}, b_spec[2048] = {0};
+                prt_perf_metrics_t m_std {}, m_spec {};
+                prt_generation_options_t o_std = prt_default_generation_options();
+                o_std.max_new_tokens = 64;
+                o_std.temperature = 0.0f;
+                o_std.enable_speculative_decode = false;
+
+                // Warm once then measure Standard M=1 vs Speculative M=4 cleanly
+                prt_session_reset(ssess, false);
+                prt_status_t st1 = prt_session_generate(ssess, sm.prompt, nullptr, &o_std, nullptr, nullptr, b_std, sizeof(b_std), nullptr, &m_std);
+
+                DecodeAllocationTracker::reset_violations();
+                prt_generation_options_t o_spec = o_std;
+                o_spec.enable_speculative_decode = true;
+                o_spec.speculative_draft_tokens = 3;
+                prt_session_reset(ssess, false);
+                prt_status_t st2 = prt_session_generate(ssess, sm.prompt, nullptr, &o_spec, nullptr, nullptr, b_spec, sizeof(b_spec), nullptr, &m_spec);
+
+                const bool exact_match = (st1 == PRT_OK && st2 == PRT_OK && std::string(b_std) == std::string(b_spec));
+                const uint64_t spec_allocs = DecodeAllocationTracker::violation_count();
+                if (!exact_match || spec_allocs != 0) all_pass = false;
+                const double speedup = (m_std.effective_tokens_per_sec > 0.0)
+                    ? (m_spec.effective_tokens_per_sec / m_std.effective_tokens_per_sec) : 0.0;
+                bench_printf(self, report, "  %-50s | Parity: %s | Allocs: %llu",
+                             sm.label, exact_match ? "EXACT BIT-MATCH" : "MISMATCH!", (unsigned long long)spec_allocs);
+                bench_printf(self, report, "    Std M=1 : %5.1f tok/s (%u steps) -> Spec M=4 : %5.1f tok/s (%u steps, %.2fx speedup | Accepted %u/%u)",
+                             m_std.effective_tokens_per_sec, m_std.model_forward_steps,
+                             m_spec.effective_tokens_per_sec, m_spec.model_forward_steps,
+                             speedup, m_spec.speculative_tokens_accepted, m_spec.speculative_tokens_drafted);
+
+                prt_session_destroy(ssess);
+                prt_engine_destroy(seng);
             }
         }
 

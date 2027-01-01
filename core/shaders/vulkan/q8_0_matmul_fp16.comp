@@ -1,0 +1,128 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+
+// PocketRT Vulkan 1.1+ FP16-ALU Subgroup Q8_0 Batched MatMul / GEMV (34B / 32-elem block)
+// local_size_x = 64, NR = 4 output rows/WG, zero dependence on gl_NumSubgroups!
+// Requires: has_shader_fp16 && has_subgroup_arith && (w_byte_off & 3u) == 0 && (in_dim & 63u) == 0 && (x_elem_off & 3u) == 0.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer WeightsBuf { uint w_words[]; };
+layout(std430, binding = 1) readonly buffer InputBuf   { vec4 x_vec4[]; };
+layout(std430, binding = 2) writeonly buffer OutputBuf { float y_data[]; };
+
+layout(push_constant) uniform MatmulPush {
+    uint w_byte_off;
+    uint batch_m;
+    uint out_dim;
+    uint in_dim;
+    uint x_elem_off;
+    uint y_elem_off;
+} pc;
+
+shared float s_red[8 * 4];
+
+f16vec4 unpack_i8x4(uint q) {
+    return f16vec4(
+        float16_t(bitfieldExtract(int(q),  0, 8)),
+        float16_t(bitfieldExtract(int(q),  8, 8)),
+        float16_t(bitfieldExtract(int(q), 16, 8)),
+        float16_t(bitfieldExtract(int(q), 24, 8))
+    );
+}
+
+float dot_q8_fp16(uint widx, uint is_odd,
+                  f16vec4 x0, f16vec4 x1, f16vec4 x2, f16vec4 x3,
+                  f16vec4 x4, f16vec4 x5, f16vec4 x6, f16vec4 x7) {
+    uint w0 = w_words[widx],      w1 = w_words[widx + 1u], w2 = w_words[widx + 2u];
+    uint w3 = w_words[widx + 3u], w4 = w_words[widx + 4u], w5 = w_words[widx + 5u];
+    uint w6 = w_words[widx + 6u], w7 = w_words[widx + 7u], w8 = w_words[widx + 8u];
+    float16_t d;
+    uint q0, q1, q2, q3, q4, q5, q6, q7;
+    if (is_odd == 0u) {
+        d  = float16_t(unpackHalf2x16(w0 & 0xFFFFu).x);
+        q0 = (w0 >> 16) | (w1 << 16); q1 = (w1 >> 16) | (w2 << 16);
+        q2 = (w2 >> 16) | (w3 << 16); q3 = (w3 >> 16) | (w4 << 16);
+        q4 = (w4 >> 16) | (w5 << 16); q5 = (w5 >> 16) | (w6 << 16);
+        q6 = (w6 >> 16) | (w7 << 16); q7 = (w7 >> 16) | (w8 << 16);
+    } else {
+        d  = float16_t(unpackHalf2x16(w0 >> 16).x);
+        q0 = w1; q1 = w2; q2 = w3; q3 = w4;
+        q4 = w5; q5 = w6; q6 = w7; q7 = w8;
+    }
+
+    float16_t acc = float16_t(0.0);
+    acc += dot(unpack_i8x4(q0), x0); acc += dot(unpack_i8x4(q1), x1);
+    acc += dot(unpack_i8x4(q2), x2); acc += dot(unpack_i8x4(q3), x3);
+    acc += dot(unpack_i8x4(q4), x4); acc += dot(unpack_i8x4(q5), x5);
+    acc += dot(unpack_i8x4(q6), x6); acc += dot(unpack_i8x4(q7), x7);
+    return float(d) * float(acc);
+}
+
+void main() {
+    uint row_base = gl_WorkGroupID.x * 4u;
+    uint m = gl_WorkGroupID.y;
+    if (row_base >= pc.out_dim || m >= pc.batch_m) return;
+
+    uint nb = pc.in_dim >> 5;
+    uint row_stride = nb * 34u;
+    uint r0 = pc.w_byte_off + row_base * row_stride;
+    uint x_v4_base = (pc.x_elem_off + m * pc.in_dim) >> 2;
+    uint tid = gl_LocalInvocationID.x;
+
+    bool has1 = (row_base + 1u) < pc.out_dim;
+    bool has2 = (row_base + 2u) < pc.out_dim;
+    bool has3 = (row_base + 3u) < pc.out_dim;
+
+    float s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+    for (uint b = tid; b < nb; b += 64u) {
+        uint xb = x_v4_base + (b << 3);
+        f16vec4 x0 = f16vec4(x_vec4[xb + 0u]), x1 = f16vec4(x_vec4[xb + 1u]);
+        f16vec4 x2 = f16vec4(x_vec4[xb + 2u]), x3 = f16vec4(x_vec4[xb + 3u]);
+        f16vec4 x4 = f16vec4(x_vec4[xb + 4u]), x5 = f16vec4(x_vec4[xb + 5u]);
+        f16vec4 x6 = f16vec4(x_vec4[xb + 6u]), x7 = f16vec4(x_vec4[xb + 7u]);
+
+        uint b_off = b * 34u;
+        uint odd = b & 1u;
+        s0 += dot_q8_fp16((r0 + b_off) >> 2, odd, x0, x1, x2, x3, x4, x5, x6, x7);
+        if (has1) s1 += dot_q8_fp16((r0 + row_stride + b_off) >> 2, odd, x0, x1, x2, x3, x4, x5, x6, x7);
+        if (has2) s2 += dot_q8_fp16((r0 + 2u * row_stride + b_off) >> 2, odd, x0, x1, x2, x3, x4, x5, x6, x7);
+        if (has3) s3 += dot_q8_fp16((r0 + 3u * row_stride + b_off) >> 2, odd, x0, x1, x2, x3, x4, x5, x6, x7);
+    }
+
+    float t0 = subgroupAdd(s0);
+    float t1 = has1 ? subgroupAdd(s1) : 0.0;
+    float t2 = has2 ? subgroupAdd(s2) : 0.0;
+    float t3 = has3 ? subgroupAdd(s3) : 0.0;
+
+    uint y_base = pc.y_elem_off + m * pc.out_dim + row_base;
+    uint num_sg = 64u / gl_SubgroupSize;
+    if (num_sg <= 1u) {
+        if (tid == 0u) {
+            y_data[y_base] = t0;
+            if (has1) y_data[y_base + 1u] = t1;
+            if (has2) y_data[y_base + 2u] = t2;
+            if (has3) y_data[y_base + 3u] = t3;
+        }
+    } else {
+        if (subgroupElect()) {
+            uint sg = tid / gl_SubgroupSize;
+            s_red[sg * 4u + 0u] = t0; s_red[sg * 4u + 1u] = t1;
+            s_red[sg * 4u + 2u] = t2; s_red[sg * 4u + 3u] = t3;
+        }
+        barrier();
+        if (tid == 0u) {
+            float o0 = 0.0, o1 = 0.0, o2 = 0.0, o3 = 0.0;
+            for (uint sg = 0u; sg < num_sg; ++sg) {
+                o0 += s_red[sg * 4u + 0u]; o1 += s_red[sg * 4u + 1u];
+                o2 += s_red[sg * 4u + 2u]; o3 += s_red[sg * 4u + 3u];
+            }
+            y_data[y_base] = o0;
+            if (has1) y_data[y_base + 1u] = o1;
+            if (has2) y_data[y_base + 2u] = o2;
+            if (has3) y_data[y_base + 3u] = o3;
+        }
+    }
+}

@@ -69,9 +69,11 @@ typedef enum prt_memory_tier_e {
 } prt_memory_tier_t;
 
 typedef enum prt_kv_quant_e {
-    PRT_KV_QUANT_AUTO          = 0, /* Auto: Q4_0 on 4GB strict for >=2B models, else Q8_0 */
-    PRT_KV_QUANT_Q8_0          = 1, /* 8-bit symmetric KV cache (34B / 32 elems)  */
-    PRT_KV_QUANT_Q4_0          = 2  /* 4-bit KV cache (18B / 32 elems, -47% RAM)  */
+    PRT_KV_QUANT_AUTO          = 0, /* Auto: Turbo3 (hybrid) or K8V3 (dense) at >=64K/overflow, else Q8_0 */
+    PRT_KV_QUANT_Q8_0          = 1, /* 8-bit symmetric KV cache (34B / 32 elems, 8.50 bpe) */
+    PRT_KV_QUANT_Q4_0          = 2, /* 4-bit symmetric KV cache (18B / 32 elems, 4.50 bpe, -47% RAM) */
+    PRT_KV_QUANT_TURBO3        = 3, /* Symmetric Hadamard 3-bit Lloyd-Max KV (14B / 32 elems, 3.50 bpe, -59% RAM) */
+    PRT_KV_QUANT_K8V3          = 4  /* Asymmetric K=Q8_0 (34B) + V=Turbo3 (14B), 6.00 bpe (-29% vs Q8_0, zero K outlier collapse) */
 } prt_kv_quant_t;
 
 typedef enum prt_pixel_format_e {
@@ -84,10 +86,38 @@ typedef enum prt_pixel_format_e {
 typedef enum prt_model_family_e {
     PRT_FAMILY_UNKNOWN    = 0,
     PRT_FAMILY_MINICPM_V  = 1, /* MiniCPM-V 4.7 1B / MiniCPM-OCR 1.0 / MiniCPM5 */
-    PRT_FAMILY_QWEN3_VL   = 2, /* Qwen2-VL / Qwen3-VL 0.6B - 2B                 */
-    PRT_FAMILY_LFM2_VL    = 3, /* LiquidAI LFM2.5-VL 450M - 1.6B                */
-    PRT_FAMILY_SMOLVLM2   = 4  /* HuggingFace SmolVLM2 500M                     */
+    PRT_FAMILY_QWEN3_VL   = 2, /* Qwen2 / Qwen2.5 / Qwen3 / Qwen3-VL 0.6B - 8B  */
+    PRT_FAMILY_LFM2_VL    = 3, /* LiquidAI LFM2 / LFM2.5-VL 450M - 1.6B         */
+    PRT_FAMILY_SMOLVLM2   = 4, /* HuggingFace SmolVLM / SmolVLM2 256M - 2.2B    */
+    PRT_FAMILY_QWEN4_MOE  = 5, /* Qwen4-35B-A3B / Qwen3.5-35B-A3B Sparse MoE    */
+    PRT_FAMILY_LLAMA      = 6, /* Llama-2/3/3.1/3.2 / Mistral / Ministral / Yi  */
+    PRT_FAMILY_GEMMA      = 7, /* Google Gemma / Gemma-2 / Gemma-3 (1B - 12B)   */
+    PRT_FAMILY_PHI        = 8, /* Microsoft Phi-3 / Phi-3.5 / Phi-4-mini        */
+    PRT_FAMILY_DEEPSEEK   = 9  /* DeepSeek-R1-Distill / DeepSeek dense family   */
 } prt_model_family_t;
+
+typedef enum prt_chat_template_e {
+    PRT_CHAT_TEMPLATE_AUTO        = 0, /* Auto-detect from GGUF tokenizer.chat_template & arch */
+    PRT_CHAT_TEMPLATE_CHATML      = 1, /* Qwen2.5/3/3.5/4, MiniCPM, LFM2.5, Yi (<|im_start|>)  */
+    PRT_CHAT_TEMPLATE_LLAMA3      = 2, /* Llama-3 / 3.1 / 3.2 / 3.3 (<|start_header_id|>)      */
+    PRT_CHAT_TEMPLATE_GEMMA       = 3, /* Gemma-2 / Gemma-3 (<start_of_turn>user / model)      */
+    PRT_CHAT_TEMPLATE_PHI3        = 4, /* Phi-3 / Phi-3.5 / Phi-4-mini (<|user|> ... <|end|>)  */
+    PRT_CHAT_TEMPLATE_MISTRAL     = 5, /* Mistral / Ministral / Mixtral ([INST] ... [/INST])   */
+    PRT_CHAT_TEMPLATE_DEEPSEEK_R1 = 6, /* DeepSeek-R1 / R1-Distill (<｜User｜><｜Assistant｜>)  */
+    PRT_CHAT_TEMPLATE_SMOLVLM     = 7  /* SmolVLM / SmolVLM2 / Idefics3 (<end_of_utterance>)   */
+} prt_chat_template_t;
+
+typedef enum prt_pooling_type_e {
+    PRT_POOLING_AUTO = 0, /* Auto from GGUF `<arch>.pooling_type` (MEAN fallback if unset) */
+    PRT_POOLING_MEAN = 1, /* Mean pooling across all encoded input tokens                  */
+    PRT_POOLING_CLS  = 2, /* First token (index 0 / [CLS] / <bos>) hidden state            */
+    PRT_POOLING_LAST = 3  /* Final token (index M-1 / EOS) hidden state (Qwen3-Embedding)  */
+} prt_pooling_type_t;
+
+typedef struct prt_chat_message_s {
+    const char* role;     /* "system", "user", "assistant", or "tool" */
+    const char* content;  /* NUL-terminated UTF-8 message content     */
+} prt_chat_message_t;
 
 /* ── Capability & Telemetry Structs ───────────────────────────────────── */
 
@@ -130,6 +160,8 @@ typedef struct prt_perf_metrics_s {
     double effective_tokens_per_sec;    /* generated_tokens_total / (decode_ms/1e3)*/
     double single_step_tokens_per_sec;  /* model_forward_steps / (decode_ms/1e3)  */
     double effective_bandwidth_gbps;    /* Measured DRAM weight read throughput   */
+    uint32_t speculative_tokens_drafted;/* Draft tokens proposed by spec decoder  */
+    uint32_t speculative_tokens_accepted;/* Losslessly verified accepted drafts   */
 } prt_perf_metrics_t;
 
 /* ── Configuration & Image Views ──────────────────────────────────────── */
@@ -147,7 +179,8 @@ typedef struct prt_engine_config_s {
     bool enable_template_patch_cache;   /* Reuse shared screenshot header patches */
     bool enable_prefix_kv_pinning;      /* Lock system/schema KV prefix across runs*/
     const char* mmproj_gguf_path;       /* Optional external vision mmproj .gguf  */
-    prt_kv_quant_t kv_quant;            /* KV cache quantization (AUTO/Q8_0/Q4_0) */
+    prt_kv_quant_t kv_quant;            /* KV cache quantization (AUTO/Q8_0/Q4_0/TURBO3) */
+    uint32_t sliding_window_sink_tokens;/* 0 = strict cap; >0 = Attention Sink + sliding eviction */
 } prt_engine_config_t;
 
 typedef struct prt_image_view_s {
@@ -167,6 +200,9 @@ typedef struct prt_generation_options_s {
     int32_t seed;                       /* RNG seed when temperature > 0          */
     const char* json_schema;            /* Optional JSON Schema -> Jump-Ahead FSM */
     bool enable_jump_ahead_fsm;         /* Default true when json_schema != NULL  */
+    bool enable_speculative_decode;     /* Default true: lossless N-gram verify   */
+    uint32_t speculative_draft_tokens;  /* 0 = auto (3 drafts -> M=4 SDOT GEMM)   */
+    bool continue_conversation;         /* Default false: reset KV to prefix; true: incremental multi-turn */
 } prt_generation_options_t;
 
 /* Return false from callback to abort generation early. */
@@ -199,6 +235,8 @@ PRT_API prt_status_t prt_engine_create(
 PRT_API void prt_engine_destroy(prt_engine_t* engine);
 
 PRT_API prt_model_family_t prt_engine_model_family(const prt_engine_t* engine);
+PRT_API prt_chat_template_t prt_engine_chat_template(const prt_engine_t* engine);
+PRT_API uint32_t prt_engine_embedding_dim(const prt_engine_t* engine);
 PRT_API prt_backend_type_t prt_engine_active_backend(const prt_engine_t* engine);
 PRT_API uint64_t prt_engine_weight_bytes(const prt_engine_t* engine);
 PRT_API prt_status_t prt_engine_get_memory_stats(
@@ -226,10 +264,88 @@ PRT_API void prt_session_destroy(prt_session_t* session);
 PRT_API void prt_session_cancel(prt_session_t* session);
 PRT_API void prt_session_clear_cancel(prt_session_t* session);
 
+/* Query resolved context capacity / active KV length / KV quantization, and release unused KV RAM pages. */
+PRT_API uint32_t prt_session_max_context_tokens(const prt_session_t* session);
+PRT_API uint32_t prt_session_current_context_tokens(const prt_session_t* session);
+PRT_API prt_kv_quant_t prt_session_kv_quant(const prt_session_t* session);
+PRT_API void prt_session_trim_unused_kv(prt_session_t* session);
+
 /* Pin a system prompt / schema prefix into the quantized KV cache for 0-cost reuse. */
 PRT_API prt_status_t prt_session_pin_system_prefix(
     prt_session_t* session,
     const char* system_prompt_utf8
+);
+
+/*
+ * Rolling Context Compaction for Long / Infinite On-Device Multi-Turn Sessions:
+ * Summarizes the active resident KV context incrementally (0 re-prefill of prior turns),
+ * rewinds the session while preserving any pinned system prefix, re-prefills the compacted
+ * memory exchange in the model's native chat template, and reclaims freed physical KV RAM
+ * pages via OS `madvise` — typically shrinking active KV tokens by 70%-95%.
+ * - summary_instruction_utf8: optional custom summary directive (NULL = default factual summary).
+ * - max_summary_tokens: summary token budget (0 = auto 128 tokens).
+ */
+PRT_API prt_status_t prt_session_compact_context(
+    prt_session_t* session,
+    const char* summary_instruction_utf8,
+    uint32_t max_summary_tokens,
+    char* out_summary_buf,
+    size_t out_summary_cap,
+    size_t* out_summary_len,
+    prt_perf_metrics_t* out_metrics
+);
+
+/*
+ * Save / restore active quantized KV cache & recurrent/PLE/QSA state to a compact .kvsnap file
+ * for instant cross-session switching and app relaunch resume (~50ms TTFT, 0 re-prefill).
+ * Validates model fingerprint, KV quantization mode, dimensions, and payload checksum on load.
+ */
+PRT_API prt_status_t prt_session_save_kv_snapshot(
+    const prt_session_t* session,
+    const char* snapshot_path
+);
+
+PRT_API prt_status_t prt_session_load_kv_snapshot(
+    prt_session_t* session,
+    const char* snapshot_path
+);
+
+/*
+ * Format an OpenAI-style array of chat messages into the model's exact prompt string.
+ * - optional_engine: used when tmpl == PRT_CHAT_TEMPLATE_AUTO and to resolve model-specific
+ *   BOS / <think> tags (e.g. Qwen3/4, MiniCPM-V 4.7/5, DeepSeek-R1); may be NULL when tmpl != AUTO.
+ * - If out_prompt_buf == NULL or out_prompt_buf_cap == 0, writes required UTF-8 byte length
+ *   (excluding NUL) to *out_prompt_len and returns PRT_OK.
+ */
+PRT_API prt_status_t prt_format_chat_prompt(
+    const prt_engine_t* optional_engine,
+    prt_chat_template_t tmpl,
+    const prt_chat_message_t* messages,
+    size_t num_messages,
+    bool add_generation_prompt,
+    bool enable_thinking,
+    char* out_prompt_buf,
+    size_t out_prompt_buf_cap,
+    size_t* out_prompt_len
+);
+
+/*
+ * High-level multi-turn chat generation with automatic GGUF chat template formatting
+ * and O(1) Longest-Common-Prefix (LCP) KV cache reuse across turns.
+ */
+PRT_API prt_status_t prt_session_chat(
+    prt_session_t* session,
+    const prt_chat_message_t* messages,
+    size_t num_messages,
+    const prt_image_view_t* optional_image,
+    const prt_generation_options_t* options,
+    bool enable_thinking,
+    prt_token_callback_fn callback,
+    void* callback_user_data,
+    char* out_text_buf,
+    size_t out_text_buf_cap,
+    size_t* out_text_len,
+    prt_perf_metrics_t* out_metrics
 );
 
 /*
@@ -241,6 +357,41 @@ PRT_API prt_status_t prt_session_generate(
     const char* prompt_utf8,
     const prt_image_view_t* optional_image,
     const prt_generation_options_t* options,
+    prt_token_callback_fn callback,
+    void* callback_user_data,
+    char* out_text_buf,
+    size_t out_text_buf_cap,
+    size_t* out_text_len,
+    prt_perf_metrics_t* out_metrics
+);
+
+/*
+ * Multi-Image Multimodal Generation & Multi-Turn Chat:
+ * Encodes `num_images` images (`0..N`) and interleaves them at `<image>` / `<|image_pad|>` / `<__media__>`
+ * placeholders (or sequentially at the start of the user turn when placeholders are omitted).
+ */
+PRT_API prt_status_t prt_session_generate_images(
+    prt_session_t* session,
+    const char* prompt_utf8,
+    const prt_image_view_t* images,
+    size_t num_images,
+    const prt_generation_options_t* options,
+    prt_token_callback_fn callback,
+    void* callback_user_data,
+    char* out_text_buf,
+    size_t out_text_buf_cap,
+    size_t* out_text_len,
+    prt_perf_metrics_t* out_metrics
+);
+
+PRT_API prt_status_t prt_session_chat_images(
+    prt_session_t* session,
+    const prt_chat_message_t* messages,
+    size_t num_messages,
+    const prt_image_view_t* images,
+    size_t num_images,
+    const prt_generation_options_t* options,
+    bool enable_thinking,
     prt_token_callback_fn callback,
     void* callback_user_data,
     char* out_text_buf,
@@ -302,6 +453,28 @@ PRT_API prt_status_t prt_extract_json_batch_pipelined(
     prt_batch_item_callback_fn item_callback,
     void* user_data,
     prt_perf_metrics_t* out_aggregate_metrics
+);
+
+/*
+ * Scenario 3: On-Device RAG, Semantic Search & Deduplication Embeddings.
+ * Extracts pre-LM-head normalized hidden states (skipping the vocab_size LM head!),
+ * pools across tokens (AUTO / MEAN / CLS / LAST), and optionally L2-normalizes to unit length.
+ */
+PRT_API prt_status_t prt_session_embed_text(
+    prt_session_t* session,
+    const char* text_utf8,
+    prt_pooling_type_t pooling,
+    bool l2_normalize,
+    float* out_embedding,
+    size_t out_embedding_cap,
+    uint32_t* out_prompt_tokens
+);
+
+/* SIMD-accelerated cosine similarity between two float vectors of length dim. */
+PRT_API float prt_cosine_similarity(
+    const float* vec_a,
+    const float* vec_b,
+    size_t dim
 );
 
 #ifdef __cplusplus

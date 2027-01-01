@@ -18,6 +18,8 @@ struct GraphTensorRef {
 };
 
 struct LlmLayerGraphDesc {
+    uint8_t is_recurrent = 0;
+    uint32_t slot = 0;
     GraphTensorRef attn_norm;
     GraphTensorRef wq;
     GraphTensorRef wk;
@@ -32,6 +34,62 @@ struct LlmLayerGraphDesc {
     GraphTensorRef w_gate;
     GraphTensorRef w_up;
     GraphTensorRef w_down;
+
+    // Optional Qwen3.5 / Qwen4 Gated DeltaNet hybrid & Gemma-2/3 4-Norm tensors
+    GraphTensorRef post_attn_norm;
+    GraphTensorRef post_ffn_norm;
+    float rope_theta = 0.0f; // optional per-layer RoPE theta override (Gemma-3 local/global layers)
+    GraphTensorRef ssm_qkv;
+    GraphTensorRef ssm_z;
+    GraphTensorRef ssm_qkv_gate;
+    GraphTensorRef ssm_alpha;
+    GraphTensorRef ssm_beta;
+    GraphTensorRef ssm_beta_alpha;
+    GraphTensorRef ssm_a;
+    GraphTensorRef ssm_dt_bias;
+    GraphTensorRef ssm_conv1d;
+    GraphTensorRef ssm_norm;
+    GraphTensorRef ssm_out;
+
+    // Optional Sparse MoE + Gated Shared Expert (Qwen3.5-MoE / Qwen4-35B-A3B)
+    GraphTensorRef ffn_gate_inp;
+    GraphTensorRef ffn_gate_exps;
+    GraphTensorRef ffn_up_exps;
+    GraphTensorRef ffn_gate_up_exps;
+    GraphTensorRef ffn_down_exps;
+    GraphTensorRef ffn_gate_inp_shexp;
+    GraphTensorRef ffn_gate_shexp;
+    GraphTensorRef ffn_up_shexp;
+    GraphTensorRef ffn_down_shexp;
+
+    // Optional Qwen4 Hyper-Connections & PLE Engram tensors
+    GraphTensorRef hc_attn_norm;
+    GraphTensorRef hc_attn_down;
+    GraphTensorRef hc_attn_up;
+    GraphTensorRef hc_attn_inject;
+    GraphTensorRef hc_attn_down_inject;
+    GraphTensorRef hc_ffn_norm;
+    GraphTensorRef hc_ffn_down;
+    GraphTensorRef hc_ffn_up;
+    GraphTensorRef hc_ffn_inject;
+    GraphTensorRef hc_ffn_down_inject;
+    GraphTensorRef ple_key;
+    GraphTensorRef ple_value;
+    GraphTensorRef ple_norm_key;
+    GraphTensorRef ple_norm_query;
+    GraphTensorRef ple_norm_conv;
+    GraphTensorRef ple_conv1d;
+
+    // Optional Qwen4 QSA Sparse Attention Indexer tensors (full-attention layers)
+    GraphTensorRef index_q_proj;
+    GraphTensorRef index_k_proj;
+    GraphTensorRef index_q_norm;
+    GraphTensorRef index_k_norm;
+
+    // Optional LiquidAI LFM2 ShortConv hybrid tensors
+    GraphTensorRef sc_conv;
+    GraphTensorRef sc_in_proj;
+    GraphTensorRef sc_out_proj;
 };
 
 struct LlmModelGraphDesc {
@@ -45,11 +103,143 @@ struct LlmModelGraphDesc {
     float rms_eps = 1e-5f;
     float rope_theta = 10000.0f;
     bool rope_neox = true;
+    uint32_t rope_dims = 0;
+    uint32_t rope_scaling_type = 0;      // 0 = none, 1 = linear, 2 = yarn
+    float rope_scaling_factor = 1.0f;
+    uint32_t rope_orig_ctx = 0;
+    float rope_yarn_attn_factor = 1.0f;  // mscale (attn_scale *= mscale^2)
+    bool use_imrope = false;
+    int32_t mrope_sections[4] = {11, 11, 10, 0};
     float scale_depth_factor = 1.0f;
     float logit_scale = 1.0f;
+    float attn_scale_override = 0.0f;
+    float final_logit_softcap = 0.0f;
+    bool ffn_gelu = false;
+    bool hybrid_qwen35 = false;
+    bool hybrid_lfm2 = false;
+    bool is_moe = false;
+    bool is_qwen4 = false;
+    bool kv_is_q4 = false;
+    prt_kv_quant_t kv_quant = PRT_KV_QUANT_Q8_0;
+    uint32_t n_deepstack_layers = 0;
+    uint32_t ssm_conv_kernel = 4;
+    uint32_t ssm_head_k_dim = 128;
+    uint32_t ssm_n_k_heads = 16;
+    uint32_t ssm_n_v_heads = 16;
+    uint32_t ssm_head_v_dim = 128;
+    uint32_t n_experts = 0;
+    uint32_t n_experts_used = 0;
+    uint32_t expert_ffn_dim = 0;
+    uint32_t shared_ffn_dim = 0;
+    float expert_weights_scale = 1.0f;
+    uint32_t hc_mult = 1;
+    uint32_t hc_low_rank = 0;
+    bool has_ple = false;
+    uint32_t ple_layer = 0;
+    uint32_t ple_ngram_size = 0;
+    uint32_t ple_conv_kernel = 0;
+    uint32_t ple_dim = 0;
+    uint32_t indexer_n_head = 0;
+    uint32_t indexer_head_size = 0;
+    uint32_t indexer_top_k = 0;
+    uint32_t indexer_kpool = 0;
     const LlmLayerGraphDesc* layers = nullptr;
     GraphTensorRef output_norm;
     GraphTensorRef output_weight;
+    GraphTensorRef hc_head_norm;
+    GraphTensorRef hc_head_down;
+    GraphTensorRef hc_head_up;
+    // Optional Qwen4 native blk.40 MTP (Multi-Token Prediction) draft block
+    bool has_mtp = false;
+    uint32_t mtp_kv_slot = 0;
+    LlmLayerGraphDesc mtp_layer {};
+    GraphTensorRef mtp_enorm;
+    GraphTensorRef mtp_hnorm;
+    GraphTensorRef mtp_eh_proj;
+    GraphTensorRef mtp_hc_head_norm;
+    GraphTensorRef mtp_hc_head_down;
+    GraphTensorRef mtp_hc_head_up;
+};
+
+struct LlmGraphRunParams {
+    QuantizedKVCache* kv_cache = nullptr;
+    const float* input_embeds = nullptr;
+    const float* ple_emb = nullptr;
+    uint32_t batch_m = 0;
+    uint32_t start_pos = 0;
+    uint32_t rope_base = 0;
+    const int32_t* pos_4d = nullptr;
+    const float* deepstack_data = nullptr;
+    uint32_t deepstack_offset = 0;
+    uint32_t deepstack_count = 0;
+    uint32_t deepstack_n_layers = 0;
+    const uint32_t* active_logit_rows = nullptr;
+    uint32_t num_active_logit_rows = 0;
+    bool compute_all_logits = false;
+    float* out_logits = nullptr;
+    // Optional on-GPU greedy argmax: skips 600KB-1MB logit memcpy + CPU scan!
+    // When `out_argmax_all_m == true`, writes ALL `batch_m` greedy argmax IDs to `out_argmax_token[0..batch_m-1]`
+    // while reading output.weight ONCE across all M tokens!
+    uint32_t* out_argmax_token = nullptr;
+    bool* out_argmax_computed = nullptr;
+    bool out_argmax_all_m = false;
+    float* out_rec_step_snapshots = nullptr;
+    // Optional Qwen4 MTP outputs & O(1) zero-replay step-0 DeltaNet/PLE snapshots
+    float* out_h_nextn = nullptr;          // [batch_m, hc * hidden_dim] pre-head-mixer res_hc
+    float* out_normed_hidden = nullptr;    // [batch_m, hidden_dim] pre-LM-head normalized hidden states
+    float* rec_step0_snap_buf = nullptr;   // [kv.recurrent_floats()] step-0 DeltaNet snapshot
+    float* ple_step0_snap_buf = nullptr;   // [kv.ple_conv_floats()]  step-0 PLE conv snapshot
+};
+
+struct Qwen4MtpRunParams {
+    QuantizedKVCache* kv_cache = nullptr;
+    const float* tok_embeds = nullptr;     // [batch_m, hidden_dim]
+    const float* h_in = nullptr;           // [batch_m, hc * hidden_dim]
+    uint32_t batch_m = 0;
+    uint32_t start_pos = 0;
+    uint32_t rope_base = 0;
+    float* out_h_nextn = nullptr;          // [batch_m, hc * hidden_dim] (optional)
+    bool compute_last_argmax = false;
+    uint32_t* out_argmax_token = nullptr;  // single predicted next draft token ID
+    float* out_last_logits = nullptr;      // optional [vocab_size] if non-greedy
+};
+
+struct VitLayerGraphDesc {
+    GraphTensorRef ln1_w, ln1_b;
+    GraphTensorRef wq, qb, wk, kb, wv, vb;
+    GraphTensorRef wqkv, qkvb;             // Optional fused QKV (Qwen3-VL)
+    GraphTensorRef wo, ob;
+    GraphTensorRef ln2_w, ln2_b;
+    GraphTensorRef fc1_w, fc1_b;
+    GraphTensorRef fc2_w, fc2_b;
+    // Optional Qwen3-VL DeepStack branch
+    GraphTensorRef ds_norm_w, ds_norm_b;
+    GraphTensorRef ds_fc1_w, ds_fc1_b;
+    GraphTensorRef ds_fc2_w, ds_fc2_b;
+    uint32_t ds_fc1_dim = 0;
+};
+
+struct VitBlockGraphParams {
+    const VitLayerGraphDesc* layers = nullptr;
+    uint32_t n_layers = 0;
+    uint32_t n_tok = 0;
+    uint32_t hidden_dim = 0;
+    uint32_t ffn_dim = 0;
+    uint32_t n_heads = 0;
+    float ln_eps = 1e-6f;
+    // Optional Qwen3-VL 2D Vision RoPE
+    bool use_rope_2d = false;
+    uint32_t pos_w = 0;
+    uint32_t pos_h = 0;
+    uint32_t spatial_merge = 2;
+    // Optional trailing post-LayerNorm
+    GraphTensorRef post_ln_w, post_ln_b;
+    // Input/Output [n_tok, hidden_dim] updated in-place
+    float* x_inout = nullptr;
+    // Optional DeepStack outputs [n_out, n_ds, llm_hidden_dim] (token-interleaved)
+    uint32_t n_deepstack_layers = 0;
+    uint32_t llm_hidden_dim = 0;
+    float* out_deepstack = nullptr;
 };
 
 // Pluggable Hardware Execution Interface (Metal / Vulkan / Arm KleidiAI-NEON / FP32 Reference)
@@ -66,6 +256,9 @@ public:
         (void)base_ptr;
         (void)byte_len;
     }
+
+    // True when GPU/compute can read mmap weights directly without copying into anonymous dirty RAM.
+    virtual bool supports_zero_copy_weights() const noexcept { return false; }
 
     // Notify foreground/background state (iOS GPU guard)
     virtual void set_app_foreground(bool is_foreground) noexcept {
@@ -121,6 +314,39 @@ public:
         }
     }
 
+    // Batched multi-expert M = 1 Sparse MoE FFN (fuses all top_k experts' gate/up+SwiGLU and down+accumulate
+    // into 2 thread-pool dispatches with single input activation quantization, eliminating 14 barriers/layer!).
+    // Returns true if executed natively, false to fall back to per-expert loop.
+    struct MoeRoutedDesc {
+        TensorType gate_type = TensorType::F32;
+        const void* gate_data = nullptr;
+        size_t gate_exp_stride = 0;
+        TensorType up_type = TensorType::F32;
+        const void* up_data = nullptr;
+        size_t up_exp_stride = 0;
+        TensorType gate_up_type = TensorType::F32;
+        const void* gate_up_data = nullptr;
+        size_t gate_up_exp_stride = 0;
+        TensorType down_type = TensorType::F32;
+        const void* down_data = nullptr;
+        size_t down_exp_stride = 0;
+        uint32_t top_k = 0;
+        const uint32_t* expert_ids = nullptr;
+        const float* expert_weights = nullptr;
+        uint32_t e_ffn = 0;
+        uint32_t hidden_dim = 0;
+    };
+
+    virtual bool matvec_moe_routed(
+        const MoeRoutedDesc& desc,
+        const float* x,
+        float* y_out,
+        StaticArena& scratch
+    ) {
+        (void)desc; (void)x; (void)y_out; (void)scratch;
+        return false;
+    }
+
     // M >= 1 batched matrix multiply (Prefill, ViT, & Jump-Ahead Micro-Prefill):
     // Y[batch_m, out_dim] = X[batch_m, in_dim] * W^T[in_dim, out_dim]
     virtual void matmul(
@@ -160,7 +386,11 @@ public:
         uint32_t head_dim,
         const uint32_t* pos_ids,
         float rope_theta,
-        bool neox_style
+        bool neox_style,
+        uint32_t rope_scaling_type = 0,
+        float rope_scaling_factor = 1.0f,
+        uint32_t rope_orig_ctx = 0,
+        uint32_t rope_dims = 0
     ) = 0;
 
     // out[i] = silu(gate[i]) * up[i]
@@ -170,6 +400,18 @@ public:
         float* out,
         uint32_t n
     ) = 0;
+
+    // out[i] = gelu_tanh(gate[i]) * up[i] (Gemma / Gemma-2 / Gemma-3 GeGLU)
+    virtual void geglu(
+        const float* gate,
+        const float* up,
+        float* out,
+        uint32_t n
+    ) {
+        if (out != gate) std::memcpy(out, gate, static_cast<size_t>(n) * sizeof(float));
+        gelu_inplace(out, n);
+        for (uint32_t i = 0; i < n; ++i) out[i] *= up[i];
+    }
 
     virtual void gelu_inplace(
         float* x,
@@ -417,6 +659,18 @@ public:
         return false;
     }
 
+    virtual bool forward_llm_unified_graph(const LlmGraphRunParams&) {
+        return false;
+    }
+
+    virtual bool forward_qwen4_mtp_graph(const Qwen4MtpRunParams&) {
+        return false;
+    }
+
+    virtual bool forward_vit_block_graph(const VitBlockGraphParams&) {
+        return false;
+    }
+
     virtual void invalidate_llm_graph(const void*) noexcept {}
 
     virtual bool has_active_llm_graph_session(const void*) const noexcept {
@@ -451,5 +705,10 @@ std::unique_ptr<ComputeBackend> create_vulkan_backend(ComputeBackend* cpu_fallba
 
 std::unique_ptr<VisionAccelerator> create_coreml_ane_accelerator(const char* mlmodelc_path);
 std::unique_ptr<VisionAccelerator> create_qnn_htp_plugin_accelerator(const char* plugin_so_path);
+void register_qnn_htp_inproc_callbacks_for_test(
+    int (*init_fn)(const char*),
+    int (*encode_fn)(const float*, uint32_t, float*, uint32_t, uint32_t),
+    void (*shutdown_fn)(void)
+) noexcept;
 
 } // namespace pocketrt

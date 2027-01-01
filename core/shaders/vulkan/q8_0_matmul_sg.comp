@@ -71,7 +71,8 @@ float dot_q8_block_x(uint widx, uint is_odd,
 }
 
 void main() {
-    uint sg_idx = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
+    uint num_sg = 64u / gl_SubgroupSize;
+    uint sg_idx = gl_WorkGroupID.x * num_sg + (gl_LocalInvocationID.x / gl_SubgroupSize);
     uint row_base = sg_idx * 4u;
     uint m = gl_WorkGroupID.y;
     if (row_base >= pc.out_dim || m >= pc.batch_m) return;

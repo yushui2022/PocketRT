@@ -6,15 +6,15 @@
   <img src="docs/assets/pocketrt-logo-light.svg" width="290" alt="PocketRT">
 </picture>
 
-### Ultra-Lightweight Heterogeneous Multimodal & Structured Inference Runtime for iOS & Android
+### Lightweight C++20 Multimodal & Structured-JSON Inference Runtime for Mobile Apps
 
 <p>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-16a34a?style=flat-square" alt="MIT License"></a>
-  <a href="docs/BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/iOS_arm64_Delta-+303.1_KB-b04322?style=flat-square" alt="iOS Binary Delta"></a>
-  <a href="docs/BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/Android_AAR-295.5_KB_(14_Vulkan_SPIR--V_%7C_16KB_Aligned)-0d9488?style=flat-square" alt="Android AAR Size"></a>
-  <a href="docs/BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/iPhone_13_4--VLM_ANE-85--151ms_ViT_%7C_19--135_tok%2Fs_%7C_Q4_KV_2K-0f172a?style=flat-square" alt="iPhone 13 4-Family VLM CoreML ANE Verified"></a>
-  <a href="docs/BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/Android_HW_Verified-Adreno_740_%2B_Mali--G52-1d4ed8?style=flat-square" alt="Physical Android Adreno 740 + Mali-G52 Verified"></a>
-  <img src="https://img.shields.io/badge/Platforms-iOS_16%2B_%7C_Android_8%2B_%7C_macOS_%7C_Linux-475569?style=flat-square" alt="Platforms">
+  <a href="https://github.com/yushui2022/PocketRT/releases/latest"><img src="https://img.shields.io/badge/Releases-v0.2.0_(APK_%7C_IPA_%7C_SDK)-2563eb?style=flat-square" alt="Releases"></a>
+  <a href="docs/BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/iOS_arm64_Delta-+464.6_KB-b04322?style=flat-square" alt="iOS Binary Delta"></a>
+  <a href="docs/BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/Android_AAR-423_KB-0d9488?style=flat-square" alt="Android AAR Size"></a>
+  <img src="https://img.shields.io/badge/Oracle_Suite-21%2F21_PASS-16a34a?style=flat-square" alt="21/21 Oracle PASS">
+  <img src="https://img.shields.io/badge/Targets-iOS_16%2B_%7C_Android_8%2B_%7C_macOS_%7C_Linux_%7C_Python-475569?style=flat-square" alt="Platforms">
 </p>
 
 <p>
@@ -22,52 +22,87 @@
 </p>
 
 <p>
-  <a href="#why-pocketrt">Why PocketRT</a> ·
-  <a href="#three-real-world-mobile-workloads-zero-gimmicks">Workloads</a> ·
-  <a href="#3-line-quickstart">3-Line SDK</a> ·
-  <a href="#build-verify--audit-locally">Build &amp; Device Test</a> ·
-  <a href="docs/BENCHMARK_REPORT.md">Benchmarks</a> ·
-  <a href="plan.md">Architecture Plan</a>
+  <a href="https://github.com/yushui2022/PocketRT/releases/latest"><strong>Download APK / IPA / SDKs</strong></a> ·
+  <a href="#head-to-head-vs-llamacpp-4gb-iphone-13">Benchmarks vs llama.cpp</a> ·
+  <a href="#3-line-quickstart">Quickstart</a> ·
+  <a href="docs/MODELS.md">Models</a> ·
+  <a href="docs/BENCHMARK_REPORT.md">Full Report</a>
 </p>
 
 </div>
 
 ---
 
-**PocketRT** is a neutral, MIT-licensed, zero-bloat C++20 heterogeneous runtime and 3-line native SDK (`Swift Package` + `Android AAR`) built to embed **0.5B–2B Vision-Language & Function-Calling models** (`Qwen3-VL`, `MiniCPM-V 4.7 / MiniCPM-OCR`, `LiquidAI LFM2.5-VL`, `SmolVLM2`) directly inside production mobile apps — even on **4GB RAM legacy devices like iPhone 13** and mid-range Android phones.
+**PocketRT** is a standalone, MIT-licensed C++20 inference runtime and multi-language SDK (`Swift Package` + `Android AAR` + zero-dependency `Python ctypes`) for embedding **0.5B–4B Multimodal VLMs, Mainstream Open-Source LLMs & On-Device RAG Embeddings** (`Qwen3-VL`, `MiniCPM-V 4.7`, `LiquidAI LFM2.5-VL`, `SmolVLM2`, `Qwen2.5/3`, `Llama-3.2`, `Gemma-2/3`, `Phi-3.5/4-mini`, `Mistral/Ministral`, `DeepSeek-R1-Distill`, `Qwen3-Embedding`) and **35B-A3B Sparse MoE models** (`Qwen4-35B-A3B` `qwen4exp`, `Qwen3.5-35B-A3B` `qwen35moe`) directly inside iOS, macOS, Android, and desktop/edge apps — including **4GB RAM legacy devices like iPhone 13**.
 
-Instead of bundling 350+ MB of monolithic C++ subtrees and generic ONNX runtimes, PocketRT unifies vendor-native silicon primitives (**Apple Metal, Accelerate AMX & CoreML 16-Core ANE**, **runtime `AT_HWCAP` / `FEAT_DotProd` Arm KleidiAI-NEON `SDOT`**, **14 `spirv-val`-verified Khronos Vulkan 1.1+ compute shaders with whole-model single-`VkCommandBuffer` layer fusion**, and an optional **Qualcomm QNN Hexagon HTP** vision offload plugin) behind a single stable C ABI ([`core/include/pocket_rt.h`](core/include/pocket_rt.h)) adding only **`+303.1 KB`** to a linked iOS `arm64` app binary and **`295.5 KB`** (`685.5 KB` stripped `.so`, 16KB page-aligned, zero `libvulkan.so` hard dependency) as an Android `arm64-v8a` AAR.
-
----
-
-## Why PocketRT?
-
-| Metric / Capability | Typical Lab Mobile Demos (`llama + ORT`) | **PocketRT (`v0.1.0`)** |
-| :--- | :--- | :--- |
-| **License & Commercial Rights** | Often restricted or model-locked | **100% MIT · 4-Family Multi-Model Neutral · Modular C++20 Core** |
-| **SDK Distribution Size** | ~369 MB (`189 MB llama + 180 MB ORT`) | **2.79 MB** universal 3-slice `.xcframework` (**132× smaller**) · **295.5 KB** Android `arm64-v8a` `.aar` (`685.5 KB` `.so`) · **729 KB** full iOS SwiftUI Showcase App |
-| **Linked iOS `arm64` App Delta** | Tens of MBs | **`+303.1 KB` (`+0.296 MB`)** with separated `.dSYM` & runtime `FEAT_DotProd` `SDOT` |
-| **4GB iPhone 13 Multi-VLM + 16-Core ANE + `Q4_0` KV Verified** | Single-model demos or Jetsam crash on 2B VLMs | **All 4 distinct VLM families verified live on the same 4GB iPhone 13 with `0` decode `malloc`s: `LiquidAI/LFM2.5-VL-450M` (`85 ms` ANE, `105.1 tok/s` Q&A / `135.2 eff tok/s` JSON, `72 MB` RAM), `SmolVLM2-500M` (`89 ms` ANE, `73.1 / 99.4 tok/s`, `62 MB` RAM), `MiniCPM-V-4.7-1B` (`149 ms` ANE, `56.4 eff tok/s`, `105 MB` RAM), and `Qwen3-VL-2B-Instruct` (`1.83 GB` mmap, `151 ms` ANE = `16.8×` faster, auto `Q4_0` 4-bit KV @ `2,048` ctx, `19.0 eff tok/s`, `115.6 MB` RAM!)** |
-| **Physical Android Verified (Adreno 740 + Mali-G52)** | Locked to latest flagship Snapdragon NPU only | **Verified on Xiaomi Redmi K70 (`SM8550` / Adreno 740, `3.24×` layer-fused Vulkan Jump-Ahead, `2.10×` Q4_0 HW BW, `1,433.8 tok/s` DotProd CPU) & low-end RK3568 (`Mali-G52`, 3.4GB, `8.63×` NV12 Vulkan preprocess = `8.31 ms/frame`), `17.2 MB` Dirty RAM, `0` decode allocs** |
-| **Production Hardening** | Crashes on large photos, KV leaks, no cancel | **`Q4_0` 4-bit KV cache (`-47.1%` KV RAM, `cos=0.9995`), atomic `prt_session_cancel()`, `4096×3072+` oversized image clamp, `onTrimMemory` / foreground GPU guard, & 20-turn zero-contamination session isolation** |
-| **Structured JSON & Tool Calls** | Token-by-token full-vocab logit masking | **Jump-Ahead Compressed FSM + Sparse FSM-Masked LM Head (`matvec_rows`) (`1.26×–3.24×` faster, up to `6.09×` fewer weight reads, bit-exact logits)** |
+Built from scratch (not a `llama.cpp` fork) behind a single C ABI ([`core/include/pocket_rt.h`](core/include/pocket_rt.h)), PocketRT combines a **tiny binary delta (`+464.6 KB` iOS via zlib-packed MSL / `425 KB` Android AAR / `1.1 MB` Android Showcase APK)**, **whole-model concurrent Apple Metal LLM + 4-VLM Vision (`forward_vit_block_graph`) + Qwen4 `blk.40` native MTP (`+42.6%`) & 128K QSA sparse attention + Adreno/Mali Vulkan GPU graphs**, **runtime `ARMv8.6/v9 8×8 BFMMLA` (`365 GFLOPS`) + 4-row `SDOT` + 2-barrier `Q2_K`/`Q3_K` CPU MoE** (running 35B-A3B live on 16GB Android phones!), **zero-blocking async 16-Core CoreML ANE vision offload**, and **Jump-Ahead structured JSON extraction** with strictly zero network access inside the runtime.
 
 ---
 
-## Three Real-World Mobile Workloads (Zero Gimmicks)
+## Head-to-Head vs. `llama.cpp` (4GB iPhone 13 & Apple M5 Max)
 
-1. **Offline Album, Receipt & PDF Privacy Batch Extraction**:
-   Batch-convert receipts, medical lab reports, IDs, and chat screenshots stored in the user's local photo library into **100% schema-valid typed JSON (`Swift Codable` / `Kotlin Serializable`)** in airplane mode — overlapping Image `N+1` Vision encoding with Image `N` LLM Jump-Ahead decoding while reusing repeated UI chrome via `SharedTemplatePatchCache`.
-2. **In-App Offline Function Calling (`<300 ms` Tool Router)**:
-   Route natural-language or multimodal user intents directly to typed in-app APIs (`{"tool":"add_expense","arguments":{...}}`), cutting cloud LLM API bills by 80%+.
-3. **Heterogeneous Silicon Roofline Benchmark**:
-   Compare CPU (`Arm KleidiAI-NEON`), GPU (`Metal` / `Vulkan`), and Jump-Ahead FSM throughput, effective DRAM bandwidth (`GB/s`), and real kernel dirty memory (`phys_footprint`).
+Measured live on the same physical **4GB iPhone 13 (`iPhone14,5`, Apple A15, iOS 27.2.1)** and **Apple M5 Max (64 GB)** with identical official GGUF files (`n_ctx=2048`), identical Mach `task_vm_info` telemetry, and explicit **`llama_synchronize(ctx)`** on `llama.cpp v1.2.0` (`Release`, Metal embedded + Accelerate + `libmtmd`).
+
+> **Memory accounting note**: **Dirty (`phys_footprint`)** is the Mach counter iOS Jetsam uses to kill apps on OOM; it excludes clean, OS-reclaimable read-only `mmap` weight pages. **Total RSS (`resident_size`)** includes both dirty memory and resident clean `mmap` pages from the GGUF file on disk. All three numbers are shown below.
+
+### Physical 4GB iPhone 13 (`iPhone14,5`, Apple A15)
+
+| Workload (Same GGUF File) | Engine / Mode | Cold Load | Vision | Warm Prefill | Decode | Dirty (`phys_footprint`) | Total RSS (`resident_size`) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **iOS `arm64` Linked Binary Delta** *(dead-stripped)* | `llama.cpp` (LLM + `mtmd`) | — | — | — | — | **`+11.72 MB`** *(+10.55 MB LLM-only)* | — |
+| | **PocketRT** (LLM + 4-VLM + Metal + ANE) | — | — | — | — | **`+415.8 KB` (`28.9×` smaller)** | — |
+| **`Qwen2.5-0.5B Q4_0`** · Text Q&A | `llama.cpp` Metal (`ngl=99`) | `720 ms` | — | **`49.4 ms`** | `52.5 tok/s` | `101.5 MB` | `520.5 MB` |
+| | **PocketRT** (Unified Metal) | `103–891 ms` | — | `51.8 ms` | **`78.7 tok/s`** *(`1.50×`)* | **`31.6 MB`** | **`68.0 MB`** |
+| **`Qwen2.5-0.5B Q4_0`** · Strict Receipt JSON | `llama.cpp` Metal + GBNF | `147 ms` | — | `131.8 ms` | `24.2 tok/s` | `74.2 MB` | `543.6 MB` |
+| | **PocketRT** (Metal + Jump-Ahead) | **`104 ms`** | — | **`127.5 ms`** | **`95.4 eff tok/s`** *(`3.94×`)* | **`24.8 MB`** | **`64.9 MB`** |
+| **`LFM2.5-VL-450M Q4_0`** · Receipt VLM (`448×448`) | `llama.cpp` Metal (`ngl=99`) | `605 ms` | `228.1 ms` | **`158.7 ms`** | `94.8 tok/s` | `254.1 MB` | `529.2 MB` |
+| | **PocketRT** (Metal + Async 16-Core ANE) | **`219 ms`** | **`112.3 ms`** | `295.5 ms` | **`110.6 tok/s`** *(`1.17×`)* | **`68.9 MB`** | **`346.4 MB`** |
+| **`MiniCPM-V-4.7-1B Q4_0`** · Receipt VLM (`448×448`) | `llama.cpp` Metal (`ngl=99`) | `3,367 ms` | `1,005.7 ms` | `293.7 ms` | `37.9 tok/s` | `1,242.2 MB` | `1,579.8 MB` |
+| | **PocketRT** (Metal + Async 16-Core ANE) | **`165 ms`** *(`20.4×`)* | **`152.4 ms`** *(warm ANE)* | **`253.2 ms`** | **`42.2 tok/s`** *(`1.11×`)* | **`153.5 MB`** *(`8.1×`)* | **`1,100.4 MB`** |
+| **`Qwen3-VL-2B Q4_K_M`** · Receipt VLM (`Q4_0` KV) | `llama.cpp` Metal (`ngl=99`) | **`SIGKILL`** | *Jetsam OOM* | *Killed on load* | *OOM* | *Exceeded 4GB Jetsam* | — |
+| | **PocketRT** (Metal + Async 16-Core ANE) | **`105 ms`** | **`176.0 ms`** *(warm ANE)* | `2,094.1 ms` | **`15.1–17.8 tok/s`** | **`114.3 MB`** | `603.1 MB` |
+
+### Apple M5 Max (64 GB Unified Memory, Synchronized Metal)
+
+| Official GGUF (Text / VLM) | `llama.cpp v1.2.0` Metal (Prefill · Decode · Dirty RAM) | **PocketRT Unified Metal** (Prefill · Decode · Dirty RAM) | Speedup / Memory Win |
+| :--- | :---: | :---: | :---: |
+| **`Qwen2.5-0.5B Q4_0`** (Text) | `8.5 ms` · `542.4 tok/s` · `266.1 MB` | **`7.5 ms`** · **`730.4 tok/s`** · **`197.2 MB`** | **`1.35×` decode · `-69 MB`** |
+| **`Qwen2.5-0.5B Q4_0`** (Strict JSON) | `16.5 ms` · `103.6 tok/s` · `288.9 MB` | **`9.9 ms`** · **`871.6 eff tok/s`** · **`195.5 MB`** | **`8.41×` JSON decode** |
+| **`LFM2.5-VL-450M Q4_0`** (Text / VLM) | `6.2 ms` · `816.9 / 819.2 tok/s` · `451.5 MB` | **`5.0 ms`** · **`1,157.1 / 1,027.1 tok/s`** · **`240.3 MB`** | **`1.42×` decode · `1.88×` RAM** |
+| **`MiniCPM-V-4.7-1B Q4_0`** (Text / VLM) | `12.2 / 23.2 ms` · `399.3 / 396.4 tok/s` · `1,589 MB` | **`8.9 / 17.0 ms`** · **`510.5 / 499.1 tok/s`** · **`335.6 MB`** | **`1.28×` decode · `4.73×` RAM** |
+| **`Qwen3-VL-2B Q4_K_M`** (Text / VLM) | `18.6 ms` · `292.9 / 252.8* tok/s` · `1,391 MB` | **`16.0 ms`** · **`328.5 / 291.7 tok/s`** · **`286.2 MB`** | **`1.12×–1.15×` · `4.86×` RAM** |
+| **`Qwen4-35B-A3B Q4_0`** (`32.17 GB` Sparse MoE, 256E/top-8, QSA 32K + `blk.40` MTP) | `97.73 tok/s` (`llama-bench` / `llama-completion` baseline) | **`642–838 tok/s`** prefill · **`149.9 tok/s`** MTP `K=1` (`122.0` ZH) · **`212.4 eff tok/s`** JSON · **`417–468 MB`** Dirty RAM | **`+53.3%` vs `llama.cpp` · `12.8K` QSA needle hit · `0` allocs** |
+| **`Qwen3.5-35B-A3B Q2_K`** (`13.51 GB` Sparse MoE) | *— (PocketRT `Q2_K` Metal + 2-barrier Android CPU MoE)* | **M5 Max**: **`136.4 tok/s`** (`194.1` JSON) · **Redmi K70 (16GB Android)**: **`7.49–9.40 tok/s`** · **`137.8 MB`** Dirty | **Live 35B MoE on 16GB phone · `0` allocs** |
+
+*\*`llama.cpp` VLM Q8_0 KV matched is `252.8 tok/s` (`290.7 tok/s` with FP16 KV at `1,391 MB`); PocketRT Q4_0 KV hits `291.7 tok/s` at `285.6 MB`.*
+
+**Honest tradeoffs:**
+- **Choose PocketRT when** you want `25.8×` smaller iOS binary (`+464.6 KB`), `3×–8×` lower iOS Jetsam dirty memory (`MAP_SHARED` zero-copy Metal survives 2B VLMs on 4GB iPhones where `llama.cpp` hits `SIGKILL`), faster Apple Silicon Metal LLM decode (`1.12×–1.50×` across all 4 mobile families, and **`+53.3%` faster** on `Qwen4-35B-A3B` via native `blk.40` MTP `149.9 tok/s`), `3.9×–8.4×` faster strict JSON extraction, whole-graph Metal ViT (`78–146 ms` across 4 VLMs, `2.0×–2.94×` vs CPU AMX) + non-blocking async 16-Core ANE vision (`105–219 ms` cold load), demand-paged 32K KV / QSA sparse attention, and strictly `0` decode heap allocations.
+- **Choose `llama.cpp` when** you need ultra-fast desktop Metal ViT vision (`9–27 ms` vs PocketRT's `45–97 ms` ANE / `78–146 ms` Metal ViT on M5 Max), faster very long `M > 200` VLM prefill on `LFM2.5-VL`/`Qwen3-VL-2B`, or 100+ model architectures / audio / server continuous batching.
+
+> Full M5 Max head-to-head numbers, 4-VLM Metal ViT matrix, Qwen4 `blk.40` MTP (`149.9 tok/s`) + 32K QSA needle retrieval (`3K/6.7K/12.8K`), 35B-A3B `Q2_K` live on physical **Xiaomi Redmi K70 (`SM8550` / Adreno 740, 16GB HyperOS)**: `7.49–9.40 tok/s` (`137.8 MB` Dirty), `35×–42×` faster VLM Vision via `8×8 BFMMLA`, `98.8 tok/s` `LFM2.5-VL`, `56–61 eff tok/s` `MiniCPM-V-4.7` Receipt JSON, 10/10 Oracle PASS, + **RK3568 Mali-G52** are in [docs/BENCHMARK_REPORT.md](docs/BENCHMARK_REPORT.md). Reproduce locally with [`./scripts/bench_vs_llamacpp.sh`](scripts/bench_vs_llamacpp.sh).
+
+---
+
+## Key Capabilities
+
+- **3-Layer Mobile KV Cache Stack (`4 + 1 + 3` Orthogonal Architecture) — Verified Live up to 98K–128K Context**:
+  - **Layer 4 — Demand-Paged 128K Memory Base + Auto-YaRN RoPE + `hd=256` Flash-Prefill**: 16KB page-aligned anonymous `mmap` KV pool (`16K–128K` virtual ctx, faulting `0` physical RAM until written), native GGUF `rope.scaling.*` & automatic **YaRN NTK-by-parts RoPE** (`mscale^2` attention scaling — verified live on `Qwen3-0.6B` **`48K` (`46,555` tok) > `40,960` native limit** with `EXACT HIT`), full `hd=64/128/256` FP32-SRAM Metal Flash-Prefill (`MiniCPM-V-4.7` **`32K` `1,906 tok/s`** / **`98K` `774 tok/s`**; `Qwen4-35B-A3B` **`64K` QSA `610 tok/s`**), plus OS page reclaim (`MADV_FREE_REUSABLE` / `MADV_DONTNEED`) wired to iOS/Android memory warnings.
+  - **Layer 1 — Architecture-Aware `Turbo3` (`3.50 bpe`) & Asymmetric `K8V3` (`6.00 bpe`) KV Quantization**: Deterministic Randomized Fast Walsh-Hadamard Transform (`RHT`) + closed-form Least-Squares scale refit. `PRT_KV_QUANT_AUTO` selects symmetric **`Turbo3`** (`14 B / 32`, `-58.8%` vs `Q8_0`, `-78.1%` vs `FP16`) for Hybrid models (`MiniCPM-V-4.7` 98K `270.9 MB` KV, `Qwen4-35B` 64K `362.9 MB` KV, 100% needle hits), and asymmetric **`K8V3`** (`K=Q8_0 [34 B] + V=Turbo3 [14 B]`, `-29.4%` vs `Q8_0`, `-62.5%` vs `FP16`) for Dense 24–28L models (`Qwen3`/`Qwen2.5`/`Qwen3-VL`) to eliminate softmax Key outlier collapse (`max|K|=518.4`). Full SIMD-32 Metal shaders + exact FP32-centroid Arm64 NEON kernels (`Ref == NEON == Metal` bit-exact, `0` decode heap allocs).
+  - **Layer 3 — Persistent `.kvsnap` Snapshots, Automatic LCP Prefix Reuse & Rolling Context Compaction (`prt_session_compact_context`)**: Active-only atomic `.kvsnap` (`PKVS` v2 with 64-bit model fingerprint & FNV-1a integrity check; `54–121 ms` restore on 8K–32K `MiniCPM-V-4.7`), automatic Longest-Common-Prefix KV reuse (**`101.9×`** live prefill speedup on 8K `Qwen3-0.6B`, `4,457.7 ms → 43.8 ms`), and **rolling context compaction** (`compactContext` / `compact_context`) that incrementally summarizes active KV history, preserves pinned system prefixes, and `madvise`-reclaims 70%–95% of physical KV RAM pages for infinite multi-turn sessions.
+- **Cross-Platform Vendor-Native Core & Qualcomm QNN Hexagon HTP**: Apple Metal, Accelerate AMX, CoreML 16-Core ANE, runtime `FEAT_DotProd` / `AT_HWCAP` Arm64 4-row `SDOT` + `AT_HWCAP2` `ARMv8.6/v9 8×8 BFMMLA` (`365 GFLOPS`), 24 embedded Vulkan 1.1+ SPIR-V shaders (with dynamic `dlopen` — zero hard `libvulkan.so` dependency), and a production **Qualcomm QNN / Hexagon HTP NPU bridge** (`v68`/`v73` `W8A8` + `v75`/`v79` `FP16`, Xiaomi HyperOS 900MB FastRPC mapping guard, non-blocking async DSP warmup, 2-strike DSP SSR circuit breaker, and `tools/export_qnn_htp.py` unified 4-family ViT exporter).
+- **Universal GGUF Ecosystem, `IQ4_NL`/`IQ4_XS` Quants, Multi-Image VLM & On-Device RAG**:
+  - **Broad Mainstream GGUF Architectures & Quants**: Native zero-copy execution (`F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, **`IQ4_NL`**, **`IQ4_XS`**) for `Qwen2.5/3/3.5/4`, `Qwen3-VL`, `MiniCPM-V 4.7 / MiniCPM5`, `LiquidAI LFM2.5-VL`, `SmolVLM2`, **`Llama-3.2`**, **`Gemma-2 / Gemma-3`**, **`Phi-3.5 / Phi-4-mini`**, **`Mistral / Ministral`**, and **`DeepSeek-R1-Distill`**, plus **multi-image VLM comparison** (`prt_session_generate_images` / `prt_session_chat_images`) and zero-dependency **multi-page PDF structured JSON extraction** (`PDFKit` on iOS, `PdfRenderer` on Android).
+  - **Auto-Detected Multi-Turn Chat Templates (`prt_session_chat`)**: Inspects `tokenizer.chat_template` in GGUF metadata across 7 families (`ChatML`, `Llama-3`, `Gemma`, `Phi-3/4`, `Mistral`, `DeepSeek-R1`, `SmolVLM2`) across the C ABI, Swift/Kotlin/Python SDKs, `pocketrt-serve`, and both iOS & Android Showcase Apps.
+  - **On-Device Semantic Embeddings & Local RAG (`prt_session_embed_text`)**: Extracts L2-normalized FP32 dense embeddings (`AUTO / MEAN / CLS / LAST` pooling + `prt_cosine_similarity`) across Metal, Arm64 NEON, and Vulkan, plus OpenAI-compatible `POST /v1/embeddings` in both `pocketrt-serve` and the mobile Showcase `LocalApiServer`.
+- **Structured JSON & Tool Calling**: Jump-Ahead Compressed FSM skips deterministic JSON syntax tokens and evaluates only FSM-allowed rows in the LM head (`matvec_rows`), producing 100% schema-valid output (`Swift Codable` / `Kotlin Serializable` / Python `dict`).
+- **Production Hardening & Zero-Network Core**: Crash-proof GGUF bounds/OOM/recursion validation, Attention-Sink sliding window, atomic `cancel()`, oversized image clamping, and strictly zero network access inside `core/` & `backends/`. Optional opt-in on-device OpenAI-compatible API server (`127.0.0.1:8080`, JSON + SSE) lives strictly in the Showcase app layer (`apps/`). Official verified GGUF links and CN mirrors live in [docs/MODELS.md](docs/MODELS.md).
 
 ---
 
 ## 3-Line Quickstart
 
-### iOS / macOS (Zero-CMake Swift Package Manager)
+### iOS / macOS (Swift Package Manager)
 
 Add `https://github.com/yushui2022/PocketRT.git` in Xcode or `Package.swift`:
 
@@ -77,11 +112,12 @@ import PocketRT
 struct Receipt: Codable { let merchant: String; let total: Double; let currency: String }
 
 let engine = try PocketEngine(modelURL: ggufURL, mmprojURL: mmprojURL, backend: .auto, memoryTier: .strict4GB)
+let (reply, _) = try await engine.chat([.user("Summarize this receipt")], enableThinking: false)
 let (receipt, _, metrics) = try await engine.extract(cgImage, as: Receipt.self, jsonSchema: schemaJSON)
-let (toolCallJSON, _) = try await engine.routeToolCall(query: "Lunch 38.5 CNY", toolsJSON: toolsCatalogJSON)
+let vec = try await engine.embed("Lunch 38.5 CNY") // L2-normalized FP32 vector for on-device RAG
 ```
 
-### Android (Kotlin Coroutines + `kotlinx.serialization`, Full iOS Parity)
+### Android (Kotlin + `kotlinx.serialization`)
 
 ```kotlin
 import org.pocketrt.*
@@ -92,42 +128,57 @@ PocketEngine(
     backend = PocketBackend.AUTO,
     memoryTier = PocketMemoryTier.STRICT_4GB,
 ).use { engine ->
+    val (reply, _) = engine.chat(listOf(PocketChatMessage.user("Summarize this receipt")))
     val res = engine.extract<Receipt>(bitmap, jsonSchema = schemaJson)
-    val (toolCallJson, metrics) = engine.routeToolCall("Lunch 38.5 CNY", toolsCatalogJson)
+    val vec = engine.embed("Lunch 38.5 CNY")
 }
+```
+
+### Python (Zero-Dependency `pip` / `ctypes` SDK — macOS / Linux)
+
+Install with `pip install ./sdk-python` (or import `sdk-python/pocketrt.py` directly):
+
+```python
+from pocketrt import PocketEngine
+
+with PocketEngine("models/Qwen3-0.6B-Q8_0.gguf") as engine:
+    reply, metrics = engine.chat([{"role": "user", "content": "Give me 3 mobile RAG tips."}])
+    q_vec, doc_vec = engine.embed(["mobile invoice total", "Receipt: Coffee 38.50 CNY"])
+    score = PocketEngine.cosine_similarity(q_vec, doc_vec)
 ```
 
 ---
 
-## Build, Verify & Audit Locally
+## Build, Showcase App & Reproduce Benchmarks
 
 ```bash
-# 1. Run 6-part Differential Numerical Oracle (FP32 Ref vs KleidiAI-NEON vs Metal/Vulkan + Q4_0 KV + Cancel + Oversized Clamp + 20-Turn Isolation),
-#    Hardware Roofline Benchmark, and Swift Package XCTests:
+# 1. Run 21-part numerical oracle (128K demand-paged Turbo3/K8V3 + Auto-YaRN, .kvsnap, Auto-LCP, Rolling Context Compaction, IQ4_NL/IQ4_XS + Multi-Image VLM, Qualcomm QNN HTP bridge, Universal Chat Templates, Gemma/Phi/Llama architectures, Embeddings RAG & hostile GGUF fuzzing), 5-stage roofline benchmark, and Swift XCTests:
 ./scripts/run_tests_and_bench.sh
 
-# 2. Cross-compile universal PocketRT.xcframework (ios-arm64 + ios-sim + macos-arm64)
-#    with external .dSYM separation and audit exact linked iOS arm64 binary delta:
-./scripts/build_xcframework.sh
-./scripts/audit_binary_size.sh
+# 2. Reproduce PocketRT vs. llama.cpp head-to-head on your Mac:
+./scripts/bench_vs_llamacpp.sh --llama-src /path/to/llama.cpp --llama-build /path/to/llama.cpp/build-metal --models-dir /path/to/ggufs --image receipt.png
 
-# 3. Export & compile ANY supported mmproj (MiniCPM-V-4.7 / Qwen3-VL / LFM2.5-VL / SmolVLM2) to Apple 16-Core ANE (.mlmodelc):
-python3 tools/export_coreml_ane.py --mmproj mmproj.gguf --out Vision_ANE.mlpackage --quant lut8 --compile
+# 3. Build universal Apple .xcframework (3.64 MB) & audit iOS arm64 binary delta (+464.6 KB):
+./scripts/build_xcframework.sh && ./scripts/audit_binary_size.sh
 
-# 4. Build, sign, and launch the 729 KB SwiftUI Showcase App (Live NV12 Camera HUD, Offline JSON OCR, 30s Roofline Poster) on USB iPhone:
+# 4. Build & install the SwiftUI Showcase App on USB iPhone (or build unsigned 454 KB v0.2.0 IPA for Releases):
 ./scripts/run_showcase_ios.sh <DEVICE_UDID>
+./scripts/build_ios_showcase_ipa.sh
 
-# 5. Run the automated 7-model / 4-VLM hardware gate on USB iPhone:
-./scripts/run_on_iphone.sh <DEVICE_UDID>
+# 5. Export any supported mmproj to Apple 16-Core ANE (.mlmodelc) or Qualcomm Snapdragon Hexagon HTP (.bin):
+python3 tools/export_coreml_ane.py --mmproj mmproj.gguf --out Vision_ANE.mlpackage --quant lut8 --compile
+python3 tools/export_qnn_htp.py --mmproj mmproj.gguf --out build-qnn --htp-arch v79
 
-# 6. Cross-compile Android arm64-v8a (14 Vulkan 1.1 SPIR-V shaders + runtime AT_HWCAP DotProd + 16KB aligned AAR)
-#    and run live verification on a USB-connected Android device:
-./scripts/build_android_aar.sh
-./scripts/run_on_android.sh --models-dir <path_to_gguf_models>
+# 6. Build Android arm64-v8a AAR (411.4 KB, 16KB aligned) + 993 KB native Android Showcase APK & run ADB verification:
+./scripts/build_android_aar.sh && ./scripts/build_android_showcase_apk.sh && ./scripts/run_on_android.sh --models-dir /path/to/ggufs
+
+# 7. Optional standalone zero-dependency local OpenAI-compatible server (/v1/chat/completions + /v1/embeddings, 128K + Turbo3/K8V3 + Auto-LCP, strictly outside zero-network Core SDK):
+./scripts/build_serve.sh
+./build-host/pocketrt-serve --model models/Qwen3-0.6B-Q8_0.gguf --ctx 131072 --kv auto --port 8080 --no-think
 ```
 
-See [docs/BENCHMARK_REPORT.md](docs/BENCHMARK_REPORT.md) for full verified measurements and [CONTRIBUTING.md](CONTRIBUTING.md) for parallel track conventions.
+See [docs/MODELS.md](docs/MODELS.md) for verified model downloads, [docs/BENCHMARK_REPORT.md](docs/BENCHMARK_REPORT.md) for full telemetry, [plan.md](plan.md) for architecture design, and [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines.
 
 ## License
 
-Released under the [MIT License](LICENSE). See [NOTICE](NOTICE) for open-source specification and pattern attributions.
+[MIT License](LICENSE). See [NOTICE](NOTICE) for open-source specification attributions.

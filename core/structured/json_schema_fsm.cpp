@@ -356,13 +356,26 @@ void JumpAheadJsonDecoder::build_sparse_token_subsets() {
             bool_token_ids_.push_back(id);
         }
         bool all_num = (p.size() <= 18);
+        bool has_sig = false;
+        bool seen_delim = false;
         for (size_t i = 0; all_num && i < p.size(); ++i) {
             const char ch = p[i];
-            if (!((ch >= '0' && ch <= '9') || ch == '-' || ch == '.' || ch == ',' || ch == '}' || ch == ']')) {
-                all_num = false;
+            if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
+                // Allow whitespace before/after a structural delimiter (e.g. `,\n`, `, `, `\n}`)
+                continue;
             }
+            if (ch == ',' || ch == '}' || ch == ']') {
+                seen_delim = true;
+                has_sig = true;
+                continue;
+            }
+            if (!seen_delim && ((ch >= '0' && ch <= '9') || ch == '-' || ch == '.')) {
+                has_sig = true;
+                continue;
+            }
+            all_num = false;
         }
-        if (all_num) {
+        if (all_num && has_sig) {
             numeric_token_ids_.push_back(id);
         }
         if (!quoted_tools.empty()) {
@@ -752,10 +765,21 @@ bool JumpAheadJsonDecoder::try_apply_char(
             if (c >= '0' && c <= '9') {
                 // Disallow leading zeros like `01`
                 if (top.prim_buf == "0" || top.prim_buf == "-0") return false;
-                // Cap fractional precision at 6 digits so quantized LMs can't emit float noise like 38.50000000000001
+                // Cap fractional precision at 6 digits & prevent runaway trailing zeros like `42.500000`
+                // (still permits `.05`, `.005`, `.50` currency decimals while forbidding `.500+`).
                 if (top.num_has_dot) {
                     const size_t dot = top.prim_buf.find('.');
-                    if (dot != std::string::npos && top.prim_buf.size() - dot - 1 >= 6) return false;
+                    if (dot != std::string::npos) {
+                        const size_t frac_len = top.prim_buf.size() - dot - 1;
+                        if (frac_len >= 6) return false;
+                        if (c == '0' && frac_len >= 2 && top.prim_buf.back() == '0') {
+                            bool has_nz = false;
+                            for (size_t k = dot + 1; k < top.prim_buf.size(); ++k) {
+                                if (top.prim_buf[k] != '0') { has_nz = true; break; }
+                            }
+                            if (has_nz) return false;
+                        }
+                    }
                 }
                 top.num_has_digit = true;
                 top.prim_buf.push_back(c);
@@ -813,15 +837,104 @@ bool JumpAheadJsonDecoder::try_apply_piece(
         }
     }
 
+    auto is_json_ws = [](char ch) noexcept {
+        return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
+    };
+
+    // Consume trailing optional JSON whitespace + matching container delimiter(s) after a value finishes
+    // (allows BPE models to emit natural single tokens like `",`, `",\n`, `"}`, `,\n`, `\n}` cleanly!).
+    auto consume_post_value_tail = [&](size_t start_idx, bool delim_already_consumed) -> bool {
+        bool need_delim = !delim_already_consumed;
+        for (size_t j = start_idx; j < piece.size(); ++j) {
+            const char ch = piece[j];
+            if (is_json_ws(ch)) continue;
+            if (!need_delim) {
+                // Allow cascading closing braces `}}` if parent is also finished (e.g. tool call end)
+                if (ch == '}' && !st.empty() && st.back().phase == Frame::Phase::TOOL_ARGS_VALUE) {
+                    st.pop_back();
+                    continue;
+                }
+                if (ch == '}' && !st.empty() && st.back().phase == Frame::Phase::OBJ_AFTER_FIELD &&
+                    st.back().field_idx + 1 >= st.back().spec->fields.size()) {
+                    st.pop_back();
+                    continue;
+                }
+                return false;
+            }
+            if (st.empty()) return false;
+            Frame& par = st.back();
+            if (par.phase == Frame::Phase::OBJ_AFTER_FIELD) {
+                const bool has_more = (par.field_idx + 1 < par.spec->fields.size());
+                if (has_more && ch == ',') {
+                    ++par.field_idx;
+                    par.phase = Frame::Phase::OBJ_FIELD_PREFIX;
+                    need_delim = false;
+                    continue;
+                }
+                if (!has_more && ch == '}') {
+                    st.pop_back();
+                    need_delim = false;
+                    continue;
+                }
+                return false;
+            }
+            if (par.phase == Frame::Phase::ARR_ELEM_VALUE) {
+                if (ch == ']') {
+                    st.pop_back();
+                    need_delim = false;
+                    continue;
+                }
+                if (ch == ',' && (par.elem_count + 1 < par.spec->max_items)) {
+                    ++par.elem_count;
+                    Frame child;
+                    child.spec = par.spec->array_item.get();
+                    child.phase = Frame::Phase::ENTER;
+                    st.push_back(child);
+                    need_delim = false;
+                    continue;
+                }
+                return false;
+            }
+            if (par.phase == Frame::Phase::TOOL_ARGS_VALUE && ch == '}') {
+                st.pop_back();
+                need_delim = false;
+                continue;
+            }
+            return false;
+        }
+        return true;
+    };
+
     for (size_t i = 0; i < piece.size(); ++i) {
+        // Allow leading JSON whitespace right before a closing delimiter on NUMBER/INTEGER (e.g. ` ,`, `\n}`)
+        if (is_json_ws(piece[i]) && !st.empty() &&
+            st.back().phase == Frame::Phase::PRIMITIVE_ACTIVE && st.back().spec &&
+            (st.back().spec->kind == SchemaValueSpec::Kind::NUMBER || st.back().spec->kind == SchemaValueSpec::Kind::INTEGER) &&
+            st.back().num_has_digit && st.back().prim_buf.back() != '.' && st.back().prim_buf.back() != '-') {
+            // Only valid if followed by the required closing delimiter inside the same token!
+            bool has_delim_ahead = false;
+            for (size_t k = i + 1; k < piece.size(); ++k) {
+                if (!is_json_ws(piece[k])) {
+                    has_delim_ahead = (piece[k] == ',' || piece[k] == '}' || piece[k] == ']');
+                    break;
+                }
+            }
+            if (has_delim_ahead) continue;
+        }
+
+        const bool was_num_prim = (!st.empty() && st.back().phase == Frame::Phase::PRIMITIVE_ACTIVE &&
+                                   st.back().spec &&
+                                   (st.back().spec->kind == SchemaValueSpec::Kind::NUMBER ||
+                                    st.back().spec->kind == SchemaValueSpec::Kind::INTEGER));
         if (!try_apply_char(st, out_auto_suffix, piece[i])) return false;
-        // Note: if the primitive completed mid-piece and the next frame requires deterministic setup,
-        // disallow multi-field spanning pieces so jump-ahead handles deterministic keys cleanly.
+
         if (i + 1 < piece.size() && (st.empty() || st.back().phase == Frame::Phase::ENTER ||
                                       st.back().phase == Frame::Phase::OBJ_FIELD_PREFIX ||
                                       st.back().phase == Frame::Phase::OBJ_AFTER_FIELD ||
+                                      st.back().phase == Frame::Phase::ARR_ELEM_VALUE ||
                                       st.back().phase == Frame::Phase::TOOL_ARGS_VALUE)) {
-            return false;
+            const bool delim_done = was_num_prim && (piece[i] == ',' || piece[i] == '}' || piece[i] == ']');
+            return consume_post_value_tail(i + 1, delim_done);
         }
     }
     return true;

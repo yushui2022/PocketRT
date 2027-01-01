@@ -3,10 +3,16 @@ package org.pocketrt
 import android.content.ComponentCallbacks2
 import android.graphics.Bitmap
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.buffer
+import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.io.Closeable
 import java.nio.ByteBuffer
@@ -27,11 +33,61 @@ enum class PocketMemoryTier(val code: Int) {
     PRO_8GB(3)
 }
 
+enum class PocketKVQuant(val code: Int) {
+    AUTO(0),
+    Q8_0(1),
+    Q4_0(2),
+    TURBO3(3),
+    K8V3(4);
+
+    companion object {
+        fun fromCode(code: Int): PocketKVQuant = entries.firstOrNull { it.code == code } ?: Q8_0
+    }
+}
+
+enum class PocketChatTemplate(val code: Int) {
+    AUTO(0),
+    CHATML(1),
+    LLAMA3(2),
+    GEMMA(3),
+    PHI3(4),
+    MISTRAL(5),
+    DEEPSEEK_R1(6),
+    SMOLVLM(7);
+
+    companion object {
+        fun fromCode(code: Int): PocketChatTemplate = entries.firstOrNull { it.code == code } ?: CHATML
+    }
+}
+
+enum class PocketPoolingType(val code: Int) {
+    AUTO(0),
+    MEAN(1),
+    CLS(2),
+    LAST(3)
+}
+
+@Serializable
+data class PocketChatMessage(
+    val role: String,
+    val content: String
+) {
+    companion object {
+        fun system(content: String) = PocketChatMessage("system", content)
+        fun user(content: String) = PocketChatMessage("user", content)
+        fun assistant(content: String) = PocketChatMessage("assistant", content)
+        fun tool(content: String) = PocketChatMessage("tool", content)
+    }
+}
+
 data class PocketMemoryStats(
     val mmapCleanWeightBytes: Long,
     val osDirtyFootprintBytes: Long,
     val budgetLimitBytes: Long,
-    val decodeHeapAllocCount: Long
+    val decodeHeapAllocCount: Long,
+    val arenaCapacityBytes: Long = 0L,
+    val arenaPeakUsedBytes: Long = 0L,
+    val kvCacheAllocatedBytes: Long = 0L
 )
 
 data class PocketPerfMetrics(
@@ -45,7 +101,9 @@ data class PocketPerfMetrics(
     val effectiveBandwidthGBps: Double,
     val modelForwardSteps: Int = 0,
     val visualPatchesTotal: Int = 0,
-    val visualPatchesCached: Int = 0
+    val visualPatchesCached: Int = 0,
+    val speculativeTokensDrafted: Int = 0,
+    val speculativeTokensAccepted: Int = 0
 )
 
 data class ExtractionResult<T>(
@@ -69,6 +127,15 @@ internal object PocketNative {
         maxContextTokens: Int,
         qnnPluginPath: String?
     ): Long
+    @JvmStatic external fun nativeCreateEngineEx(
+        modelPath: String,
+        mmprojPath: String?,
+        backendType: Int,
+        memoryTier: Int,
+        maxContextTokens: Int,
+        kvQuant: Int,
+        qnnPluginPath: String?
+    ): Long
     @JvmStatic external fun nativeDestroyEngine(engineHandle: Long)
     @JvmStatic external fun nativeSetForeground(engineHandle: Long, isForeground: Boolean)
     @JvmStatic external fun nativeCreateSession(engineHandle: Long): Long
@@ -76,8 +143,42 @@ internal object PocketNative {
     @JvmStatic external fun nativeDestroySession(sessionHandle: Long)
     @JvmStatic external fun nativeCancelSession(sessionHandle: Long)
     @JvmStatic external fun nativeClearCancelSession(sessionHandle: Long)
+    @JvmStatic external fun nativeMaxContextTokens(sessionHandle: Long): Int
+    @JvmStatic external fun nativeCurrentContextTokens(sessionHandle: Long): Int
+    @JvmStatic external fun nativeSessionKvQuant(sessionHandle: Long): Int
+    @JvmStatic external fun nativeDetectedChatTemplate(engineHandle: Long): Int
+    @JvmStatic external fun nativeEmbeddingDim(engineHandle: Long): Int
+    @JvmStatic external fun nativeEmbedText(
+        engineHandle: Long,
+        sessionHandle: Long,
+        text: String,
+        poolingCode: Int,
+        l2Normalize: Boolean
+    ): FloatArray?
+    @JvmStatic external fun nativeFormatChatPrompt(
+        engineHandle: Long,
+        templateCode: Int,
+        roles: Array<String>,
+        contents: Array<String>,
+        addGenPrompt: Boolean,
+        enableThinking: Boolean
+    ): String?
+    @JvmStatic external fun nativeTrimUnusedKv(sessionHandle: Long)
     @JvmStatic external fun nativePinSystemPrefix(sessionHandle: Long, systemPrompt: String): Boolean
+    @JvmStatic external fun nativeCompactContext(
+        sessionHandle: Long,
+        instruction: String?,
+        maxSummaryTokens: Int,
+        outMetrics: DoubleArray
+    ): String?
+    @JvmStatic external fun nativeSaveKvSnapshot(sessionHandle: Long, path: String): Boolean
+    @JvmStatic external fun nativeLoadKvSnapshot(sessionHandle: Long, path: String): Boolean
     @JvmStatic external fun nativeGetMemoryStats(engineHandle: Long): LongArray
+
+    fun interface TokenCallback {
+        fun onToken(piece: String): Boolean
+    }
+
     @JvmStatic external fun nativeGenerateBitmap(
         engineHandle: Long,
         sessionHandle: Long,
@@ -85,6 +186,29 @@ internal object PocketNative {
         prompt: String,
         maxNewTokens: Int,
         temperature: Float,
+        continueConversation: Boolean,
+        outMetrics: DoubleArray
+    ): String?
+    @JvmStatic external fun nativeGenerateStreamBitmap(
+        engineHandle: Long,
+        sessionHandle: Long,
+        bitmap: Bitmap?,
+        prompt: String,
+        maxNewTokens: Int,
+        temperature: Float,
+        continueConversation: Boolean,
+        callback: TokenCallback?,
+        outMetrics: DoubleArray
+    ): String?
+    @JvmStatic external fun nativeGenerateBitmaps(
+        engineHandle: Long,
+        sessionHandle: Long,
+        bitmaps: Array<Bitmap>?,
+        prompt: String,
+        maxNewTokens: Int,
+        temperature: Float,
+        continueConversation: Boolean,
+        callback: TokenCallback?,
         outMetrics: DoubleArray
     ): String?
     @JvmStatic external fun nativeExtractJsonBitmap(
@@ -131,12 +255,13 @@ class PocketEngine(
     memoryTier: PocketMemoryTier = PocketMemoryTier.AUTO,
     maxContextTokens: Int = 0,
     qnnPluginPath: String? = null,
+    kvQuant: PocketKVQuant = PocketKVQuant.AUTO,
     @PublishedApi internal val jsonSerializer: Json = Json { ignoreUnknownKeys = true }
 ) : Closeable {
 
     @PublishedApi
-    internal var handle: Long = PocketNative.nativeCreateEngine(
-        modelPath, mmprojPath, backend.code, memoryTier.code, maxContextTokens, qnnPluginPath
+    internal var handle: Long = PocketNative.nativeCreateEngineEx(
+        modelPath, mmprojPath, backend.code, memoryTier.code, maxContextTokens, kvQuant.code, qnnPluginPath
     )
 
     @PublishedApi
@@ -173,17 +298,78 @@ class PocketEngine(
         }
     }
 
+    /** Query the resolved maximum context length (tokens) and active KV cache length. */
+    fun maxContextTokens(): Int {
+        val s = sessionHandle
+        return if (!closed.get() && s != 0L) PocketNative.nativeMaxContextTokens(s) else 0
+    }
+
+    fun currentContextTokens(): Int {
+        val s = sessionHandle
+        return if (!closed.get() && s != 0L) PocketNative.nativeCurrentContextTokens(s) else 0
+    }
+
+    /** Query the resolved KV cache quantization mode of the active session. */
+    fun activeKvQuant(): PocketKVQuant {
+        val s = sessionHandle
+        return if (!closed.get() && s != 0L) PocketKVQuant.fromCode(PocketNative.nativeSessionKvQuant(s)) else PocketKVQuant.Q8_0
+    }
+
+    /** Query the chat template family auto-detected from GGUF metadata. */
+    fun chatTemplate(): PocketChatTemplate {
+        val e = handle
+        return if (!closed.get() && e != 0L) PocketChatTemplate.fromCode(PocketNative.nativeDetectedChatTemplate(e)) else PocketChatTemplate.CHATML
+    }
+
+    /** Query the dense semantic embedding vector dimension (`hidden_dim`) of the loaded model. */
+    fun embeddingDim(): Int {
+        val e = handle
+        return if (!closed.get() && e != 0L) PocketNative.nativeEmbeddingDim(e) else 0
+    }
+
+    /** Compute a dense semantic embedding vector for on-device RAG, semantic search, and deduplication. */
+    suspend fun embed(
+        text: String,
+        pooling: PocketPoolingType = PocketPoolingType.AUTO,
+        normalize: Boolean = true
+    ): FloatArray = withContext(Dispatchers.Default) {
+        callMutex.withLock {
+            check(!closed.get() && handle != 0L && sessionHandle != 0L) { "PocketEngine is closed" }
+            PocketNative.nativeClearCancelSession(sessionHandle)
+            PocketNative.nativeEmbedText(handle, sessionHandle, text, pooling.code, normalize)
+                ?: error("PocketRT nativeEmbedText failed")
+        }
+    }
+
+    /** Format OpenAI-style chat messages into the model's exact prompt string. */
+    fun formatChatPrompt(
+        messages: List<PocketChatMessage>,
+        template: PocketChatTemplate = PocketChatTemplate.AUTO,
+        addGenerationPrompt: Boolean = true,
+        enableThinking: Boolean = false
+    ): String {
+        check(!closed.get() && handle != 0L) { "PocketEngine is closed" }
+        val roles = Array(messages.size) { messages[it].role }
+        val contents = Array(messages.size) { messages[it].content }
+        return PocketNative.nativeFormatChatPrompt(
+            handle, template.code, roles, contents, addGenerationPrompt, enableThinking
+        ) ?: error("PocketRT nativeFormatChatPrompt failed")
+    }
+
     /** Bridge from Android ComponentCallbacks2.onTrimMemory(level). */
     fun onTrimMemory(level: Int) {
         if (closed.get() || handle == 0L) return
         if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
             PocketNative.nativeSetForeground(handle, false)
         }
-        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW && callMutex.tryLock()) {
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE && callMutex.tryLock()) {
             try {
                 if (!closed.get() && sessionHandle != 0L) {
-                    val dropPrefix = level >= ComponentCallbacks2.TRIM_MEMORY_COMPLETE
-                    PocketNative.nativeResetSession(sessionHandle, !dropPrefix)
+                    if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+                        val dropPrefix = level >= ComponentCallbacks2.TRIM_MEMORY_COMPLETE
+                        PocketNative.nativeResetSession(sessionHandle, !dropPrefix)
+                    }
+                    PocketNative.nativeTrimUnusedKv(sessionHandle)
                 }
             } finally {
                 callMutex.unlock()
@@ -206,28 +392,191 @@ class PocketEngine(
         }
     }
 
+    /**
+     * Rolling context compaction for long multi-turn sessions: summarizes the active resident KV
+     * context incrementally, rewinds while preserving any pinned system prefix, re-seeds the
+     * compacted memory block, and reclaims unused physical KV RAM pages via OS `madvise`.
+     */
+    suspend fun compactContext(
+        instruction: String? = null,
+        maxSummaryTokens: Int = 128
+    ): Pair<String, PocketPerfMetrics> = withContext(Dispatchers.Default) {
+        callMutex.withLock {
+            check(!closed.get() && sessionHandle != 0L) { "PocketEngine is closed" }
+            PocketNative.nativeClearCancelSession(sessionHandle)
+            val rawMetrics = DoubleArray(13)
+            val summary = PocketNative.nativeCompactContext(
+                sessionHandle, instruction, maxSummaryTokens, rawMetrics
+            ) ?: error("PocketRT nativeCompactContext failed")
+            summary to parseMetrics(rawMetrics)
+        }
+    }
+
+    /** Save active quantized KV cache & recurrent state atomically to a `.kvsnap` file. */
+    suspend fun saveKvSnapshot(path: String): Boolean = withContext(Dispatchers.IO) {
+        callMutex.withLock {
+            !closed.get() && sessionHandle != 0L && PocketNative.nativeSaveKvSnapshot(sessionHandle, path)
+        }
+    }
+
+    /** Restore a `.kvsnap` snapshot for instant 0-prefill session resume (~50ms TTFT). */
+    suspend fun loadKvSnapshot(path: String): Boolean = withContext(Dispatchers.IO) {
+        callMutex.withLock {
+            !closed.get() && sessionHandle != 0L && PocketNative.nativeLoadKvSnapshot(sessionHandle, path)
+        }
+    }
+
     fun memoryStats(): PocketMemoryStats {
         check(!closed.get() && handle != 0L) { "PocketEngine is closed" }
         val raw = PocketNative.nativeGetMemoryStats(handle)
-        return PocketMemoryStats(raw[0], raw[1], raw[2], raw[3])
+        return PocketMemoryStats(
+            mmapCleanWeightBytes = raw[0],
+            osDirtyFootprintBytes = raw[1],
+            budgetLimitBytes = raw[2],
+            decodeHeapAllocCount = raw[3],
+            arenaCapacityBytes = if (raw.size > 4) raw[4] else 0L,
+            arenaPeakUsedBytes = if (raw.size > 5) raw[5] else 0L,
+            kvCacheAllocatedBytes = if (raw.size > 6) raw[6] else 0L
+        )
     }
 
-    /** Multimodal or text-only Q&A generation. */
+    /** Multimodal or text-only Q&A generation (set `continueConversation = true` for incremental multi-turn KV reuse). */
     suspend fun generate(
         prompt: String,
         bitmap: Bitmap? = null,
         maxNewTokens: Int = 128,
-        temperature: Float = 0.0f
+        temperature: Float = 0.0f,
+        continueConversation: Boolean = false
     ): Pair<String, PocketPerfMetrics> = withContext(Dispatchers.Default) {
         callMutex.withLock {
             check(!closed.get() && handle != 0L && sessionHandle != 0L) { "PocketEngine is closed" }
             PocketNative.nativeClearCancelSession(sessionHandle)
-            val rawMetrics = DoubleArray(11)
+            val rawMetrics = DoubleArray(13)
             val text = PocketNative.nativeGenerateBitmap(
-                handle, sessionHandle, bitmap, prompt, maxNewTokens, temperature, rawMetrics
+                handle, sessionHandle, bitmap, prompt, maxNewTokens, temperature, continueConversation, rawMetrics
             ) ?: error("PocketRT nativeGenerateBitmap failed")
             text to parseMetrics(rawMetrics)
         }
+    }
+
+    /** Multi-image multimodal comparison & document Q&A (`bitmaps` interleaved at `<image>` placeholders or user turn start). */
+    suspend fun generateMultiImage(
+        prompt: String,
+        bitmaps: List<Bitmap>,
+        maxNewTokens: Int = 256,
+        temperature: Float = 0.0f,
+        continueConversation: Boolean = false
+    ): Pair<String, PocketPerfMetrics> = withContext(Dispatchers.Default) {
+        callMutex.withLock {
+            check(!closed.get() && handle != 0L && sessionHandle != 0L) { "PocketEngine is closed" }
+            PocketNative.nativeClearCancelSession(sessionHandle)
+            val rawMetrics = DoubleArray(13)
+            val arr = bitmaps.map {
+                if (it.config == Bitmap.Config.ARGB_8888) it else it.copy(Bitmap.Config.ARGB_8888, false)
+            }.toTypedArray()
+            val text = PocketNative.nativeGenerateBitmaps(
+                handle, sessionHandle, arr, prompt, maxNewTokens, temperature, continueConversation, null, rawMetrics
+            ) ?: error("PocketRT nativeGenerateBitmaps failed")
+            text to parseMetrics(rawMetrics)
+        }
+    }
+
+    /** Streaming generation with per-token callback (return `false` from `onToken` to stop early). */
+    suspend fun generateStream(
+        prompt: String,
+        bitmap: Bitmap? = null,
+        maxNewTokens: Int = 256,
+        temperature: Float = 0.0f,
+        continueConversation: Boolean = false,
+        onToken: (String) -> Boolean
+    ): Pair<String, PocketPerfMetrics> = withContext(Dispatchers.Default) {
+        callMutex.withLock {
+            check(!closed.get() && handle != 0L && sessionHandle != 0L) { "PocketEngine is closed" }
+            PocketNative.nativeClearCancelSession(sessionHandle)
+            val rawMetrics = DoubleArray(13)
+            val text = PocketNative.nativeGenerateStreamBitmap(
+                handle, sessionHandle, bitmap, prompt, maxNewTokens, temperature, continueConversation,
+                PocketNative.TokenCallback { piece -> onToken(piece) },
+                rawMetrics
+            ) ?: error("PocketRT nativeGenerateStreamBitmap failed")
+            text to parseMetrics(rawMetrics)
+        }
+    }
+
+    /** Idiomatic Kotlin `Flow<String>` token stream with automatic native cancellation on downstream collector cancel. */
+    fun generateFlow(
+        prompt: String,
+        bitmap: Bitmap? = null,
+        maxNewTokens: Int = 256,
+        temperature: Float = 0.0f,
+        continueConversation: Boolean = false
+    ): Flow<String> = channelFlow {
+        invokeOnClose { cancel() }
+        withContext(Dispatchers.Default) {
+            callMutex.withLock {
+                check(!closed.get() && handle != 0L && sessionHandle != 0L) { "PocketEngine is closed" }
+                PocketNative.nativeClearCancelSession(sessionHandle)
+                val rawMetrics = DoubleArray(13)
+                PocketNative.nativeGenerateStreamBitmap(
+                    handle, sessionHandle, bitmap, prompt, maxNewTokens, temperature, continueConversation,
+                    PocketNative.TokenCallback { piece ->
+                        if (!isActive) {
+                            false
+                        } else {
+                            if (piece.isNotEmpty()) trySend(piece)
+                            isActive
+                        }
+                    },
+                    rawMetrics
+                ) ?: if (isActive) error("PocketRT nativeGenerateStreamBitmap failed")
+            }
+        }
+    }.buffer(Channel.UNLIMITED)
+
+    /** High-level multi-turn chat with automatic GGUF chat template formatting and O(1) Auto-LCP KV prefix reuse. */
+    suspend fun chat(
+        messages: List<PocketChatMessage>,
+        bitmap: Bitmap? = null,
+        maxNewTokens: Int = 256,
+        temperature: Float = 0.0f,
+        enableThinking: Boolean = false
+    ): Pair<String, PocketPerfMetrics> {
+        val formatted = formatChatPrompt(
+            messages = messages,
+            template = PocketChatTemplate.AUTO,
+            addGenerationPrompt = true,
+            enableThinking = enableThinking
+        )
+        return generate(
+            prompt = formatted,
+            bitmap = bitmap,
+            maxNewTokens = maxNewTokens,
+            temperature = temperature,
+            continueConversation = false
+        )
+    }
+
+    /** Streaming multi-turn chat returning a Kotlin `Flow<String>` of decoded UTF-8 token pieces. */
+    fun chatFlow(
+        messages: List<PocketChatMessage>,
+        bitmap: Bitmap? = null,
+        maxNewTokens: Int = 256,
+        temperature: Float = 0.0f,
+        enableThinking: Boolean = false
+    ): Flow<String> {
+        val formatted = formatChatPrompt(
+            messages = messages,
+            template = PocketChatTemplate.AUTO,
+            addGenerationPrompt = true,
+            enableThinking = enableThinking
+        )
+        return generateFlow(
+            prompt = formatted,
+            bitmap = bitmap,
+            maxNewTokens = maxNewTokens,
+            temperature = temperature,
+            continueConversation = false
+        )
     }
 
     /** Scenario 1: 3-Line Offline Receipt / Screenshot -> Strongly-Typed Kotlin Serializable! */
@@ -239,7 +588,7 @@ class PocketEngine(
         callMutex.withLock {
             check(!closed.get() && handle != 0L && sessionHandle != 0L) { "PocketEngine is closed" }
             PocketNative.nativeClearCancelSession(sessionHandle)
-            val rawMetrics = DoubleArray(11)
+            val rawMetrics = DoubleArray(13)
             val rawJson = PocketNative.nativeExtractJsonBitmap(
                 handle, sessionHandle, bitmap, instruction, jsonSchema, rawMetrics
             ) ?: error("PocketRT nativeExtractJsonBitmap failed")
@@ -263,7 +612,7 @@ class PocketEngine(
         callMutex.withLock {
             check(!closed.get() && handle != 0L && sessionHandle != 0L) { "PocketEngine is closed" }
             PocketNative.nativeClearCancelSession(sessionHandle)
-            val rawMetrics = DoubleArray(11)
+            val rawMetrics = DoubleArray(13)
             val rawJson = PocketNative.nativeExtractJsonNv12(
                 handle, sessionHandle, yPlane, yStride, uvPlane, uvStride, width, height,
                 instruction, jsonSchema, rawMetrics
@@ -281,7 +630,7 @@ class PocketEngine(
         callMutex.withLock {
             check(!closed.get() && handle != 0L && sessionHandle != 0L) { "PocketEngine is closed" }
             PocketNative.nativeClearCancelSession(sessionHandle)
-            val rawMetrics = DoubleArray(11)
+            val rawMetrics = DoubleArray(13)
             val callJson = PocketNative.nativeRouteToolCall(
                 handle, sessionHandle, query, toolsJson, rawMetrics
             ) ?: error("PocketRT nativeRouteToolCall failed")
@@ -301,7 +650,9 @@ class PocketEngine(
         effectiveBandwidthGBps = m[7],
         modelForwardSteps = if (m.size > 8) m[8].toInt() else 0,
         visualPatchesTotal = if (m.size > 9) m[9].toInt() else 0,
-        visualPatchesCached = if (m.size > 10) m[10].toInt() else 0
+        visualPatchesCached = if (m.size > 10) m[10].toInt() else 0,
+        speculativeTokensDrafted = if (m.size > 11) m[11].toInt() else 0,
+        speculativeTokensAccepted = if (m.size > 12) m[12].toInt() else 0
     )
 
     override fun close() {
@@ -325,5 +676,21 @@ class PocketEngine(
     companion object {
         val version: String get() = PocketNative.nativeVersion()
         val capabilitiesJson: String get() = PocketNative.nativeProbeCapabilitiesJson()
+
+        fun cosineSimilarity(a: FloatArray, b: FloatArray): Float {
+            val n = minOf(a.size, b.size)
+            if (n == 0) return 0f
+            var dot = 0.0
+            var na = 0.0
+            var nb = 0.0
+            for (i in 0 until n) {
+                val va = a[i].toDouble()
+                val vb = b[i].toDouble()
+                dot += va * vb
+                na += va * va
+                nb += vb * vb
+            }
+            return if (na > 0.0 && nb > 0.0) (dot / kotlin.math.sqrt(na * nb)).toFloat() else 0f
+        }
     }
 }

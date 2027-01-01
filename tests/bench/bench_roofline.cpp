@@ -286,6 +286,112 @@ int main() {
         run_fsm_bench(PRT_BACKEND_VULKAN, "Vulkan-LayerFused-1CmdBuf");
     }
 #endif
+
+    // 4. 4K-Context KV Cache Roofline (Route 1 + 4: Q8_0 vs Q4_0 vs Turbo3 Hadamard LSQ-3.5b)
+    {
+        const uint32_t layers = 6, ctx = 4096, n_heads = 8, n_kv = 2, hd = 128;
+        std::vector<float> k_seq(size_t(ctx - 1u) * n_kv * hd);
+        std::vector<float> v_seq(size_t(ctx - 1u) * n_kv * hd);
+        for (size_t i = 0; i < k_seq.size(); ++i) {
+            k_seq[i] = std::sin(float(i) * 0.13f) * 0.6f;
+            v_seq[i] = std::cos(float(i) * 0.11f) * 0.5f;
+        }
+        // Realistic attention channel outliers on every token
+        for (uint32_t t = 0; t < ctx - 1u; ++t) {
+            for (uint32_t kh = 0; kh < n_kv; ++kh) {
+                k_seq[(size_t(t) * n_kv + kh) * hd + 3]  = (t & 1u) ? 20.0f : -20.0f;
+                k_seq[(size_t(t) * n_kv + kh) * hd + 67] = 16.0f;
+            }
+        }
+        std::vector<float> q_step(n_heads * hd, 0.25f), k_step(n_kv * hd, 0.15f), v_step(n_kv * hd, -0.1f);
+        std::vector<float> a_out(n_heads * hd, 0.0f);
+        const float attn_scale = 1.0f / std::sqrt(float(hd));
+
+        std::printf("\n[Bench 4] 4K-Context KV Cache Roofline (6 Attn Layers, 2 KV Heads, hd=128, Arm64 NEON):\n");
+        struct KvBenchMode { prt_kv_quant_t q; const char* name; };
+        const KvBenchMode modes[] = {
+            {PRT_KV_QUANT_Q8_0,   "Q8_0   (8.50 bpe)"},
+            {PRT_KV_QUANT_K8V3,   "K8V3   (6.00 bpe, K=Q8 V=T3)"},
+            {PRT_KV_QUANT_Q4_0,   "Q4_0   (4.50 bpe)"},
+            {PRT_KV_QUANT_TURBO3, "Turbo3 (3.50 bpe, RHT+LSQ)"}
+        };
+        double q8_mb = 1.0;
+        for (const auto& bm : modes) {
+            QuantizedKVCache kv;
+            kv.init(layers, ctx, n_kv, hd, bm.q);
+            kv.write_kv_batch(0, 0, ctx - 1u, k_seq.data(), v_seq.data());
+            kv.advance_seq_len(ctx - 1u);
+            const double mb = double(kv.reserved_bytes()) / (1024.0 * 1024.0);
+            if (bm.q == PRT_KV_QUANT_Q8_0) q8_mb = mb;
+            for (int i = 0; i < 3; ++i) {
+                neon_b->gqa_attention_q8kv(0, q_step.data(), k_step.data(), v_step.data(),
+                                           a_out.data(), 1, ctx - 1u, n_heads, n_kv, hd, attn_scale, kv, arena);
+            }
+            constexpr int kIters = 15;
+            auto t0 = Clock::now();
+            for (int i = 0; i < kIters; ++i) {
+                neon_b->gqa_attention_q8kv(0, q_step.data(), k_step.data(), v_step.data(),
+                                           a_out.data(), 1, ctx - 1u, n_heads, n_kv, hd, attn_scale, kv, arena);
+            }
+            const double ms = ms_between(t0, Clock::now()) / kIters;
+            std::printf("  %-28s : %5.2f MB/4K | %5.1f MB/128K (%4.1f%%) | %6.3f ms/layer decode attn\n",
+                        bm.name, mb, mb * 32.0, (mb / q8_mb) * 100.0, ms);
+        }
+    }
+
+    // 5. Route 3: Auto-LCP Prefix Cache & .kvsnap Instant Resume Benchmark
+    {
+        prt_engine_config_t ecfg = prt_default_engine_config();
+#if defined(__APPLE__)
+        ecfg.backend = PRT_BACKEND_METAL;
+#else
+        ecfg.backend = PRT_BACKEND_KLEIDIAI_CPU;
+#endif
+        ecfg.memory_tier = PRT_MEM_TIER_4GB_STRICT;
+        ecfg.kv_quant = PRT_KV_QUANT_TURBO3;
+        ecfg.max_context_tokens = 2048;
+        prt_engine_t* eng = nullptr;
+        prt_session_t* sess = nullptr;
+        if (prt_engine_create(bench_gguf.c_str(), &ecfg, &eng) == PRT_OK &&
+            prt_session_create(eng, &sess) == PRT_OK) {
+            std::string long_sys = "<|im_start|>system\n";
+            for (int i = 0; i < 20; ++i) long_sys += "PocketRT on-device runtime contract rule block. ";
+            long_sys += "<|im_end|>\n";
+            const std::string p1 = long_sys + "<|im_start|>user\nQuestion one.<|im_end|>\n<|im_start|>assistant\n";
+            const std::string p2 = long_sys + "<|im_start|>user\nQuestion two.<|im_end|>\n<|im_start|>assistant\n";
+
+            prt_generation_options_t o = prt_default_generation_options();
+            o.max_new_tokens = 1;
+            o.temperature = 0.0f;
+            o.enable_speculative_decode = false;
+            char ob[256];
+            prt_perf_metrics_t m_cold {}, m_lcp {};
+            // Warmup + measure cold vs Auto-LCP hit
+            prt_session_generate(sess, p1.c_str(), nullptr, &o, nullptr, nullptr, ob, sizeof(ob), nullptr, &m_cold);
+            prt_session_reset(sess, false);
+            prt_session_generate(sess, p1.c_str(), nullptr, &o, nullptr, nullptr, ob, sizeof(ob), nullptr, &m_cold);
+            prt_session_generate(sess, p2.c_str(), nullptr, &o, nullptr, nullptr, ob, sizeof(ob), nullptr, &m_lcp);
+
+            const std::string snap_p = bench_gguf + ".kvsnap";
+            auto ts0 = Clock::now();
+            prt_session_save_kv_snapshot(sess, snap_p.c_str());
+            const double save_ms = ms_between(ts0, Clock::now());
+            prt_session_reset(sess, false);
+            auto tl0 = Clock::now();
+            prt_session_load_kv_snapshot(sess, snap_p.c_str());
+            const double load_ms = ms_between(tl0, Clock::now());
+            ::unlink(snap_p.c_str());
+
+            std::printf("\n[Bench 5] Route 3 Auto-LCP Prefix Reuse + .kvsnap (Turbo3, %u-tok prompt):\n", m_cold.prompt_tokens);
+            std::printf("  Cold Prefill        : %6.2f ms (%u tok)\n", m_cold.prefill_ms, m_cold.prompt_tokens);
+            std::printf("  Auto-LCP Prefix Hit : %6.2f ms (%u delta tok, %.2fx prefill speedup!)\n",
+                        m_lcp.prefill_ms, m_lcp.prompt_tokens, m_cold.prefill_ms / std::max(0.01, m_lcp.prefill_ms));
+            std::printf("  .kvsnap Disk I/O    : save %.2f ms | restore %.2f ms\n", save_ms, load_ms);
+            prt_session_destroy(sess);
+            prt_engine_destroy(eng);
+        }
+    }
+
     ::unlink(bench_gguf.c_str());
     return 0;
 }
