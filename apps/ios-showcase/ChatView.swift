@@ -173,6 +173,11 @@ struct ChatView: View {
                     fg: kvColor,
                     bg: AppColors.surfaceHigh
                 )
+                AppTag(
+                    text: engine.activeTemplateLabel,
+                    fg: AppColors.onSurfaceVariant,
+                    bg: AppColors.surfaceHigh
+                )
             }
 
             Spacer(minLength: AppSpacing.s4)
@@ -541,7 +546,25 @@ struct ChatView: View {
         let userText = trimmed.isEmpty ? "Describe this image." : trimmed
         let img = pendingImage
         let nearCtxLimit = engine.maxContextTokens > 0 && engine.currentContextTokens + 192 >= engine.maxContextTokens
-        let continueTurn = !messages.isEmpty && img == nil && engine.currentContextTokens > 0 && !nearCtxLimit
+        let reusePrefix = !messages.isEmpty && img == nil && engine.currentContextTokens > 0 && !nearCtxLimit
+        var turnHistory: [(role: String, content: String)] = []
+        let sys = engine.systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !sys.isEmpty {
+            turnHistory.append((role: "system", content: sys))
+        }
+        if img == nil {
+            for m in messages where !m.isStreaming {
+                if m.isUser {
+                    turnHistory.append((role: "user", content: m.text))
+                } else {
+                    let cleanAns = splitThinkAndAnswer(m.text).answer
+                    if !cleanAns.isEmpty && cleanAns != "(No output)" {
+                        turnHistory.append((role: "assistant", content: cleanAns))
+                    }
+                }
+            }
+        }
+        turnHistory.append((role: "user", content: userText))
         draftText = ""
         pendingImage = nil
         composerFocused = false
@@ -570,10 +593,12 @@ struct ChatView: View {
             let res = await engine.runInference(
                 image: img,
                 prompt: userText,
+                chatMessages: turnHistory,
                 jsonSchema: nil,
                 maxTokens: tokenLimit,
                 streamToUI: true,
-                continueConversation: continueTurn
+                continueConversation: false,
+                allowPrefixReuse: reusePrefix
             )
             if let idx = messages.firstIndex(where: { $0.id == assistantID }) {
                 let finalBody = res.text.trimmingCharacters(in: .whitespacesAndNewlines)

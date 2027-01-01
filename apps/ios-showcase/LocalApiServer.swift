@@ -165,7 +165,8 @@ final class LocalApiServer: ObservableObject {
                 let stream = (obj["stream"] as? Bool) ?? false
                 let maxTok = UInt32(max(16, min(2048, (obj["max_tokens"] as? Int) ?? 256)))
                 let temp = (obj["temperature"] as? NSNumber)?.floatValue ?? eng.temperature
-                let prompt = Self.buildChatML(messages: msgs, skipThink: eng.skipThinking)
+                let chatMsgs = Self.parseOpenAIMessages(msgs)
+                let fallbackPrompt = chatMsgs.last?.content ?? ""
                 let reqId = "chatcmpl-\(UUID().uuidString.prefix(8))"
                 let created = Int(Date().timeIntervalSince1970)
                 self.lastStatus = "Serving \(stream ? "SSE" : "JSON") · \(modelName)"
@@ -175,7 +176,8 @@ final class LocalApiServer: ObservableObject {
                     conn.send(content: Data(sseHdr.utf8), completion: .idempotent)
                     let res = await eng.runInference(
                         image: nil,
-                        prompt: prompt,
+                        prompt: fallbackPrompt,
+                        chatMessages: chatMsgs,
                         jsonSchema: nil,
                         maxTokens: maxTok,
                         streamToUI: false,
@@ -193,7 +195,8 @@ final class LocalApiServer: ObservableObject {
                 } else {
                     let res = await eng.runInference(
                         image: nil,
-                        prompt: prompt,
+                        prompt: fallbackPrompt,
+                        chatMessages: chatMsgs,
                         jsonSchema: nil,
                         maxTokens: maxTok,
                         streamToUI: false,
@@ -206,6 +209,60 @@ final class LocalApiServer: ObservableObject {
                     self.lastStatus = String(format: "200 JSON · %.1f tok/s", res.telemetry.effectiveTokPerSec)
                     self.sendJSON(conn: conn, status: "200 OK", body: json)
                 }
+                return
+            }
+
+            if method == "POST" && path.hasPrefix("/v1/embeddings") {
+                guard let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else {
+                    self.sendJSON(conn: conn, status: "400 Bad Request", body: "{\"error\":\"Invalid JSON body\"}")
+                    return
+                }
+                var texts: [String] = []
+                if let single = obj["input"] as? String, !single.isEmpty {
+                    texts = [single]
+                } else if let arr = obj["input"] as? [Any] {
+                    for item in arr {
+                        guard let s = item as? String else {
+                            self.sendJSON(conn: conn, status: "400 Bad Request", body: "{\"error\":\"input array items must be strings\"}")
+                            return
+                        }
+                        texts.append(s)
+                    }
+                }
+                guard !texts.isEmpty else {
+                    self.sendJSON(conn: conn, status: "400 Bad Request", body: "{\"error\":\"Missing or empty input\"}")
+                    return
+                }
+                guard eng.selectedModel != nil else {
+                    self.sendJSON(conn: conn, status: "400 Bad Request", body: "{\"error\":\"No local GGUF model selected\"}")
+                    return
+                }
+                guard !eng.isRunning else {
+                    self.sendJSON(conn: conn, status: "429 Too Many Requests", body: "{\"error\":\"Engine busy\"}")
+                    return
+                }
+                let poolStr = ((obj["pooling"] as? String) ?? "auto").lowercased()
+                let pool: prt_pooling_type_t
+                switch poolStr {
+                case "mean": pool = PRT_POOLING_MEAN
+                case "cls":  pool = PRT_POOLING_CLS
+                case "last": pool = PRT_POOLING_LAST
+                default:     pool = PRT_POOLING_AUTO
+                }
+                self.lastStatus = "Serving /v1/embeddings · \(modelName)"
+                let embRes = await eng.embedTexts(texts, pooling: pool, normalize: true)
+                if let err = embRes.error {
+                    self.lastStatus = "500 Embeddings · \(err)"
+                    self.sendJSON(conn: conn, status: "500 Internal Server Error", body: "{\"error\":\"\(Self.jsonEscape(err))\"}")
+                    return
+                }
+                let dataEntries = embRes.vectors.enumerated().map { idx, vec in
+                    let floats = vec.map { String(format: "%.6f", $0) }.joined(separator: ",")
+                    return "{\"object\":\"embedding\",\"index\":\(idx),\"embedding\":[\(floats)]}"
+                }.joined(separator: ",")
+                let json = "{\"object\":\"list\",\"data\":[\(dataEntries)],\"model\":\"\(Self.jsonEscape(modelName))\",\"usage\":{\"prompt_tokens\":\(embRes.promptTokens),\"total_tokens\":\(embRes.promptTokens)}}"
+                self.lastStatus = "200 Embeddings · \(embRes.vectors.count) vec"
+                self.sendJSON(conn: conn, status: "200 OK", body: json)
                 return
             }
 
@@ -237,15 +294,26 @@ final class LocalApiServer: ObservableObject {
         return 0
     }
 
-    private nonisolated static func buildChatML(messages: [[String: Any]], skipThink: Bool) -> String {
-        var s = ""
+    private nonisolated static func parseOpenAIMessages(_ messages: [[String: Any]]) -> [(role: String, content: String)] {
+        var out: [(role: String, content: String)] = []
+        out.reserveCapacity(messages.count)
         for m in messages {
             let role = (m["role"] as? String) ?? "user"
-            let content = (m["content"] as? String) ?? ""
-            s += "<|im_start|>\(role)\n\(content)<|im_end|>\n"
+            if let s = m["content"] as? String {
+                out.append((role: role, content: s))
+            } else if let parts = m["content"] as? [[String: Any]] {
+                let textParts = parts.compactMap { part -> String? in
+                    if (part["type"] as? String) == "text" {
+                        return part["text"] as? String
+                    }
+                    return nil
+                }
+                out.append((role: role, content: textParts.joined(separator: "\n")))
+            } else {
+                out.append((role: role, content: ""))
+            }
         }
-        s += "<|im_start|>assistant\n" + (skipThink ? "<think>\n\n</think>\n\n" : "")
-        return s
+        return out
     }
 
     private nonisolated static func jsonEscape(_ s: String) -> String {

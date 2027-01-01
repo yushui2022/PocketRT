@@ -51,7 +51,7 @@ final class EngineManager: ObservableObject {
     @Published var useJumpAhead: Bool = true
     @Published var skipThinking: Bool = true
     @Published var enableSpeculative: Bool = true
-    @Published var kvQuantMode: UInt32 = 0 // 0=AUTO, 1=Q8_0, 2=Q4_0, 3=TURBO3
+    @Published var kvQuantMode: UInt32 = 0 // 0=AUTO, 1=Q8_0, 2=Q4_0, 3=TURBO3, 4=K8V3
     @Published var maxContextOverride: UInt32 = 0 // 0=Auto, 8192=8K, 32768=32K, 131072=128K
     @Published var temperature: Float = 0.0
     @Published var systemPrompt: String = ""
@@ -65,6 +65,7 @@ final class EngineManager: ObservableObject {
     @Published var maxContextTokens: UInt32 = 0
     @Published var currentContextTokens: UInt32 = 0
     @Published var activeKVLabel: String = "AUTO"
+    @Published var activeTemplateLabel: String = "ChatML"
     @Published var decodeAllocs: UInt64 = 0
     @Published var machineID: String = "iPhone"
     @Published var gpuName: String = "Apple GPU"
@@ -85,6 +86,67 @@ final class EngineManager: ObservableObject {
             return String(format: "%.1fK", Double(n) / 1024.0)
         }
         return "\(n)"
+    }
+
+    nonisolated static func chatTemplateLabel(_ tmpl: prt_chat_template_t) -> String {
+        switch tmpl {
+        case PRT_CHAT_TEMPLATE_LLAMA3:      return "Llama-3"
+        case PRT_CHAT_TEMPLATE_GEMMA:       return "Gemma"
+        case PRT_CHAT_TEMPLATE_PHI3:        return "Phi-3"
+        case PRT_CHAT_TEMPLATE_MISTRAL:     return "Mistral"
+        case PRT_CHAT_TEMPLATE_DEEPSEEK_R1: return "DeepSeek-R1"
+        case PRT_CHAT_TEMPLATE_SMOLVLM:     return "SmolVLM"
+        default:                            return "ChatML"
+        }
+    }
+
+    nonisolated static func formatPromptWithEngine(
+        _ engPtr: OpaquePointer?,
+        messages: [(role: String, content: String)],
+        addGenPrompt: Bool = true,
+        enableThinking: Bool
+    ) -> String {
+        if messages.isEmpty { return "" }
+        let roleCStrings = messages.map { strdup($0.role) }
+        let contentCStrings = messages.map { strdup($0.content) }
+        defer {
+            for p in roleCStrings { if let p { free(p) } }
+            for p in contentCStrings { if let p { free(p) } }
+        }
+        var cMsgs = [prt_chat_message_t]()
+        cMsgs.reserveCapacity(messages.count)
+        for i in 0..<messages.count {
+            cMsgs.append(prt_chat_message_t(
+                role: UnsafePointer(roleCStrings[i]),
+                content: UnsafePointer(contentCStrings[i])
+            ))
+        }
+        var needed: Int = 0
+        let qSt = cMsgs.withUnsafeBufferPointer { buf in
+            prt_format_chat_prompt(
+                engPtr, PRT_CHAT_TEMPLATE_AUTO,
+                buf.baseAddress, buf.count,
+                addGenPrompt, enableThinking,
+                nil, 0, &needed
+            )
+        }
+        guard qSt == PRT_OK, needed > 0 else {
+            return messages.last?.content ?? ""
+        }
+        var outBuf = [CChar](repeating: 0, count: needed + 1)
+        var written: Int = 0
+        let fSt = cMsgs.withUnsafeBufferPointer { buf in
+            prt_format_chat_prompt(
+                engPtr, PRT_CHAT_TEMPLATE_AUTO,
+                buf.baseAddress, buf.count,
+                addGenPrompt, enableThinking,
+                &outBuf, outBuf.count, &written
+            )
+        }
+        guard fSt == PRT_OK else {
+            return messages.last?.content ?? ""
+        }
+        return String(cString: outBuf)
     }
     private let worker = DispatchQueue(label: "org.pocketrt.showcase.worker", qos: .userInitiated)
     private let native = NativeHolder()
@@ -138,6 +200,7 @@ final class EngineManager: ObservableObject {
             activeKVLabel = (q == PRT_KV_QUANT_K8V3) ? "K8V3" : ((q == PRT_KV_QUANT_TURBO3) ? "Turbo3" : ((q == PRT_KV_QUANT_Q4_0) ? "Q4" : "Q8"))
         }
         if let e = native.enginePtr {
+            activeTemplateLabel = Self.chatTemplateLabel(prt_engine_chat_template(e))
             var st = prt_memory_stats_t()
             if prt_engine_get_memory_stats(e, &st) == PRT_OK {
                 mmapWeightMB = Double(st.mmap_clean_weight_bytes) / (1024.0 * 1024.0)
@@ -389,10 +452,67 @@ final class EngineManager: ObservableObject {
         return ok
     }
 
+    func embedTexts(
+        _ texts: [String],
+        pooling: prt_pooling_type_t = PRT_POOLING_AUTO,
+        normalize: Bool = true
+    ) async -> (vectors: [[Float]], promptTokens: UInt32, error: String?) {
+        guard let model = selectedModel else {
+            return ([], 0, "No local GGUF model selected")
+        }
+        guard await ensureLoaded(model) else {
+            return ([], 0, "Failed to load \(model.displayName)")
+        }
+        if texts.isEmpty {
+            return ([], 0, "Empty embedding input")
+        }
+        isRunning = true
+        let holder = native
+        let res: ([[Float]], UInt32, String?) = await withCheckedContinuation { cont in
+            worker.async {
+                guard let sess = holder.sessionPtr, let eng = holder.enginePtr else {
+                    cont.resume(returning: ([], 0, "Engine unavailable"))
+                    return
+                }
+                let dim = Int(prt_engine_embedding_dim(eng))
+                guard dim > 0 else {
+                    cont.resume(returning: ([], 0, "Embedding dimension is 0"))
+                    return
+                }
+                var outVecs: [[Float]] = []
+                outVecs.reserveCapacity(texts.count)
+                var totalToks: UInt32 = 0
+                for t in texts {
+                    var vec = [Float](repeating: 0, count: dim)
+                    var ptoks: UInt32 = 0
+                    let st = t.withCString { cStr in
+                        prt_session_embed_text(sess, cStr, pooling, normalize, &vec, dim, &ptoks)
+                    }
+                    if st != PRT_OK {
+                        cont.resume(returning: ([], totalToks, String(cString: prt_status_message(st))))
+                        return
+                    }
+                    outVecs.append(vec)
+                    totalToks += ptoks
+                }
+                cont.resume(returning: (outVecs, totalToks, nil))
+            }
+        }
+        isRunning = false
+        refreshMemory()
+        if let err = res.2 {
+            statusLine = "Embed error: \(err)"
+        } else {
+            statusLine = "Embedded \(res.0.count) item(s) · \(res.0.first?.count ?? 0)D"
+        }
+        return res
+    }
+
     func runInference(
         image: UIImage?,
         pixelBuffer: CVPixelBuffer? = nil,
         prompt: String,
+        chatMessages: [(role: String, content: String)]? = nil,
         jsonSchema: String? = nil,
         maxTokens: UInt32 = 96,
         streamToUI: Bool = true,
@@ -415,16 +535,8 @@ final class EngineManager: ObservableObject {
         let useSpec = enableSpeculative
         let temp = temperatureOverride ?? temperature
         let sysTxt = (systemPromptOverride ?? systemPrompt).trimmingCharacters(in: .whitespacesAndNewlines)
-        let modelIdLow = model.id.lowercased()
-        let isThinkingFamily = modelIdLow.contains("qwen3") || modelIdLow.contains("qwen4") ||
-                               modelIdLow.contains("minicpm") || (!model.isMultimodal && !modelIdLow.contains("lfm2") && !modelIdLow.contains("smolvlm"))
-        let effectivePrompt: String
-        if jsonSchema == nil && isThinkingFamily && !prompt.contains("<|im_start|>") {
-            let sysPrefix = (!continueConversation && !sysTxt.isEmpty) ? "<|im_start|>system\n\(sysTxt)<|im_end|>\n" : ""
-            effectivePrompt = "\(sysPrefix)<|im_start|>user\n\(prompt)<|im_end|>\n<|im_start|>assistant\n" + (skipThink ? "<think>\n\n</think>\n\n" : "")
-        } else {
-            effectivePrompt = prompt
-        }
+        let rawPrompt = prompt
+        let explicitMessages = chatMessages
         let usedANE = native.loadedWithANE
         let holder = native
         statusLine = jsonSchema != nil ? "Extracting strict JSON..." : "Running on-device inference..."
@@ -482,6 +594,40 @@ final class EngineManager: ObservableObject {
                 guard let sess = holder.sessionPtr, let eng = holder.enginePtr else {
                     cont.resume(returning: ("", RunTelemetry(), PRT_ERR_INTERNAL))
                     return
+                }
+                let hasImageInput = (pbBox.buf != nil) || (rgbaCopy != nil && wCopy > 0 && hCopy > 0)
+                let effectivePrompt: String
+                if let msgs = explicitMessages, !msgs.isEmpty {
+                    var adjusted = msgs
+                    if hasImageInput, let lastIdx = adjusted.lastIndex(where: { $0.role == "user" }) {
+                        let body = adjusted[lastIdx].content
+                        if !body.contains("<image>") && !body.contains("<|image_pad|>") && !body.contains("<__media__>") {
+                            adjusted[lastIdx].content = "<image>\n" + body
+                        }
+                    }
+                    effectivePrompt = Self.formatPromptWithEngine(
+                        eng, messages: adjusted, addGenPrompt: true, enableThinking: !skipThink
+                    )
+                } else if jsonSchema == nil && !hasImageInput {
+                    let alreadyFormatted = rawPrompt.contains("<|im_start|>") ||
+                        rawPrompt.contains("<|start_header_id|>") ||
+                        rawPrompt.contains("<start_of_turn>") ||
+                        rawPrompt.contains("<|user|>") ||
+                        rawPrompt.contains("[INST]")
+                    if alreadyFormatted {
+                        effectivePrompt = rawPrompt
+                    } else {
+                        var singleMsgs: [(role: String, content: String)] = []
+                        if !continueConversation && !sysTxt.isEmpty {
+                            singleMsgs.append((role: "system", content: sysTxt))
+                        }
+                        singleMsgs.append((role: "user", content: rawPrompt))
+                        effectivePrompt = Self.formatPromptWithEngine(
+                            eng, messages: singleMsgs, addGenPrompt: true, enableThinking: !skipThink
+                        )
+                    }
+                } else {
+                    effectivePrompt = rawPrompt
                 }
                 prt_session_clear_cancel(sess)
                 if !continueConversation && !allowPrefixReuse {

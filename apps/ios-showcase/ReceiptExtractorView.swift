@@ -1,5 +1,7 @@
 import SwiftUI
 import PhotosUI
+import PDFKit
+import UniformTypeIdentifiers
 import UIKit
 
 private enum SchemaPreset: Int, CaseIterable {
@@ -35,6 +37,9 @@ struct ReceiptExtractorView: View {
     @EnvironmentObject var engine: EngineManager
     @State private var selectedItem: PhotosPickerItem?
     @State private var activeImage: UIImage?
+    @State private var pdfPages: [UIImage] = []
+    @State private var pdfFileName: String = ""
+    @State private var showPdfImporter: Bool = false
     @State private var instructionText: String = ""
     @State private var preset: SchemaPreset = .general
     @State private var schemaText: String = SchemaPreset.general.schema
@@ -64,35 +69,63 @@ struct ReceiptExtractorView: View {
                                 .font(AppType.label)
                                 .foregroundColor(AppColors.onSurface)
 
-                            if let img = activeImage {
-                                ZStack(alignment: .topTrailing) {
-                                    Image(uiImage: img)
-                                        .resizable()
-                                        .scaledToFill()
-                                        .frame(maxWidth: .infinity)
-                                        .frame(height: 160)
-                                        .clipShape(RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous))
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
-                                                .stroke(AppColors.outline, lineWidth: 1)
-                                        )
-                                    Button("Remove") { activeImage = nil }
+                            if let img = pdfPages.first ?? activeImage {
+                                VStack(alignment: .leading, spacing: AppSpacing.s8) {
+                                    ZStack(alignment: .topTrailing) {
+                                        Image(uiImage: img)
+                                            .resizable()
+                                            .scaledToFill()
+                                            .frame(maxWidth: .infinity)
+                                            .frame(height: 160)
+                                            .clipShape(RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous))
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
+                                                    .stroke(AppColors.outline, lineWidth: 1)
+                                            )
+                                        Button("Remove") {
+                                            activeImage = nil
+                                            pdfPages.removeAll()
+                                            pdfFileName = ""
+                                        }
                                         .buttonStyle(AppButtonStyle(.outlined))
                                         .padding(AppSpacing.s8)
+                                    }
+                                    if !pdfPages.isEmpty {
+                                        AppTag(
+                                            text: "\(pdfPages.count) PDF page\(pdfPages.count == 1 ? "" : "s") · \(pdfFileName)",
+                                            fg: AppColors.primary,
+                                            bg: AppColors.primaryContainer
+                                        )
+                                    }
                                 }
                             } else {
-                                HStack(spacing: AppSpacing.s12) {
+                                HStack(spacing: AppSpacing.s8) {
                                     VStack(alignment: .leading, spacing: AppSpacing.s4) {
-                                        Text("Optional image input")
+                                        Text("Optional photo or PDF")
                                             .font(AppType.label)
                                             .foregroundColor(AppColors.onSurfaceVariant)
-                                        Text("Attach a photo for multimodal models")
+                                        Text("Attach an image or multi-page PDF")
                                             .font(AppType.caption)
                                             .foregroundColor(AppColors.onSurfaceVariant)
                                     }
                                     Spacer()
                                     PhotosPicker(selection: $selectedItem, matching: .images) {
-                                        Text("Select Image")
+                                        Text("Image")
+                                            .font(AppType.label)
+                                            .foregroundColor(AppColors.onSurface)
+                                            .padding(.horizontal, AppSpacing.s12)
+                                            .frame(minHeight: 40)
+                                            .background(AppColors.bg)
+                                            .clipShape(RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous))
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
+                                                    .stroke(AppColors.outlineStrong, lineWidth: 1)
+                                            )
+                                    }
+                                    Button {
+                                        showPdfImporter = true
+                                    } label: {
+                                        Text("PDF")
                                             .font(AppType.label)
                                             .foregroundColor(AppColors.onSurface)
                                             .padding(.horizontal, AppSpacing.s12)
@@ -201,15 +234,52 @@ struct ReceiptExtractorView: View {
                         Button {
                             let prompt = instructionText.trimmingCharacters(in: .whitespacesAndNewlines)
                             let effective = prompt.isEmpty ? "Extract the requested fields as JSON." : prompt
+                            let pages = pdfPages
                             Task {
-                                let res = await engine.runInference(
-                                    image: activeImage,
-                                    prompt: effective,
-                                    jsonSchema: schemaText,
-                                    maxTokens: 128
-                                )
-                                jsonResult = res.text
-                                telemetry = res.telemetry
+                                if pages.count > 1 {
+                                    var agg = RunTelemetry()
+                                    var pageEntries: [String] = []
+                                    var allValid = true
+                                    var totalDecodeMs: Double = 0
+                                    for (idx, pImg) in pages.enumerated() {
+                                        let pagePrompt = "\(effective) (Page \(idx + 1) of \(pages.count))"
+                                        let res = await engine.runInference(
+                                            image: pImg,
+                                            prompt: pagePrompt,
+                                            jsonSchema: schemaText,
+                                            maxTokens: 128
+                                        )
+                                        if engine.statusLine.contains("Cancelled") { break }
+                                        let rawTxt = res.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                                        let isObj = !rawTxt.isEmpty && ((try? JSONSerialization.jsonObject(with: Data(rawTxt.utf8))) != nil)
+                                        if !isObj { allValid = false }
+                                        let payload = isObj ? rawTxt : "\"\(rawTxt.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\""))\""
+                                        pageEntries.append("{\"page\":\(idx + 1),\"data\":\(payload)}")
+                                        agg.visionEncodeMs += res.telemetry.visionEncodeMs
+                                        agg.prefillMs += res.telemetry.prefillMs
+                                        totalDecodeMs += res.telemetry.decodeMs
+                                        agg.generatedTokens += res.telemetry.generatedTokens
+                                        agg.jumpAheadTokens += res.telemetry.jumpAheadTokens
+                                        agg.dirtyRamMB = max(agg.dirtyRamMB, res.telemetry.dirtyRamMB)
+                                        agg.decodeAllocs += res.telemetry.decodeAllocs
+                                        agg.usedANE = res.telemetry.usedANE
+                                        jsonResult = "[" + pageEntries.joined(separator: ",") + "]"
+                                        agg.effectiveTokPerSec = totalDecodeMs > 0
+                                            ? Double(agg.generatedTokens) / (totalDecodeMs / 1000.0)
+                                            : res.telemetry.effectiveTokPerSec
+                                        agg.isValidJSON = allValid && !pageEntries.isEmpty
+                                        telemetry = agg
+                                    }
+                                } else {
+                                    let res = await engine.runInference(
+                                        image: pages.first ?? activeImage,
+                                        prompt: effective,
+                                        jsonSchema: schemaText,
+                                        maxTokens: 128
+                                    )
+                                    jsonResult = res.text
+                                    telemetry = res.telemetry
+                                }
                             }
                         } label: {
                             HStack(spacing: AppSpacing.s8) {
@@ -220,8 +290,8 @@ struct ReceiptExtractorView: View {
                             }
                         }
                         .buttonStyle(AppButtonStyle(.filled, fullWidth: true))
-                        .disabled(engine.isRunning || engine.isLoadingModel || (activeImage == nil && instructionText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
-                        .opacity((engine.isRunning || engine.isLoadingModel || (activeImage == nil && instructionText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)) ? 0.38 : 1.0)
+                        .disabled(engine.isRunning || engine.isLoadingModel || (activeImage == nil && pdfPages.isEmpty && instructionText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+                        .opacity((engine.isRunning || engine.isLoadingModel || (activeImage == nil && pdfPages.isEmpty && instructionText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)) ? 0.38 : 1.0)
 
                         if engine.isRunning {
                             Button("Cancel") { engine.cancelActive() }
@@ -336,11 +406,57 @@ struct ReceiptExtractorView: View {
                 Task {
                     if let data = try? await item?.loadTransferable(type: Data.self),
                        let img = UIImage(data: data) {
+                        pdfPages.removeAll()
+                        pdfFileName = ""
                         activeImage = img
                     }
                 }
             }
+            .fileImporter(isPresented: $showPdfImporter, allowedContentTypes: [.pdf]) { res in
+                if case let .success(url) = res {
+                    let rendered = Self.rasterizePDF(url: url, maxPages: 8)
+                    if !rendered.isEmpty {
+                        pdfPages = rendered
+                        pdfFileName = url.lastPathComponent
+                        activeImage = rendered.first
+                    }
+                }
+            }
         }
+    }
+
+    private static func rasterizePDF(url: URL, maxPages: Int) -> [UIImage] {
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+        guard let doc = PDFDocument(url: url), doc.pageCount > 0 else { return [] }
+        let count = min(doc.pageCount, maxPages)
+        var images: [UIImage] = []
+        images.reserveCapacity(count)
+        let fmt = UIGraphicsImageRendererFormat()
+        fmt.scale = 1.0
+        fmt.opaque = true
+        for idx in 0..<count {
+            guard let page = doc.page(at: idx) else { continue }
+            let box = page.bounds(for: .mediaBox)
+            let maxSide = max(1.0, max(box.width, box.height))
+            let scale = min(2.5, max(1.0, 1280.0 / maxSide))
+            let outSize = CGSize(width: max(32.0, (box.width * scale).rounded()),
+                                 height: max(32.0, (box.height * scale).rounded()))
+            let renderer = UIGraphicsImageRenderer(size: outSize, format: fmt)
+            let img = renderer.image { ctx in
+                UIColor.white.setFill()
+                ctx.fill(CGRect(origin: .zero, size: outSize))
+                let cg = ctx.cgContext
+                cg.saveGState()
+                cg.translateBy(x: 0, y: outSize.height)
+                cg.scaleBy(x: scale, y: -scale)
+                cg.translateBy(x: -box.origin.x, y: -box.origin.y)
+                page.draw(with: .mediaBox, to: cg)
+                cg.restoreGState()
+            }
+            images.append(img)
+        }
+        return images
     }
 
     private func modeChip(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
@@ -357,18 +473,33 @@ struct ReceiptExtractorView: View {
 
     private func parsedFields(_ raw: String) -> [(key: String, value: String)] {
         guard let d = raw.data(using: .utf8),
-              let dict = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else {
+              let parsed = try? JSONSerialization.jsonObject(with: d) else {
             return []
         }
-        return dict.keys.sorted().map { k in
-            let v = dict[k]
-            let str: String
-            if let s = v as? String { str = s }
-            else if let n = v as? NSNumber { str = n.stringValue }
-            else if let v { str = String(describing: v) }
-            else { str = "null" }
-            return (key: k, value: str)
+        func stringify(_ v: Any?) -> String {
+            if let s = v as? String { return s }
+            if let n = v as? NSNumber { return n.stringValue }
+            if let v { return String(describing: v) }
+            return "null"
         }
+        if let dict = parsed as? [String: Any] {
+            return dict.keys.sorted().map { k in (key: k, value: stringify(dict[k])) }
+        }
+        if let arr = parsed as? [[String: Any]] {
+            var rows: [(key: String, value: String)] = []
+            for (idx, item) in arr.enumerated() {
+                let pageNum = (item["page"] as? Int) ?? (idx + 1)
+                if let sub = item["data"] as? [String: Any] {
+                    for k in sub.keys.sorted() {
+                        rows.append((key: "Page \(pageNum) · \(k)", value: stringify(sub[k])))
+                    }
+                } else if let val = item["data"] {
+                    rows.append((key: "Page \(pageNum)", value: stringify(val)))
+                }
+            }
+            return rows
+        }
+        return []
     }
 
     private func prettyJSON(_ raw: String) -> String {
