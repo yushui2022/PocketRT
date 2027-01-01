@@ -44,9 +44,9 @@ Out of the box, PocketRT auto-detects GGUF architecture tensors, RoPE layouts, a
 
 | Family (`general.architecture`) | Representative HuggingFace GGUFs | Native Architecture & Template Support |
 | :--- | :--- | :--- |
-| **Meta Llama 3.1 / 3.2** (`llama`) | `bartowski/Llama-3.2-1B-Instruct-GGUF`, `Llama-3.2-3B-Instruct-GGUF` | GQA + RoPE (`theta=500K`), `<\|start_header_id\|>` `Llama-3` template & `<\|eot_id\|>` stop |
-| **Google Gemma 2 & Gemma 3** (`gemma2`, `gemma3`) | `ggml-org/gemma-3-1b-it-GGUF`, `gemma-3-4b-it-GGUF`, `gemma-2-2b-it-GGUF` | `sqrt(d)` embed scale, GeGLU (`gelu_tanh`), 4-RMSNorm residual fusion, QK-Norm, dual local (`10K`) / global (`1M`) RoPE, logit softcapping, `<start_of_turn>` template |
-| **Microsoft Phi-3.5 / Phi-4-mini** (`phi3`) | `bartowski/microsoft_Phi-4-mini-instruct-GGUF`, `Phi-3.5-mini-instruct-GGUF` | Zero-copy row-slicing of fused `attn_qkv.weight` & `ffn_up.weight`, partial rotary dims, `<\|user\|>...<\|end\|>` template |
+| **Meta Llama 3.1 / 3.2** (`llama`) | `bartowski/Llama-3.2-1B-Instruct-GGUF`, `Llama-3.2-3B-Instruct-GGUF` | GQA + RoPE (`theta=500K`, 128K Linear/YaRN scaling across CPU, Metal & Vulkan), `<\|start_header_id\|>` `Llama-3` template & `<\|eot_id\|>` stop |
+| **Google Gemma 2 & Gemma 3** (`gemma2`, `gemma3`) | `ggml-org/gemma-3-1b-it-GGUF`, `gemma-3-4b-it-GGUF`, `gemma-2-2b-it-GGUF` | `sqrt(d)` embed scale, GeGLU (`gelu_tanh`), 4-RMSNorm residual fusion, QK-Norm, dual local (`10K`) / global (`1M`) RoPE, logit softcapping across CPU, Metal & Vulkan, `<start_of_turn>` template |
+| **Microsoft Phi-3.5 / Phi-4-mini** (`phi3`) | `bartowski/microsoft_Phi-4-mini-instruct-GGUF`, `Phi-3.5-mini-instruct-GGUF` | Zero-copy row-slicing of fused `attn_qkv.weight` & `ffn_up.weight`, partial rotary dims across CPU, Metal & Vulkan, `<\|user\|>...<\|end\|>` template |
 | **Mistral / Ministral** (`llama` / `mistral`) | `bartowski/Ministral-8B-Instruct-2410-GGUF`, `Mistral-7B-Instruct-v0.3-GGUF` | Sliding-Window Attention (`sliding_window`) + `[INST] ... [/INST]` template |
 | **DeepSeek-R1-Distill** (`qwen2` / `llama`) | `bartowski/DeepSeek-R1-Distill-Qwen-1.5B-GGUF` | `<｜User｜>...<｜Assistant｜><think>` template with `enable_thinking` toggle |
 | **On-Device RAG Embeddings** (Any GGUF) | `Qwen/Qwen3-Embedding-0.6B-GGUF`, `Qwen3-0.6B-Q8_0.gguf`, `Llama-3.2-1B` | `prt_session_embed_text` (`AUTO` -> `LAST`-token EOS pooling on causal decoders, `MEAN`/`CLS` pooling, unit L2 norm) + `POST /v1/embeddings` |
@@ -115,4 +115,4 @@ python3 tools/export_qnn_htp.py --mmproj models/mmproj-LFM2.5-VL-450m-F16.gguf -
 Do **not** bundle `.gguf` files directly inside your `.ipa` / `.apk`. Recommended production hosting options:
 - **Apple iOS**: **Background Assets** / **On-Demand Resources (ODR)** (free App Store CDN hosting, background download right after install).
 - **Android**: **Google Play Asset Delivery (PAD)** (free Play CDN delivery for up to 2GB+ on-demand asset packs).
-- **Self-Hosted / Enterprise**: **Cloudflare R2** (zero egress fees), AWS S3, Aliyun OSS, or Tencent COS with SHA-256 verification before handing the local file path to `PocketEngine`.
+- **Self-Hosted / Enterprise**: **Cloudflare R2** (zero egress fees), AWS S3, Aliyun OSS, or Tencent COS with SHA-256 verification before handing the local file path to `PocketEngine`. Both iOS and Android Showcase Apps also support **Zero-Copy External GGUF Linking** (`0` bytes duplicated when importing an already-downloaded `.gguf` on device storage).
