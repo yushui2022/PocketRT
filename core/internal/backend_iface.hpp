@@ -349,6 +349,19 @@ public:
         return false;
     }
 
+    // Optional single-call batched multi-token (`batch_m >= 2`) routed MoE FFN offload
+    // (e.g., Qualcomm Hexagon HTP single-FastRPC grouped expert dispatch).
+    virtual bool matmul_moe_routed_batch(
+        const MoeRoutedDesc& desc,
+        uint32_t batch_m,
+        const float* x_in,
+        float* y_accum,
+        StaticArena& scratch
+    ) {
+        (void)desc; (void)batch_m; (void)x_in; (void)y_accum; (void)scratch;
+        return false;
+    }
+
     // M >= 1 batched matrix multiply (Prefill, ViT, & Jump-Ahead Micro-Prefill):
     // Y[batch_m, out_dim] = X[batch_m, in_dim] * W^T[in_dim, out_dim]
     virtual void matmul(
@@ -707,6 +720,10 @@ std::unique_ptr<ComputeBackend> create_vulkan_backend(ComputeBackend* cpu_fallba
 
 std::unique_ptr<VisionAccelerator> create_coreml_ane_accelerator(const char* mlmodelc_path);
 std::unique_ptr<VisionAccelerator> create_qnn_htp_plugin_accelerator(const char* plugin_so_path);
+std::unique_ptr<ComputeBackend> maybe_wrap_qnn_htp_llm_backend(
+    std::unique_ptr<ComputeBackend> cpu_inner,
+    const char* plugin_spec
+);
 void register_qnn_htp_inproc_callbacks_for_test(
     int (*init_fn)(const char*),
     int (*encode_fn)(const float*, uint32_t, float*, uint32_t, uint32_t),

@@ -335,6 +335,30 @@ void EngineImpl::run_moe_ffn(
     if (M == 1u) {
         run_single_token_routed(0u);
     } else {
+        // Optional single-FastRPC batched MoE offload (Qualcomm Hexagon HTP v2 plugin bridge)
+        bool htp_batch_done = false;
+        {
+            ComputeBackend::MoeRoutedDesc bmd {};
+            bmd.gate_type          = lw.ffn_gate_exps    ? lw.ffn_gate_exps->type    : TensorType::F32;
+            bmd.gate_data          = lw.ffn_gate_exps    ? lw.ffn_gate_exps->data    : nullptr;
+            bmd.gate_exp_stride    = gate_exp_stride;
+            bmd.up_type            = lw.ffn_up_exps      ? lw.ffn_up_exps->type      : TensorType::F32;
+            bmd.up_data            = lw.ffn_up_exps      ? lw.ffn_up_exps->data      : nullptr;
+            bmd.up_exp_stride      = up_exp_stride;
+            bmd.gate_up_type       = lw.ffn_gate_up_exps ? lw.ffn_gate_up_exps->type : TensorType::F32;
+            bmd.gate_up_data       = lw.ffn_gate_up_exps ? lw.ffn_gate_up_exps->data : nullptr;
+            bmd.gate_up_exp_stride = gu_exp_stride;
+            bmd.down_type          = lw.ffn_down_exps->type;
+            bmd.down_data          = lw.ffn_down_exps->data;
+            bmd.down_exp_stride    = down_exp_stride;
+            bmd.top_k              = top_k;
+            bmd.expert_ids         = all_sel_ids;
+            bmd.expert_weights     = all_sel_w;
+            bmd.e_ffn              = e_ffn;
+            bmd.hidden_dim         = h;
+            htp_batch_done = backend_->matmul_moe_routed_batch(bmd, M, x_in, out_ffn, arena);
+        }
+        if (!htp_batch_done) {
         // Adapt tile size (up to 32 tokens) to fit comfortably inside remaining StaticArena headroom.
         const size_t avail_b = (arena.capacity() > arena.used() + 262144ULL)
             ? (arena.capacity() - arena.used() - 262144ULL)
@@ -469,6 +493,7 @@ void EngineImpl::run_moe_ffn(
                 }
             }
         }
+        } // !htp_batch_done
     }
 
     // 3. Hoisted Batched Gated Shared Expert (Qwen3.5-MoE & Qwen4 — sweeps shared weights ONCE instead of M times!)

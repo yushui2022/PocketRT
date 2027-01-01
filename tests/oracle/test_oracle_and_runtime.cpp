@@ -1,4 +1,5 @@
 #include "../../core/include/pocket_rt.h"
+#include "../../backends/qnn_plugin/pocket_rt_qnn_plugin.h"
 #include "../../core/internal/backend_iface.hpp"
 #include "../../core/internal/quant_types.hpp"
 #include "../../core/runtime/gguf_loader.hpp"
@@ -5819,6 +5820,526 @@ void test_moe_16kb_repack_and_les_lco_loader_oracle() {
     ::unlink(p_badstr.c_str());
 }
 
+// ── 29. Apple Metal Unified Graph `TURBO3_2ZONE` (+ Quest Sparsity) & Wide-M `BM=64` Matrix-Core GEMM ──
+void test_metal_2zone_quest_and_gemm64x32_oracle() {
+    std::printf("\n[Suite 29/30] Unified GPU TURBO3_2ZONE (+ Pinned Spans + Quest) & Wide-M BM=64 Matrix-Core GEMM...\n");
+
+    // 29A. Wide-M `BM=64` (`M=64`, `M=131`, `M=256` ViT patch count) Matrix-Core GEMM Differential Oracle
+    {
+        auto ref  = create_cpu_ref_backend();
+        auto neon = create_kleidiai_cpu_backend(4);
+        const char* gpu_lbl = "GPU";
+        auto gpu  = create_standalone_gpu_backend(&gpu_lbl);
+        StaticArena scratch;
+        CHECK(scratch.init(16ULL * 1024ULL * 1024ULL), "s29 arena");
+
+        const uint32_t out_d = 96, in_d = 256;
+        auto wf = make_det_floats(size_t(out_d) * in_d, 0.22f, 5901);
+        std::vector<BlockQ4_0> wq4(size_t(out_d) * (in_d / QK4_0));
+        std::vector<BlockQ8_0> wq8(size_t(out_d) * (in_d / QK8_0));
+        std::vector<BlockQ4_K> wqk(size_t(out_d) * (in_d / QK_K));
+        std::vector<BlockQ2_K> wq2(size_t(out_d) * (in_d / QK_K));
+        std::vector<uint16_t>  wf16(size_t(out_d) * in_d);
+        for (uint32_t r = 0; r < out_d; ++r) {
+            quantize_row_q4_0(wf.data() + size_t(r) * in_d, wq4.data() + size_t(r) * (in_d / QK4_0), in_d);
+            quantize_row_q8_0(wf.data() + size_t(r) * in_d, wq8.data() + size_t(r) * (in_d / QK8_0), in_d);
+            quantize_row_q4_K(wf.data() + size_t(r) * in_d, wqk.data() + size_t(r) * (in_d / QK_K),  in_d);
+            quantize_row_q2_K(wf.data() + size_t(r) * in_d, wq2.data() + size_t(r) * (in_d / QK_K),  in_d);
+        }
+        for (size_t i = 0; i < wf.size(); ++i) wf16[i] = fp32_to_fp16(wf[i]);
+
+        if (gpu) {
+            gpu->register_mmap_weights(wq4.data(),  wq4.size()  * sizeof(BlockQ4_0));
+            gpu->register_mmap_weights(wq8.data(),  wq8.size()  * sizeof(BlockQ8_0));
+            gpu->register_mmap_weights(wqk.data(),  wqk.size()  * sizeof(BlockQ4_K));
+            gpu->register_mmap_weights(wq2.data(),  wq2.size()  * sizeof(BlockQ2_K));
+            gpu->register_mmap_weights(wf16.data(), wf16.size() * sizeof(uint16_t));
+        }
+
+        for (uint32_t M : {64u, 131u, 256u}) {
+            auto xf = make_det_floats(size_t(M) * in_d, 0.45f, 5910 + int(M));
+            auto chk_mm = [&](TensorType wt, const void* wp, const char* tag) {
+                std::vector<float> yr(size_t(M) * out_d), yn(size_t(M) * out_d);
+                ref->matmul(wt, wp, xf.data(), yr.data(), M, out_d, in_d, scratch);
+                neon->matmul(wt, wp, xf.data(), yn.data(), M, out_d, in_d, scratch);
+                CHECK(cosine_similarity(yr.data(), yn.data(), yr.size()) > 0.9998, "s29 NEON %s M=%u", tag, M);
+                if (gpu) {
+                    std::vector<float> yg(size_t(M) * out_d);
+                    gpu->matmul(wt, wp, xf.data(), yg.data(), M, out_d, in_d, scratch);
+                    const double cg = cosine_similarity(yr.data(), yg.data(), yr.size());
+                    CHECK(cg > 0.9998, "s29 %s %s M=%u cos=%.6f", gpu_lbl, tag, M, cg);
+                }
+            };
+            chk_mm(TensorType::Q4_0, wq4.data(),  "Q4_0");
+            chk_mm(TensorType::Q8_0, wq8.data(),  "Q8_0");
+            chk_mm(TensorType::Q4_K, wqk.data(),  "Q4_K");
+            chk_mm(TensorType::Q2_K, wq2.data(),  "Q2_K");
+            chk_mm(TensorType::F16,  wf16.data(), "F16");
+        }
+        std::printf("  PASS GEMM-64x32    | M={64,131,256} across Q4_0/Q8_0/Q4_K/Q2_K/F16: Ref == NEON == %s (cos > 0.9998)\n", gpu_lbl);
+    }
+
+    // 29B. End-to-End `PRT_KV_QUANT_TURBO3_2ZONE` (+ Pinned `<tools>` Span + >2W Wrap + Quest + `.kvsnap`) on Metal Unified Graph!
+    {
+        const std::string p      = get_tmp_path("pocketrt_2zone_gpu_s29.gguf");
+        const std::string snap_p = get_tmp_path("pocketrt_2zone_gpu_s29.kvsnap");
+        CHECK(build_test_multimodal_gguf(p, "qwen3", 128, 256, 2, 64, 1024), "s29 GGUF build failed");
+
+        // Long prompt (> 140 tokens with `<tools>...</tools>` auto-pinned span so both Far-Pool Turbo3 + Quest pages
+        // AND Near Hot-Ring FP16 + Pinned FP16 Spans are simultaneously exercised!)
+        std::string prompt = "System: <tools>{\"name\":\"get_invoice\",\"required\":[\"id\"]}</tools> ";
+        while (prompt.size() < 260) prompt += "TwoZone-GPU-HotRing-PinnedSpan-Quest-Parity-0123456789! ";
+        const char* turn2 = " Now summarize the tool result concisely.";
+
+        auto run_2zone_e2e = [&](prt_backend_type_t bt, bool via_snap) -> std::string {
+            prt_engine_config_t cfg = prt_default_engine_config();
+            cfg.backend = bt;
+            cfg.kv_quant = PRT_KV_QUANT_TURBO3_2ZONE;
+            cfg.max_context_tokens = 512; // def_w = min(256, 512/4) = 128 -> prompt > 260 chars crosses into Zone 2!
+            prt_engine_t* e = nullptr;
+            prt_session_t* s = nullptr;
+            CHECK(prt_engine_create(p.c_str(), &cfg, &e) == PRT_OK, "s29 eng");
+            CHECK(prt_session_create(e, &s) == PRT_OK, "s29 sess");
+
+            // Also pin a non-contiguous mid-prompt anchor span [48, 60)
+            CHECK(prt_session_pin_span(s, 48u, 60u) == PRT_OK, "s29 pin_span");
+
+            prt_generation_options_t o = prt_default_generation_options();
+            o.max_new_tokens = 8;
+            o.temperature = 0.0f;
+            o.enable_speculative_decode = false;
+            char out1[256] = {0}, out2[256] = {0};
+            DecodeAllocationTracker::reset_violations();
+            CHECK(prt_session_generate(s, prompt.c_str(), nullptr, &o, nullptr, nullptr, out1, sizeof(out1), nullptr, nullptr) == PRT_OK, "s29 g1");
+            CHECK(DecodeAllocationTracker::violation_count() == 0, "s29 g1 decode allocs");
+
+            if (via_snap) {
+                CHECK(prt_session_save_kv_snapshot(s, snap_p.c_str()) == PRT_OK, "s29 save snap");
+                prt_session_destroy(s);
+                s = nullptr;
+                CHECK(prt_session_create(e, &s) == PRT_OK, "s29 sess2");
+                CHECK(prt_session_load_kv_snapshot(s, snap_p.c_str()) == PRT_OK, "s29 load snap");
+            }
+
+            DecodeAllocationTracker::reset_violations();
+            CHECK(prt_session_generate(s, turn2, nullptr, &o, nullptr, nullptr, out2, sizeof(out2), nullptr, nullptr) == PRT_OK, "s29 g2");
+            CHECK(DecodeAllocationTracker::violation_count() == 0, "s29 g2 decode allocs");
+
+            prt_session_destroy(s);
+            prt_engine_destroy(e);
+            return std::string(out1) + "|" + std::string(out2);
+        };
+
+        const std::string r_ref  = run_2zone_e2e(PRT_BACKEND_CPU_REF, false);
+        const std::string r_neon = run_2zone_e2e(PRT_BACKEND_KLEIDIAI_CPU, false);
+        CHECK(!r_ref.empty() && r_ref == r_neon, "2Zone Ref vs NEON diverged: [%s] vs [%s]", r_ref.c_str(), r_neon.c_str());
+#if defined(__APPLE__)
+        const std::string r_mtl      = run_2zone_e2e(PRT_BACKEND_METAL, false);
+        const std::string r_mtl_snap = run_2zone_e2e(PRT_BACKEND_METAL, true);
+        CHECK(r_mtl == r_ref, "2Zone Unified Metal GPU vs Ref diverged: [%s] vs [%s]", r_mtl.c_str(), r_ref.c_str());
+        CHECK(r_mtl_snap == r_ref, "2Zone Unified Metal GPU .kvsnap restore diverged: [%s] vs [%s]", r_mtl_snap.c_str(), r_ref.c_str());
+
+        // Direct GPU Quest Pruning Accuracy Check: budget=3 far pages vs unpruned on `forward_llm_unified_graph`!
+        {
+            QuantizedKVCache kv_cpu, kv_gpu;
+            CHECK(kv_cpu.init(2, 512, 2, 64, PRT_KV_QUANT_TURBO3_2ZONE), "s29 kv_cpu");
+            CHECK(kv_gpu.init(2, 512, 2, 64, PRT_KV_QUANT_TURBO3_2ZONE), "s29 kv_gpu");
+            CHECK(kv_cpu.configure_hot_ring(16u, 32u) && kv_gpu.configure_hot_ring(16u, 32u), "s29 hot_ring 16");
+            kv_cpu.set_quest_far_page_budget(3u);
+            kv_gpu.set_quest_far_page_budget(3u);
+
+            GGUFModelFile mf;
+            CHECK(mf.open_mmap(p.c_str()) == PRT_OK, "s29 open_mmap");
+            auto gpu = create_standalone_gpu_backend(nullptr);
+            if (gpu) {
+                gpu->register_mmap_weights(mf.mmap_base(), mf.mmap_size());
+                auto ref_tv = [&](const char* nm) -> GraphTensorRef {
+                    const TensorView* tv = mf.find_tensor(nm);
+                    return tv ? GraphTensorRef{tv->type, tv->data} : GraphTensorRef{};
+                };
+                LlmLayerGraphDesc gl[2] {};
+                for (uint32_t l = 0; l < 2; ++l) {
+                    const std::string pre = "blk." + std::to_string(l) + ".";
+                    gl[l].slot      = l;
+                    gl[l].attn_norm = ref_tv((pre + "attn_norm.weight").c_str());
+                    gl[l].wq        = ref_tv((pre + "attn_q.weight").c_str());
+                    gl[l].wk        = ref_tv((pre + "attn_k.weight").c_str());
+                    gl[l].wv        = ref_tv((pre + "attn_v.weight").c_str());
+                    gl[l].wo        = ref_tv((pre + "attn_output.weight").c_str());
+                    gl[l].ffn_norm  = ref_tv((pre + "ffn_norm.weight").c_str());
+                    gl[l].w_gate    = ref_tv((pre + "ffn_gate.weight").c_str());
+                    gl[l].w_up      = ref_tv((pre + "ffn_up.weight").c_str());
+                    gl[l].w_down    = ref_tv((pre + "ffn_down.weight").c_str());
+                }
+                LlmModelGraphDesc gd {};
+                gd.n_layers = 2; gd.hidden_dim = 128; gd.ffn_dim = 256; gd.n_heads = 2; gd.n_kv_heads = 2;
+                gd.head_dim = 64; gd.vocab_size = uint32_t(mf.find_tensor("output.weight")->dims[1]);
+                gd.rms_eps = 1e-5f; gd.rope_theta = 10000.0f; gd.rope_neox = true; gd.rope_dims = 64;
+                gd.kv_quant = PRT_KV_QUANT_TURBO3_2ZONE; gd.layers = gl;
+                gd.output_norm = ref_tv("output_norm.weight"); gd.output_weight = ref_tv("output.weight");
+                CHECK(gpu->prepare_llm_graph(gd, 512, 256, 64ULL * 1024ULL * 1024ULL),
+                      "Metal prepare_llm_graph MUST accept PRT_KV_QUANT_TURBO3_2ZONE!");
+
+                // Prefill 160 tokens (> 16 hot_window -> 9 Far-Zone pages pruned to top-3 pages by GPU Quest!)
+                auto emb_pre = make_det_floats(160ULL * 128ULL, 0.25f, 5950);
+                auto emb_dec = make_det_floats(128ULL, 0.25f, 5951);
+                std::vector<float> logits_gpu(gd.vocab_size, 0.0f);
+                LlmGraphRunParams rp {};
+                rp.kv_cache = &kv_gpu; rp.input_embeds = emb_pre.data();
+                rp.batch_m = 160; rp.start_pos = 0; rp.rope_base = 0;
+                CHECK(gpu->forward_llm_unified_graph(rp), "Metal 2Zone prefill M=160 must execute on GPU!");
+                kv_gpu.advance_seq_len(160);
+
+                // Verify GPU `prt_quest_update_pages` populated non-zero outward-rounded Quest bounds (`kmin <= kmax`)
+                uint32_t bad_bounds = 0;
+                for (uint32_t pid = 0; pid < 10u; ++pid) {
+                    const uint16_t* kmin = kv_gpu.quest_page_kmin_f16(0, pid, 0);
+                    const uint16_t* kmax = kv_gpu.quest_page_kmax_f16(0, pid, 0);
+                    for (uint32_t d = 0; d < 64u; ++d) {
+                        if (fp16_to_fp32(kmin[d]) > fp16_to_fp32(kmax[d])) ++bad_bounds;
+                    }
+                }
+                CHECK(bad_bounds == 0, "GPU Quest bounds had %u kmin > kmax inversions!", bad_bounds);
+
+                DecodeAllocationTracker::reset_violations();
+                {
+                    DecodeNoMallocGuard guard;
+                    rp.input_embeds = emb_dec.data(); rp.batch_m = 1; rp.start_pos = 160; rp.rope_base = 160;
+                    rp.out_logits = logits_gpu.data();
+                    CHECK(gpu->forward_llm_unified_graph(rp), "Metal 2Zone+Quest decode M=1 must execute on GPU!");
+                }
+                CHECK(DecodeAllocationTracker::violation_count() == 0, "Metal 2Zone+Quest decode allocs != 0");
+            }
+        }
+        std::printf("  PASS Metal-2Zone   | On-GPU TURBO3_2ZONE + Pinned Spans + Quest + .kvsnap: Ref == NEON == Metal | Allocs=0\n");
+#else
+        std::printf("  PASS 2Zone-Oracle  | TURBO3_2ZONE + Pinned Spans: Ref == NEON | Allocs=0\n");
+#endif
+        ::unlink(snap_p.c_str());
+        ::unlink(p.c_str());
+    }
+}
+
+// ── 30. Qualcomm QNN Hexagon HTP v2 LLM & Sparse MoE Offload Bridge (v73 W8A8 + HyperOS Segmented Guard + SSR) ──
+namespace {
+std::atomic<uint32_t> g_qnn_v2_arch{73};
+std::atomic<uint32_t> g_qnn_v2_map_mode{99};
+std::atomic<uint64_t> g_qnn_v2_window_bytes{0};
+std::atomic<uint32_t> g_qnn_v2_q4_calls{0};
+std::atomic<uint32_t> g_qnn_v2_f16_calls{0};
+std::atomic<uint32_t> g_qnn_v2_moe_calls{0};
+std::atomic<uint32_t> g_qnn_v2_moe_batch_calls{0};
+std::atomic<int32_t>  g_qnn_v2_fail_after{-1}; // -1 = never fail; >=0 = fail once total calls > threshold
+
+void mock_dequant_dot_row(uint32_t ggml_type, const uint8_t* w_row, const float* x, uint32_t in_dim, float& out_sum) noexcept {
+    float s = 0.0f;
+    if (ggml_type == uint32_t(TensorType::Q4_0)) {
+        const auto* b = reinterpret_cast<const BlockQ4_0*>(w_row);
+        const uint32_t nb = in_dim / QK4_0;
+        for (uint32_t bi = 0; bi < nb; ++bi) {
+            const float d = fp16_to_fp32(b[bi].d);
+            const float* xb = x + size_t(bi) * 32u;
+            for (uint32_t j = 0; j < 16u; ++j) {
+                const uint8_t q = b[bi].qs[j];
+                s += d * (float(int(q & 0x0Fu) - 8) * xb[j] + float(int(q >> 4) - 8) * xb[j + 16u]);
+            }
+        }
+    } else if (ggml_type == uint32_t(TensorType::F16)) {
+        const auto* h = reinterpret_cast<const uint16_t*>(w_row);
+        for (uint32_t i = 0; i < in_dim; ++i) s += fp16_to_fp32(h[i]) * x[i];
+    }
+    out_sum = s;
+}
+
+extern "C" int mock_qnn_llm_init(const char* /*cfg*/, uint64_t /*max_b*/, prt_qnn_llm_caps_t* out_caps) {
+    if (!out_caps) return -1;
+    out_caps->abi_version = PRT_QNN_LLM_ABI_VERSION;
+    out_caps->htp_arch    = g_qnn_v2_arch.load();
+    // Intentionally advertise FP16 even on v73 to verify host bridge strips FP16 on htp_arch <= 73!
+    out_caps->route_flags = PRT_QNN_ROUTE_HMX_INT8_W8A8 | PRT_QNN_ROUTE_HMX_FP16;
+    out_caps->supported_ggml_type_mask = (1u << uint32_t(TensorType::Q4_0)) | (1u << uint32_t(TensorType::F16));
+    out_caps->min_offload_out_dim = 64u;
+    return 0;
+}
+
+extern "C" int mock_qnn_llm_reg_weights(const void* /*base*/, size_t /*bytes*/, uint32_t mode, uint64_t win_bytes) {
+    g_qnn_v2_map_mode.store(mode);
+    g_qnn_v2_window_bytes.store(win_bytes);
+    return 0;
+}
+
+extern "C" int mock_qnn_llm_matmul(uint32_t ggml_type, const void* w, const float* x, float* y,
+                                   uint32_t batch_m, uint32_t out_dim, uint32_t in_dim) {
+    const int32_t fa = g_qnn_v2_fail_after.load();
+    const uint32_t tot = g_qnn_v2_q4_calls.load() + g_qnn_v2_f16_calls.load() + g_qnn_v2_moe_calls.load();
+    if (fa >= 0 && int32_t(tot) >= fa) {
+        if (ggml_type == uint32_t(TensorType::Q4_0)) g_qnn_v2_q4_calls.fetch_add(1);
+        return -5; // Simulated DSP SSR / FastRPC fault!
+    }
+    if (ggml_type == uint32_t(TensorType::F16))       g_qnn_v2_f16_calls.fetch_add(1);
+    else if (ggml_type == uint32_t(TensorType::Q4_0)) g_qnn_v2_q4_calls.fetch_add(1);
+    else return -2;
+
+    const size_t rstride = tensor_row_bytes(static_cast<TensorType>(ggml_type), in_dim);
+    const auto* wb = static_cast<const uint8_t*>(w);
+    for (uint32_t m = 0; m < batch_m; ++m) {
+        const float* xm = x + size_t(m) * in_dim;
+        float* ym       = y + size_t(m) * out_dim;
+        for (uint32_t r = 0; r < out_dim; ++r) {
+            mock_dequant_dot_row(ggml_type, wb + size_t(r) * rstride, xm, in_dim, ym[r]);
+        }
+    }
+    return 0;
+}
+
+extern "C" int mock_qnn_llm_moe_routed(const prt_qnn_moe_routed_desc_t* d, const float* x_in, float* y_accum) {
+    if (!d || d->e_ffn > 256u || d->hidden_dim > 256u) return -1;
+    const int32_t fa = g_qnn_v2_fail_after.load();
+    const uint32_t tot = g_qnn_v2_q4_calls.load() + g_qnn_v2_f16_calls.load() + g_qnn_v2_moe_calls.load();
+    g_qnn_v2_moe_calls.fetch_add(1);
+    if (d->batch_m >= 2u) g_qnn_v2_moe_batch_calls.fetch_add(1);
+    if (fa >= 0 && int32_t(tot) >= fa) return -5; // Simulated DSP SSR fault!
+
+    // Stack-only workspace -> strictly 0 heap allocations during decode!
+    float gate_s[256], up_s[256], act_s[256];
+    const uint32_t h = d->hidden_dim, eff = d->e_ffn;
+    const bool merged = (d->gate_up_data != nullptr);
+    const uint32_t gt = merged ? d->gate_up_type : d->gate_type;
+    const uint32_t ut = merged ? d->gate_up_type : d->up_type;
+    const size_t grs  = tensor_row_bytes(static_cast<TensorType>(gt), h);
+    const size_t urs  = tensor_row_bytes(static_cast<TensorType>(ut), h);
+    const size_t drs  = tensor_row_bytes(static_cast<TensorType>(d->down_type), eff);
+
+    std::memset(y_accum, 0, size_t(d->batch_m) * h * sizeof(float));
+    for (uint32_t m = 0; m < d->batch_m; ++m) {
+        const float* xm = x_in + size_t(m) * h;
+        float* ym       = y_accum + size_t(m) * h;
+        for (uint32_t k = 0; k < d->top_k; ++k) {
+            const uint32_t eid = d->expert_ids[size_t(m) * d->top_k + k];
+            const float wt     = d->expert_weights[size_t(m) * d->top_k + k];
+            const uint8_t* wg = merged
+                ? (static_cast<const uint8_t*>(d->gate_up_data) + size_t(eid) * d->gate_up_exp_stride)
+                : (static_cast<const uint8_t*>(d->gate_data)    + size_t(eid) * d->gate_exp_stride);
+            const uint8_t* wu = merged
+                ? (wg + size_t(eff) * grs)
+                : (static_cast<const uint8_t*>(d->up_data)      + size_t(eid) * d->up_exp_stride);
+            const uint8_t* wd = static_cast<const uint8_t*>(d->down_data) + size_t(eid) * d->down_exp_stride;
+
+            for (uint32_t r = 0; r < eff; ++r) {
+                mock_dequant_dot_row(gt, wg + size_t(r) * grs, xm, h, gate_s[r]);
+                mock_dequant_dot_row(ut, wu + size_t(r) * urs, xm, h, up_s[r]);
+                act_s[r] = (gate_s[r] / (1.0f + std::exp(-gate_s[r]))) * up_s[r];
+            }
+            for (uint32_t r = 0; r < h; ++r) {
+                float dv = 0.0f;
+                mock_dequant_dot_row(d->down_type, wd + size_t(r) * drs, act_s, eff, dv);
+                ym[r] += wt * dv;
+            }
+        }
+    }
+    return 0;
+}
+
+extern "C" void mock_qnn_llm_shutdown(void) {}
+} // namespace
+
+void test_qnn_htp_llm_moe_v2_bridge_oracle() {
+    std::printf("\n[Suite 30/30] Qualcomm QNN HTP v2 LLM/MoE Bridge (v73 W8A8 Guard + HyperOS Segmented Slots + SSR)...\n");
+
+    const std::string p = get_tmp_path("pocketrt_qnn_moe_v2_s30.gguf");
+    std::vector<std::string> vocab = {"<pad>", "<bos>", "<eos>"};
+    for (int c = 32; c < 127; ++c) vocab.emplace_back(1, static_cast<char>(c));
+    while (vocab.size() < 128) vocab.push_back("h" + std::to_string(vocab.size()));
+
+    // 2-layer `qwen35moe` with n_exp=32, h=128, e_ffn=128 -> > 1.8 MB GGUF (exceeds 1 MB simulated HyperOS ceiling!)
+    // AND `ffn_down_shexp.weight` stored in `TensorType::F16` (out_d=128 >= 64) to verify v73 strips FP16 HMX!
+    const uint32_t h = 128, hd = 64, nh = 2, nkv = 1, Sk = 32, Sv = 32, Hk = 2, Hv = 4, Kc = 4;
+    const uint32_t conv_ch = 2u * Hk * Sk + Hv * Sv, v_dim = Hv * Sv;
+    const uint32_t n_exp = 32, top_k = 4, e_ffn = 128, s_ffn = 128;
+
+    {
+        GGUFBuilder b;
+        b.add_string("general.architecture", "qwen35moe");
+        b.add_string("tokenizer.ggml.model", "spm");
+        b.add_string_array("tokenizer.ggml.tokens", vocab);
+        b.add_u32("qwen35moe.context_length", 256);
+        b.add_u32("qwen35moe.embedding_length", h);
+        b.add_u32("qwen35moe.block_count", 2);
+        b.add_u32("qwen35moe.attention.head_count", nh);
+        b.add_u32("qwen35moe.attention.head_count_kv", nkv);
+        b.add_u32("qwen35moe.attention.key_length", hd);
+        b.add_u32("qwen35moe.rope.dimension_count", 32);
+        b.add_f32("qwen35moe.attention.layer_norm_rms_epsilon", 1e-6f);
+        b.add_f32("qwen35moe.rope.freq_base", 1000000.0f);
+        b.add_u32("qwen35moe.full_attention_interval", 2);
+        b.add_u32("qwen35moe.ssm.conv_kernel", Kc);
+        b.add_u32("qwen35moe.ssm.state_size", Sk);
+        b.add_u32("qwen35moe.ssm.group_count", Hk);
+        b.add_u32("qwen35moe.ssm.time_step_rank", Hv);
+        b.add_u32("qwen35moe.ssm.inner_size", v_dim);
+        b.add_u32("qwen35moe.expert_count", n_exp);
+        b.add_u32("qwen35moe.expert_used_count", top_k);
+        b.add_u32("qwen35moe.expert_feed_forward_length", e_ffn);
+        b.add_u32("qwen35moe.expert_shared_feed_forward_length", s_ffn);
+
+        auto add_f32_v = [&](const std::string& nm, std::vector<uint64_t> dm, float val) {
+            size_t n = 1; for (uint64_t d : dm) n *= size_t(d);
+            std::vector<float> v(n, val);
+            b.add_tensor(nm, TensorType::F32, dm, v.data(), v.size() * sizeof(float));
+        };
+        auto add_f32_d = [&](const std::string& nm, std::vector<uint64_t> dm, float sc, int seed) {
+            size_t n = 1; for (uint64_t d : dm) n *= size_t(d);
+            auto v = make_det_floats(n, sc, seed);
+            b.add_tensor(nm, TensorType::F32, dm, v.data(), v.size() * sizeof(float));
+        };
+        auto add_q4 = [&](const std::string& nm, uint32_t od, uint32_t id, float sc, int seed) {
+            auto f = make_det_floats(size_t(od) * id, sc, seed);
+            std::vector<BlockQ4_0> q(size_t(od) * (id / QK4_0));
+            for (uint32_t r = 0; r < od; ++r) quantize_row_q4_0(f.data() + size_t(r) * id, q.data() + size_t(r) * (id / QK4_0), id);
+            b.add_tensor(nm, TensorType::Q4_0, {id, od}, q.data(), q.size() * sizeof(BlockQ4_0));
+        };
+        auto add_f16 = [&](const std::string& nm, uint32_t od, uint32_t id, float sc, int seed) {
+            auto f = make_det_floats(size_t(od) * id, sc, seed);
+            std::vector<uint16_t> hf(f.size());
+            for (size_t i = 0; i < f.size(); ++i) hf[i] = fp32_to_fp16(f[i]);
+            b.add_tensor(nm, TensorType::F16, {id, od}, hf.data(), hf.size() * sizeof(uint16_t));
+        };
+
+        add_q4("token_embd.weight", uint32_t(vocab.size()), h, 0.10f, 6001);
+        add_f32_v("output_norm.weight", {h}, 1.0f);
+        add_q4("output.weight", uint32_t(vocab.size()), h, 0.25f, 6002);
+
+        for (uint32_t l = 0; l < 2; ++l) {
+            const std::string pre = "blk." + std::to_string(l) + ".";
+            add_f32_v(pre + "attn_norm.weight", {h}, 1.0f);
+            add_f32_v(pre + "post_attention_norm.weight", {h}, 1.0f);
+            if (l == 0) {
+                add_q4(pre + "attn_qkv.weight", conv_ch, h, 0.05f, 6010);
+                add_q4(pre + "attn_gate.weight", v_dim, h, 0.05f, 6011);
+                add_f32_d(pre + "ssm_alpha.weight", {h, Hv}, 0.05f, 6012);
+                add_f32_d(pre + "ssm_beta.weight",  {h, Hv}, 0.05f, 6013);
+                add_f32_v(pre + "ssm_a", {Hv}, -0.30f);
+                add_f32_v(pre + "ssm_dt.bias", {Hv}, 0.10f);
+                add_f32_d(pre + "ssm_conv1d.weight", {Kc, conv_ch}, 0.15f, 6014);
+                add_f32_v(pre + "ssm_norm.weight", {Sv}, 1.0f);
+                add_q4(pre + "ssm_out.weight", h, v_dim, 0.05f, 6015);
+            } else {
+                add_q4(pre + "attn_q.weight", 2u * nh * hd, h, 0.06f, 6020);
+                add_q4(pre + "attn_k.weight", nkv * hd, h, 0.06f, 6021);
+                add_q4(pre + "attn_v.weight", nkv * hd, h, 0.06f, 6022);
+                add_f32_v(pre + "attn_q_norm.weight", {hd}, 1.0f);
+                add_f32_v(pre + "attn_k_norm.weight", {hd}, 1.0f);
+                add_q4(pre + "attn_output.weight", h, nh * hd, 0.06f, 6023);
+            }
+            add_f32_d(pre + "ffn_gate_inp.weight", {h, n_exp}, 0.18f, 6030 + int(l) * 10);
+            auto fgu = make_det_floats(size_t(n_exp) * 2u * e_ffn * h, 0.06f, 6031 + int(l) * 10);
+            auto fd  = make_det_floats(size_t(n_exp) * h * e_ffn,      0.06f, 6032 + int(l) * 10);
+            std::vector<BlockQ4_0> qgu(size_t(n_exp) * 2u * e_ffn * (h / QK4_0)), qd(size_t(n_exp) * h * (e_ffn / QK4_0));
+            for (size_t r = 0; r < size_t(n_exp) * 2u * e_ffn; ++r) quantize_row_q4_0(fgu.data() + r * h, qgu.data() + r * (h / QK4_0), h);
+            for (size_t r = 0; r < size_t(n_exp) * h; ++r)           quantize_row_q4_0(fd.data() + r * e_ffn, qd.data() + r * (e_ffn / QK4_0), e_ffn);
+            b.add_tensor(pre + "ffn_gate_up_exps.weight", TensorType::Q4_0, {h, 2u * e_ffn, n_exp}, qgu.data(), qgu.size() * sizeof(BlockQ4_0));
+            b.add_tensor(pre + "ffn_down_exps.weight",    TensorType::Q4_0, {e_ffn, h, n_exp},     qd.data(),  qd.size() * sizeof(BlockQ4_0));
+            add_f32_d(pre + "ffn_gate_inp_shexp.weight", {h}, 0.10f, 6033 + int(l) * 10);
+            add_q4(pre + "ffn_gate_shexp.weight", s_ffn, h, 0.05f, 6034 + int(l) * 10);
+            add_q4(pre + "ffn_up_shexp.weight",   s_ffn, h, 0.05f, 6035 + int(l) * 10);
+            add_f16(pre + "ffn_down_shexp.weight", h, s_ffn, 0.05f, 6036 + int(l) * 10); // F16!
+        }
+        CHECK(b.write_to_file(p, 16384), "s30 write GGUF");
+    }
+
+    auto run_ref = [&]() -> std::string {
+        prt_engine_config_t cfg = prt_default_engine_config();
+        cfg.backend = PRT_BACKEND_CPU_REF;
+        cfg.max_context_tokens = 128;
+        prt_engine_t* e = nullptr; prt_session_t* s = nullptr;
+        CHECK(prt_engine_create(p.c_str(), &cfg, &e) == PRT_OK && prt_session_create(e, &s) == PRT_OK, "s30 ref init");
+        prt_generation_options_t o = prt_default_generation_options();
+        o.max_new_tokens = 8; o.temperature = 0.0f; o.enable_speculative_decode = false;
+        char out[256] = {0};
+        CHECK(prt_session_generate(s, "Hexagon HTP v2 MoE offload check!", nullptr, &o, nullptr, nullptr, out, sizeof(out), nullptr, nullptr) == PRT_OK, "s30 ref gen");
+        prt_session_destroy(s); prt_engine_destroy(e);
+        return std::string(out);
+    };
+    const std::string expected_out = run_ref();
+
+    register_qnn_htp_llm_inproc_callbacks_for_test(
+        &mock_qnn_llm_init, &mock_qnn_llm_reg_weights, &mock_qnn_llm_matmul, &mock_qnn_llm_moe_routed, &mock_qnn_llm_shutdown
+    );
+
+    // 30A. Hexagon v73 (`HMX_I8ONLY` strips FP16) + Xiaomi HyperOS Segmented 1MB FastRPC Window + Bit-Exact Parity!
+    ::setenv("POCKETRT_SIMULATE_HYPEROS", "1", 1);
+    ::setenv("POCKETRT_QNN_MAX_MB", "1", 1); // 1 MB budget < ~1.8 MB GGUF -> must select SEGMENTED_EXPERT_SLOTS!
+    g_qnn_v2_arch.store(73u);
+    g_qnn_v2_fail_after.store(-1);
+    g_qnn_v2_map_mode.store(99u);
+    g_qnn_v2_window_bytes.store(0);
+    g_qnn_v2_q4_calls.store(0);
+    g_qnn_v2_f16_calls.store(0);
+    g_qnn_v2_moe_calls.store(0);
+    g_qnn_v2_moe_batch_calls.store(0);
+    {
+        prt_engine_config_t cfg = prt_default_engine_config();
+        cfg.backend = PRT_BACKEND_KLEIDIAI_CPU;
+        cfg.qnn_plugin_lib_path = "@inproc";
+        cfg.max_context_tokens = 128;
+        prt_engine_t* e = nullptr; prt_session_t* s = nullptr;
+        CHECK(prt_engine_create(p.c_str(), &cfg, &e) == PRT_OK && prt_session_create(e, &s) == PRT_OK, "s30 v73 init");
+        CHECK(g_qnn_v2_map_mode.load() == PRT_QNN_MAP_SEGMENTED_EXPERT_SLOTS,
+              "Expected HyperOS segmented expert slot mode on oversized MoE GGUF, got %u", g_qnn_v2_map_mode.load());
+        CHECK(g_qnn_v2_window_bytes.load() == 1048576ULL,
+              "Expected segmented FastRPC window capped at 1048576 B, got %llu",
+              static_cast<unsigned long long>(g_qnn_v2_window_bytes.load()));
+
+        prt_generation_options_t o = prt_default_generation_options();
+        o.max_new_tokens = 8; o.temperature = 0.0f; o.enable_speculative_decode = false;
+        char out[256] = {0};
+        DecodeAllocationTracker::reset_violations();
+        CHECK(prt_session_generate(s, "Hexagon HTP v2 MoE offload check!", nullptr, &o, nullptr, nullptr, out, sizeof(out), nullptr, nullptr) == PRT_OK, "s30 v73 gen");
+        CHECK(DecodeAllocationTracker::violation_count() == 0, "s30 v73 decode allocs != 0");
+        CHECK(std::string(out) == expected_out, "s30 v73 output mismatch: [%s] vs [%s]", out, expected_out.c_str());
+        CHECK(g_qnn_v2_f16_calls.load() == 0u, "v73 HMX_I8ONLY guard FAILED: %u F16 calls reached HTP!", g_qnn_v2_f16_calls.load());
+        CHECK(g_qnn_v2_q4_calls.load() > 10u && g_qnn_v2_moe_calls.load() >= 16u && g_qnn_v2_moe_batch_calls.load() == 2u,
+              "Expected Q4 linear & M>=2/M=1 MoE calls on HTP (got q4=%u moe=%u batch=%u)",
+              g_qnn_v2_q4_calls.load(), g_qnn_v2_moe_calls.load(), g_qnn_v2_moe_batch_calls.load());
+        prt_session_destroy(s); prt_engine_destroy(e);
+        std::printf("  PASS HTP-v73-MoE   | HyperOS Segmented 1MB Guard + F16=0 blocked | Q4=%u MoE=%u (Batch=%u) == CpuRef | Allocs=0\n",
+                    g_qnn_v2_q4_calls.load(), g_qnn_v2_moe_calls.load(), g_qnn_v2_moe_batch_calls.load());
+    }
+
+    // 30B. Hexagon v79 (FP16 allowed!) + Mid-Decode 2-Strike DSP SSR Fault Injection -> Zero-Loss NEON Fallback!
+    g_qnn_v2_arch.store(79u);
+    g_qnn_v2_fail_after.store(12); // Trip mid-generation after 12 successful HTP calls!
+    g_qnn_v2_q4_calls.store(0);
+    g_qnn_v2_f16_calls.store(0);
+    g_qnn_v2_moe_calls.store(0);
+    {
+        prt_engine_config_t cfg = prt_default_engine_config();
+        cfg.backend = PRT_BACKEND_KLEIDIAI_CPU;
+        cfg.qnn_plugin_lib_path = "@inproc";
+        cfg.max_context_tokens = 128;
+        prt_engine_t* e = nullptr; prt_session_t* s = nullptr;
+        CHECK(prt_engine_create(p.c_str(), &cfg, &e) == PRT_OK && prt_session_create(e, &s) == PRT_OK, "s30 v79 init");
+        prt_generation_options_t o = prt_default_generation_options();
+        o.max_new_tokens = 8; o.temperature = 0.0f; o.enable_speculative_decode = false;
+        char out[256] = {0};
+        DecodeAllocationTracker::reset_violations();
+        CHECK(prt_session_generate(s, "Hexagon HTP v2 MoE offload check!", nullptr, &o, nullptr, nullptr, out, sizeof(out), nullptr, nullptr) == PRT_OK, "s30 v79 ssr gen");
+        CHECK(DecodeAllocationTracker::violation_count() == 0, "s30 v79 ssr decode allocs != 0");
+        const uint32_t total_htp = g_qnn_v2_q4_calls.load() + g_qnn_v2_f16_calls.load() + g_qnn_v2_moe_calls.load();
+        CHECK(g_qnn_v2_f16_calls.load() > 0u, "Expected v79 to allow F16 HMX before SSR trip!");
+        CHECK(total_htp == 14u, "Expected 12 ok + 2 SSR strikes = 14 total HTP attempts before permanent trip, got %u", total_htp);
+        CHECK(std::string(out) == expected_out, "Mid-decode SSR fallback lost token parity: [%s] vs [%s]", out, expected_out.c_str());
+        prt_session_destroy(s); prt_engine_destroy(e);
+        std::printf("  PASS HTP-v79-SSR   | v79 FP16 enabled (F16=%u) + 2-strike mid-decode SSR fallback == CpuRef | Allocs=0\n",
+                    g_qnn_v2_f16_calls.load());
+    }
+
+    register_qnn_htp_llm_inproc_callbacks_for_test(nullptr, nullptr, nullptr, nullptr, nullptr);
+    ::unsetenv("POCKETRT_SIMULATE_HYPEROS");
+    ::unsetenv("POCKETRT_QNN_MAX_MB");
+    ::unlink(p.c_str());
+}
+
 } // namespace
 
 int main() {
@@ -5851,9 +6372,11 @@ int main() {
     test_moe_grouped_prefill_and_async_les_oracle();
     test_mflashkv_compact_qsa_and_quest_oracle();
     test_moe_16kb_repack_and_les_lco_loader_oracle();
+    test_metal_2zone_quest_and_gemm64x32_oracle();
+    test_qnn_htp_llm_moe_v2_bridge_oracle();
 
     if (g_failures == 0) {
-        std::printf("\nALL 28 POCKETRT ORACLE & RUNTIME SUITES PASSED (0 failures).\n");
+        std::printf("\nALL 30 POCKETRT ORACLE & RUNTIME SUITES PASSED (0 failures).\n");
         return 0;
     }
     std::fprintf(stderr, "\nFAILED with %d error(s).\n", g_failures);

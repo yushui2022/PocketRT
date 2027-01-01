@@ -41,10 +41,6 @@ import time
 from pathlib import Path
 
 import numpy as np
-import torch
-
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from export_coreml_ane import GGUFReader, build_ane_model  # noqa: E402
 
 
 HTP_SOC_TABLE = {
@@ -105,10 +101,72 @@ def write_calibration_inputs(out_dir: Path, img_size: int, n_samples: int = 8) -
     return list_file
 
 
+def emit_llm_plugin_skeleton(out_dir: Path, htp_arch: str, quant: str) -> None:
+    """Emit a ready-to-compile QAIRT `libpocketrt_qnn.so` v2 LLM & Sparse MoE plugin skeleton."""
+    meta = HTP_SOC_TABLE[htp_arch]
+    use_fp16 = (quant != "w8a8") and (htp_arch not in ("v68", "v73"))
+    write_htp_backend_config(out_dir, htp_arch, quant, f"pocketrt_llm_moe_{htp_arch}")
+
+    src_code = f"""// Auto-generated PocketRT Qualcomm QNN Hexagon HTP v2 LLM & Sparse MoE Plugin Skeleton
+// Target DSP: {meta['dsp_arch']} (soc_id={meta['soc_id']}, VTCM={meta['vtcm_mb']} MB, HMX={'FP16+W8A8' if use_fp16 else 'INT8-W8A8-ONLY'})
+#include "pocket_rt_qnn_plugin.h"
+#include <stddef.h>
+#include <stdint.h>
+
+extern "C" {{
+
+int prt_qnn_llm_init(const char* config_path, uint64_t max_fastrpc_bytes, prt_qnn_llm_caps_t* out_caps) {{
+    (void)config_path; (void)max_fastrpc_bytes;
+    if (!out_caps) return -1;
+    out_caps->abi_version = PRT_QNN_LLM_ABI_VERSION;
+    out_caps->htp_arch    = {int(meta['dsp_arch'][1:])}u;
+    out_caps->route_flags = PRT_QNN_ROUTE_HMX_INT8_W8A8{' | PRT_QNN_ROUTE_HMX_FP16' if use_fp16 else ''};
+    out_caps->supported_ggml_type_mask = (1u << 2) | (1u << 3) | (1u << 8) | (1u << 10) | (1u << 12){' | (1u << 1)' if use_fp16 else ''};
+    out_caps->min_offload_out_dim = 64u;
+    // Bind QnnInterface_getProviders("libQnnHtp.so") + segmented rpcmem DMA slot ring <= max_fastrpc_bytes here.
+    return 0;
+}}
+
+int prt_qnn_llm_register_weights(const void* base, size_t bytes, uint32_t map_mode, uint64_t max_window_bytes) {{
+    (void)base; (void)bytes; (void)map_mode; (void)max_window_bytes;
+    return 0;
+}}
+
+int prt_qnn_llm_matmul(uint32_t ggml_type, const void* w, const float* x, float* y, uint32_t m, uint32_t n, uint32_t k) {{
+    (void)ggml_type; (void)w; (void)x; (void)y; (void)m; (void)n; (void)k;
+    return -1; // Return 0 once QNN graph execute completes; non-zero cleanly falls back to Arm64 BFMMLA/SDOT.
+}}
+
+int prt_qnn_llm_moe_routed(const prt_qnn_moe_routed_desc_t* desc, const float* x_in, float* y_accum) {{
+    (void)desc; (void)x_in; (void)y_accum;
+    return -1;
+}}
+
+void prt_qnn_llm_shutdown(void) {{}}
+
+}} // extern "C"
+"""
+    (out_dir / "pocketrt_qnn_llm_plugin.cpp").write_text(src_code, encoding="utf-8")
+    cmake_code = """cmake_minimum_required(VERSION 3.22)
+project(pocketrt_qnn LANGUAGES CXX)
+add_library(pocketrt_qnn SHARED pocketrt_qnn_llm_plugin.cpp)
+target_compile_features(pocketrt_qnn PRIVATE cxx_std_20)
+target_link_options(pocketrt_qnn PRIVATE "-Wl,-z,max-page-size=16384" "-Wl,--gc-sections")
+target_link_libraries(pocketrt_qnn PRIVATE dl)
+"""
+    (out_dir / "CMakeLists.txt").write_text(cmake_code, encoding="utf-8")
+    root_hdr = Path(__file__).resolve().parent.parent / "backends" / "qnn_plugin" / "pocket_rt_qnn_plugin.h"
+    if root_hdr.exists():
+        shutil.copy2(root_hdr, out_dir / "pocket_rt_qnn_plugin.h")
+    print(f"[OK] Emitted Qualcomm QNN Hexagon HTP v2 LLM/MoE plugin skeleton ({htp_arch}, {quant}) -> {out_dir}")
+
+
 def main() -> None:
-    ap = argparse.ArgumentParser(description="PocketRT 4-Family Qualcomm QNN / Hexagon HTP ViT Exporter")
-    ap.add_argument("--mmproj", required=True, help="Path to multimodal mmproj GGUF")
-    ap.add_argument("--out-dir", required=True, help="Output directory for ONNX, HTP config & .bin")
+    ap = argparse.ArgumentParser(description="PocketRT Qualcomm QNN / Hexagon HTP ViT & LLM/MoE Exporter")
+    ap.add_argument("--mmproj", help="Path to multimodal mmproj GGUF (for fixed-shape ViT export)")
+    ap.add_argument("--emit-llm-plugin-skeleton", action="store_true",
+                    help="Emit C++20/CMake QAIRT v2 LLM & Sparse MoE plugin skeleton (`libpocketrt_qnn.so`)")
+    ap.add_argument("--out-dir", required=True, help="Output directory for ONNX, HTP config, plugin skeleton & .bin")
     ap.add_argument("--htp-arch", choices=["v68", "v73", "v75", "v79"], default="v79",
                     help="Target Qualcomm Hexagon HTP architecture (default: v79)")
     ap.add_argument("--quant", choices=["auto", "fp16", "w8a16", "w8a8"], default="auto",
@@ -125,6 +183,18 @@ def main() -> None:
     quant = args.quant
     if quant == "auto":
         quant = "w8a8" if args.htp_arch in ("v68", "v73") else "w8a16"
+
+    if args.emit_llm_plugin_skeleton:
+        emit_llm_plugin_skeleton(out_dir, args.htp_arch, quant)
+        if not args.mmproj:
+            return
+
+    if not args.mmproj:
+        ap.error("Specify --mmproj <path> and/or --emit-llm-plugin-skeleton")
+
+    import torch
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from export_coreml_ane import GGUFReader, build_ane_model
 
     t0 = time.time()
     print(f"[1/4] Loading GGUF vision weights from {args.mmproj} ...")

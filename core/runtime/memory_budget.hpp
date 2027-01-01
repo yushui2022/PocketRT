@@ -203,6 +203,28 @@ public:
     uint32_t quest_far_page_budget() const noexcept { return quest_far_page_budget_; }
     void set_quest_far_page_budget(uint32_t max_far_pages) noexcept { quest_far_page_budget_ = max_far_pages; }
     void rebuild_quest_all_pages() noexcept;
+    uint8_t* raw_quest_mmap_base() noexcept { return quest_mmap_; }
+    const uint8_t* raw_quest_mmap_base() const noexcept { return quest_mmap_; }
+    size_t raw_quest_mmap_bytes() const noexcept { return quest_mmap_bytes_; }
+    size_t raw_quest_layer_stride_bytes() const noexcept { return quest_layer_stride_; }
+    void prepare_hot_ring_gpu_write(uint32_t start_pos, uint32_t batch_m) noexcept;
+    size_t raw_hot_k_ring_offset_bytes() const noexcept { return 0; }
+    size_t raw_hot_v_ring_offset_bytes() const noexcept {
+        return static_cast<size_t>(num_layers_) * hot_ring_cap_ * num_kv_heads_ * head_dim_ * sizeof(uint16_t);
+    }
+    size_t raw_pin_k_offset_bytes() const noexcept {
+        const size_t re = static_cast<size_t>(num_kv_heads_) * head_dim_;
+        return 2ULL * static_cast<size_t>(num_layers_) * (hot_ring_cap_ + hot_window_) * re * sizeof(uint16_t);
+    }
+    size_t raw_pin_v_offset_bytes() const noexcept {
+        const size_t re = static_cast<size_t>(num_kv_heads_) * head_dim_;
+        return (2ULL * static_cast<size_t>(num_layers_) * (hot_ring_cap_ + hot_window_) +
+                static_cast<size_t>(num_layers_) * pinned_fp16_cap_) * re * sizeof(uint16_t);
+    }
+    size_t raw_pos_to_pin_offset_bytes() const noexcept {
+        const size_t re = static_cast<size_t>(num_kv_heads_) * head_dim_;
+        return 2ULL * static_cast<size_t>(num_layers_) * (hot_ring_cap_ + hot_window_ + pinned_fp16_cap_) * re * sizeof(uint16_t);
+    }
     const uint16_t* quest_page_kmin_f16(uint32_t layer_idx, uint32_t page_id, uint32_t kv_head) const noexcept {
         const uint8_t* base = quest_mmap_ + static_cast<size_t>(layer_idx) * quest_layer_stride_;
         return reinterpret_cast<const uint16_t*>(base) +

@@ -1946,6 +1946,104 @@ kernel void prt_gemm_sg32x32(
     }
 }
 
+// (C) Wide-M 4-Simdgroup Matrix-Core GEMM (BM=64, BN=32, BK=32, 128 threads, ONLY 6.75 KB SRAM!)
+// Halves quantized weight DRAM traffic & unpacking ALU vs 32x32 on ViT vision (N=256..1024) & long prefill (M>=64)!
+kernel void prt_gemm_sg64x32(
+    device const uchar* w_raw [[buffer(0)]],
+    device const float* x     [[buffer(1)]],
+    device float* y           [[buffer(2)]],
+    constant MvParams& p      [[buffer(3)]],
+    uint3 tgid                [[threadgroup_position_in_grid]],
+    uint tid                  [[thread_index_in_threadgroup]],
+    uint tiisg                [[thread_index_in_simdgroup]],
+    uint sgitg                [[simdgroup_index_in_threadgroup]]
+) {
+    const uint n0 = tgid.x * 32u;
+    const uint m0 = tgid.y * 64u;
+    if (n0 >= p.out_dim || m0 >= p.batch_m) return;
+
+    threadgroup half sa[64 * 36]; // 4608 B
+    threadgroup half sb[32 * 36]; // 2304 B -> TOTAL 6.75 KB SRAM!
+
+    simdgroup_float8x8 c00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c01 = c00, c02 = c00, c03 = c00;
+    simdgroup_float8x8 c10 = c00, c11 = c00, c12 = c00, c13 = c00;
+
+    const uint sg_m = sgitg * 16u;
+    const uint r32  = tid >> 2;        // 0..31
+    const uint sl   = tid & 3u;        // 0..3 (4 coalesced lanes x 8 elems = 32 elems!)
+    const uint col8 = sl * 8u;
+    const ulong rs  = type_rstride(p.in_dim);
+
+    for (uint k0 = 0; k0 < p.in_dim; k0 += 32u) {
+        for (uint pass = 0; pass < 2u; ++pass) {
+            const uint ar = pass * 32u + r32;
+            threadgroup half* sad = sa + ar * 36u + col8;
+            if ((m0 + ar) < p.batch_m && (k0 + col8 + 7u) < p.in_dim) {
+                device const float* xp = x + ulong(m0 + ar) * ulong(p.in_dim) + k0 + col8;
+                *reinterpret_cast<threadgroup half4*>(sad)      = half4(clamp(*reinterpret_cast<device const packed_float4*>(xp), -65504.0f, 65504.0f));
+                *reinterpret_cast<threadgroup half4*>(sad + 4u) = half4(clamp(*reinterpret_cast<device const packed_float4*>(xp + 4u), -65504.0f, 65504.0f));
+            } else {
+                device const float* xp = ((m0 + ar) < p.batch_m) ? (x + ulong(m0 + ar) * ulong(p.in_dim)) : nullptr;
+                for (uint j = 0; j < 8u; ++j)
+                    sad[j] = (xp && (k0 + col8 + j) < p.in_dim) ? half(clamp(xp[k0 + col8 + j], -65504.0f, 65504.0f)) : half(0.0h);
+            }
+        }
+        // Single-pass 32-row x 4-lane weight dequantization reused across all 64 M rows!
+        threadgroup half* sbd = sb + r32 * 36u;
+        if ((n0 + r32) < p.out_dim) {
+            dequant_row32_4lanes(w_raw + p.w_off + ulong(n0 + r32) * rs, k0, p.in_dim, sl, sbd);
+        } else {
+            *reinterpret_cast<threadgroup half4*>(sbd + col8)      = half4(0.0h);
+            *reinterpret_cast<threadgroup half4*>(sbd + col8 + 4u) = half4(0.0h);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint kk = 0; kk < 32u; kk += 8u) {
+            simdgroup_half8x8 a0, a1, b0, b1, b2, b3;
+            simdgroup_load(a0, sa + (sg_m + 0u) * 36u + kk, 36, ulong2(0), false);
+            simdgroup_load(a1, sa + (sg_m + 8u) * 36u + kk, 36, ulong2(0), false);
+            simdgroup_load(b0, sb + 0u  * 36u + kk, 36, ulong2(0), true);
+            simdgroup_load(b1, sb + 8u  * 36u + kk, 36, ulong2(0), true);
+            simdgroup_load(b2, sb + 16u * 36u + kk, 36, ulong2(0), true);
+            simdgroup_load(b3, sb + 24u * 36u + kk, 36, ulong2(0), true);
+            simdgroup_multiply_accumulate(c00, a0, b0, c00);
+            simdgroup_multiply_accumulate(c01, a0, b1, c01);
+            simdgroup_multiply_accumulate(c02, a0, b2, c02);
+            simdgroup_multiply_accumulate(c03, a0, b3, c03);
+            simdgroup_multiply_accumulate(c10, a1, b0, c10);
+            simdgroup_multiply_accumulate(c11, a1, b1, c11);
+            simdgroup_multiply_accumulate(c12, a1, b2, c12);
+            simdgroup_multiply_accumulate(c13, a1, b3, c13);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (p.mode == 0u && p.scale == 1.0f && (m0 + 64u) <= p.batch_m && (n0 + 32u) <= p.out_dim) {
+        simdgroup_store(c00, y + ulong(m0 + sg_m + 0u) * ulong(p.out_dim) + ulong(n0 + 0u),  p.out_dim);
+        simdgroup_store(c01, y + ulong(m0 + sg_m + 0u) * ulong(p.out_dim) + ulong(n0 + 8u),  p.out_dim);
+        simdgroup_store(c02, y + ulong(m0 + sg_m + 0u) * ulong(p.out_dim) + ulong(n0 + 16u), p.out_dim);
+        simdgroup_store(c03, y + ulong(m0 + sg_m + 0u) * ulong(p.out_dim) + ulong(n0 + 24u), p.out_dim);
+        simdgroup_store(c10, y + ulong(m0 + sg_m + 8u) * ulong(p.out_dim) + ulong(n0 + 0u),  p.out_dim);
+        simdgroup_store(c11, y + ulong(m0 + sg_m + 8u) * ulong(p.out_dim) + ulong(n0 + 8u),  p.out_dim);
+        simdgroup_store(c12, y + ulong(m0 + sg_m + 8u) * ulong(p.out_dim) + ulong(n0 + 16u), p.out_dim);
+        simdgroup_store(c13, y + ulong(m0 + sg_m + 8u) * ulong(p.out_dim) + ulong(n0 + 24u), p.out_dim);
+    } else {
+        threadgroup float* sc_sg = reinterpret_cast<threadgroup float*>(sa) + sgitg * 64u;
+        simdgroup_float8x8 cs[8] = { c00, c01, c02, c03, c10, c11, c12, c13 };
+        for (uint t = 0; t < 8u; ++t) {
+            simdgroup_store(cs[t], sc_sg, 8);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint idx = tiisg; idx < 64u; idx += 32u) {
+                const uint gm = m0 + sg_m + (t >> 2) * 8u + (idx >> 3);
+                const uint gn = n0 + (t & 3u) * 8u + (idx & 7u);
+                if (gm < p.batch_m && gn < p.out_dim) store_mv_out(y, w_raw, p, gm, gn, sc_sg[idx]);
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+
 // ============================================================================
 // 3. FUSED ON-GPU TRANSFORMER + HYBRID RECURRENT PRIMITIVES
 // ============================================================================
@@ -2198,7 +2296,7 @@ inline void apply_rope_hbuf(
 kernel void prt_qk_norm_rope_kv(
     device const float* q_src [[buffer(0)]],
     device float* q_dst       [[buffer(1)]],
-    device const float* k_src [[buffer(2)]],
+    device float* k_src       [[buffer(2)]],
     device const float* v_src [[buffer(3)]],
     device const uchar* w_raw [[buffer(4)]],
     device const int* pos_4d  [[buffer(5)]],
@@ -2242,7 +2340,7 @@ kernel void prt_qk_norm_rope_kv(
         for (uint c = 0u; c < bph; ++c) qd[c * 32u + tiisg] = reg[c];
     } else if (hid < p.nh + p.nkv) {
         const uint kh = hid - p.nh;
-        device const float* ks = k_src + (ulong(m) * ulong(p.nkv) + ulong(kh)) * ulong(hd);
+        device float* ks = k_src + (ulong(m) * ulong(p.nkv) + ulong(kh)) * ulong(hd);
         float ss = 0.0f;
         for (uint i = tiisg; i < hd; i += 32u) {
             const float v = ks[i];
@@ -2258,6 +2356,10 @@ kernel void prt_qk_norm_rope_kv(
         apply_rope_hbuf(hbuf, pos_4d, p, m, tiisg);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint c = 0u; c < bph; ++c) reg[c] = hbuf[c * 32u + tiisg];
+        // Flag bit8 (256u): export post-knorm, post-RoPE unrotated FP32 K in-place for lossless FP16 Two-Zone Hot-Ring!
+        if ((p.flags & 256u) != 0u) {
+            for (uint c = 0u; c < bph; ++c) ks[c * 32u + tiisg] = reg[c];
+        }
         if (k_mode == 2u) turbo3_rht_regs_32(reg, bph, hd, false, tiisg);
         quant_write_kv_head_regs(reg, kv_mmap, p.k_layer_off, p.start_pos + m, p.nkv, kh, bph, k_mode, tiisg);
     } else if (hid < p.nh + 2u * p.nkv) {
@@ -2547,6 +2649,452 @@ kernel void prt_gqa_flash_prefill(
             turbo3_rht_regs_32(acc, bph, hd, true, tiisg);
         }
         for (uint c = 0; c < bph; ++c) oh[c * 32u + tiisg] = acc[c];
+    }
+}
+
+// ============================================================================
+// 3A-2. TWO-ZONE LOSSLESS FP16 HOT-RING + PINNED SPANS + MIT QUEST BOUNDING-BOX
+//       SPARSE FAR-ZONE TURBO3 GQA (EXACT DISJOINT ONLINE-SOFTMAX LSE MERGE)
+// ============================================================================
+
+inline ushort fp32_to_fp16_floor_msl(float v) {
+    const half hh = half(v);
+    ushort u = as_type<ushort>(hh);
+    if (float(hh) > v) {
+        if ((u & 0x7FFFu) == 0u) u = 0x8001u;
+        else if ((u & 0x8000u) != 0u) ++u;
+        else --u;
+    }
+    return u;
+}
+
+inline ushort fp32_to_fp16_ceil_msl(float v) {
+    const half hh = half(v);
+    ushort u = as_type<ushort>(hh);
+    if (float(hh) < v) {
+        if ((u & 0x7FFFu) == 0u) u = 0x0001u;
+        else if ((u & 0x8000u) != 0u) --u;
+        else ++u;
+    }
+    return u;
+}
+
+struct TwoZoneWriteParams {
+    ulong k_layer_off;
+    ulong hot_k_layer_off;
+    ulong hot_v_layer_off;
+    ulong pin_k_layer_off;
+    ulong pin_v_layer_off;
+    ulong pos_to_pin_off;
+    ulong quest_layer_off;
+    uint  batch_m;
+    uint  start_pos;
+    uint  n_kv_heads;
+    uint  head_dim;
+    uint  hot_ring_cap;
+    uint  first_page;
+    uint  num_pages;
+};
+
+// Writes lossless post-RoPE unrotated FP16 K/V to Hot-Ring + Pinned Pool (race-free on M > hot_ring_cap!)
+kernel void prt_2zone_hot_fp16_store(
+    device const float* k_unrot    [[buffer(0)]],
+    device const float* v_unrot    [[buffer(1)]],
+    device uchar*       hot_mmap   [[buffer(2)]],
+    constant TwoZoneWriteParams& p [[buffer(3)]],
+    uint3 tgid                     [[threadgroup_position_in_grid]],
+    uint  tiisg                    [[thread_index_in_simdgroup]]
+) {
+    const uint kh = tgid.x;
+    const uint m  = tgid.y;
+    if (kh >= p.n_kv_heads || m >= p.batch_m) return;
+
+    const uint pos     = p.start_pos + m;
+    const uint end_pos = p.start_pos + p.batch_m;
+    const uint hd      = p.head_dim;
+    const ulong src_off = (ulong(m) * ulong(p.n_kv_heads) + ulong(kh)) * ulong(hd);
+    device const float* ks = k_unrot + src_off;
+    device const float* vs = v_unrot + src_off;
+
+    device const short* pin_map = reinterpret_cast<device const short*>(hot_mmap + p.pos_to_pin_off);
+    const short pslot = pin_map[pos];
+
+    // Only the trailing `hot_ring_cap` positions write to the modulo ring (zero write-after-write race when M > 2W!)
+    if (p.hot_ring_cap > 0u && (pos + p.hot_ring_cap) >= end_pos) {
+        const uint rslot = pos % p.hot_ring_cap;
+        const ulong dst_el = (ulong(rslot) * ulong(p.n_kv_heads) + ulong(kh)) * ulong(hd);
+        device half* kr = reinterpret_cast<device half*>(hot_mmap + p.hot_k_layer_off) + dst_el;
+        device half* vr = reinterpret_cast<device half*>(hot_mmap + p.hot_v_layer_off) + dst_el;
+        for (uint d = tiisg; d < hd; d += 32u) {
+            kr[d] = half(ks[d]);
+            vr[d] = half(vs[d]);
+        }
+    }
+    if (pslot >= 0) {
+        const ulong pin_el = (ulong(uint(pslot)) * ulong(p.n_kv_heads) + ulong(kh)) * ulong(hd);
+        device half* kp = reinterpret_cast<device half*>(hot_mmap + p.pin_k_layer_off) + pin_el;
+        device half* vp = reinterpret_cast<device half*>(hot_mmap + p.pin_v_layer_off) + pin_el;
+        for (uint d = tiisg; d < hd; d += 32u) {
+            kp[d] = half(ks[d]);
+            vp[d] = half(vs[d]);
+        }
+    }
+}
+
+// Recomputes exact outward-rounded FP16 [k_min, k_max] Quest bounding boxes for touched 16-token pages
+kernel void prt_quest_update_pages(
+    device const uchar* kv_mmap    [[buffer(0)]],
+    device uchar*       quest_mmap [[buffer(1)]],
+    constant TwoZoneWriteParams& p [[buffer(2)]],
+    uint3 tgid                     [[threadgroup_position_in_grid]],
+    uint  tiisg                    [[thread_index_in_simdgroup]]
+) {
+    if (tgid.x >= p.num_pages || tgid.y >= p.n_kv_heads) return;
+    const uint page_id = p.first_page + tgid.x;
+    const uint kv_h    = tgid.y;
+    const uint hd      = p.head_dim;
+    const uint bph     = hd >> 5;
+    const uint t_begin = page_id << 4;
+    const uint t_end   = min(t_begin + 16u, p.start_pos + p.batch_m);
+    if (t_begin >= t_end) return;
+
+    device const uchar* kl = kv_mmap + p.k_layer_off;
+    float fmin[8];
+    float fmax[8];
+    for (uint c = 0; c < bph; ++c) {
+        fmin[c] =  3.402823466e+38f;
+        fmax[c] = -3.402823466e+38f;
+    }
+    for (uint t = t_begin; t < t_end; ++t) {
+        const ulong base_blk = (ulong(t) * ulong(p.n_kv_heads) + ulong(kv_h)) * ulong(bph);
+        for (uint c = 0; c < bph; ++c) {
+            const float v = turbo3_unpack_elem(kl + (base_blk + ulong(c)) * 14ul, tiisg);
+            fmin[c] = min(fmin[c], v);
+            fmax[c] = max(fmax[c], v);
+        }
+    }
+    device ushort* qbase = reinterpret_cast<device ushort*>(quest_mmap + p.quest_layer_off) +
+                           ((ulong(page_id) * ulong(p.n_kv_heads) + ulong(kv_h)) * 2ul) * ulong(hd);
+    device ushort* kmin = qbase;
+    device ushort* kmax = qbase + hd;
+    for (uint c = 0; c < bph; ++c) {
+        const uint d = c * 32u + tiisg;
+        kmin[d] = fp32_to_fp16_floor_msl(fmin[c]);
+        kmax[d] = fp32_to_fp16_ceil_msl(fmax[c]);
+    }
+}
+
+struct Gqa2ZoneParams {
+    ulong k_layer_off;
+    ulong v_layer_off;
+    ulong hot_k_layer_off;
+    ulong hot_v_layer_off;
+    ulong pin_k_layer_off;
+    ulong pin_v_layer_off;
+    ulong pos_to_pin_off;
+    ulong quest_layer_off;
+    uint  batch_m;
+    uint  start_pos;
+    uint  n_heads;
+    uint  n_kv_heads;
+    uint  head_dim;
+    uint  hot_window;
+    uint  hot_ring_cap;
+    uint  hot_valid_floor;
+    uint  hot_max_written_end;
+    uint  quest_far_page_budget;
+    float scale;
+    uint  _pad0;
+};
+
+kernel void prt_gqa_2zone_attn(
+    device const float* q_buf      [[buffer(0)]],
+    device const uchar* kv_mmap    [[buffer(1)]],
+    device const uchar* hot_mmap   [[buffer(2)]],
+    device const uchar* quest_mmap [[buffer(3)]],
+    device float*       attn_out   [[buffer(4)]],
+    constant Gqa2ZoneParams& p     [[buffer(5)]],
+    threadgroup float*  sg_acc     [[threadgroup(0)]], // 8 * hd floats
+    uint3 tgid                     [[threadgroup_position_in_grid]],
+    uint  tid                      [[thread_index_in_threadgroup]],
+    uint  tiisg                    [[thread_index_in_simdgroup]],
+    uint  sgitg                    [[simdgroup_index_in_threadgroup]]
+) {
+    const uint h = tgid.x;
+    const uint m = tgid.y;
+    if (h >= p.n_heads || m >= p.batch_m) return;
+
+    const uint q_pos      = p.start_pos + m;
+    const uint causal_len = q_pos + 1u;
+    const uint kv_h       = h / (p.n_heads / p.n_kv_heads);
+    const uint hd         = (ATTN_HD > 0u) ? ATTN_HD : p.head_dim;
+    const uint bph        = hd >> 5;
+    constexpr float kLog2E = 1.4426950408889634f;
+
+    device const float* qh = q_buf + (ulong(m) * ulong(p.n_heads) + ulong(h)) * ulong(hd);
+    float q_rot[8];
+    float q_raw[8];
+    float acc_raw[8];
+    float acc_rot[8];
+    for (uint c = 0; c < bph; ++c) {
+        const float qv = qh[c * 32u + tiisg] * p.scale;
+        q_rot[c]   = qv;
+        q_raw[c]   = qv;
+        acc_raw[c] = 0.0f;
+        acc_rot[c] = 0.0f;
+    }
+    // Recover exact unrotated query in registers for lossless FP16 Zone-1 dot products!
+    turbo3_rht_regs_32(q_raw, bph, hd, true, tiisg);
+
+    const uint win_start = (causal_len > p.hot_window) ? (causal_len - p.hot_window) : 0u;
+    const uint hot_start = max(win_start, p.hot_valid_floor);
+    const uint far_limit = (p.hot_max_written_end >= causal_len) ? min(causal_len, hot_start) : causal_len;
+    const uint n_cand_pages = min(8192u, (far_limit + 15u) >> 4);
+
+    device const short* pin_map = reinterpret_cast<device const short*>(hot_mmap + p.pos_to_pin_off);
+    device const half*  hot_k   = reinterpret_cast<device const half*>(hot_mmap + p.hot_k_layer_off);
+    device const half*  hot_v   = reinterpret_cast<device const half*>(hot_mmap + p.hot_v_layer_off);
+    device const half*  pin_k   = reinterpret_cast<device const half*>(hot_mmap + p.pin_k_layer_off);
+    device const half*  pin_v   = reinterpret_cast<device const half*>(hot_mmap + p.pin_v_layer_off);
+    device const uchar* kl      = kv_mmap + p.k_layer_off;
+    device const uchar* vl      = kv_mmap + p.v_layer_off;
+
+    threadgroup uint        pg_valid_bits[256]; // 1 KB bitset covering up to 8,192 pages (128K context!)
+    threadgroup uint        pg_cache[2048];     // 8 KB L1 SRAM cache for fast single-read radix select
+    threadgroup atomic_uint hist[256];
+    threadgroup uint        sg_tmp[8];
+    threadgroup uint        s_n_far_pages;
+    threadgroup uint        s_match;
+    threadgroup uint        s_mask;
+    threadgroup uint        s_rem;
+
+    bool use_quest_mask = false;
+    if (p.quest_far_page_budget > 0u && n_cand_pages > p.quest_far_page_budget) {
+        const uint n_words = (n_cand_pages + 31u) >> 5;
+        uint mask_w = 0u;
+        if (tid < n_words) {
+            const uint p0 = tid << 5;
+            for (uint bit = 0u; bit < 32u; ++bit) {
+                const uint pid = p0 + bit;
+                if (pid >= n_cand_pages) break;
+                const uint tb = pid << 4;
+                const uint te = min(tb + 16u, far_limit);
+                bool has_z2 = false;
+                for (uint t = tb; t < te; ++t) {
+                    if (pin_map[t] < 0 && !(t >= hot_start && t < p.hot_max_written_end)) {
+                        has_z2 = true;
+                        break;
+                    }
+                }
+                if (has_z2) mask_w |= (1u << bit);
+            }
+        }
+        pg_valid_bits[tid] = mask_w;
+        const uint sg_cnt = simd_sum(uint(popcount(mask_w)));
+        if (tiisg == 0u) sg_tmp[sgitg] = sg_cnt;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            uint tot = 0u;
+            for (uint k = 0u; k < 8u; ++k) tot += sg_tmp[k];
+            s_n_far_pages = tot;
+            s_match = 0u;
+            s_mask  = 0u;
+            s_rem   = p.quest_far_page_budget;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (s_n_far_pages > p.quest_far_page_budget) {
+            device const half* q_layer = reinterpret_cast<device const half*>(quest_mmap + p.quest_layer_off);
+            auto eval_page_key = [&](uint pid) -> uint {
+                device const half* kmin = q_layer + ((ulong(pid) * ulong(p.n_kv_heads) + ulong(kv_h)) * 2ul) * ulong(hd);
+                device const half* kmax = kmin + hd;
+                float ub_loc = 0.0f;
+                for (uint c = 0; c < bph; ++c) {
+                    const uint d = c * 32u + tiisg;
+                    const float qv = q_rot[c];
+                    ub_loc += max(qv * float(kmin[d]), qv * float(kmax[d]));
+                }
+                const float ub = simd_sum(ub_loc);
+                const uint u = as_type<uint>(ub);
+                return ((u & 0x80000000u) != 0u) ? (~u) : (u | 0x80000000u);
+            };
+
+            const uint cached_lim = min(n_cand_pages, 2048u);
+            for (uint pid = sgitg; pid < cached_lim; pid += 8u) {
+                if (((pg_valid_bits[pid >> 5] >> (pid & 31u)) & 1u) != 0u) {
+                    const uint k = eval_page_key(pid);
+                    if (tiisg == 0u) pg_cache[pid] = k;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (int shift = 24; shift >= 0; shift -= 8) {
+                atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                const uint cmask = s_mask, cmatch = s_match;
+                for (uint pid = tid; pid < cached_lim; pid += 256u) {
+                    if (((pg_valid_bits[pid >> 5] >> (pid & 31u)) & 1u) != 0u) {
+                        const uint bv = pg_cache[pid];
+                        if ((bv & cmask) == cmatch) {
+                            atomic_fetch_add_explicit(&hist[(bv >> uint(shift)) & 0xFFu], 1u, memory_order_relaxed);
+                        }
+                    }
+                }
+                for (uint pid = 2048u + sgitg; pid < n_cand_pages; pid += 8u) {
+                    if (((pg_valid_bits[pid >> 5] >> (pid & 31u)) & 1u) != 0u) {
+                        const uint bv = eval_page_key(pid);
+                        if (tiisg == 0u && (bv & cmask) == cmatch) {
+                            atomic_fetch_add_explicit(&hist[(bv >> uint(shift)) & 0xFFu], 1u, memory_order_relaxed);
+                        }
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (tid == 0u) {
+                    uint acc = 0u, b_cut = 0u;
+                    for (int b = 255; b >= 0; --b) {
+                        const uint c = atomic_load_explicit(&hist[b], memory_order_relaxed);
+                        if (acc + c >= s_rem) { b_cut = uint(b); break; }
+                        acc += c;
+                    }
+                    s_rem   -= acc;
+                    s_match |= (b_cut << uint(shift));
+                    s_mask  |= (0xFFu << uint(shift));
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+
+            // Mark surviving top `quest_far_page_budget` pages in ascending `pid` order (2048-page SRAM windows)
+            const uint threshold = s_match;
+            threadgroup uint s_eq_taken;
+            if (tid == 0u) s_eq_taken = 0u;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (uint base_p = 0u; base_p < n_cand_pages; base_p += 2048u) {
+                const uint end_p = min(base_p + 2048u, n_cand_pages);
+                if (base_p >= 2048u) {
+                    for (uint pid = base_p + sgitg; pid < end_p; pid += 8u) {
+                        if (((pg_valid_bits[pid >> 5] >> (pid & 31u)) & 1u) != 0u) {
+                            const uint k = eval_page_key(pid);
+                            if (tiisg == 0u) pg_cache[pid - base_p] = k;
+                        }
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+                if (tid == 0u) {
+                    uint eq_t = s_eq_taken;
+                    const uint eq_b = s_rem;
+                    const uint w_beg = base_p >> 5;
+                    const uint w_end = (end_p + 31u) >> 5;
+                    for (uint w = w_beg; w < w_end; ++w) {
+                        const uint old_m = pg_valid_bits[w];
+                        if (old_m == 0u) continue;
+                        uint new_m = 0u;
+                        for (uint bit = 0u; bit < 32u; ++bit) {
+                            if (((old_m >> bit) & 1u) == 0u) continue;
+                            const uint pid = (w << 5) + bit;
+                            if (pid < base_p || pid >= end_p) continue;
+                            const uint bv = pg_cache[pid - base_p];
+                            if (bv > threshold || (bv == threshold && eq_t < eq_b)) {
+                                if (bv == threshold) ++eq_t;
+                                new_m |= (1u << bit);
+                            }
+                        }
+                        pg_valid_bits[w] = new_m;
+                    }
+                    s_eq_taken = eq_t;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            use_quest_mask = true;
+        }
+    }
+
+    float m_i = -1e30f;
+    float l_i = 0.0f;
+    for (uint pos = sgitg; pos < causal_len; pos += 8u) {
+        const short pslot = pin_map[pos];
+        const bool in_z1  = (pslot >= 0) || (pos >= hot_start && pos < p.hot_max_written_end);
+        if (in_z1) {
+            const ulong row_el = (pslot >= 0)
+                ? ((ulong(uint(pslot)) * ulong(p.n_kv_heads) + ulong(kv_h)) * ulong(hd))
+                : ((ulong(pos % p.hot_ring_cap) * ulong(p.n_kv_heads) + ulong(kv_h)) * ulong(hd));
+            device const half* kp = ((pslot >= 0) ? pin_k : hot_k) + row_el;
+            device const half* vp = ((pslot >= 0) ? pin_v : hot_v) + row_el;
+            float dot_local = 0.0f;
+            for (uint c = 0; c < bph; ++c) {
+                dot_local = fma(q_raw[c], float(kp[c * 32u + tiisg]), dot_local);
+            }
+            const float score = simd_sum(dot_local);
+            const float m_new = max(m_i, score);
+            const float alpha = fast::exp2((m_i - m_new) * kLog2E);
+            const float w     = fast::exp2((score - m_new) * kLog2E);
+            l_i = fma(l_i, alpha, w);
+            m_i = m_new;
+            for (uint c = 0; c < bph; ++c) {
+                acc_raw[c] = fma(acc_raw[c], alpha, w * float(vp[c * 32u + tiisg]));
+                acc_rot[c] *= alpha;
+            }
+        } else {
+            if (use_quest_mask && ((pg_valid_bits[pos >> 9] & (1u << ((pos >> 4) & 31u))) == 0u)) {
+                continue;
+            }
+            const ulong base_blk = (ulong(pos) * ulong(p.n_kv_heads) + ulong(kv_h)) * ulong(bph);
+            float dot_local = 0.0f;
+            for (uint c = 0; c < bph; ++c) {
+                dot_local = fma(q_rot[c], turbo3_unpack_elem(kl + (base_blk + ulong(c)) * 14ul, tiisg), dot_local);
+            }
+            const float score = simd_sum(dot_local);
+            const float m_new = max(m_i, score);
+            const float alpha = fast::exp2((m_i - m_new) * kLog2E);
+            const float w     = fast::exp2((score - m_new) * kLog2E);
+            l_i = fma(l_i, alpha, w);
+            m_i = m_new;
+            for (uint c = 0; c < bph; ++c) {
+                acc_raw[c] *= alpha;
+                acc_rot[c] = fma(acc_rot[c], alpha, w * turbo3_unpack_elem(vl + (base_blk + ulong(c)) * 14ul, tiisg));
+            }
+        }
+    }
+
+    threadgroup float sg_m[8];
+    threadgroup float sg_l[8];
+    if (tiisg == 0u) { sg_m[sgitg] = m_i; sg_l[sgitg] = l_i; }
+    for (uint c = 0; c < bph; ++c) sg_acc[sgitg * hd + c * 32u + tiisg] = acc_rot[c];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float w_sg[8];
+    float inv_l = 0.0f;
+    float rot_out[8];
+    if (sgitg == 0u) {
+        float gm = sg_m[0];
+        for (uint k = 1u; k < 8u; ++k) gm = max(gm, sg_m[k]);
+        float sum_l = 0.0f;
+        for (uint k = 0u; k < 8u; ++k) {
+            w_sg[k] = (sg_l[k] > 0.0f) ? fast::exp2((sg_m[k] - gm) * kLog2E) : 0.0f;
+            sum_l = fma(w_sg[k], sg_l[k], sum_l);
+        }
+        inv_l = 1.0f / max(1e-30f, sum_l);
+        for (uint c = 0; c < bph; ++c) {
+            const uint idx = c * 32u + tiisg;
+            float sum_v = 0.0f;
+            for (uint k = 0u; k < 8u; ++k) sum_v = fma(w_sg[k], sg_acc[k * hd + idx], sum_v);
+            rot_out[c] = sum_v * inv_l;
+        }
+        turbo3_rht_regs_32(rot_out, bph, hd, true, tiisg);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint c = 0; c < bph; ++c) sg_acc[sgitg * hd + c * 32u + tiisg] = acc_raw[c];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sgitg == 0u) {
+        device float* out_h = attn_out + (ulong(m) * ulong(p.n_heads) + ulong(h)) * ulong(hd);
+        for (uint c = 0; c < bph; ++c) {
+            const uint idx = c * 32u + tiisg;
+            float sum_v = 0.0f;
+            for (uint k = 0u; k < 8u; ++k) sum_v = fma(w_sg[k], sg_acc[k * hd + idx], sum_v);
+            out_h[idx] = fma(sum_v, inv_l, rot_out[c]);
+        }
     }
 }
 
