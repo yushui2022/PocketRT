@@ -1220,7 +1220,8 @@ public:
             pipe_add_ == VK_NULL_HANDLE || pipe_kv_write_ == VK_NULL_HANDLE) {
             return false;
         }
-        if (desc.kv_quant == PRT_KV_QUANT_TURBO3 || desc.kv_quant == PRT_KV_QUANT_K8V3) return false;
+        if (desc.kv_quant == PRT_KV_QUANT_TURBO3 || desc.kv_quant == PRT_KV_QUANT_K8V3 ||
+            desc.kv_quant == PRT_KV_QUANT_TURBO3_2ZONE) return false;
         if (desc.rope_dims > desc.head_dim || (desc.rope_dims & 1u) != 0u) return false;
         if (desc.kv_is_q4 && (pipe_kv_write_q4_ == VK_NULL_HANDLE || pipe_gqa_sg_ == VK_NULL_HANDLE || desc.head_dim > 256u)) {
             return false;

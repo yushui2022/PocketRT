@@ -525,9 +525,10 @@ void handle_client(int fd, ServerState& st) {
             max_ctx = prt_session_max_context_tokens(st.session);
             kvq = prt_session_kv_quant(st.session);
         }
-        const char* kv_str = (kvq == PRT_KV_QUANT_K8V3)   ? "K8V3"
-                           : (kvq == PRT_KV_QUANT_TURBO3) ? "Turbo3"
-                           : (kvq == PRT_KV_QUANT_Q4_0)   ? "Q4_0" : "Q8_0";
+        const char* kv_str = (kvq == PRT_KV_QUANT_TURBO3_2ZONE) ? "Turbo3_2Zone"
+                           : (kvq == PRT_KV_QUANT_K8V3)         ? "K8V3"
+                           : (kvq == PRT_KV_QUANT_TURBO3)       ? "Turbo3"
+                           : (kvq == PRT_KV_QUANT_Q4_0)         ? "Q4_0" : "Q8_0";
         char body[512];
         std::snprintf(
             body, sizeof(body),
@@ -871,6 +872,7 @@ int main(int argc, char** argv) {
             if (v == "q8" || v == "Q8_0") kv_quant = PRT_KV_QUANT_Q8_0;
             else if (v == "q4" || v == "Q4_0") kv_quant = PRT_KV_QUANT_Q4_0;
             else if (v == "t3" || v == "T3" || v == "turbo3" || v == "TURBO3") kv_quant = PRT_KV_QUANT_TURBO3;
+            else if (v == "t3_2z" || v == "turbo3_2zone" || v == "TURBO3_2ZONE") kv_quant = PRT_KV_QUANT_TURBO3_2ZONE;
             else if (v == "k8v3" || v == "K8V3") kv_quant = PRT_KV_QUANT_K8V3;
             else kv_quant = PRT_KV_QUANT_AUTO;
         } else if (a == "--backend") {
@@ -956,9 +958,10 @@ int main(int argc, char** argv) {
     std::signal(SIGPIPE, SIG_IGN);
 
     const prt_kv_quant_t active_kv = prt_session_kv_quant(st.session);
-    const char* kv_name = (active_kv == PRT_KV_QUANT_K8V3)   ? "K8V3"
-                        : (active_kv == PRT_KV_QUANT_TURBO3) ? "Turbo3"
-                        : (active_kv == PRT_KV_QUANT_Q4_0)   ? "Q4_0" : "Q8_0";
+    const char* kv_name = (active_kv == PRT_KV_QUANT_TURBO3_2ZONE) ? "Turbo3_2Zone"
+                        : (active_kv == PRT_KV_QUANT_K8V3)         ? "K8V3"
+                        : (active_kv == PRT_KV_QUANT_TURBO3)       ? "Turbo3"
+                        : (active_kv == PRT_KV_QUANT_Q4_0)         ? "Q4_0" : "Q8_0";
     std::printf(
         "PocketRT Serve v%s listening on http://%s:%d\n"
         "  Model   : %s (loaded in %.0f ms | mmap %.1f MB | Dirty %.1f MB)\n"

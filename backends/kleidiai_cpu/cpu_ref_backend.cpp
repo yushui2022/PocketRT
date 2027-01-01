@@ -1,5 +1,6 @@
 #include "../../core/internal/backend_iface.hpp"
 #include "../../core/runtime/memory_budget.hpp"
+#include "../../core/runtime/lastkv_ops.hpp"
 
 #include <cmath>
 #include <cstring>
@@ -375,6 +376,14 @@ public:
         QuantizedKVCache& kv_cache,
         StaticArena& scratch
     ) override {
+        if (kv_cache.is_turbo3_2zone_kv()) {
+            gqa_attention_2zone_hot_fp16_turbo3(
+                layer_idx, q, k_new, v_new, attn_out,
+                batch_m, start_pos, n_heads, n_kv_heads, head_dim,
+                scale, kv_cache, scratch, false
+            );
+            return;
+        }
         kv_cache.write_kv_batch(layer_idx, start_pos, batch_m, k_new, v_new);
 
         StaticArena::Scope scope(scratch);

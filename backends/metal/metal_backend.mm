@@ -322,6 +322,7 @@ public:
             return false;
         }
         if (desc.hybrid_lfm2 && desc.ssm_conv_kernel > 5u) return false;
+        if (desc.kv_quant == PRT_KV_QUANT_TURBO3_2ZONE) return false;
         if (desc.is_moe && (desc.n_experts == 0 || desc.n_experts > 512u || desc.n_experts_used == 0 || desc.n_experts_used > 16u)) {
             return false;
         }
@@ -703,6 +704,7 @@ public:
     bool forward_llm_unified_graph(const LlmGraphRunParams& rp) override {
         if (!graph_ready_ || !is_foreground_.load(std::memory_order_relaxed)) return false;
         if (!rp.kv_cache || !rp.input_embeds || rp.batch_m == 0 || rp.batch_m > graph_max_m_) return false;
+        if (rp.kv_cache->is_turbo3_2zone_kv() || rp.kv_cache->has_hot_ring()) return false;
         if (rp.compute_all_logits && rp.batch_m > 4u) return false;
 
         std::lock_guard<std::mutex> lk(gpu_mu_);
@@ -1739,6 +1741,7 @@ public:
         if (!mp.kv_cache || !mp.tok_embeds || !mp.h_in || mp.batch_m == 0 || mp.batch_m > graph_max_m_) {
             return false;
         }
+        if (mp.kv_cache->is_turbo3_2zone_kv() || mp.kv_cache->has_hot_ring()) return false;
         std::lock_guard<std::mutex> lk(gpu_mu_);
         id<MTLBuffer> kv_buf = bind_nocopy_cached(mp.kv_cache->raw_kv_mmap_base(), mp.kv_cache->raw_kv_total_bytes());
         if (!kv_buf) return false;

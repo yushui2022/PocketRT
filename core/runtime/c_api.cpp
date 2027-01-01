@@ -523,6 +523,23 @@ prt_status_t prt_session_pin_system_prefix(
     return session->impl->pin_system_prefix(system_prompt_utf8);
 }
 
+prt_status_t prt_session_pin_span(
+    prt_session_t* session,
+    uint32_t start_token,
+    uint32_t end_token
+) {
+    if (!session || !session->impl) return PRT_ERR_INVALID_ARGUMENT;
+    return session->impl->pin_span(start_token, end_token);
+}
+
+void prt_session_clear_pinned_spans(prt_session_t* session) {
+    if (session && session->impl) session->impl->clear_pinned_spans();
+}
+
+uint32_t prt_session_pinned_span_count(const prt_session_t* session) {
+    return (session && session->impl) ? session->impl->pinned_span_count() : 0u;
+}
+
 prt_status_t prt_session_save_kv_snapshot(
     const prt_session_t* session,
     const char* snapshot_path

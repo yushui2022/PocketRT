@@ -15,7 +15,7 @@ namespace pocketrt {
 namespace {
 
 constexpr uint32_t kKvSnapMagic   = 0x53564B50u; // "PKVS"
-constexpr uint32_t kKvSnapVersion = 2u;
+constexpr uint32_t kKvSnapVersion = 3u;
 
 #pragma pack(push, 1)
 struct KvSnapHeader {
@@ -49,6 +49,16 @@ struct KvSnapHeader {
     uint32_t qsa_kpool;
     uint32_t qsa_raw_tokens;
     uint32_t qsa_pool_count;
+    uint32_t num_pinned_spans;
+    uint32_t hot_window;
+    uint32_t hot_ring_cap;
+    uint32_t pinned_fp16_cap;
+    uint32_t pinned_fp16_used;
+    uint32_t hot_valid_floor;
+    uint32_t hot_max_written_end;
+    uint32_t hot_ckpt_end;
+    uint32_t hot_ckpt_len;
+    uint64_t hot_payload_bytes;
     uint64_t payload_bytes;
     uint64_t payload_fnv64;
 };
@@ -139,6 +149,16 @@ prt_status_t SessionImpl::save_kv_snapshot(const char* snapshot_path) const {
     hdr.qsa_kpool      = kv_cache_.qsa_kpool();
     hdr.qsa_raw_tokens = (hdr.qsa_num_layers > 0) ? hdr.cur_len : 0u;
     hdr.qsa_pool_count = (hdr.qsa_num_layers > 0 && hdr.qsa_kpool > 0) ? (hdr.cur_len / hdr.qsa_kpool) : 0u;
+    hdr.num_pinned_spans    = kv_cache_.pinned_span_count();
+    hdr.hot_window          = kv_cache_.hot_window_tokens();
+    hdr.hot_ring_cap        = kv_cache_.hot_ring_capacity();
+    hdr.pinned_fp16_cap     = kv_cache_.pinned_fp16_capacity();
+    hdr.pinned_fp16_used    = kv_cache_.pinned_fp16_used();
+    hdr.hot_valid_floor     = kv_cache_.hot_valid_floor();
+    hdr.hot_max_written_end = kv_cache_.hot_max_written_end();
+    hdr.hot_ckpt_end        = kv_cache_.hot_ckpt_end();
+    hdr.hot_ckpt_len        = kv_cache_.hot_ckpt_len();
+    hdr.hot_payload_bytes   = kv_cache_.has_hot_ring() ? kv_cache_.raw_hot_payload_bytes() : 0ULL;
 
     const size_t k_layer_stride = kv_cache_.raw_kv_layer_stride_bytes();
     const size_t v_layer_stride = kv_cache_.raw_v_layer_stride_bytes();
@@ -187,6 +207,12 @@ prt_status_t SessionImpl::save_kv_snapshot(const char* snapshot_path) const {
     if (hdr.cached_tokens_count > 0) {
         hash_chunk(cached_tokens_.data(), static_cast<size_t>(hdr.cached_tokens_count) * sizeof(uint32_t));
     }
+    if (hdr.num_pinned_spans > 0) {
+        hash_chunk(kv_cache_.pinned_spans(), static_cast<size_t>(hdr.num_pinned_spans) * sizeof(QuantizedKVCache::PinnedSpan));
+    }
+    if (hdr.hot_payload_bytes > 0 && kv_cache_.raw_hot_mmap_base()) {
+        hash_chunk(kv_cache_.raw_hot_mmap_base(), static_cast<size_t>(hdr.hot_payload_bytes));
+    }
     hdr.payload_bytes = total_payload;
     hdr.payload_fnv64 = fnv;
 
@@ -231,6 +257,12 @@ prt_status_t SessionImpl::save_kv_snapshot(const char* snapshot_path) const {
     }
     if (hdr.cached_tokens_count > 0) {
         write_chunk(cached_tokens_.data(), static_cast<size_t>(hdr.cached_tokens_count) * sizeof(uint32_t));
+    }
+    if (hdr.num_pinned_spans > 0) {
+        write_chunk(kv_cache_.pinned_spans(), static_cast<size_t>(hdr.num_pinned_spans) * sizeof(QuantizedKVCache::PinnedSpan));
+    }
+    if (hdr.hot_payload_bytes > 0 && kv_cache_.raw_hot_mmap_base()) {
+        write_chunk(kv_cache_.raw_hot_mmap_base(), static_cast<size_t>(hdr.hot_payload_bytes));
     }
 
     if (ok) ok = (std::fflush(fp) == 0);
@@ -304,7 +336,14 @@ prt_status_t SessionImpl::load_kv_snapshot(const char* snapshot_path) {
         hdr.qsa_raw_tokens == ((hdr.qsa_num_layers > 0) ? hdr.cur_len : 0u) &&
         hdr.qsa_pool_count == ((hdr.qsa_num_layers > 0 && hdr.qsa_kpool > 0) ? (hdr.cur_len / hdr.qsa_kpool) : 0u) &&
         hdr.mtp_pending_h_floats <= static_cast<uint32_t>(std::max<uint32_t>(1u, engine_.hparams().hc_mult) * engine_.hparams().hidden_dim) &&
-        (hdr.cached_tokens_count == 0u || hdr.cached_tokens_count == hdr.cur_len);
+        (hdr.cached_tokens_count == 0u || hdr.cached_tokens_count == hdr.cur_len) &&
+        hdr.num_pinned_spans <= QuantizedKVCache::kMaxPinnedSpans &&
+        ((hdr.hot_window == 0u) == !kv_cache_.is_turbo3_2zone_kv()) &&
+        (hdr.hot_window == 0u || (hdr.hot_ring_cap == 2u * hdr.hot_window &&
+                                  hdr.hot_window <= kv_cache_.max_seq_len() &&
+                                  hdr.pinned_fp16_cap <= kv_cache_.max_seq_len() &&
+                                  hdr.pinned_fp16_used <= hdr.pinned_fp16_cap &&
+                                  hdr.hot_ckpt_len <= hdr.hot_window));
 
     if (!header_ok) {
         std::fclose(fp);
@@ -336,7 +375,29 @@ prt_status_t SessionImpl::load_kv_snapshot(const char* snapshot_path) {
         !safe_mul_u64(hdr.mtp_pending_h_floats, sizeof(float), tmp1) ||
         !safe_add_u64(expected_payload, tmp1, expected_payload) ||
         !safe_mul_u64(hdr.cached_tokens_count, sizeof(uint32_t), tmp1) ||
+        !safe_add_u64(expected_payload, tmp1, expected_payload) ||
+        !safe_mul_u64(hdr.num_pinned_spans, sizeof(QuantizedKVCache::PinnedSpan), tmp1) ||
         !safe_add_u64(expected_payload, tmp1, expected_payload)) {
+        std::fclose(fp);
+        return PRT_ERR_CORRUPT_GGUF;
+    }
+    uint64_t expected_hot_bytes = 0;
+    if (hdr.hot_window > 0) {
+        const uint64_t row_elems = static_cast<uint64_t>(hdr.num_kv_heads) * hdr.head_dim;
+        const uint64_t total_slots = static_cast<uint64_t>(hdr.hot_ring_cap) + hdr.hot_window + hdr.pinned_fp16_cap;
+        uint64_t u16_elems = 0, u16_bytes = 0;
+        if (!safe_mul_u64(total_slots, row_elems, tmp1) ||
+            !safe_mul_u64(tmp1, hdr.num_layers, tmp2) ||
+            !safe_mul_u64(tmp2, 2ULL, u16_elems) ||
+            !safe_mul_u64(u16_elems, sizeof(uint16_t), u16_bytes) ||
+            !safe_mul_u64(kv_cache_.max_seq_len(), sizeof(int16_t), tmp1) ||
+            !safe_add_u64(u16_bytes, tmp1, expected_hot_bytes)) {
+            std::fclose(fp);
+            return PRT_ERR_CORRUPT_GGUF;
+        }
+    }
+    if (hdr.hot_payload_bytes != expected_hot_bytes ||
+        !safe_add_u64(expected_payload, expected_hot_bytes, expected_payload)) {
         std::fclose(fp);
         return PRT_ERR_CORRUPT_GGUF;
     }
@@ -414,11 +475,32 @@ prt_status_t SessionImpl::load_kv_snapshot(const char* snapshot_path) {
     if (hdr.cached_tokens_count > 0) {
         read_chunk(cached_tokens_.data(), static_cast<size_t>(hdr.cached_tokens_count) * sizeof(uint32_t));
     }
+    QuantizedKVCache::PinnedSpan loaded_spans[QuantizedKVCache::kMaxPinnedSpans] {};
+    if (hdr.num_pinned_spans > 0) {
+        read_chunk(loaded_spans, static_cast<size_t>(hdr.num_pinned_spans) * sizeof(QuantizedKVCache::PinnedSpan));
+    }
+    if (hdr.hot_window > 0 && ok) {
+        if (hdr.hot_window != kv_cache_.hot_window_tokens() ||
+            hdr.pinned_fp16_cap != kv_cache_.pinned_fp16_capacity()) {
+            ok = kv_cache_.configure_hot_ring(hdr.hot_window, hdr.pinned_fp16_cap);
+        }
+        if (ok && hdr.hot_payload_bytes > 0 && kv_cache_.raw_hot_mmap_base()) {
+            read_chunk(kv_cache_.raw_hot_mmap_base(), static_cast<size_t>(hdr.hot_payload_bytes));
+        }
+    }
     std::fclose(fp);
 
     if (!ok) {
         reset(false);
         return PRT_ERR_IO_MMAP_FAILED;
+    }
+
+    kv_cache_.restore_pinned_spans(loaded_spans, hdr.num_pinned_spans);
+    if (hdr.hot_window > 0) {
+        kv_cache_.restore_hot_ring_cursors(
+            hdr.hot_valid_floor, hdr.hot_max_written_end,
+            hdr.hot_ckpt_end, hdr.hot_ckpt_len, hdr.pinned_fp16_used
+        );
     }
 
     for (int i = 0; i < 4; ++i) {

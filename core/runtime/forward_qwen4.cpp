@@ -1,4 +1,5 @@
 #include "runtime_helpers.hpp"
+#include "lastkv_ops.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -364,13 +365,18 @@ static void run_qsa_gqa_cpu(
     const uint32_t bph       = kv.blocks_per_head();
     const uint32_t g_ratio   = nh / nkv;
     const bool is_q4         = kv.is_q4_kv();
+    const bool is_t3_2zone   = kv.is_turbo3_2zone_kv();
     const bool is_turbo3     = kv.is_turbo3_kv();
     const bool is_k8v3       = kv.is_k8v3_kv();
     const bool v_turbo3      = is_turbo3 || is_k8v3;
-    float* q_rot_buf         = is_turbo3 ? arena.alloc_array<float>(hd) : nullptr;
+    float* q_rot_buf         = (is_turbo3 || is_t3_2zone) ? arena.alloc_array<float>(hd) : nullptr;
+    float* o_z1_buf          = is_t3_2zone ? arena.alloc_array<float>(hd) : nullptr;
+    float* o_z2_buf          = is_t3_2zone ? arena.alloc_array<float>(hd) : nullptr;
+    float* w_z2_buf          = is_t3_2zone ? arena.alloc_array<float>(std::max<uint32_t>(start_pos + M, n_top_pool * kpool + kpool)) : nullptr;
 
     for (uint32_t m = 0; m < M; ++m) {
-        const uint32_t causal_len = start_pos + m + 1u;
+        const uint32_t q_pos      = start_pos + m;
+        const uint32_t causal_len = q_pos + 1u;
         const uint32_t n_pool     = causal_len / kpool;
         uint32_t n_cells          = 0;
         const bool sparse_m       = (n_pool > n_top_pool);
@@ -405,13 +411,65 @@ static void run_qsa_gqa_cpu(
 
         for (uint32_t hh = 0; hh < nh; ++hh) {
             const uint32_t kv_h = hh / g_ratio;
-            const float* qh = q_buf + (size_t(m) * nh + hh) * hd;
+            const float* qh_raw = q_buf + (size_t(m) * nh + hh) * hd;
+            float* oh           = attn_out + (size_t(m) * nh + hh) * hd;
+
+            if (is_t3_2zone && q_rot_buf && o_z1_buf && o_z2_buf && w_z2_buf) {
+                std::memcpy(q_rot_buf, qh_raw, size_t(hd) * sizeof(float));
+                turbo3_rht_forward_inplace(q_rot_buf, hd);
+                const float neg_inf = -std::numeric_limits<float>::infinity();
+                float max1 = neg_inf, max2 = neg_inf;
+                uint32_t nz1 = 0, nz2 = 0;
+                for (uint32_t ci = 0; ci < n_cells; ++ci) {
+                    const uint32_t pos = sparse_m ? cells[ci] : ci;
+                    if (kv.has_exact_fp16_kv(pos, q_pos)) {
+                        const float sc = dot_fp32_fp16_row(qh_raw, kv.exact_k_fp16(slot, pos, q_pos, kv_h), hd) * attn_sc;
+                        weights[ci] = sc;
+                        if (sc > max1) max1 = sc;
+                        ++nz1;
+                    } else {
+                        const float sc = dot_fp32_turbo3(q_rot_buf, kv.k_blocks_turbo3(slot, pos, kv_h), bph) * attn_sc;
+                        w_z2_buf[ci] = sc;
+                        if (sc > max2) max2 = sc;
+                        ++nz2;
+                    }
+                }
+                float sum1 = 0.0f, sum2 = 0.0f;
+                for (uint32_t ci = 0; ci < n_cells; ++ci) {
+                    const uint32_t pos = sparse_m ? cells[ci] : ci;
+                    if (kv.has_exact_fp16_kv(pos, q_pos)) {
+                        weights[ci] = std::exp(weights[ci] - max1);
+                        sum1 += weights[ci];
+                    } else {
+                        w_z2_buf[ci] = std::exp(w_z2_buf[ci] - max2);
+                        sum2 += w_z2_buf[ci];
+                    }
+                }
+                std::memset(o_z1_buf, 0, size_t(hd) * sizeof(float));
+                std::memset(o_z2_buf, 0, size_t(hd) * sizeof(float));
+                const float inv1 = (nz1 > 0 && sum1 > 0.0f) ? (1.0f / std::max(1e-30f, sum1)) : 0.0f;
+                const float inv2 = (nz2 > 0 && sum2 > 0.0f) ? (1.0f / std::max(1e-30f, sum2)) : 0.0f;
+                for (uint32_t ci = 0; ci < n_cells; ++ci) {
+                    const uint32_t pos = sparse_m ? cells[ci] : ci;
+                    if (kv.has_exact_fp16_kv(pos, q_pos)) {
+                        axpy_fp16_to_fp32(o_z1_buf, kv.exact_v_fp16(slot, pos, q_pos, kv_h), weights[ci] * inv1, hd);
+                    } else {
+                        axpy_turbo3_fp32(o_z2_buf, kv.v_blocks_turbo3(slot, pos, kv_h), w_z2_buf[ci] * inv2, bph);
+                    }
+                }
+                if (nz2 > 0) turbo3_rht_inverse_inplace(o_z2_buf, hd);
+                const float lse1 = (nz1 > 0 && sum1 > 0.0f && std::isfinite(max1)) ? (max1 + std::log(std::max(1e-30f, sum1))) : neg_inf;
+                const float lse2 = (nz2 > 0 && sum2 > 0.0f && std::isfinite(max2)) ? (max2 + std::log(std::max(1e-30f, sum2))) : neg_inf;
+                merge_lse_2way(o_z1_buf, lse1, o_z2_buf, lse2, oh, hd);
+                continue;
+            }
+
+            const float* qh = qh_raw;
             if (is_turbo3 && q_rot_buf) {
                 std::memcpy(q_rot_buf, qh, size_t(hd) * sizeof(float));
                 turbo3_rht_forward_inplace(q_rot_buf, hd);
                 qh = q_rot_buf;
             }
-            float* oh       = attn_out + (size_t(m) * nh + hh) * hd;
             float max_s = -1e30f;
             for (uint32_t ci = 0; ci < n_cells; ++ci) {
                 const uint32_t pos = sparse_m ? cells[ci] : ci;
