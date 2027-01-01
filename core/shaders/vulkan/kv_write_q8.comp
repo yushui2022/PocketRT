@@ -2,13 +2,13 @@
 
 // Writes [batch_m, n_kv_heads, head_dim] FP32 K/V vectors straight into Q8_0 KV Cache on GPU.
 // Each thread writes ONE adjacent pair of BlockQ8_0 blocks (68 bytes = 17 strictly disjoint uint32 words)
-// -> 100% race-free, zero 8/16-bit storage extensions, exact binary match with QuantizedKVCache!
+// -> 100% race-free, zero 8/16-bit storage extensions, zero local array spills!
 // Requires: ((n_kv_heads * blocks_per_head) & 1u) == 0u.
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
-layout(std430, binding = 0) readonly buffer SrcKBuf { float src_k[]; };
-layout(std430, binding = 1) readonly buffer SrcVBuf { float src_v[]; };
+layout(std430, binding = 0) readonly buffer SrcKBuf { vec4 src_k_v4[]; };
+layout(std430, binding = 1) readonly buffer SrcVBuf { vec4 src_v_v4[]; };
 layout(std430, binding = 2) writeonly buffer DstKBuf { uint dst_k_words[]; };
 layout(std430, binding = 3) writeonly buffer DstVBuf { uint dst_v_words[]; };
 
@@ -20,56 +20,70 @@ layout(push_constant) uniform KvWritePush {
     uint blocks_per_head;
 } pc;
 
-int round_half_away(float v) {
+int rha(float v) {
     return (v >= 0.0) ? int(floor(v + 0.5)) : -int(floor(-v + 0.5));
 }
 
-void quantize_blk_bytes(uint src_off, bool is_v, out uint d16, out int qs[32]) {
-    float amax = 0.0;
-    for (int j = 0; j < 32; ++j) {
-        float val = is_v ? src_v[src_off + uint(j)] : src_k[src_off + uint(j)];
-        amax = max(amax, abs(val));
+uint quant_u8(float val, float id) {
+    return uint(clamp(rha(val * id), -127, 127)) & 0xFFu;
+}
+
+uint pack_vec4(vec4 v, float id) {
+    return quant_u8(v.x, id)
+         | (quant_u8(v.y, id) << 8)
+         | (quant_u8(v.z, id) << 16)
+         | (quant_u8(v.w, id) << 24);
+}
+
+void write_pair_k(uint base_word, uint s0_v4, uint s1_v4) {
+    float amax0 = 0.0, amax1 = 0.0;
+    for (uint k = 0u; k < 8u; ++k) {
+        vec4 a = abs(src_k_v4[s0_v4 + k]);
+        vec4 b = abs(src_k_v4[s1_v4 + k]);
+        amax0 = max(amax0, max(max(a.x, a.y), max(a.z, a.w)));
+        amax1 = max(amax1, max(max(b.x, b.y), max(b.z, b.w)));
     }
-    float d = amax / 127.0;
-    float id = (d != 0.0) ? (1.0 / d) : 0.0;
-    d16 = packHalf2x16(vec2(d, 0.0)) & 0xFFFFu;
-    for (int j = 0; j < 32; ++j) {
-        float val = is_v ? src_v[src_off + uint(j)] : src_k[src_off + uint(j)];
-        qs[j] = clamp(round_half_away(val * id), -127, 127);
+    float d0 = amax0 / 127.0, id0 = (d0 != 0.0) ? (1.0 / d0) : 0.0;
+    float d1 = amax1 / 127.0, id1 = (d1 != 0.0) ? (1.0 / d1) : 0.0;
+    uint d0_16 = packHalf2x16(vec2(d0, 0.0)) & 0xFFFFu;
+    uint d1_16 = packHalf2x16(vec2(d1, 0.0)) & 0xFFFFu;
+
+    uint prev = pack_vec4(src_k_v4[s0_v4], id0);
+    dst_k_words[base_word] = d0_16 | (prev << 16);
+    for (uint k = 1u; k < 8u; ++k) {
+        uint cur = pack_vec4(src_k_v4[s0_v4 + k], id0);
+        dst_k_words[base_word + k] = (prev >> 16) | (cur << 16);
+        prev = cur;
+    }
+    dst_k_words[base_word + 8u] = (prev >> 16) | (d1_16 << 16);
+    for (uint k = 0u; k < 8u; ++k) {
+        dst_k_words[base_word + 9u + k] = pack_vec4(src_k_v4[s1_v4 + k], id1);
     }
 }
 
-uint pack4_s8(int a, int b, int c, int d) {
-    return (uint(a) & 0xFFu)
-         | ((uint(b) & 0xFFu) << 8)
-         | ((uint(c) & 0xFFu) << 16)
-         | ((uint(d) & 0xFFu) << 24);
-}
-
-void write_pair(uint base_word, uint src0, uint src1, bool is_v) {
-    uint d0, d1;
-    int q0[32], q1[32];
-    quantize_blk_bytes(src0, is_v, d0, q0);
-    quantize_blk_bytes(src1, is_v, d1, q1);
-
-    // Block 0 (bytes 0..33): d0 at bytes 0..1, q0[0..31] at bytes 2..33
-    // Block 1 (bytes 34..67): d1 at bytes 34..35, q1[0..31] at bytes 36..67
-    uint w[17];
-    w[0] = d0 | ((uint(q0[0]) & 0xFFu) << 16) | ((uint(q0[1]) & 0xFFu) << 24);
-    for (int k = 0; k < 7; ++k) {
-        int j = 2 + k * 4;
-        w[1 + k] = pack4_s8(q0[j], q0[j + 1], q0[j + 2], q0[j + 3]);
+void write_pair_v(uint base_word, uint s0_v4, uint s1_v4) {
+    float amax0 = 0.0, amax1 = 0.0;
+    for (uint k = 0u; k < 8u; ++k) {
+        vec4 a = abs(src_v_v4[s0_v4 + k]);
+        vec4 b = abs(src_v_v4[s1_v4 + k]);
+        amax0 = max(amax0, max(max(a.x, a.y), max(a.z, a.w)));
+        amax1 = max(amax1, max(max(b.x, b.y), max(b.z, b.w)));
     }
-    w[8] = (uint(q0[30]) & 0xFFu) | ((uint(q0[31]) & 0xFFu) << 8) | (d1 << 16);
-    for (int k = 0; k < 8; ++k) {
-        int j = k * 4;
-        w[9 + k] = pack4_s8(q1[j], q1[j + 1], q1[j + 2], q1[j + 3]);
-    }
+    float d0 = amax0 / 127.0, id0 = (d0 != 0.0) ? (1.0 / d0) : 0.0;
+    float d1 = amax1 / 127.0, id1 = (d1 != 0.0) ? (1.0 / d1) : 0.0;
+    uint d0_16 = packHalf2x16(vec2(d0, 0.0)) & 0xFFFFu;
+    uint d1_16 = packHalf2x16(vec2(d1, 0.0)) & 0xFFFFu;
 
-    if (is_v) {
-        for (int k = 0; k < 17; ++k) dst_v_words[base_word + uint(k)] = w[k];
-    } else {
-        for (int k = 0; k < 17; ++k) dst_k_words[base_word + uint(k)] = w[k];
+    uint prev = pack_vec4(src_v_v4[s0_v4], id0);
+    dst_v_words[base_word] = d0_16 | (prev << 16);
+    for (uint k = 1u; k < 8u; ++k) {
+        uint cur = pack_vec4(src_v_v4[s0_v4 + k], id0);
+        dst_v_words[base_word + k] = (prev >> 16) | (cur << 16);
+        prev = cur;
+    }
+    dst_v_words[base_word + 8u] = (prev >> 16) | (d1_16 << 16);
+    for (uint k = 0u; k < 8u; ++k) {
+        dst_v_words[base_word + 9u + k] = pack_vec4(src_v_v4[s1_v4 + k], id1);
     }
 }
 
@@ -85,10 +99,9 @@ void main() {
     uint b0 = pair_in_pos * 2u;
     uint pos = pc.start_pos + m;
 
-    uint src_pos_base = m * blocks_per_pos * 32u;
-    uint dst_byte_base = (pos * blocks_per_pos + b0) * 34u; // multiple of 4 since blocks_per_pos is even!
-    uint base_word = dst_byte_base >> 2;
+    uint s0_v4 = (m * blocks_per_pos + b0) * 8u;
+    uint base_word = ((pos * blocks_per_pos + b0) * 34u) >> 2;
 
-    write_pair(base_word, src_pos_base + b0 * 32u, src_pos_base + (b0 + 1u) * 32u, false);
-    write_pair(base_word, src_pos_base + b0 * 32u, src_pos_base + (b0 + 1u) * 32u, true);
+    write_pair_k(base_word, s0_v4, s0_v4 + 8u);
+    write_pair_v(base_word, s0_v4, s0_v4 + 8u);
 }

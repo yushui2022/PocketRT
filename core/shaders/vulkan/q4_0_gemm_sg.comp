@@ -1,0 +1,87 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+// PocketRT Vulkan 1.1+ Low-Register Batched Q4_0 GEMM (TILE_M = 4, 8 lanes/row, 8 rows/WG)
+// - 100% wave-size-agnostic across subgroup sizes 8/16/32/64 (8 divides all of them).
+// - Zero shared memory & zero barriers (subgroupShuffleXor within each 8-lane row-group).
+// - Streams 1 packed uint32 (8 nibbles) at a time with 4 accumulators to avoid register
+//   spilling on Mali-G52 Bifrost while cutting weight loads & unpacks 4x on Adreno 740.
+// Requires: (w_byte_off & 3u) == 0 && (in_dim & 63u) == 0 && VK_SUBGROUP_FEATURE_SHUFFLE_BIT.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer WeightsBuf { uint w_words[]; };
+layout(std430, binding = 1) readonly buffer InputBuf   { vec4 x_vec4[]; };
+layout(std430, binding = 2) writeonly buffer OutputBuf { float y_data[]; };
+
+layout(push_constant) uniform MatmulPush {
+    uint w_byte_off;
+    uint batch_m;
+    uint out_dim;
+    uint in_dim;
+    uint x_elem_off;
+    uint y_elem_off;
+} pc;
+
+void main() {
+    uint m_base = gl_WorkGroupID.y * 4u;
+    if (m_base >= pc.batch_m) return;
+
+    uint tid = gl_LocalInvocationID.x;
+    uint row_in_wg = tid >> 3;
+    uint sub_lane  = tid & 7u;
+    uint row = gl_WorkGroupID.x * 8u + row_in_wg;
+    bool valid_row = (row < pc.out_dim);
+    uint safe_row = valid_row ? row : 0u;
+
+    uint nb = pc.in_dim >> 5;
+    uint row_stride = nb * 18u;
+    uint r0 = pc.w_byte_off + safe_row * row_stride;
+    uint in_v4 = pc.in_dim >> 2;
+    uint x_base0 = pc.x_elem_off >> 2;
+
+    uint xr0 = x_base0 + min(m_base + 0u, pc.batch_m - 1u) * in_v4;
+    uint xr1 = x_base0 + min(m_base + 1u, pc.batch_m - 1u) * in_v4;
+    uint xr2 = x_base0 + min(m_base + 2u, pc.batch_m - 1u) * in_v4;
+    uint xr3 = x_base0 + min(m_base + 3u, pc.batch_m - 1u) * in_v4;
+
+    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+
+    for (uint b = sub_lane; b < nb; b += 8u) {
+        uint widx = (r0 + b * 18u) >> 2;
+        uint is_odd = b & 1u;
+        uint wp = w_words[widx];
+        float d = unpackHalf2x16((is_odd == 0u) ? (wp & 0xFFFFu) : (wp >> 16)).x;
+        uint xb_off = b << 3;
+
+        for (uint k = 0u; k < 4u; ++k) {
+            uint wn = w_words[widx + k + 1u];
+            uint q = (is_odd == 0u) ? ((wp >> 16) | (wn << 16)) : wn;
+            wp = wn;
+
+            vec4 wl = (vec4(float(q & 0xFu), float((q >> 8) & 0xFu), float((q >> 16) & 0xFu), float((q >> 24) & 0xFu)) - 8.0) * d;
+            vec4 wh = (vec4(float((q >> 4) & 0xFu), float((q >> 12) & 0xFu), float((q >> 20) & 0xFu), float(q >> 28)) - 8.0) * d;
+
+            uint o0 = xb_off + k;
+            uint o1 = o0 + 4u;
+            a0 += dot(wl, x_vec4[xr0 + o0]) + dot(wh, x_vec4[xr0 + o1]);
+            a1 += dot(wl, x_vec4[xr1 + o0]) + dot(wh, x_vec4[xr1 + o1]);
+            a2 += dot(wl, x_vec4[xr2 + o0]) + dot(wh, x_vec4[xr2 + o1]);
+            a3 += dot(wl, x_vec4[xr3 + o0]) + dot(wh, x_vec4[xr3 + o1]);
+        }
+    }
+
+    a0 += subgroupShuffleXor(a0, 4u); a0 += subgroupShuffleXor(a0, 2u); a0 += subgroupShuffleXor(a0, 1u);
+    a1 += subgroupShuffleXor(a1, 4u); a1 += subgroupShuffleXor(a1, 2u); a1 += subgroupShuffleXor(a1, 1u);
+    a2 += subgroupShuffleXor(a2, 4u); a2 += subgroupShuffleXor(a2, 2u); a2 += subgroupShuffleXor(a2, 1u);
+    a3 += subgroupShuffleXor(a3, 4u); a3 += subgroupShuffleXor(a3, 2u); a3 += subgroupShuffleXor(a3, 1u);
+
+    if (sub_lane == 0u && valid_row) {
+        uint y0 = pc.y_elem_off + row;
+        if (m_base + 0u < pc.batch_m) y_data[y0 + (m_base + 0u) * pc.out_dim] = a0;
+        if (m_base + 1u < pc.batch_m) y_data[y0 + (m_base + 1u) * pc.out_dim] = a1;
+        if (m_base + 2u < pc.batch_m) y_data[y0 + (m_base + 2u) * pc.out_dim] = a2;
+        if (m_base + 3u < pc.batch_m) y_data[y0 + (m_base + 3u) * pc.out_dim] = a3;
+    }
+}

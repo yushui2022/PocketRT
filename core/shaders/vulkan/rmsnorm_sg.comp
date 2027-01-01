@@ -2,7 +2,9 @@
 #extension GL_KHR_shader_subgroup_basic : enable
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 
-// Subgroup-accelerated RMSNorm (zero barriers on 64-wide Adreno wave, 1 barrier on wave<64).
+// Subgroup-accelerated RMSNorm (local_size_x = 64):
+//   - On Adreno (wave=64): num_sg == 1 -> ZERO shared memory & ZERO barriers!
+//   - On Mali-G52 (wave=8): 1 barrier across 8 subgroup partials (immune to Adreno gl_NumSubgroups bug).
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, binding = 0) readonly buffer InputBuf  { float x_data[]; };
@@ -34,6 +36,7 @@ void main() {
     uint num_sg = 64u / gl_SubgroupSize;
     if (num_sg > 1u) {
         if (subgroupElect()) s_sg[tid / gl_SubgroupSize] = sg_sum;
+        memoryBarrierShared();
         barrier();
         total = 0.0;
         for (uint s = 0u; s < num_sg; ++s) total += s_sg[s];

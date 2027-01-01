@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <vector>
@@ -191,6 +192,47 @@ struct KvWritePushHost {
     uint32_t blocks_per_head;
 };
 
+struct QuantXPushHost {
+    uint32_t batch_m;
+    uint32_t in_dim;
+    uint32_t x_elem_off;
+    uint32_t pad0;
+};
+
+struct AddNormPushHost {
+    uint32_t batch_m;
+    uint32_t dim;
+    float eps;
+    float scale;
+};
+
+struct RopeKvPushHost {
+    uint32_t batch_m;
+    uint32_t start_pos;
+    uint32_t n_kv_heads;
+    uint32_t head_dim;
+    uint32_t blocks_per_head;
+    float rope_theta;
+    uint32_t neox_style;
+    uint32_t pad0;
+};
+
+struct NormQ8PushHost {
+    uint32_t batch_m;
+    uint32_t dim;
+    float eps;
+    float scale;
+    uint32_t meta_word_off;
+    uint32_t pad0;
+};
+
+struct SwigluQ8PushHost {
+    uint32_t batch_m;
+    uint32_t ffn_dim;
+    uint32_t meta_word_off;
+    uint32_t pad0;
+};
+
 struct SlabSlice {
     uint32_t slab_idx = UINT32_MAX;
     VkDeviceSize offset = 0;
@@ -204,6 +246,7 @@ struct OutWeightChunk {
     uint32_t row_start = 0;
     uint32_t row_count = 0;
     VkDescriptorSet ds = VK_NULL_HANDLE;
+    VkDescriptorSet ds_dp4a = VK_NULL_HANDLE;
 };
 
 struct GraphLayerState {
@@ -229,6 +272,7 @@ struct GraphLayerState {
     VkDescriptorSet ds_rope_q = VK_NULL_HANDLE;
     VkDescriptorSet ds_rope_k = VK_NULL_HANDLE;
     VkDescriptorSet ds_kv_write = VK_NULL_HANDLE;
+    VkDescriptorSet ds_rope_k_kv_w = VK_NULL_HANDLE;
     VkDescriptorSet ds_gqa = VK_NULL_HANDLE;
     VkDescriptorSet ds_wo = VK_NULL_HANDLE;
     VkDescriptorSet ds_sc_in = VK_NULL_HANDLE;
@@ -236,12 +280,28 @@ struct GraphLayerState {
     VkDescriptorSet ds_sc_out = VK_NULL_HANDLE;
     VkDescriptorSet ds_res1 = VK_NULL_HANDLE;
     VkDescriptorSet ds_ffn_norm = VK_NULL_HANDLE;
+    VkDescriptorSet ds_res1_rms2 = VK_NULL_HANDLE;
     VkDescriptorSet ds_w_gate = VK_NULL_HANDLE;
     VkDescriptorSet ds_w_up = VK_NULL_HANDLE;
     VkDescriptorSet ds_swiglu = VK_NULL_HANDLE;
     VkDescriptorSet ds_w_down = VK_NULL_HANDLE;
     VkDescriptorSet ds_res2 = VK_NULL_HANDLE;
+    VkDescriptorSet ds_res2_next_rms = VK_NULL_HANDLE;
     VkDescriptorSet ds_deepstack = VK_NULL_HANDLE;
+
+    bool use_dp4a_qkv = false;
+    bool use_dp4a_gu = false;
+    bool use_dp4a_down = false;
+    VkDescriptorSet ds_attn_norm_q8 = VK_NULL_HANDLE;
+    VkDescriptorSet ds_wq_dp4a = VK_NULL_HANDLE;
+    VkDescriptorSet ds_wk_dp4a = VK_NULL_HANDLE;
+    VkDescriptorSet ds_wv_dp4a = VK_NULL_HANDLE;
+    VkDescriptorSet ds_res1_rms2_q8 = VK_NULL_HANDLE;
+    VkDescriptorSet ds_w_gate_dp4a = VK_NULL_HANDLE;
+    VkDescriptorSet ds_w_up_dp4a = VK_NULL_HANDLE;
+    VkDescriptorSet ds_swiglu_q8 = VK_NULL_HANDLE;
+    VkDescriptorSet ds_w_down_dp4a = VK_NULL_HANDLE;
+    VkDescriptorSet ds_res2_next_rms_q8 = VK_NULL_HANDLE;
 };
 
 } // namespace
@@ -429,6 +489,34 @@ public:
         matmul(w_type, w_data, x, y, 1, out_dim, in_dim, scratch);
     }
 
+    void matvec_pair(
+        TensorType w_type,
+        const void* w_a,
+        const void* w_b,
+        const float* x,
+        float* y_a,
+        float* y_b,
+        uint32_t out_a,
+        uint32_t out_b,
+        uint32_t in_dim,
+        StaticArena& scratch
+    ) override {
+        fallback_->matvec_pair(w_type, w_a, w_b, x, y_a, y_b, out_a, out_b, in_dim, scratch);
+    }
+
+    void matvec_rows(
+        TensorType w_type,
+        const void* w_data,
+        const float* x,
+        float* y_sparse_by_id,
+        const uint32_t* row_ids,
+        uint32_t num_rows,
+        uint32_t in_dim,
+        StaticArena& scratch
+    ) override {
+        fallback_->matvec_rows(w_type, w_data, x, y_sparse_by_id, row_ids, num_rows, in_dim, scratch);
+    }
+
     void matmul(
         TensorType w_type,
         const void* w_data,
@@ -455,19 +543,20 @@ public:
             }
         }
 
-        VkPipeline pipe = select_matmul_pipeline(w_type, in_dim, w_byte_off_hint(w_data));
-        if (pipe == VK_NULL_HANDLE) {
-            fallback_->matmul(w_type, w_data, x, y, batch_m, out_dim, in_dim, scratch);
-            return;
-        }
-
         const auto* w_u8 = static_cast<const uint8_t*>(w_data);
         const VkDeviceSize w_bytes = static_cast<VkDeviceSize>(out_dim) * tensor_row_bytes(w_type, in_dim);
         const VkDeviceSize x_bytes = static_cast<VkDeviceSize>(batch_m) * in_dim * sizeof(float);
         const VkDeviceSize y_bytes = static_cast<VkDeviceSize>(batch_m) * out_dim * sizeof(float);
 
         std::lock_guard<std::mutex> lk(gpu_mu_);
-        if (device_lost_.load(std::memory_order_relaxed) || x_bytes > in_buf_.size || y_bytes > out_buf_.size) {
+        if (!ensure_compute_pipelines_locked() ||
+            device_lost_.load(std::memory_order_relaxed) || x_bytes > in_buf_.size || y_bytes > out_buf_.size) {
+            fallback_->matmul(w_type, w_data, x, y, batch_m, out_dim, in_dim, scratch);
+            return;
+        }
+
+        VkPipeline pipe = select_matmul_pipeline(w_type, in_dim, w_byte_off_hint(w_data));
+        if (pipe == VK_NULL_HANDLE) {
             fallback_->matmul(w_type, w_data, x, y, batch_m, out_dim, in_dim, scratch);
             return;
         }
@@ -482,12 +571,96 @@ public:
             return;
         }
 
-        // In standalone Oracle mode (!hybrid_dispatch_), use exact FP32-activation pipelines so max_err < 1e-4;
-        // in graph / Roofline mode, prefer WG256 FP16-ALU subgroup pipelines (46.8 GB/s on Adreno 740!).
         uint32_t rows_per_wg = 4u;
-        choose_matmul_pipe_and_rows(w_type, in_dim, w_byte_off, 0u, /*allow_fp16=*/hybrid_dispatch_, pipe, rows_per_wg);
+        uint32_t gy = batch_m;
+        const bool aligned_w = (w_byte_off & 3u) == 0u;
+        const bool use_dp4a = (batch_m < 3u && has_int_dot_prod_ && pipe_quant_x_q8_ != VK_NULL_HANDLE &&
+                               aligned_w && (in_dim & 63u) == 0u &&
+                               ((w_type == TensorType::Q4_0 && pipe_q4_0_dp4a_ != VK_NULL_HANDLE) ||
+                                (w_type == TensorType::Q8_0 && pipe_q8_0_dp4a_ != VK_NULL_HANDLE)));
+        const VkDeviceSize xq_bytes = static_cast<VkDeviceSize>(batch_m) * in_dim;
+        const VkDeviceSize xm_bytes = static_cast<VkDeviceSize>(batch_m) * (in_dim >> 5) * sizeof(float) * 2u;
+
+        if (use_dp4a && xq_bytes <= xq_buf_.size && xm_bytes <= xm_buf_.size) {
+            pipe = (w_type == TensorType::Q4_0) ? pipe_q4_0_dp4a_ : pipe_q8_0_dp4a_;
+            rows_per_wg = 8u;
+            const uint32_t gx = (out_dim + rows_per_wg - 1u) / rows_per_wg;
+            const uint32_t qgx = ((in_dim >> 5) + 63u) / 64u;
+            if (gx > max_wg_count_[0] || gy > max_wg_count_[1] || qgx > max_wg_count_[0]) {
+                fallback_->matmul(w_type, w_data, x, y, batch_m, out_dim, in_dim, scratch);
+                return;
+            }
+            std::memcpy(in_buf_.mapped, x, static_cast<size_t>(x_bytes));
+            flush_buffer(in_buf_, 0, x_bytes);
+
+            update_desc_set(1,
+                in_buf_.buf, 0, align4_up(x_bytes),
+                xq_buf_.buf, 0, align4_up(xq_bytes),
+                xm_buf_.buf, 0, align4_up(xm_bytes),
+                dummy_buf_.buf, 0, dummy_buf_.size);
+            update_desc_set(0,
+                w_buf, bind_off, bind_range,
+                xq_buf_.buf, 0, align4_up(xq_bytes),
+                out_buf_.buf, 0, align4_up(y_bytes),
+                xm_buf_.buf, 0, align4_up(xm_bytes));
+
+            QuantXPushHost qpc {batch_m, in_dim, 0u, 0u};
+            MatmulPushHost pc {w_byte_off, batch_m, out_dim, in_dim, 0u, 0u};
+            fn_.reset_cmd_buf(cmd_buf_, 0);
+            VkCommandBufferBeginInfo bi {};
+            bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+            bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            bool ok = (fn_.begin_cmd_buf(cmd_buf_, &bi) == VK_SUCCESS);
+            if (ok) {
+                fn_.cmd_bind_pipe(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_quant_x_q8_);
+                fn_.cmd_bind_ds(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 1, &desc_sets_[1], 0, nullptr);
+                fn_.cmd_push_consts(cmd_buf_, pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(qpc), &qpc);
+                fn_.cmd_dispatch(cmd_buf_, qgx, batch_m, 1);
+
+                VkMemoryBarrier bar {VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                                     VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT};
+                fn_.cmd_barrier(cmd_buf_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                0, 1, &bar, 0, nullptr, 0, nullptr);
+
+                fn_.cmd_bind_pipe(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+                fn_.cmd_bind_ds(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 1, &desc_sets_[0], 0, nullptr);
+                fn_.cmd_push_consts(cmd_buf_, pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+                fn_.cmd_dispatch(cmd_buf_, gx, gy, 1);
+                ok = (fn_.end_cmd_buf(cmd_buf_) == VK_SUCCESS) && submit_and_wait();
+            }
+            if (!ok) {
+                fallback_->matmul(w_type, w_data, x, y, batch_m, out_dim, in_dim, scratch);
+                return;
+            }
+            invalidate_buffer(out_buf_, 0, y_bytes);
+            std::memcpy(y, out_buf_.mapped, static_cast<size_t>(y_bytes));
+            return;
+        }
+
+        if (batch_m >= 3u && subgroup_size_ >= 32u && aligned_w &&
+            w_type == TensorType::Q4_0 && pipe_q4_0_gemm_sg_ != VK_NULL_HANDLE && (in_dim & 63u) == 0u) {
+            pipe = pipe_q4_0_gemm_sg_;
+            rows_per_wg = 8u;
+            gy = (batch_m + 3u) / 4u;
+        } else if (batch_m >= 3u && subgroup_size_ >= 32u && aligned_w &&
+                   w_type == TensorType::Q8_0 && pipe_q8_0_gemm_sg_ != VK_NULL_HANDLE && (in_dim & 63u) == 0u) {
+            pipe = pipe_q8_0_gemm_sg_;
+            rows_per_wg = 8u;
+            gy = (batch_m + 3u) / 4u;
+        } else if (batch_m >= 3u && subgroup_size_ >= 32u && aligned_w &&
+                   w_type == TensorType::Q4_K && pipe_q4_k_gemm_sg_ != VK_NULL_HANDLE && (in_dim % 256u) == 0u) {
+            pipe = pipe_q4_k_gemm_sg_;
+            rows_per_wg = 8u;
+            gy = (batch_m + 3u) / 4u;
+        } else {
+            // In standalone Oracle mode (!hybrid_dispatch_), use exact FP32-activation pipelines so max_err < 1e-4.
+            choose_matmul_pipe_and_rows(w_type, in_dim, w_byte_off, 0u, /*allow_fp16=*/hybrid_dispatch_, pipe, rows_per_wg);
+        }
+        if (pipe == VK_NULL_HANDLE) {
+            fallback_->matmul(w_type, w_data, x, y, batch_m, out_dim, in_dim, scratch);
+            return;
+        }
         const uint32_t gx = (out_dim + rows_per_wg - 1u) / rows_per_wg;
-        const uint32_t gy = batch_m;
         if (gx > max_wg_count_[0] || gy > max_wg_count_[1]) {
             fallback_->matmul(w_type, w_data, x, y, batch_m, out_dim, in_dim, scratch);
             return;
@@ -551,17 +724,41 @@ public:
 
         std::memcpy(in_buf_.mapped, x, static_cast<size_t>(x_bytes));
         flush_buffer(in_buf_, 0, x_bytes);
-        update_desc_set(0,
-            w_buf, bind_off, bind_range,
-            in_buf_.buf, 0, align4_up(x_bytes),
-            out_buf_.buf, 0, align4_up(y_bytes),
-            dummy_buf_.buf, 0, dummy_buf_.size);
+
+        uint32_t rows_per_wg = 8u;
+        const bool use_dp4a = (has_int_dot_prod_ && pipe_quant_x_q8_ != VK_NULL_HANDLE &&
+                               pipe_q4_0_dp4a_ != VK_NULL_HANDLE &&
+                               (in_dim & 63u) == 0u && (w_byte_off & 3u) == 0u);
+        const VkDeviceSize xq_bytes = static_cast<VkDeviceSize>(in_dim);
+        const VkDeviceSize xm_bytes = static_cast<VkDeviceSize>(in_dim >> 5) * sizeof(float) * 2u;
+        const bool dp4a_active = use_dp4a && xq_bytes <= xq_buf_.size && xm_bytes <= xm_buf_.size;
 
         VkPipeline q4_pipe = pipe_q4_0_;
-        uint32_t rows_per_wg = 8u;
-        choose_matmul_pipe_and_rows(TensorType::Q4_0, in_dim, w_byte_off, 0u, /*allow_fp16=*/true, q4_pipe, rows_per_wg);
+        if (dp4a_active) {
+            q4_pipe = pipe_q4_0_dp4a_;
+            rows_per_wg = 8u;
+            update_desc_set(1,
+                in_buf_.buf, 0, align4_up(x_bytes),
+                xq_buf_.buf, 0, align4_up(xq_bytes),
+                xm_buf_.buf, 0, align4_up(xm_bytes),
+                dummy_buf_.buf, 0, dummy_buf_.size);
+            update_desc_set(0,
+                w_buf, bind_off, bind_range,
+                xq_buf_.buf, 0, align4_up(xq_bytes),
+                out_buf_.buf, 0, align4_up(y_bytes),
+                xm_buf_.buf, 0, align4_up(xm_bytes));
+        } else {
+            update_desc_set(0,
+                w_buf, bind_off, bind_range,
+                in_buf_.buf, 0, align4_up(x_bytes),
+                out_buf_.buf, 0, align4_up(y_bytes),
+                dummy_buf_.buf, 0, dummy_buf_.size);
+            choose_matmul_pipe_and_rows(TensorType::Q4_0, in_dim, w_byte_off, 0u, /*allow_fp16=*/true, q4_pipe, rows_per_wg);
+        }
         const uint32_t gx = (out_dim + rows_per_wg - 1u) / rows_per_wg;
         MatmulPushHost pc {w_byte_off, 1u, out_dim, in_dim, 0u, 0u};
+        QuantXPushHost qpc {1u, in_dim, 0u, 0u};
+        const uint32_t qgx = ((in_dim >> 5) + 63u) / 64u;
 
         const bool use_ts = (query_pool_ != VK_NULL_HANDLE && timestamp_period_ns_ > 0.0f);
         auto run_step = [&](double& out_gpu_ms) -> bool {
@@ -572,6 +769,16 @@ public:
             if (fn_.begin_cmd_buf(cmd_buf_, &bi) != VK_SUCCESS) return false;
 
             if (use_ts) fn_.cmd_reset_query_pool(cmd_buf_, query_pool_, 0, 2);
+            if (dp4a_active) {
+                fn_.cmd_bind_pipe(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_quant_x_q8_);
+                fn_.cmd_bind_ds(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 1, &desc_sets_[1], 0, nullptr);
+                fn_.cmd_push_consts(cmd_buf_, pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(qpc), &qpc);
+                fn_.cmd_dispatch(cmd_buf_, qgx, 1, 1);
+                VkMemoryBarrier bar {VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                                     VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT};
+                fn_.cmd_barrier(cmd_buf_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                0, 1, &bar, 0, nullptr, 0, nullptr);
+            }
             fn_.cmd_bind_pipe(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, q4_pipe);
             fn_.cmd_bind_ds(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 1, &desc_sets_[0], 0, nullptr);
             fn_.cmd_push_consts(cmd_buf_, pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
@@ -649,7 +856,8 @@ public:
             dummy_buf_.buf, 0, dummy_buf_.size,
             out_buf_.buf, 0, align4_up(xy_bytes));
         NormPushHost pc {batch_m, dim, eps, 0u};
-        if (!submit_single(pipe_rmsnorm_, 0, &pc, sizeof(pc), batch_m, 1, 1)) {
+        VkPipeline rms_pipe = (pipe_rmsnorm_sg_ != VK_NULL_HANDLE) ? pipe_rmsnorm_sg_ : pipe_rmsnorm_;
+        if (!submit_single(rms_pipe, 0, &pc, sizeof(pc), batch_m, 1, 1)) {
             fallback_->rmsnorm(x, weight, y, batch_m, dim, eps);
             return;
         }
@@ -752,6 +960,31 @@ public:
         uint32_t Hk, uint32_t Hv, uint32_t Sk, uint32_t Sv, float out_scale
     ) override {
         fallback_->gated_delta_net_step(q, k, v, alpha, beta, dt_bias, a_neg, S, out, Hk, Hv, Sk, Sv, out_scale);
+    }
+
+    void ssm_conv1d_silu_step(
+        const float* xt, const float* cw, float* conv_state, float* out,
+        uint32_t conv_ch, uint32_t Kc
+    ) override {
+        fallback_->ssm_conv1d_silu_step(xt, cw, conv_state, out, conv_ch, Kc);
+    }
+
+    void gated_rmsnorm_silu(
+        float* inout, const float* z, const float* weight,
+        uint32_t n_heads, uint32_t head_dim, float eps
+    ) override {
+        fallback_->gated_rmsnorm_silu(inout, z, weight, n_heads, head_dim, eps);
+    }
+
+    void mul_sigmoid_inplace(float* y, const float* gate, uint32_t n) override {
+        fallback_->mul_sigmoid_inplace(y, gate, n);
+    }
+
+    void vit_window_attn_4x4(
+        const float* q, const float* k, const float* v, float* out,
+        uint32_t n_win, uint32_t n_heads, uint32_t head_dim, float scale
+    ) override {
+        fallback_->vit_window_attn_4x4(q, k, v, out, n_win, n_heads, head_dim, scale);
     }
 
     void vit_bidirectional_attn(
@@ -1080,6 +1313,22 @@ public:
             g_conv_y_off_ = alloc_act(bm * h * sizeof(float));
         }
 
+        g_dp4a_ready_ = (has_int_dot_prod_ &&
+                         pipe_rms_q8_sg_ != VK_NULL_HANDLE &&
+                         pipe_add_rms_q8_sg_ != VK_NULL_HANDLE &&
+                         pipe_swiglu_q8_ != VK_NULL_HANDLE &&
+                         (pipe_q4_0_dp4a_ != VK_NULL_HANDLE || pipe_q8_0_dp4a_ != VK_NULL_HANDLE) &&
+                         (h & 63u) == 0u && (ffn & 63u) == 0u);
+        g_xq_off_ = g_xm_off_ = g_xq_total_sz_ = 0;
+        g_xq_meta_word_off_ = 0;
+        if (g_dp4a_ready_) {
+            const VkDeviceSize max_qd = std::max<uint32_t>(h, ffn);
+            g_xq_off_ = alloc_act(bm * max_qd);
+            g_xm_off_ = alloc_act(bm * (max_qd >> 5) * sizeof(float) * 2u);
+            g_xq_meta_word_off_ = static_cast<uint32_t>((g_xm_off_ - g_xq_off_) >> 2);
+            g_xq_total_sz_ = (g_xm_off_ - g_xq_off_) + aup(bm * (max_qd >> 5) * sizeof(float) * 2u);
+        }
+
         const VkDeviceSize kv_blk_sz = desc.kv_is_q4 ? sizeof(BlockQ4_0) : sizeof(BlockQ8_0);
         const VkDeviceSize kv_layer_bytes = aup(
             static_cast<VkDeviceSize>(max_seq_len) * desc.n_kv_heads * blocks_per_head * kv_blk_sz);
@@ -1149,8 +1398,9 @@ public:
             return false;
         }
 
-        // Pre-allocate descriptor pool for ALL layer ops + chunked LM head -> 0 updates during decode!
-        const uint32_t total_sets = desc.n_layers * 23u + num_out_chunks + 2u;
+        // Pre-allocate descriptor pool for ALL layer ops + chunked LM head (+ optional fused dp4a sets) -> 0 updates during decode!
+        const uint32_t sets_per_layer = g_dp4a_ready_ ? 36u : 26u;
+        const uint32_t total_sets = desc.n_layers * sets_per_layer + num_out_chunks * (g_dp4a_ready_ ? 2u : 1u) + 4u;
         VkDescriptorPoolSize psz {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, total_sets * 4u};
         VkDescriptorPoolCreateInfo dpci {};
         dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
@@ -1212,6 +1462,22 @@ public:
         g_ds_out_norm_ = next_ds();
         write_ds(g_ds_out_norm_, ab, g_x_off_, x_sz, slab_buf(g_out_norm_), g_out_norm_.offset, g_out_norm_.range,
                  db, 0, ds_sz, ab, g_x_norm_off_, x_sz);
+        auto dp4a_pipe_for = [&](TensorType t) -> VkPipeline {
+            if (!g_dp4a_ready_) return VK_NULL_HANDLE;
+            if (t == TensorType::Q4_0) return pipe_q4_0_dp4a_;
+            if (t == TensorType::Q8_0) return pipe_q8_0_dp4a_;
+            return VK_NULL_HANDLE;
+        };
+        const VkDeviceSize xq_h_sz = aup(bm * h);
+        const VkDeviceSize xm_h_sz = aup(bm * (h >> 5) * sizeof(float) * 2u);
+        const VkDeviceSize xq_f_sz = aup(bm * ffn);
+        const VkDeviceSize xm_f_sz = aup(bm * (ffn >> 5) * sizeof(float) * 2u);
+        g_ds_out_norm_q8_ = VK_NULL_HANDLE;
+        if (g_dp4a_ready_) {
+            g_ds_out_norm_q8_ = next_ds();
+            write_ds(g_ds_out_norm_q8_, ab, g_x_off_, x_sz, slab_buf(g_out_norm_), g_out_norm_.offset, g_out_norm_.range,
+                     db, 0, ds_sz, ab, g_xq_off_, g_xq_total_sz_);
+        }
 
         g_out_chunks_.clear();
         g_out_chunks_.reserve(num_out_chunks);
@@ -1230,6 +1496,11 @@ public:
             ch.ds = next_ds();
             write_ds(ch.ds, slab_buf(ch.slice), ch.slice.offset, ch.slice.range,
                      ab, g_x_norm_off_, x_sz, ab, g_logits_off_, logit_sz, db, 0, ds_sz);
+            if (g_dp4a_ready_) {
+                ch.ds_dp4a = next_ds();
+                write_ds(ch.ds_dp4a, slab_buf(ch.slice), ch.slice.offset, ch.slice.range,
+                         ab, g_xq_off_, xq_h_sz, ab, g_logits_off_, logit_sz, ab, g_xm_off_, xm_h_sz);
+            }
             g_out_chunks_.push_back(ch);
         }
 
@@ -1324,6 +1595,10 @@ public:
                 write_ds(gl.ds_kv_write, ab, g_k_off_, kv_sz, ab, g_v_off_, kv_sz,
                          graph_kv_k_buf_.buf, gl.kv_layer_off, gl.kv_layer_range,
                          graph_kv_v_buf_.buf, gl.kv_layer_off, gl.kv_layer_range);
+                gl.ds_rope_k_kv_w = next_ds();
+                write_ds(gl.ds_rope_k_kv_w, ab, g_k_off_, kv_sz, ab, g_v_off_, kv_sz,
+                         graph_kv_k_buf_.buf, gl.kv_layer_off, gl.kv_layer_range,
+                         graph_kv_v_buf_.buf, gl.kv_layer_off, gl.kv_layer_range);
                 gl.ds_gqa = next_ds();
                 write_ds(gl.ds_gqa, graph_kv_k_buf_.buf, gl.kv_layer_off, gl.kv_layer_range,
                          graph_kv_v_buf_.buf, gl.kv_layer_off, gl.kv_layer_range,
@@ -1331,12 +1606,14 @@ public:
                 gl.ds_wo = next_ds();
                 write_ds(gl.ds_wo, slab_buf(gl.wo), gl.wo.offset, gl.wo.range, ab, g_attn_out_off_, q_sz, ab, g_proj_out_off_, x_sz, db, 0, ds_sz);
             }
-
             gl.ds_res1 = next_ds();
             write_ds(gl.ds_res1, ab, g_proj_out_off_, x_sz, db, 0, ds_sz, db, 0, ds_sz, ab, g_x_off_, x_sz);
             gl.ds_ffn_norm = next_ds();
             write_ds(gl.ds_ffn_norm, ab, g_x_off_, x_sz, slab_buf(gl.ffn_norm), gl.ffn_norm.offset, gl.ffn_norm.range,
                      db, 0, ds_sz, ab, g_x_norm_off_, x_sz);
+            gl.ds_res1_rms2 = next_ds();
+            write_ds(gl.ds_res1_rms2, ab, g_proj_out_off_, x_sz, slab_buf(gl.ffn_norm), gl.ffn_norm.offset, gl.ffn_norm.range,
+                     ab, g_x_off_, x_sz, ab, g_x_norm_off_, x_sz);
             gl.ds_w_gate = next_ds();
             write_ds(gl.ds_w_gate, slab_buf(gl.w_gate), gl.w_gate.offset, gl.w_gate.range, ab, g_x_norm_off_, x_sz, ab, g_gate_off_, ffn_sz, db, 0, ds_sz);
             gl.ds_w_up = next_ds();
@@ -1347,11 +1624,57 @@ public:
             write_ds(gl.ds_w_down, slab_buf(gl.w_down), gl.w_down.offset, gl.w_down.range, ab, g_act_off_, ffn_sz, ab, g_proj_out_off_, x_sz, db, 0, ds_sz);
             gl.ds_res2 = next_ds();
             write_ds(gl.ds_res2, ab, g_proj_out_off_, x_sz, db, 0, ds_sz, db, 0, ds_sz, ab, g_x_off_, x_sz);
-
+            gl.ds_res2_next_rms = next_ds();
             if (l < desc.n_deepstack_layers && graph_ds_buf_.buf != VK_NULL_HANDLE) {
                 gl.ds_deepstack = next_ds();
                 write_ds(gl.ds_deepstack, graph_ds_buf_.buf, ds_layer_bytes * l, ds_layer_bytes,
                          db, 0, ds_sz, db, 0, ds_sz, ab, g_x_off_, x_sz);
+            }
+
+            if (g_dp4a_ready_) {
+                if (!gl.is_recurrent) {
+                    gl.use_dp4a_qkv = (dp4a_pipe_for(gl.wq.type) != VK_NULL_HANDLE &&
+                                       dp4a_pipe_for(gl.wk.type) != VK_NULL_HANDLE &&
+                                       dp4a_pipe_for(gl.wv.type) != VK_NULL_HANDLE);
+                    gl.ds_attn_norm_q8 = next_ds();
+                    write_ds(gl.ds_attn_norm_q8, ab, g_x_off_, x_sz, slab_buf(gl.attn_norm), gl.attn_norm.offset, gl.attn_norm.range,
+                             db, 0, ds_sz, ab, g_xq_off_, g_xq_total_sz_);
+                    gl.ds_wq_dp4a = next_ds();
+                    write_ds(gl.ds_wq_dp4a, slab_buf(gl.wq), gl.wq.offset, gl.wq.range, ab, g_xq_off_, xq_h_sz, ab, g_q_off_, q_sz, ab, g_xm_off_, xm_h_sz);
+                    gl.ds_wk_dp4a = next_ds();
+                    write_ds(gl.ds_wk_dp4a, slab_buf(gl.wk), gl.wk.offset, gl.wk.range, ab, g_xq_off_, xq_h_sz, ab, g_k_off_, kv_sz, ab, g_xm_off_, xm_h_sz);
+                    gl.ds_wv_dp4a = next_ds();
+                    write_ds(gl.ds_wv_dp4a, slab_buf(gl.wv), gl.wv.offset, gl.wv.range, ab, g_xq_off_, xq_h_sz, ab, g_v_off_, kv_sz, ab, g_xm_off_, xm_h_sz);
+                }
+                gl.use_dp4a_gu = (dp4a_pipe_for(gl.w_gate.type) != VK_NULL_HANDLE &&
+                                  dp4a_pipe_for(gl.w_up.type) != VK_NULL_HANDLE);
+                gl.use_dp4a_down = (dp4a_pipe_for(gl.w_down.type) != VK_NULL_HANDLE);
+
+                gl.ds_res1_rms2_q8 = next_ds();
+                write_ds(gl.ds_res1_rms2_q8, ab, g_proj_out_off_, x_sz, slab_buf(gl.ffn_norm), gl.ffn_norm.offset, gl.ffn_norm.range,
+                         ab, g_x_off_, x_sz, ab, g_xq_off_, g_xq_total_sz_);
+                gl.ds_w_gate_dp4a = next_ds();
+                write_ds(gl.ds_w_gate_dp4a, slab_buf(gl.w_gate), gl.w_gate.offset, gl.w_gate.range, ab, g_xq_off_, xq_h_sz, ab, g_gate_off_, ffn_sz, ab, g_xm_off_, xm_h_sz);
+                gl.ds_w_up_dp4a = next_ds();
+                write_ds(gl.ds_w_up_dp4a, slab_buf(gl.w_up), gl.w_up.offset, gl.w_up.range, ab, g_xq_off_, xq_h_sz, ab, g_up_off_, ffn_sz, ab, g_xm_off_, xm_h_sz);
+                gl.ds_swiglu_q8 = next_ds();
+                write_ds(gl.ds_swiglu_q8, ab, g_gate_off_, ffn_sz, ab, g_up_off_, ffn_sz, db, 0, ds_sz, ab, g_xq_off_, g_xq_total_sz_);
+                gl.ds_w_down_dp4a = next_ds();
+                write_ds(gl.ds_w_down_dp4a, slab_buf(gl.w_down), gl.w_down.offset, gl.w_down.range, ab, g_xq_off_, xq_f_sz, ab, g_proj_out_off_, x_sz, ab, g_xm_off_, xm_f_sz);
+                gl.ds_res2_next_rms_q8 = next_ds();
+            }
+        }
+        // Wire each layer's fused res2 + next layer's attn_norm (or output_norm for final layer).
+        for (uint32_t l = 0; l < desc.n_layers; ++l) {
+            auto& gl = graph_layers_[l];
+            const SlabSlice& next_norm = (l + 1u < desc.n_layers) ? graph_layers_[l + 1u].attn_norm : g_out_norm_;
+            write_ds(gl.ds_res2_next_rms, ab, g_proj_out_off_, x_sz,
+                     slab_buf(next_norm), next_norm.offset, next_norm.range,
+                     ab, g_x_off_, x_sz, ab, g_x_norm_off_, x_sz);
+            if (g_dp4a_ready_) {
+                write_ds(gl.ds_res2_next_rms_q8, ab, g_proj_out_off_, x_sz,
+                         slab_buf(next_norm), next_norm.offset, next_norm.range,
+                         ab, g_x_off_, x_sz, ab, g_xq_off_, g_xq_total_sz_);
             }
         }
 
@@ -1551,14 +1874,63 @@ public:
         };
         auto emit_lin = [&](VkDescriptorSet ds, TensorType t, uint32_t eff_m,
                             uint32_t out_d, uint32_t in_d, uint32_t x_off_e, uint32_t y_off_e = 0u) {
-            VkPipeline p = VK_NULL_HANDLE;
             uint32_t rows_wg = 4u;
-            choose_matmul_pipe_and_rows(t, in_d, 0u, x_off_e, /*allow_fp16=*/true, p, rows_wg);
+            uint32_t gy = eff_m;
+            VkPipeline p = VK_NULL_HANDLE;
+            const bool aligned_x = (x_off_e & 3u) == 0u;
+            if (eff_m >= 3u && subgroup_size_ >= 32u && aligned_x && (in_d & 63u) == 0u &&
+                t == TensorType::Q4_0 && pipe_q4_0_gemm_sg_ != VK_NULL_HANDLE) {
+                p = pipe_q4_0_gemm_sg_;
+                rows_wg = 8u;
+                gy = (eff_m + 3u) / 4u;
+            } else if (eff_m >= 3u && subgroup_size_ >= 32u && aligned_x && (in_d & 63u) == 0u &&
+                       t == TensorType::Q8_0 && pipe_q8_0_gemm_sg_ != VK_NULL_HANDLE) {
+                p = pipe_q8_0_gemm_sg_;
+                rows_wg = 8u;
+                gy = (eff_m + 3u) / 4u;
+            } else if (eff_m >= 3u && subgroup_size_ >= 32u && aligned_x && (in_d % 256u) == 0u &&
+                       t == TensorType::Q4_K && pipe_q4_k_gemm_sg_ != VK_NULL_HANDLE) {
+                p = pipe_q4_k_gemm_sg_;
+                rows_wg = 8u;
+                gy = (eff_m + 3u) / 4u;
+            } else {
+                choose_matmul_pipe_and_rows(t, in_d, 0u, x_off_e, /*allow_fp16=*/true, p, rows_wg);
+            }
             MatmulPushHost pc {0u, eff_m, out_d, in_d, x_off_e, y_off_e};
             fn_.cmd_bind_pipe(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, p);
             fn_.cmd_bind_ds(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 1, &ds, 0, nullptr);
             fn_.cmd_push_consts(cmd_buf_, pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-            fn_.cmd_dispatch(cmd_buf_, (out_d + rows_wg - 1u) / rows_wg, eff_m, 1);
+            fn_.cmd_dispatch(cmd_buf_, (out_d + rows_wg - 1u) / rows_wg, gy, 1);
+        };
+        auto emit_add_rms = [&](VkDescriptorSet ds, uint32_t rows, uint32_t dim, float scale) {
+            AddNormPushHost pc {rows, dim, gd_.rms_eps, scale};
+            fn_.cmd_bind_pipe(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_add_rms_sg_);
+            fn_.cmd_bind_ds(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 1, &ds, 0, nullptr);
+            fn_.cmd_push_consts(cmd_buf_, pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+            fn_.cmd_dispatch(cmd_buf_, rows, 1, 1);
+        };
+        auto emit_rms_q8 = [&](VkDescriptorSet ds, uint32_t rows, uint32_t dim) {
+            NormQ8PushHost pc {rows, dim, gd_.rms_eps, 0.0f, g_xq_meta_word_off_, 0u};
+            fn_.cmd_bind_pipe(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_rms_q8_sg_);
+            fn_.cmd_bind_ds(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 1, &ds, 0, nullptr);
+            fn_.cmd_push_consts(cmd_buf_, pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+            fn_.cmd_dispatch(cmd_buf_, rows, 1, 1);
+        };
+        auto emit_add_rms_q8 = [&](VkDescriptorSet ds, uint32_t rows, uint32_t dim, float scale) {
+            NormQ8PushHost pc {rows, dim, gd_.rms_eps, scale, g_xq_meta_word_off_, 0u};
+            fn_.cmd_bind_pipe(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_add_rms_q8_sg_);
+            fn_.cmd_bind_ds(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 1, &ds, 0, nullptr);
+            fn_.cmd_push_consts(cmd_buf_, pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+            fn_.cmd_dispatch(cmd_buf_, rows, 1, 1);
+        };
+        auto emit_lin_dp4a = [&](VkDescriptorSet ds, TensorType t, uint32_t eff_m,
+                                 uint32_t out_d, uint32_t in_d, uint32_t x_off_e, uint32_t y_off_e = 0u) {
+            VkPipeline p = (t == TensorType::Q4_0) ? pipe_q4_0_dp4a_ : pipe_q8_0_dp4a_;
+            MatmulPushHost pc {0u, eff_m, out_d, in_d, x_off_e, y_off_e};
+            fn_.cmd_bind_pipe(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, p);
+            fn_.cmd_bind_ds(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 1, &ds, 0, nullptr);
+            fn_.cmd_push_consts(cmd_buf_, pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+            fn_.cmd_dispatch(cmd_buf_, (out_d + 7u) / 8u, eff_m, 1);
         };
         auto emit_rms = [&](VkDescriptorSet ds, uint32_t rows, uint32_t dim) {
             NormPushHost pc {rows, dim, gd_.rms_eps, 0u};
@@ -1600,12 +1972,40 @@ public:
         VkPipeline kv_wr_pipe = gd_.kv_is_q4 ? pipe_kv_write_q4_ : pipe_kv_write_;
         VkPipeline gqa_pipe   = (pipe_gqa_sg_ != VK_NULL_HANDLE && gd_.head_dim <= 256u) ? pipe_gqa_sg_ : pipe_gqa_;
 
+        bool contiguous_pos = (!gd_.use_imrope && pos_ids != nullptr);
+        if (contiguous_pos) {
+            for (uint32_t i = 0; i < batch_m; ++i) {
+                if (pos_ids[i] != start_pos + i) { contiguous_pos = false; break; }
+            }
+        }
+        const bool can_fuse_rope_kv = (contiguous_pos && !gd_.kv_is_q4 && pipe_rope_k_kv_w_ != VK_NULL_HANDLE &&
+                                       gd_.head_dim <= 256u && (bph & 1u) == 0u);
+        const bool can_fuse_add_rms = (pipe_add_rms_sg_ != VK_NULL_HANDLE);
+        const bool can_dp4a_m = (g_dp4a_ready_ && batch_m < 3u);
+        const bool out_wants_dp4a = (can_dp4a_m && out_last_logits != nullptr && !out_last_norm &&
+                                     !g_out_chunks_.empty() &&
+                                     ((gd_.output_weight.type == TensorType::Q4_0 && pipe_q4_0_dp4a_ != VK_NULL_HANDLE) ||
+                                      (gd_.output_weight.type == TensorType::Q8_0 && pipe_q8_0_dp4a_ != VK_NULL_HANDLE)));
+        bool norm_ready = false;
+        bool norm_q8_ready = false;
+
         for (uint32_t l = 0; l < gd_.n_layers; ++l) {
             const auto& gl = graph_layers_[l];
-            emit_rms(gl.ds_attn_norm, batch_m, h);
-            emit_bar();
+            const bool layer_dp4a_qkv = (!gl.is_recurrent && can_dp4a_m && gl.use_dp4a_qkv);
+            if (!norm_ready && !norm_q8_ready) {
+                if (layer_dp4a_qkv) {
+                    emit_rms_q8(gl.ds_attn_norm_q8, batch_m, h);
+                    norm_q8_ready = true;
+                } else {
+                    emit_rms(gl.ds_attn_norm, batch_m, h);
+                    norm_ready = true;
+                }
+                emit_bar();
+            }
 
             if (gl.is_recurrent) {
+                norm_ready = false;
+                norm_q8_ready = false;
                 emit_lin(gl.ds_sc_in, gl.sc_in_proj.type, batch_m, 3u * h, h, 0u);
                 emit_bar();
                 {
@@ -1619,9 +2019,17 @@ public:
                 emit_lin(gl.ds_sc_out, gl.sc_out_proj.type, batch_m, h, h, 0u);
                 emit_bar();
             } else {
-                emit_lin(gl.ds_wq, gl.wq.type, batch_m, q_dim, h, 0u);
-                emit_lin(gl.ds_wk, gl.wk.type, batch_m, kv_dim, h, 0u);
-                emit_lin(gl.ds_wv, gl.wv.type, batch_m, kv_dim, h, 0u);
+                if (layer_dp4a_qkv && norm_q8_ready) {
+                    emit_lin_dp4a(gl.ds_wq_dp4a, gl.wq.type, batch_m, q_dim, h, 0u);
+                    emit_lin_dp4a(gl.ds_wk_dp4a, gl.wk.type, batch_m, kv_dim, h, 0u);
+                    emit_lin_dp4a(gl.ds_wv_dp4a, gl.wv.type, batch_m, kv_dim, h, 0u);
+                } else {
+                    emit_lin(gl.ds_wq, gl.wq.type, batch_m, q_dim, h, 0u);
+                    emit_lin(gl.ds_wk, gl.wk.type, batch_m, kv_dim, h, 0u);
+                    emit_lin(gl.ds_wv, gl.wv.type, batch_m, kv_dim, h, 0u);
+                }
+                norm_ready = false;
+                norm_q8_ready = false;
                 emit_bar();
 
                 if (gl.bq.valid() || gl.bk.valid() || gl.bv.valid()) {
@@ -1636,19 +2044,30 @@ public:
                     emit_bar();
                 }
 
-                emit_rope(gl.ds_rope_q, gd_.n_heads);
-                emit_rope(gl.ds_rope_k, gd_.n_kv_heads);
-                emit_bar();
+                if (can_fuse_rope_kv) {
+                    emit_rope(gl.ds_rope_q, gd_.n_heads);
+                    RopeKvPushHost rkp {batch_m, start_pos, gd_.n_kv_heads, gd_.head_dim, bph,
+                                        gd_.rope_theta, gd_.rope_neox ? 1u : 0u, 0u};
+                    fn_.cmd_bind_pipe(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_rope_k_kv_w_);
+                    fn_.cmd_bind_ds(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 1, &gl.ds_rope_k_kv_w, 0, nullptr);
+                    fn_.cmd_push_consts(cmd_buf_, pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(rkp), &rkp);
+                    fn_.cmd_dispatch(cmd_buf_, gd_.n_kv_heads, batch_m, 1);
+                    emit_bar();
+                } else {
+                    emit_rope(gl.ds_rope_q, gd_.n_heads);
+                    emit_rope(gl.ds_rope_k, gd_.n_kv_heads);
+                    emit_bar();
 
-                {
-                    const uint32_t pairs = batch_m * ((gd_.n_kv_heads * bph) >> 1);
-                    KvWritePushHost kwp {batch_m, start_pos, gd_.n_kv_heads, gd_.head_dim, bph};
-                    fn_.cmd_bind_pipe(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, kv_wr_pipe);
-                    fn_.cmd_bind_ds(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 1, &gl.ds_kv_write, 0, nullptr);
-                    fn_.cmd_push_consts(cmd_buf_, pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(kwp), &kwp);
-                    fn_.cmd_dispatch(cmd_buf_, (pairs + 63u) / 64u, 1, 1);
+                    {
+                        const uint32_t pairs = batch_m * ((gd_.n_kv_heads * bph) >> 1);
+                        KvWritePushHost kwp {batch_m, start_pos, gd_.n_kv_heads, gd_.head_dim, bph};
+                        fn_.cmd_bind_pipe(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, kv_wr_pipe);
+                        fn_.cmd_bind_ds(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 1, &gl.ds_kv_write, 0, nullptr);
+                        fn_.cmd_push_consts(cmd_buf_, pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(kwp), &kwp);
+                        fn_.cmd_dispatch(cmd_buf_, (pairs + 63u) / 64u, 1, 1);
+                    }
+                    emit_bar();
                 }
-                emit_bar();
 
                 {
                     AttnPushHost ap {batch_m, start_pos, gd_.n_heads, gd_.n_kv_heads, gd_.head_dim, bph, attn_scale, gd_.kv_is_q4 ? 1u : 0u};
@@ -1663,42 +2082,99 @@ public:
                 emit_bar();
             }
 
-            emit_add(gl.ds_res1, batch_m * h, batch_m * h, gd_.scale_depth_factor);
-            emit_bar();
-
-            emit_rms(gl.ds_ffn_norm, batch_m, h);
-            emit_bar();
-            emit_lin(gl.ds_w_gate, gl.w_gate.type, batch_m, ffn, h, 0u);
-            emit_lin(gl.ds_w_up, gl.w_up.type, batch_m, ffn, h, 0u);
-            emit_bar();
-
-            {
-                ElemPushHost ep {batch_m * ffn, 0u};
-                fn_.cmd_bind_pipe(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_elem_);
-                fn_.cmd_bind_ds(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 1, &gl.ds_swiglu, 0, nullptr);
-                fn_.cmd_push_consts(cmd_buf_, pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ep), &ep);
-                fn_.cmd_dispatch(cmd_buf_, (batch_m * ffn + 127u) / 128u, 1, 1);
-            }
-            emit_bar();
-
-            emit_lin(gl.ds_w_down, gl.w_down.type, batch_m, h, ffn, 0u);
-            emit_bar();
-            emit_add(gl.ds_res2, batch_m * h, batch_m * h, gd_.scale_depth_factor);
-            emit_bar();
-
-            if (has_deepstack && gl.ds_deepstack != VK_NULL_HANDLE) {
-                emit_add(gl.ds_deepstack, batch_m * h, batch_m * h, 1.0f);
+            const bool layer_dp4a_gu = (can_dp4a_m && gl.use_dp4a_gu);
+            if (layer_dp4a_gu) {
+                emit_add_rms_q8(gl.ds_res1_rms2_q8, batch_m, h, gd_.scale_depth_factor);
                 emit_bar();
+                emit_lin_dp4a(gl.ds_w_gate_dp4a, gl.w_gate.type, batch_m, ffn, h, 0u);
+                emit_lin_dp4a(gl.ds_w_up_dp4a, gl.w_up.type, batch_m, ffn, h, 0u);
+                emit_bar();
+            } else {
+                if (can_fuse_add_rms) {
+                    emit_add_rms(gl.ds_res1_rms2, batch_m, h, gd_.scale_depth_factor);
+                    emit_bar();
+                } else {
+                    emit_add(gl.ds_res1, batch_m * h, batch_m * h, gd_.scale_depth_factor);
+                    emit_bar();
+                    emit_rms(gl.ds_ffn_norm, batch_m, h);
+                    emit_bar();
+                }
+                emit_lin(gl.ds_w_gate, gl.w_gate.type, batch_m, ffn, h, 0u);
+                emit_lin(gl.ds_w_up, gl.w_up.type, batch_m, ffn, h, 0u);
+                emit_bar();
+            }
+
+            const bool layer_dp4a_down = (can_dp4a_m && gl.use_dp4a_down);
+            if (layer_dp4a_down) {
+                SwigluQ8PushHost sp {batch_m, ffn, g_xq_meta_word_off_, 0u};
+                fn_.cmd_bind_pipe(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_swiglu_q8_);
+                fn_.cmd_bind_ds(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 1, &gl.ds_swiglu_q8, 0, nullptr);
+                fn_.cmd_push_consts(cmd_buf_, pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(sp), &sp);
+                fn_.cmd_dispatch(cmd_buf_, ffn >> 6, batch_m, 1);
+                emit_bar();
+                emit_lin_dp4a(gl.ds_w_down_dp4a, gl.w_down.type, batch_m, h, ffn, 0u);
+                emit_bar();
+            } else {
+                {
+                    ElemPushHost ep {batch_m * ffn, 0u};
+                    fn_.cmd_bind_pipe(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_elem_);
+                    fn_.cmd_bind_ds(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 1, &gl.ds_swiglu, 0, nullptr);
+                    fn_.cmd_push_consts(cmd_buf_, pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ep), &ep);
+                    fn_.cmd_dispatch(cmd_buf_, (batch_m * ffn + 127u) / 128u, 1, 1);
+                }
+                emit_bar();
+                emit_lin(gl.ds_w_down, gl.w_down.type, batch_m, h, ffn, 0u);
+                emit_bar();
+            }
+
+            const bool layer_has_ds = (has_deepstack && gl.ds_deepstack != VK_NULL_HANDLE);
+            const bool need_next_norm = (l + 1u < gd_.n_layers) || (out_last_norm != nullptr) || (out_last_logits != nullptr);
+            const bool next_wants_q8 = !layer_has_ds && ((l + 1u < gd_.n_layers)
+                ? (can_dp4a_m && !graph_layers_[l + 1u].is_recurrent && graph_layers_[l + 1u].use_dp4a_qkv)
+                : out_wants_dp4a);
+            if (next_wants_q8) {
+                emit_add_rms_q8(gl.ds_res2_next_rms_q8, batch_m, h, gd_.scale_depth_factor);
+                norm_q8_ready = true;
+                norm_ready = false;
+                emit_bar();
+            } else if (!layer_has_ds && can_fuse_add_rms && need_next_norm) {
+                emit_add_rms(gl.ds_res2_next_rms, batch_m, h, gd_.scale_depth_factor);
+                norm_ready = true;
+                norm_q8_ready = false;
+                if ((l + 1u < gd_.n_layers) || (out_last_logits != nullptr && !out_last_norm)) {
+                    emit_bar();
+                }
+            } else {
+                emit_add(gl.ds_res2, batch_m * h, batch_m * h, gd_.scale_depth_factor);
+                norm_ready = false;
+                norm_q8_ready = false;
+                if (layer_has_ds) {
+                    emit_bar();
+                    emit_add(gl.ds_deepstack, batch_m * h, batch_m * h, 1.0f);
+                }
+                if (need_next_norm) emit_bar();
             }
         }
 
         if (out_last_norm) {
-            emit_rms(g_ds_out_norm_, batch_m, h);
+            if (!norm_ready) emit_rms(g_ds_out_norm_, batch_m, h);
         } else if (out_last_logits) {
-            emit_rms(g_ds_out_norm_, batch_m, h);
-            emit_bar();
-            for (const auto& ch : g_out_chunks_) {
-                emit_lin(ch.ds, ch.slice.type, 1u, ch.row_count, h, (batch_m - 1u) * h, ch.row_start);
+            if (out_wants_dp4a) {
+                if (!norm_q8_ready) {
+                    emit_rms_q8(g_ds_out_norm_q8_, batch_m, h);
+                    emit_bar();
+                }
+                for (const auto& ch : g_out_chunks_) {
+                    emit_lin_dp4a(ch.ds_dp4a, ch.slice.type, 1u, ch.row_count, h, (batch_m - 1u) * h, ch.row_start);
+                }
+            } else {
+                if (!norm_ready) {
+                    emit_rms(g_ds_out_norm_, batch_m, h);
+                    emit_bar();
+                }
+                for (const auto& ch : g_out_chunks_) {
+                    emit_lin(ch.ds, ch.slice.type, 1u, ch.row_count, h, (batch_m - 1u) * h, ch.row_start);
+                }
             }
         }
 
@@ -1860,6 +2336,7 @@ private:
         bool allow_fp16, VkPipeline& out_pipe, uint32_t& out_rows_per_wg
     ) const noexcept {
         const bool aligned_io = ((w_byte_off & 3u) == 0u) && ((x_elem_off & 3u) == 0u);
+        const uint32_t sg_per_wg = (subgroup_size_ > 0u) ? (64u / subgroup_size_) : 1u;
         if (t == TensorType::Q4_0) {
             if (allow_fp16 && pipe_q4_0_fp16_ != VK_NULL_HANDLE && aligned_io && (in_dim & 63u) == 0u) {
                 out_pipe = pipe_q4_0_fp16_;
@@ -1871,7 +2348,7 @@ private:
                 out_rows_per_wg = 4u;
                 return;
             }
-            out_pipe = pipe_q4_0_;
+            out_pipe = (in_dim % 32u == 0u) ? pipe_q4_0_ : VK_NULL_HANDLE;
             out_rows_per_wg = 8u;
             return;
         }
@@ -1881,7 +2358,12 @@ private:
                 out_rows_per_wg = 4u;
                 return;
             }
-            out_pipe = pipe_q8_0_;
+            if (pipe_q8_0_sg_ != VK_NULL_HANDLE && aligned_io && (in_dim & 63u) == 0u) {
+                out_pipe = pipe_q8_0_sg_;
+                out_rows_per_wg = sg_per_wg * 4u;
+                return;
+            }
+            out_pipe = (in_dim % 32u == 0u) ? pipe_q8_0_ : VK_NULL_HANDLE;
             out_rows_per_wg = 4u;
             return;
         }
@@ -1891,7 +2373,12 @@ private:
                 out_rows_per_wg = 4u;
                 return;
             }
-            out_pipe = pipe_q4_k_;
+            if (pipe_q4_k_sg_ != VK_NULL_HANDLE && aligned_io && (in_dim % 256u) == 0u) {
+                out_pipe = pipe_q4_k_sg_;
+                out_rows_per_wg = sg_per_wg * 2u;
+                return;
+            }
+            out_pipe = (in_dim % 256u == 0u) ? pipe_q4_k_ : VK_NULL_HANDLE;
             out_rows_per_wg = 4u;
             return;
         }
@@ -1901,7 +2388,7 @@ private:
                 out_rows_per_wg = 4u;
                 return;
             }
-            out_pipe = pipe_q6_k_;
+            out_pipe = (in_dim % 256u == 0u) ? pipe_q6_k_ : VK_NULL_HANDLE;
             out_rows_per_wg = 4u;
             return;
         }
@@ -2164,12 +2651,16 @@ private:
             fn_.get_phys_props2(phys_dev_, &p2);
             const VkSubgroupFeatureFlags req_ops =
                 VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
-            if ((sg.supportedOperations & req_ops) == req_ops &&
+            const char* disable_sg = std::getenv("POCKETRT_DISABLE_VK_SG");
+            const bool sg_disabled = (disable_sg && disable_sg[0] == '1');
+            if (!sg_disabled &&
+                (sg.supportedOperations & req_ops) == req_ops &&
                 (sg.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0 &&
                 sg.subgroupSize >= 8u && sg.subgroupSize <= 64u &&
                 (64u % sg.subgroupSize) == 0u) {
                 has_subgroup_arith_ = true;
                 subgroup_size_ = sg.subgroupSize;
+                has_subgroup_shuffle_ = (sg.supportedOperations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0;
             }
         }
         return true;
@@ -2178,16 +2669,45 @@ private:
     bool create_logical_device() {
         bool has_fp16_ext = false;
         uint32_t ext_count = 0;
+        bool dev_has_dp4a_ext = false;
         if (fn_.enum_dev_exts(phys_dev_, nullptr, &ext_count, nullptr) == VK_SUCCESS && ext_count > 0) {
             std::vector<VkExtensionProperties> exts(ext_count);
             if (fn_.enum_dev_exts(phys_dev_, nullptr, &ext_count, exts.data()) == VK_SUCCESS) {
                 for (const auto& e : exts) {
                     if (std::strcmp(e.extensionName, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME) == 0) {
                         has_ext_host_mem_ = true;
+                    } else if (std::strcmp(e.extensionName, VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME) == 0) {
+                        dev_has_dp4a_ext = true;
                     } else if (std::strcmp(e.extensionName, VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME) == 0) {
                         has_fp16_ext = true;
                     }
                 }
+            }
+        }
+
+        const char* disable_dp4a = std::getenv("POCKETRT_DISABLE_VK_DP4A");
+        const bool dp4a_disabled = (disable_dp4a && disable_dp4a[0] == '1');
+        bool enable_dp4a_ext = false;
+        if (!dp4a_disabled && has_subgroup_arith_ && fn_.get_phys_props2 && fn_.get_phys_feats2 &&
+            (dev_has_dp4a_ext || phys_api_version_ >= VK_API_VERSION_1_3)) {
+            VkPhysicalDeviceShaderIntegerDotProductFeaturesKHR dpf {};
+            dpf.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES_KHR;
+            VkPhysicalDeviceFeatures2 f2 {};
+            f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            f2.pNext = &dpf;
+            fn_.get_phys_feats2(phys_dev_, &f2);
+
+            VkPhysicalDeviceShaderIntegerDotProductPropertiesKHR dpp {};
+            dpp.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_PROPERTIES_KHR;
+            VkPhysicalDeviceProperties2 p2 {};
+            p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+            p2.pNext = &dpp;
+            fn_.get_phys_props2(phys_dev_, &p2);
+
+            if (dpf.shaderIntegerDotProduct == VK_TRUE &&
+                dpp.integerDotProduct4x8BitPackedSignedAccelerated == VK_TRUE) {
+                has_int_dot_prod_ = true;
+                enable_dp4a_ext = dev_has_dp4a_ext;
             }
         }
 
@@ -2223,18 +2743,26 @@ private:
         qci.queueCount = 1;
         qci.pQueuePriorities = &prio;
 
-        const char* enabled_exts[2];
+        const char* enabled_exts[3] {};
         uint32_t n_exts = 0;
         if (has_ext_host_mem_) enabled_exts[n_exts++] = VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME;
         if (has_shader_fp16_ && has_fp16_ext) enabled_exts[n_exts++] = VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME;
+        if (enable_dp4a_ext) enabled_exts[n_exts++] = VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME;
+
+        VkPhysicalDeviceShaderIntegerDotProductFeaturesKHR dp_enable {};
+        dp_enable.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES_KHR;
+        dp_enable.shaderIntegerDotProduct = VK_TRUE;
 
         VkPhysicalDeviceShaderFloat16Int8Features f16_en {};
         f16_en.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
         f16_en.shaderFloat16 = VK_TRUE;
+        f16_en.pNext = has_int_dot_prod_ ? &dp_enable : nullptr;
 
         VkDeviceCreateInfo dci {};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
-        dci.pNext = has_shader_fp16_ ? &f16_en : nullptr;
+        dci.pNext = has_shader_fp16_
+            ? static_cast<void*>(&f16_en)
+            : (has_int_dot_prod_ ? static_cast<void*>(&dp_enable) : nullptr);
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
         dci.enabledExtensionCount = n_exts;
@@ -2243,6 +2771,7 @@ private:
         if (fn_.create_device(phys_dev_, &dci, nullptr, &device_) != VK_SUCCESS || device_ == VK_NULL_HANDLE) {
             has_ext_host_mem_ = false;
             has_shader_fp16_ = false;
+            has_int_dot_prod_ = false;
             dci.pNext = nullptr;
             dci.enabledExtensionCount = 0;
             dci.ppEnabledExtensionNames = nullptr;
@@ -2414,7 +2943,7 @@ private:
         const VkDeviceSize io_sz = (ram <= (5ULL * 1024ULL * 1024ULL * 1024ULL))
             ? (4ULL * 1024ULL * 1024ULL)
             : (8ULL * 1024ULL * 1024ULL);
-        const VkDeviceSize stage_sz = hybrid_dispatch_ ? 1024u : (8ULL * 1024ULL * 1024ULL);
+        const VkDeviceSize stage_sz = hybrid_dispatch_ ? 8192u : (8ULL * 1024ULL * 1024ULL);
 
         if (!create_host_buffer(in_buf_, io_sz) ||
             !create_host_buffer(in2_buf_, io_sz) ||
@@ -2423,6 +2952,12 @@ private:
             !create_host_buffer(weight_stage_buf_, stage_sz) ||
             !create_host_buffer(dummy_buf_, 256)) {
             return false;
+        }
+        if (has_int_dot_prod_) {
+            if (!create_host_buffer(xq_buf_, 1024ULL * 1024ULL) ||
+                !create_host_buffer(xm_buf_, 256ULL * 1024ULL)) {
+                has_int_dot_prod_ = false;
+            }
         }
         if (!hybrid_dispatch_ && !ensure_compute_pipelines_locked()) {
             return false;
@@ -2453,15 +2988,35 @@ private:
         BUILD_PIPE(pipe_lfm2_shortconv_,k_lfm2_shortconv)
         #undef BUILD_PIPE
 
+        if (!pipe_rope_k_kv_w_) {
+            pipe_rope_k_kv_w_ = make_pipeline(vk_spv::k_rope_k_kv_write_q8,
+                                              sizeof(vk_spv::k_rope_k_kv_write_q8) / sizeof(uint32_t));
+        }
         if (has_subgroup_arith_) {
-            if (!pipe_q4_0_sg_)    pipe_q4_0_sg_    = make_pipeline(vk_spv::k_q4_0_matmul_sg,  sizeof(vk_spv::k_q4_0_matmul_sg) / sizeof(uint32_t));
-            if (!pipe_rmsnorm_sg_) pipe_rmsnorm_sg_ = make_pipeline(vk_spv::k_rmsnorm_sg,      sizeof(vk_spv::k_rmsnorm_sg) / sizeof(uint32_t));
-            if (!pipe_gqa_sg_)     pipe_gqa_sg_     = make_pipeline(vk_spv::k_gqa_attention_sg,sizeof(vk_spv::k_gqa_attention_sg) / sizeof(uint32_t));
+            if (!pipe_q4_0_sg_)    pipe_q4_0_sg_    = make_pipeline(vk_spv::k_q4_0_matmul_sg,   sizeof(vk_spv::k_q4_0_matmul_sg) / sizeof(uint32_t));
+            if (!pipe_q8_0_sg_)    pipe_q8_0_sg_    = make_pipeline(vk_spv::k_q8_0_matmul_sg,   sizeof(vk_spv::k_q8_0_matmul_sg) / sizeof(uint32_t));
+            if (!pipe_q4_k_sg_)    pipe_q4_k_sg_    = make_pipeline(vk_spv::k_q4_k_matmul_sg,   sizeof(vk_spv::k_q4_k_matmul_sg) / sizeof(uint32_t));
+            if (!pipe_rmsnorm_sg_) pipe_rmsnorm_sg_ = make_pipeline(vk_spv::k_rmsnorm_sg,       sizeof(vk_spv::k_rmsnorm_sg) / sizeof(uint32_t));
+            if (!pipe_add_rms_sg_) pipe_add_rms_sg_ = make_pipeline(vk_spv::k_add_rmsnorm_sg,   sizeof(vk_spv::k_add_rmsnorm_sg) / sizeof(uint32_t));
+            if (!pipe_gqa_sg_)     pipe_gqa_sg_     = make_pipeline(vk_spv::k_gqa_attention_sg, sizeof(vk_spv::k_gqa_attention_sg) / sizeof(uint32_t));
+            if (has_subgroup_shuffle_ && subgroup_size_ >= 32u) {
+                if (!pipe_q4_0_gemm_sg_) pipe_q4_0_gemm_sg_ = make_pipeline(vk_spv::k_q4_0_gemm_sg, sizeof(vk_spv::k_q4_0_gemm_sg) / sizeof(uint32_t));
+                if (!pipe_q8_0_gemm_sg_) pipe_q8_0_gemm_sg_ = make_pipeline(vk_spv::k_q8_0_gemm_sg, sizeof(vk_spv::k_q8_0_gemm_sg) / sizeof(uint32_t));
+                if (!pipe_q4_k_gemm_sg_) pipe_q4_k_gemm_sg_ = make_pipeline(vk_spv::k_q4_k_gemm_sg, sizeof(vk_spv::k_q4_k_gemm_sg) / sizeof(uint32_t));
+            }
             if (has_shader_fp16_) {
                 if (!pipe_q4_0_fp16_) pipe_q4_0_fp16_ = make_pipeline(vk_spv::k_q4_0_matmul_fp16, sizeof(vk_spv::k_q4_0_matmul_fp16) / sizeof(uint32_t));
                 if (!pipe_q8_0_fp16_) pipe_q8_0_fp16_ = make_pipeline(vk_spv::k_q8_0_matmul_fp16, sizeof(vk_spv::k_q8_0_matmul_fp16) / sizeof(uint32_t));
                 if (!pipe_q4_k_fp16_) pipe_q4_k_fp16_ = make_pipeline(vk_spv::k_q4_k_matmul_fp16, sizeof(vk_spv::k_q4_k_matmul_fp16) / sizeof(uint32_t));
                 if (!pipe_q6_k_fp16_) pipe_q6_k_fp16_ = make_pipeline(vk_spv::k_q6_k_matmul_fp16, sizeof(vk_spv::k_q6_k_matmul_fp16) / sizeof(uint32_t));
+            }
+            if (has_int_dot_prod_ && has_subgroup_shuffle_ && subgroup_size_ >= 64u) {
+                if (!pipe_quant_x_q8_)    pipe_quant_x_q8_    = make_pipeline(vk_spv::k_quantize_x_q8,     sizeof(vk_spv::k_quantize_x_q8) / sizeof(uint32_t));
+                if (!pipe_q4_0_dp4a_)     pipe_q4_0_dp4a_     = make_pipeline(vk_spv::k_q4_0_matmul_dp4a,  sizeof(vk_spv::k_q4_0_matmul_dp4a) / sizeof(uint32_t));
+                if (!pipe_q8_0_dp4a_)     pipe_q8_0_dp4a_     = make_pipeline(vk_spv::k_q8_0_matmul_dp4a,  sizeof(vk_spv::k_q8_0_matmul_dp4a) / sizeof(uint32_t));
+                if (!pipe_rms_q8_sg_)     pipe_rms_q8_sg_     = make_pipeline(vk_spv::k_rmsnorm_q8_sg,     sizeof(vk_spv::k_rmsnorm_q8_sg) / sizeof(uint32_t));
+                if (!pipe_add_rms_q8_sg_) pipe_add_rms_q8_sg_ = make_pipeline(vk_spv::k_add_rmsnorm_q8_sg, sizeof(vk_spv::k_add_rmsnorm_q8_sg) / sizeof(uint32_t));
+                if (!pipe_swiglu_q8_)     pipe_swiglu_q8_     = make_pipeline(vk_spv::k_swiglu_q8,         sizeof(vk_spv::k_swiglu_q8) / sizeof(uint32_t));
             }
         }
         validate_subgroup_pipelines_locked();
@@ -2541,6 +3096,518 @@ private:
                 drop(pipe_q4_0_fp16_); drop(pipe_q8_0_fp16_); drop(pipe_q4_k_fp16_); drop(pipe_q6_k_fp16_);
             }
         }
+
+        auto drop_pipe = [&](VkPipeline& p) {
+            if (p != VK_NULL_HANDLE) {
+                fn_.destroy_pipeline(device_, p, nullptr);
+                p = VK_NULL_HANDLE;
+            }
+        };
+        const uint32_t sg_per_wg = (subgroup_size_ > 0u) ? (64u / subgroup_size_) : 1u;
+
+        if (pipe_q4_0_gemm_sg_ != VK_NULL_HANDLE && weight_stage_buf_.size >= 20 * sizeof(BlockQ4_0)) {
+            const uint32_t rows = 10u, bm = 10u, dim = 64u;
+            std::vector<float> wf(rows * dim), xf(bm * dim), ry(bm * rows), gy(bm * rows);
+            for (uint32_t i = 0; i < rows * dim; ++i) wf[i] = static_cast<float>((static_cast<int>(i) % 17) - 8) * 0.1f;
+            for (uint32_t i = 0; i < bm * dim; ++i) xf[i] = static_cast<float>((static_cast<int>(i) % 11) - 5) * 0.15f;
+            std::vector<BlockQ4_0> wq(rows * (dim / 32u));
+            for (uint32_t r = 0; r < rows; ++r) quantize_row_q4_0(wf.data() + r * dim, wq.data() + r * 2u, dim);
+            fallback_->matmul(TensorType::Q4_0, wq.data(), xf.data(), ry.data(), bm, rows, dim, dummy_arena);
+            const VkDeviceSize wb = wq.size() * sizeof(BlockQ4_0);
+            const VkDeviceSize xb = xf.size() * sizeof(float);
+            const VkDeviceSize yb = ry.size() * sizeof(float);
+            std::memcpy(weight_stage_buf_.mapped, wq.data(), static_cast<size_t>(wb));
+            std::memcpy(in_buf_.mapped, xf.data(), static_cast<size_t>(xb));
+            flush_buffer(weight_stage_buf_, 0, wb);
+            flush_buffer(in_buf_, 0, xb);
+            update_desc_set(0,
+                weight_stage_buf_.buf, 0, align4_up(wb),
+                in_buf_.buf, 0, align4_up(xb),
+                out_buf_.buf, 0, align4_up(yb),
+                dummy_buf_.buf, 0, dummy_buf_.size);
+            MatmulPushHost pc_g {0u, bm, rows, dim, 0u, 0u};
+            bool ok = submit_single(pipe_q4_0_gemm_sg_, 0, &pc_g, sizeof(pc_g), (rows + 7u) / 8u, (bm + 3u) / 4u, 1);
+            if (ok) {
+                invalidate_buffer(out_buf_, 0, yb);
+                std::memcpy(gy.data(), out_buf_.mapped, static_cast<size_t>(yb));
+                for (size_t i = 0; i < gy.size(); ++i) {
+                    if (!std::isfinite(gy[i]) || std::fabs(gy[i] - ry[i]) > 1e-2f) { ok = false; break; }
+                }
+            }
+            if (!ok) drop_pipe(pipe_q4_0_gemm_sg_);
+        }
+
+        if (pipe_q8_0_sg_ != VK_NULL_HANDLE && weight_stage_buf_.size >= sg_per_wg * 8u * sizeof(BlockQ8_0)) {
+            const uint32_t rows = sg_per_wg * 4u;
+            const uint32_t dim = 64u;
+            std::vector<float> wf(rows * dim), xf(dim), ry(rows), gy(rows);
+            for (uint32_t i = 0; i < rows * dim; ++i) wf[i] = static_cast<float>((static_cast<int>(i) % 19) - 9) * 0.08f;
+            for (uint32_t i = 0; i < dim; ++i) xf[i] = static_cast<float>((static_cast<int>(i) % 11) - 5) * 0.15f;
+            std::vector<BlockQ8_0> wq(rows * (dim / 32u));
+            for (uint32_t r = 0; r < rows; ++r) quantize_row_q8_0(wf.data() + r * dim, wq.data() + r * 2u, dim);
+            fallback_->matvec(TensorType::Q8_0, wq.data(), xf.data(), ry.data(), rows, dim, dummy_arena);
+            const VkDeviceSize wb = wq.size() * sizeof(BlockQ8_0);
+            const VkDeviceSize xb = dim * sizeof(float);
+            const VkDeviceSize yb = rows * sizeof(float);
+            std::memcpy(weight_stage_buf_.mapped, wq.data(), static_cast<size_t>(wb));
+            std::memcpy(in_buf_.mapped, xf.data(), static_cast<size_t>(xb));
+            flush_buffer(weight_stage_buf_, 0, wb);
+            flush_buffer(in_buf_, 0, xb);
+            update_desc_set(0,
+                weight_stage_buf_.buf, 0, align4_up(wb),
+                in_buf_.buf, 0, align4_up(xb),
+                out_buf_.buf, 0, align4_up(yb),
+                dummy_buf_.buf, 0, dummy_buf_.size);
+            MatmulPushHost pc_sg {0u, 1u, rows, dim, 0u, 0u};
+            bool ok = submit_single(pipe_q8_0_sg_, 0, &pc_sg, sizeof(pc_sg), 1, 1, 1);
+            if (ok) {
+                invalidate_buffer(out_buf_, 0, yb);
+                std::memcpy(gy.data(), out_buf_.mapped, static_cast<size_t>(yb));
+                for (uint32_t i = 0; i < rows; ++i) {
+                    if (!std::isfinite(gy[i]) || std::fabs(gy[i] - ry[i]) > 1e-2f) { ok = false; break; }
+                }
+            }
+            if (!ok) drop_pipe(pipe_q8_0_sg_);
+        }
+
+        if (pipe_q4_k_sg_ != VK_NULL_HANDLE && weight_stage_buf_.size >= sg_per_wg * 2u * sizeof(BlockQ4_K)) {
+            const uint32_t rows = sg_per_wg * 2u;
+            const uint32_t dim = 256u;
+            std::vector<float> wf(rows * dim), xf(dim), ry(rows), gy(rows);
+            for (uint32_t i = 0; i < rows * dim; ++i) wf[i] = static_cast<float>((static_cast<int>(i) % 23) - 11) * 0.05f;
+            for (uint32_t i = 0; i < dim; ++i) xf[i] = static_cast<float>((static_cast<int>(i) % 13) - 6) * 0.12f;
+            std::vector<BlockQ4_K> wq(rows);
+            for (uint32_t r = 0; r < rows; ++r) quantize_row_q4_K(wf.data() + r * dim, wq.data() + r, dim);
+            fallback_->matvec(TensorType::Q4_K, wq.data(), xf.data(), ry.data(), rows, dim, dummy_arena);
+            const VkDeviceSize wb = wq.size() * sizeof(BlockQ4_K);
+            const VkDeviceSize xb = dim * sizeof(float);
+            const VkDeviceSize yb = rows * sizeof(float);
+            std::memcpy(weight_stage_buf_.mapped, wq.data(), static_cast<size_t>(wb));
+            std::memcpy(in_buf_.mapped, xf.data(), static_cast<size_t>(xb));
+            flush_buffer(weight_stage_buf_, 0, wb);
+            flush_buffer(in_buf_, 0, xb);
+            update_desc_set(0,
+                weight_stage_buf_.buf, 0, align4_up(wb),
+                in_buf_.buf, 0, align4_up(xb),
+                out_buf_.buf, 0, align4_up(yb),
+                dummy_buf_.buf, 0, dummy_buf_.size);
+            MatmulPushHost pc_sg {0u, 1u, rows, dim, 0u, 0u};
+            bool ok = submit_single(pipe_q4_k_sg_, 0, &pc_sg, sizeof(pc_sg), 1, 1, 1);
+            if (ok) {
+                invalidate_buffer(out_buf_, 0, yb);
+                std::memcpy(gy.data(), out_buf_.mapped, static_cast<size_t>(yb));
+                for (uint32_t i = 0; i < rows; ++i) {
+                    if (!std::isfinite(gy[i]) || std::fabs(gy[i] - ry[i]) > 1e-2f) { ok = false; break; }
+                }
+            }
+            if (!ok) drop_pipe(pipe_q4_k_sg_);
+        }
+
+        if (pipe_rmsnorm_sg_ != VK_NULL_HANDLE) {
+            const uint32_t bm = 2u, dim = 128u;
+            std::vector<float> xf(bm * dim), wf(dim), ry(bm * dim), gy(bm * dim);
+            for (uint32_t i = 0; i < bm * dim; ++i) xf[i] = std::sin(static_cast<float>(i) * 0.13f);
+            for (uint32_t i = 0; i < dim; ++i) wf[i] = 0.5f + std::cos(static_cast<float>(i) * 0.07f) * 0.3f;
+            fallback_->rmsnorm(xf.data(), wf.data(), ry.data(), bm, dim, 1e-5f);
+            const VkDeviceSize xb = xf.size() * sizeof(float);
+            const VkDeviceSize wb = wf.size() * sizeof(float);
+            std::memcpy(in_buf_.mapped, xf.data(), static_cast<size_t>(xb));
+            std::memcpy(in2_buf_.mapped, wf.data(), static_cast<size_t>(wb));
+            flush_buffer(in_buf_, 0, xb);
+            flush_buffer(in2_buf_, 0, wb);
+            update_desc_set(0,
+                in_buf_.buf, 0, align4_up(xb),
+                in2_buf_.buf, 0, align4_up(wb),
+                dummy_buf_.buf, 0, dummy_buf_.size,
+                out_buf_.buf, 0, align4_up(xb));
+            NormPushHost pc_rms {bm, dim, 1e-5f, 0u};
+            bool ok = submit_single(pipe_rmsnorm_sg_, 0, &pc_rms, sizeof(pc_rms), bm, 1, 1);
+            if (ok) {
+                invalidate_buffer(out_buf_, 0, xb);
+                std::memcpy(gy.data(), out_buf_.mapped, static_cast<size_t>(xb));
+                for (uint32_t i = 0; i < bm * dim; ++i) {
+                    if (!std::isfinite(gy[i]) || std::fabs(gy[i] - ry[i]) > 1e-3f) { ok = false; break; }
+                }
+            }
+            if (!ok) drop_pipe(pipe_rmsnorm_sg_);
+        }
+
+        if (pipe_gqa_sg_ != VK_NULL_HANDLE) {
+            const uint32_t bm = 2u, sp = 4u, nh = 2u, nkvh = 1u, hd = 64u, bph = hd / 32u;
+            const uint32_t total_t = sp + bm;
+            std::vector<float> kf(total_t * nkvh * hd), vf(total_t * nkvh * hd), qf(bm * nh * hd);
+            for (size_t i = 0; i < kf.size(); ++i) kf[i] = std::sin(static_cast<float>(i) * 0.17f) * 0.5f;
+            for (size_t i = 0; i < vf.size(); ++i) vf[i] = std::cos(static_cast<float>(i) * 0.19f) * 0.5f;
+            for (size_t i = 0; i < qf.size(); ++i) qf[i] = std::sin(static_cast<float>(i) * 0.23f) * 0.6f;
+            std::vector<BlockQ8_0> kq(total_t * nkvh * bph), vq(total_t * nkvh * bph);
+            for (uint32_t r = 0; r < total_t * nkvh; ++r) {
+                quantize_row_q8_0(kf.data() + r * hd, kq.data() + r * bph, hd);
+                quantize_row_q8_0(vf.data() + r * hd, vq.data() + r * bph, hd);
+            }
+            std::vector<float> ry(bm * nh * hd, 0.0f), gy(bm * nh * hd, 0.0f);
+            const float ascale = 1.0f / std::sqrt(static_cast<float>(hd));
+            std::vector<float> tmp(hd), sc(total_t);
+            for (uint32_t m = 0; m < bm; ++m) {
+                const uint32_t cl = sp + m + 1u;
+                for (uint32_t h = 0; h < nh; ++h) {
+                    const float* qh = qf.data() + (m * nh + h) * hd;
+                    float ms = -1e30f;
+                    for (uint32_t t = 0; t < cl; ++t) {
+                        dequantize_row_q8_0(kq.data() + t * bph, tmp.data(), hd);
+                        float d = 0.0f; for (uint32_t k = 0; k < hd; ++k) d += qh[k] * tmp[k];
+                        sc[t] = d * ascale; ms = std::max(ms, sc[t]);
+                    }
+                    float sm = 0.0f;
+                    for (uint32_t t = 0; t < cl; ++t) { sc[t] = std::exp(sc[t] - ms); sm += sc[t]; }
+                    float* oh = ry.data() + (m * nh + h) * hd;
+                    for (uint32_t t = 0; t < cl; ++t) {
+                        const float wt = sc[t] / sm;
+                        dequantize_row_q8_0(vq.data() + t * bph, tmp.data(), hd);
+                        for (uint32_t k = 0; k < hd; ++k) oh[k] += wt * tmp[k];
+                    }
+                }
+            }
+            const VkDeviceSize kvb = kq.size() * sizeof(BlockQ8_0);
+            const VkDeviceSize qb = qf.size() * sizeof(float);
+            std::memcpy(in_buf_.mapped, kq.data(), static_cast<size_t>(kvb));
+            std::memcpy(in2_buf_.mapped, vq.data(), static_cast<size_t>(kvb));
+            std::memcpy(aux_buf_.mapped, qf.data(), static_cast<size_t>(qb));
+            flush_buffer(in_buf_, 0, kvb);
+            flush_buffer(in2_buf_, 0, kvb);
+            flush_buffer(aux_buf_, 0, qb);
+            update_desc_set(0,
+                in_buf_.buf, 0, align4_up(kvb),
+                in2_buf_.buf, 0, align4_up(kvb),
+                aux_buf_.buf, 0, align4_up(qb),
+                out_buf_.buf, 0, align4_up(qb));
+            AttnPushHost pc_a {bm, sp, nh, nkvh, hd, bph, ascale, 0u};
+            bool ok = submit_single(pipe_gqa_sg_, 0, &pc_a, sizeof(pc_a), nh, bm, 1);
+            if (ok) {
+                invalidate_buffer(out_buf_, 0, qb);
+                std::memcpy(gy.data(), out_buf_.mapped, static_cast<size_t>(qb));
+                for (size_t i = 0; i < gy.size(); ++i) {
+                    if (!std::isfinite(gy[i]) || std::fabs(gy[i] - ry[i]) > 1e-3f) { ok = false; break; }
+                }
+            }
+            if (!ok) drop_pipe(pipe_gqa_sg_);
+        }
+
+        if (pipe_q8_0_gemm_sg_ != VK_NULL_HANDLE && weight_stage_buf_.size >= 20 * sizeof(BlockQ8_0)) {
+            const uint32_t rows = 10u, bm = 10u, dim = 64u;
+            std::vector<float> wf(rows * dim), xf(bm * dim), ry(bm * rows), gy(bm * rows);
+            for (uint32_t i = 0; i < rows * dim; ++i) wf[i] = static_cast<float>((static_cast<int>(i) % 19) - 9) * 0.08f;
+            for (uint32_t i = 0; i < bm * dim; ++i) xf[i] = static_cast<float>((static_cast<int>(i) % 11) - 5) * 0.15f;
+            std::vector<BlockQ8_0> wq(rows * (dim / 32u));
+            for (uint32_t r = 0; r < rows; ++r) quantize_row_q8_0(wf.data() + r * dim, wq.data() + r * 2u, dim);
+            fallback_->matmul(TensorType::Q8_0, wq.data(), xf.data(), ry.data(), bm, rows, dim, dummy_arena);
+            const VkDeviceSize wb = wq.size() * sizeof(BlockQ8_0), xb = xf.size() * sizeof(float), yb = ry.size() * sizeof(float);
+            std::memcpy(weight_stage_buf_.mapped, wq.data(), static_cast<size_t>(wb));
+            std::memcpy(in_buf_.mapped, xf.data(), static_cast<size_t>(xb));
+            flush_buffer(weight_stage_buf_, 0, wb); flush_buffer(in_buf_, 0, xb);
+            update_desc_set(0, weight_stage_buf_.buf, 0, align4_up(wb), in_buf_.buf, 0, align4_up(xb),
+                            out_buf_.buf, 0, align4_up(yb), dummy_buf_.buf, 0, dummy_buf_.size);
+            MatmulPushHost pc_g {0u, bm, rows, dim, 0u, 0u};
+            bool ok = submit_single(pipe_q8_0_gemm_sg_, 0, &pc_g, sizeof(pc_g), (rows + 7u) / 8u, (bm + 3u) / 4u, 1);
+            if (ok) {
+                invalidate_buffer(out_buf_, 0, yb);
+                std::memcpy(gy.data(), out_buf_.mapped, static_cast<size_t>(yb));
+                for (size_t i = 0; i < gy.size(); ++i) {
+                    if (!std::isfinite(gy[i]) || std::fabs(gy[i] - ry[i]) > 1e-2f) { ok = false; break; }
+                }
+            }
+            if (!ok) drop_pipe(pipe_q8_0_gemm_sg_);
+        }
+
+        if (pipe_q4_k_gemm_sg_ != VK_NULL_HANDLE && weight_stage_buf_.size >= 10 * sizeof(BlockQ4_K)) {
+            const uint32_t rows = 10u, bm = 10u, dim = 256u;
+            std::vector<float> wf(rows * dim), xf(bm * dim), ry(bm * rows), gy(bm * rows);
+            for (uint32_t i = 0; i < rows * dim; ++i) wf[i] = static_cast<float>((static_cast<int>(i) % 23) - 11) * 0.05f;
+            for (uint32_t i = 0; i < bm * dim; ++i) xf[i] = static_cast<float>((static_cast<int>(i) % 13) - 6) * 0.12f;
+            std::vector<BlockQ4_K> wq(rows);
+            for (uint32_t r = 0; r < rows; ++r) quantize_row_q4_K(wf.data() + r * dim, wq.data() + r, dim);
+            fallback_->matmul(TensorType::Q4_K, wq.data(), xf.data(), ry.data(), bm, rows, dim, dummy_arena);
+            const VkDeviceSize wb = wq.size() * sizeof(BlockQ4_K), xb = xf.size() * sizeof(float), yb = ry.size() * sizeof(float);
+            std::memcpy(weight_stage_buf_.mapped, wq.data(), static_cast<size_t>(wb));
+            std::memcpy(in_buf_.mapped, xf.data(), static_cast<size_t>(xb));
+            flush_buffer(weight_stage_buf_, 0, wb); flush_buffer(in_buf_, 0, xb);
+            update_desc_set(0, weight_stage_buf_.buf, 0, align4_up(wb), in_buf_.buf, 0, align4_up(xb),
+                            out_buf_.buf, 0, align4_up(yb), dummy_buf_.buf, 0, dummy_buf_.size);
+            MatmulPushHost pc_g {0u, bm, rows, dim, 0u, 0u};
+            bool ok = submit_single(pipe_q4_k_gemm_sg_, 0, &pc_g, sizeof(pc_g), (rows + 7u) / 8u, (bm + 3u) / 4u, 1);
+            if (ok) {
+                invalidate_buffer(out_buf_, 0, yb);
+                std::memcpy(gy.data(), out_buf_.mapped, static_cast<size_t>(yb));
+                for (size_t i = 0; i < gy.size(); ++i) {
+                    if (!std::isfinite(gy[i]) || std::fabs(gy[i] - ry[i]) > 1e-2f) { ok = false; break; }
+                }
+            }
+            if (!ok) drop_pipe(pipe_q4_k_gemm_sg_);
+        }
+
+        if (pipe_add_rms_sg_ != VK_NULL_HANDLE) {
+            const uint32_t bm = 2u, dim = 128u;
+            const float sc = 0.7f, eps = 1e-5f;
+            std::vector<float> proj(bm * dim), xf(bm * dim), wf(dim), rx(bm * dim), ry(bm * dim), gx(bm * dim), gy(bm * dim);
+            for (uint32_t i = 0; i < bm * dim; ++i) {
+                proj[i] = std::sin(static_cast<float>(i) * 0.11f);
+                xf[i] = std::cos(static_cast<float>(i) * 0.17f);
+                rx[i] = xf[i] + sc * proj[i];
+            }
+            for (uint32_t i = 0; i < dim; ++i) wf[i] = 0.5f + std::sin(static_cast<float>(i) * 0.05f) * 0.3f;
+            fallback_->rmsnorm(rx.data(), wf.data(), ry.data(), bm, eps > 0 ? dim : dim, eps);
+            const VkDeviceSize xb = xf.size() * sizeof(float), wb = wf.size() * sizeof(float);
+            std::memcpy(in_buf_.mapped, proj.data(), static_cast<size_t>(xb));
+            std::memcpy(in2_buf_.mapped, wf.data(), static_cast<size_t>(wb));
+            std::memcpy(aux_buf_.mapped, xf.data(), static_cast<size_t>(xb));
+            flush_buffer(in_buf_, 0, xb); flush_buffer(in2_buf_, 0, wb); flush_buffer(aux_buf_, 0, xb);
+            update_desc_set(0, in_buf_.buf, 0, align4_up(xb), in2_buf_.buf, 0, align4_up(wb),
+                            aux_buf_.buf, 0, align4_up(xb), out_buf_.buf, 0, align4_up(xb));
+            AddNormPushHost pc_an {bm, dim, eps, sc};
+            bool ok = submit_single(pipe_add_rms_sg_, 0, &pc_an, sizeof(pc_an), bm, 1, 1);
+            if (ok) {
+                invalidate_buffer(aux_buf_, 0, xb); invalidate_buffer(out_buf_, 0, xb);
+                std::memcpy(gx.data(), aux_buf_.mapped, static_cast<size_t>(xb));
+                std::memcpy(gy.data(), out_buf_.mapped, static_cast<size_t>(xb));
+                for (size_t i = 0; i < gx.size(); ++i) {
+                    if (!std::isfinite(gx[i]) || !std::isfinite(gy[i]) ||
+                        std::fabs(gx[i] - rx[i]) > 1e-4f || std::fabs(gy[i] - ry[i]) > 1e-3f) { ok = false; break; }
+                }
+            }
+            if (!ok) drop_pipe(pipe_add_rms_sg_);
+        }
+
+        if (pipe_rope_k_kv_w_ != VK_NULL_HANDLE) {
+            const uint32_t bm = 2u, sp = 5u, nkvh = 2u, hd = 64u, bph = hd / 32u;
+            const uint32_t total_t = sp + bm;
+            std::vector<float> kf(bm * nkvh * hd), vf(bm * nkvh * hd);
+            for (size_t i = 0; i < kf.size(); ++i) {
+                kf[i] = std::sin(static_cast<float>(i) * 0.13f) * 0.8f;
+                vf[i] = std::cos(static_cast<float>(i) * 0.19f) * 0.8f;
+            }
+            std::vector<float> k_ref = kf;
+            uint32_t pids[2] = {sp, sp + 1u};
+            fallback_->rope_inplace(k_ref.data(), bm, nkvh, hd, pids, 10000.0f, true);
+            std::vector<BlockQ8_0> kr(total_t * nkvh * bph), vr(total_t * nkvh * bph);
+            std::memset(kr.data(), 0, kr.size() * sizeof(BlockQ8_0));
+            std::memset(vr.data(), 0, vr.size() * sizeof(BlockQ8_0));
+            for (uint32_t m = 0; m < bm; ++m) {
+                for (uint32_t kh = 0; kh < nkvh; ++kh) {
+                    const size_t src = (m * nkvh + kh) * hd;
+                    const size_t dst = ((sp + m) * nkvh + kh) * bph;
+                    quantize_row_q8_0(k_ref.data() + src, kr.data() + dst, hd);
+                    quantize_row_q8_0(vf.data() + src, vr.data() + dst, hd);
+                }
+            }
+            const VkDeviceSize fb = kf.size() * sizeof(float);
+            const VkDeviceSize kvb = kr.size() * sizeof(BlockQ8_0);
+            std::memcpy(in_buf_.mapped, kf.data(), static_cast<size_t>(fb));
+            std::memcpy(in2_buf_.mapped, vf.data(), static_cast<size_t>(fb));
+            flush_buffer(in_buf_, 0, fb); flush_buffer(in2_buf_, 0, fb);
+            update_desc_set(0, in_buf_.buf, 0, align4_up(fb), in2_buf_.buf, 0, align4_up(fb),
+                            aux_buf_.buf, 0, align4_up(kvb), out_buf_.buf, 0, align4_up(kvb));
+            RopeKvPushHost pc_rk {bm, sp, nkvh, hd, bph, 10000.0f, 1u, 0u};
+            bool ok = submit_single(pipe_rope_k_kv_w_, 0, &pc_rk, sizeof(pc_rk), nkvh, bm, 1);
+            if (ok) {
+                invalidate_buffer(aux_buf_, 0, kvb); invalidate_buffer(out_buf_, 0, kvb);
+                std::vector<BlockQ8_0> kg(kr.size()), vg(vr.size());
+                std::memcpy(kg.data(), aux_buf_.mapped, static_cast<size_t>(kvb));
+                std::memcpy(vg.data(), out_buf_.mapped, static_cast<size_t>(kvb));
+                std::vector<float> dr(hd), dg(hd);
+                for (uint32_t m = 0; m < bm && ok; ++m) {
+                    for (uint32_t kh = 0; kh < nkvh && ok; ++kh) {
+                        const size_t idx = ((sp + m) * nkvh + kh) * bph;
+                        dequantize_row_q8_0(kr.data() + idx, dr.data(), hd);
+                        dequantize_row_q8_0(kg.data() + idx, dg.data(), hd);
+                        for (uint32_t d = 0; d < hd; ++d) {
+                            if (!std::isfinite(dg[d]) || std::fabs(dg[d] - dr[d]) > 0.02f) { ok = false; break; }
+                        }
+                        dequantize_row_q8_0(vr.data() + idx, dr.data(), hd);
+                        dequantize_row_q8_0(vg.data() + idx, dg.data(), hd);
+                        for (uint32_t d = 0; d < hd; ++d) {
+                            if (!std::isfinite(dg[d]) || std::fabs(dg[d] - dr[d]) > 0.02f) { ok = false; break; }
+                        }
+                    }
+                }
+            }
+            if (!ok) drop_pipe(pipe_rope_k_kv_w_);
+        }
+
+        if (has_int_dot_prod_ && pipe_quant_x_q8_ != VK_NULL_HANDLE && weight_stage_buf_.size >= 24 * sizeof(BlockQ8_0)) {
+            auto test_dp4a = [&](VkPipeline pipe, TensorType t) -> bool {
+                if (pipe == VK_NULL_HANDLE) return false;
+                const uint32_t rows = 12u, dim = 64u;
+                std::vector<float> wf(rows * dim), xf(dim), ry(rows), gy(rows);
+                for (uint32_t i = 0; i < rows * dim; ++i) wf[i] = static_cast<float>((static_cast<int>(i) % 17) - 8) * 0.1f;
+                for (uint32_t i = 0; i < dim; ++i) xf[i] = static_cast<float>((static_cast<int>(i) % 11) - 5) * 0.2f;
+                const VkDeviceSize xb = dim * sizeof(float), yb = rows * sizeof(float);
+                const VkDeviceSize xqb = dim, xmb = (dim >> 5) * 8u;
+                VkDeviceSize wb = 0;
+                if (t == TensorType::Q4_0) {
+                    std::vector<BlockQ4_0> wq(rows * (dim / 32u));
+                    for (uint32_t r = 0; r < rows; ++r) quantize_row_q4_0(wf.data() + r * dim, wq.data() + r * 2u, dim);
+                    fallback_->matvec(t, wq.data(), xf.data(), ry.data(), rows, dim, dummy_arena);
+                    wb = wq.size() * sizeof(BlockQ4_0);
+                    std::memcpy(weight_stage_buf_.mapped, wq.data(), static_cast<size_t>(wb));
+                } else {
+                    std::vector<BlockQ8_0> wq(rows * (dim / 32u));
+                    for (uint32_t r = 0; r < rows; ++r) quantize_row_q8_0(wf.data() + r * dim, wq.data() + r * 2u, dim);
+                    fallback_->matvec(t, wq.data(), xf.data(), ry.data(), rows, dim, dummy_arena);
+                    wb = wq.size() * sizeof(BlockQ8_0);
+                    std::memcpy(weight_stage_buf_.mapped, wq.data(), static_cast<size_t>(wb));
+                }
+                std::memcpy(in_buf_.mapped, xf.data(), static_cast<size_t>(xb));
+                std::memset(out_buf_.mapped, 0xFF, static_cast<size_t>(yb));
+                flush_buffer(weight_stage_buf_, 0, wb); flush_buffer(in_buf_, 0, xb); flush_buffer(out_buf_, 0, yb);
+                update_desc_set(1, in_buf_.buf, 0, align4_up(xb), xq_buf_.buf, 0, align4_up(xqb),
+                                xm_buf_.buf, 0, align4_up(xmb), dummy_buf_.buf, 0, dummy_buf_.size);
+                update_desc_set(0, weight_stage_buf_.buf, 0, align4_up(wb), xq_buf_.buf, 0, align4_up(xqb),
+                                out_buf_.buf, 0, align4_up(yb), xm_buf_.buf, 0, align4_up(xmb));
+                QuantXPushHost qpc {1u, dim, 0u, 0u};
+                MatmulPushHost mpc {0u, 1u, rows, dim, 0u, 0u};
+                fn_.reset_cmd_buf(cmd_buf_, 0);
+                VkCommandBufferBeginInfo bi {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
+                                             VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+                if (fn_.begin_cmd_buf(cmd_buf_, &bi) != VK_SUCCESS) return false;
+                fn_.cmd_bind_pipe(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_quant_x_q8_);
+                fn_.cmd_bind_ds(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 1, &desc_sets_[1], 0, nullptr);
+                fn_.cmd_push_consts(cmd_buf_, pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(qpc), &qpc);
+                fn_.cmd_dispatch(cmd_buf_, 1, 1, 1);
+                VkMemoryBarrier bar {VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                                     VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT};
+                fn_.cmd_barrier(cmd_buf_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                0, 1, &bar, 0, nullptr, 0, nullptr);
+                fn_.cmd_bind_pipe(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+                fn_.cmd_bind_ds(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 1, &desc_sets_[0], 0, nullptr);
+                fn_.cmd_push_consts(cmd_buf_, pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(mpc), &mpc);
+                fn_.cmd_dispatch(cmd_buf_, (rows + 7u) / 8u, 1, 1);
+                if (fn_.end_cmd_buf(cmd_buf_) != VK_SUCCESS || !submit_and_wait()) return false;
+                invalidate_buffer(out_buf_, 0, yb);
+                std::memcpy(gy.data(), out_buf_.mapped, static_cast<size_t>(yb));
+                double dot = 0.0, na = 0.0, nb = 0.0;
+                for (uint32_t i = 0; i < rows; ++i) {
+                    if (!std::isfinite(gy[i]) || std::fabs(gy[i] - ry[i]) > 0.1f) return false;
+                    dot += static_cast<double>(gy[i]) * ry[i];
+                    na += static_cast<double>(gy[i]) * gy[i];
+                    nb += static_cast<double>(ry[i]) * ry[i];
+                }
+                const double cos_s = (na > 0.0 && nb > 0.0) ? (dot / (std::sqrt(na) * std::sqrt(nb))) : 0.0;
+                return cos_s > 0.999;
+            };
+            if (!test_dp4a(pipe_q4_0_dp4a_, TensorType::Q4_0)) drop_pipe(pipe_q4_0_dp4a_);
+            if (!test_dp4a(pipe_q8_0_dp4a_, TensorType::Q8_0)) drop_pipe(pipe_q8_0_dp4a_);
+            if (pipe_q4_0_dp4a_ == VK_NULL_HANDLE && pipe_q8_0_dp4a_ == VK_NULL_HANDLE) {
+                has_int_dot_prod_ = false;
+            }
+
+            auto check_packed_q8 = [&](const float* ref_v, uint32_t bm, uint32_t dim, uint32_t meta_w_off, const uint32_t* packed) -> bool {
+                const uint32_t nb = dim >> 5;
+                for (uint32_t m = 0; m < bm; ++m) {
+                    for (uint32_t b = 0; b < nb; ++b) {
+                        const uint32_t mb = m * nb + b;
+                        float dx = 0.0f, neg8 = 0.0f;
+                        std::memcpy(&dx, packed + meta_w_off + (mb << 1) + 0u, 4);
+                        std::memcpy(&neg8, packed + meta_w_off + (mb << 1) + 1u, 4);
+                        if (!std::isfinite(dx) || !std::isfinite(neg8)) return false;
+                        int qsum = 0;
+                        const int8_t* qs = reinterpret_cast<const int8_t*>(packed + (mb << 3));
+                        for (uint32_t j = 0; j < 32u; ++j) {
+                            qsum += qs[j];
+                            const float dv = static_cast<float>(qs[j]) * dx;
+                            const float rv = ref_v[mb * 32u + j];
+                            if (!std::isfinite(dv) || std::fabs(dv - rv) > 0.05f) return false;
+                        }
+                        if (std::fabs(neg8 - (-8.0f * dx * static_cast<float>(qsum))) > 1e-3f) return false;
+                    }
+                }
+                return true;
+            };
+
+            const uint32_t qbm = 2u, qdim = 128u;
+            const uint32_t qnb = qdim >> 5;
+            const uint32_t qmeta_w = (qbm * qdim) >> 2;
+            const VkDeviceSize q_pack_b = static_cast<VkDeviceSize>(qmeta_w + qbm * qnb * 2u) * 4u;
+            const VkDeviceSize qfb = qbm * qdim * sizeof(float);
+            const VkDeviceSize qwb = qdim * sizeof(float);
+
+            if (pipe_rms_q8_sg_ != VK_NULL_HANDLE) {
+                std::vector<float> xf(qbm * qdim), wf(qdim), ry(qbm * qdim);
+                for (uint32_t i = 0; i < qbm * qdim; ++i) xf[i] = std::sin(static_cast<float>(i) * 0.13f) * 1.2f;
+                for (uint32_t i = 0; i < qdim; ++i) wf[i] = 0.6f + std::cos(static_cast<float>(i) * 0.07f) * 0.3f;
+                fallback_->rmsnorm(xf.data(), wf.data(), ry.data(), qbm, qdim, 1e-5f);
+                std::memcpy(in_buf_.mapped, xf.data(), static_cast<size_t>(qfb));
+                std::memcpy(in2_buf_.mapped, wf.data(), static_cast<size_t>(qwb));
+                std::memset(out_buf_.mapped, 0xFF, static_cast<size_t>(q_pack_b));
+                flush_buffer(in_buf_, 0, qfb); flush_buffer(in2_buf_, 0, qwb); flush_buffer(out_buf_, 0, q_pack_b);
+                update_desc_set(0, in_buf_.buf, 0, align4_up(qfb), in2_buf_.buf, 0, align4_up(qwb),
+                                dummy_buf_.buf, 0, dummy_buf_.size, out_buf_.buf, 0, align4_up(q_pack_b));
+                NormQ8PushHost pc_rq {qbm, qdim, 1e-5f, 0.0f, qmeta_w, 0u};
+                bool ok = submit_single(pipe_rms_q8_sg_, 0, &pc_rq, sizeof(pc_rq), qbm, 1, 1);
+                if (ok) {
+                    invalidate_buffer(out_buf_, 0, q_pack_b);
+                    std::vector<uint32_t> pkt(q_pack_b / 4u);
+                    std::memcpy(pkt.data(), out_buf_.mapped, static_cast<size_t>(q_pack_b));
+                    ok = check_packed_q8(ry.data(), qbm, qdim, qmeta_w, pkt.data());
+                }
+                if (!ok) drop_pipe(pipe_rms_q8_sg_);
+            }
+
+            if (pipe_add_rms_q8_sg_ != VK_NULL_HANDLE) {
+                const float sc = 0.7f;
+                std::vector<float> proj(qbm * qdim), xf(qbm * qdim), wf(qdim), rx(qbm * qdim), ry(qbm * qdim);
+                for (uint32_t i = 0; i < qbm * qdim; ++i) {
+                    proj[i] = std::sin(static_cast<float>(i) * 0.11f);
+                    xf[i] = std::cos(static_cast<float>(i) * 0.17f);
+                    rx[i] = xf[i] + sc * proj[i];
+                }
+                for (uint32_t i = 0; i < qdim; ++i) wf[i] = 0.5f + std::sin(static_cast<float>(i) * 0.05f) * 0.3f;
+                fallback_->rmsnorm(rx.data(), wf.data(), ry.data(), qbm, qdim, 1e-5f);
+                std::memcpy(in_buf_.mapped, proj.data(), static_cast<size_t>(qfb));
+                std::memcpy(in2_buf_.mapped, wf.data(), static_cast<size_t>(qwb));
+                std::memcpy(aux_buf_.mapped, xf.data(), static_cast<size_t>(qfb));
+                std::memset(out_buf_.mapped, 0xFF, static_cast<size_t>(q_pack_b));
+                flush_buffer(in_buf_, 0, qfb); flush_buffer(in2_buf_, 0, qwb); flush_buffer(aux_buf_, 0, qfb); flush_buffer(out_buf_, 0, q_pack_b);
+                update_desc_set(0, in_buf_.buf, 0, align4_up(qfb), in2_buf_.buf, 0, align4_up(qwb),
+                                aux_buf_.buf, 0, align4_up(qfb), out_buf_.buf, 0, align4_up(q_pack_b));
+                NormQ8PushHost pc_arq {qbm, qdim, 1e-5f, sc, qmeta_w, 0u};
+                bool ok = submit_single(pipe_add_rms_q8_sg_, 0, &pc_arq, sizeof(pc_arq), qbm, 1, 1);
+                if (ok) {
+                    invalidate_buffer(aux_buf_, 0, qfb); invalidate_buffer(out_buf_, 0, q_pack_b);
+                    std::vector<float> gx(qbm * qdim);
+                    std::vector<uint32_t> pkt(q_pack_b / 4u);
+                    std::memcpy(gx.data(), aux_buf_.mapped, static_cast<size_t>(qfb));
+                    std::memcpy(pkt.data(), out_buf_.mapped, static_cast<size_t>(q_pack_b));
+                    for (size_t i = 0; i < gx.size(); ++i) {
+                        if (!std::isfinite(gx[i]) || std::fabs(gx[i] - rx[i]) > 1e-4f) { ok = false; break; }
+                    }
+                    if (ok) ok = check_packed_q8(ry.data(), qbm, qdim, qmeta_w, pkt.data());
+                }
+                if (!ok) drop_pipe(pipe_add_rms_q8_sg_);
+            }
+
+            if (pipe_swiglu_q8_ != VK_NULL_HANDLE) {
+                std::vector<float> gf(qbm * qdim), uf(qbm * qdim), ry(qbm * qdim);
+                for (uint32_t i = 0; i < qbm * qdim; ++i) {
+                    gf[i] = std::sin(static_cast<float>(i) * 0.15f) * 2.0f;
+                    uf[i] = std::cos(static_cast<float>(i) * 0.09f) * 1.5f;
+                }
+                fallback_->swiglu(gf.data(), uf.data(), ry.data(), qbm * qdim);
+                std::memcpy(in_buf_.mapped, gf.data(), static_cast<size_t>(qfb));
+                std::memcpy(in2_buf_.mapped, uf.data(), static_cast<size_t>(qfb));
+                std::memset(out_buf_.mapped, 0xFF, static_cast<size_t>(q_pack_b));
+                flush_buffer(in_buf_, 0, qfb); flush_buffer(in2_buf_, 0, qfb); flush_buffer(out_buf_, 0, q_pack_b);
+                update_desc_set(0, in_buf_.buf, 0, align4_up(qfb), in2_buf_.buf, 0, align4_up(qfb),
+                                dummy_buf_.buf, 0, dummy_buf_.size, out_buf_.buf, 0, align4_up(q_pack_b));
+                SwigluQ8PushHost pc_sq {qbm, qdim, qmeta_w, 0u};
+                bool ok = submit_single(pipe_swiglu_q8_, 0, &pc_sq, sizeof(pc_sq), qdim >> 6, qbm, 1);
+                if (ok) {
+                    invalidate_buffer(out_buf_, 0, q_pack_b);
+                    std::vector<uint32_t> pkt(q_pack_b / 4u);
+                    std::memcpy(pkt.data(), out_buf_.mapped, static_cast<size_t>(q_pack_b));
+                    ok = check_packed_q8(ry.data(), qbm, qdim, qmeta_w, pkt.data());
+                }
+                if (!ok) drop_pipe(pipe_swiglu_q8_);
+            }
+        }
         cached_w_ptr_ = nullptr;
         cached_w_bytes_ = 0;
     }
@@ -2565,8 +3632,8 @@ private:
         flush_buffer(in_buf_, 0, sizeof(x_src));
         update_desc_set(0,
             weight_stage_buf_.buf, 0, align4_up(sizeof(w_q4)),
-            in_buf_.buf, 0, sizeof(x_src),
-            out_buf_.buf, 0, sizeof(ref_y),
+            in_buf_.buf, 0, align4_up(sizeof(x_src)),
+            out_buf_.buf, 0, align4_up(sizeof(ref_y)),
             dummy_buf_.buf, 0, dummy_buf_.size);
 
         MatmulPushHost pc {0u, 1u, 2u, 32u, 0u, 0u};
@@ -2608,6 +3675,8 @@ private:
     void cleanup() noexcept {
         if (device_) {
             destroy_llm_graph();
+            destroy_buffer(xm_buf_);
+            destroy_buffer(xq_buf_);
             destroy_buffer(dummy_buf_);
             destroy_buffer(weight_stage_buf_);
             destroy_buffer(mmap_weight_buf_);
@@ -2622,26 +3691,39 @@ private:
             kill_pipe(pipe_q4_0_);
             kill_pipe(pipe_q4_0_sg_);
             kill_pipe(pipe_q4_0_fp16_);
+            kill_pipe(pipe_q4_0_dp4a_);
+            kill_pipe(pipe_q4_0_gemm_sg_);
             kill_pipe(pipe_q8_0_);
+            kill_pipe(pipe_q8_0_sg_);
             kill_pipe(pipe_q8_0_fp16_);
+            kill_pipe(pipe_q8_0_dp4a_);
+            kill_pipe(pipe_q8_0_gemm_sg_);
             kill_pipe(pipe_q4_k_);
+            kill_pipe(pipe_q4_k_sg_);
             kill_pipe(pipe_q4_k_fp16_);
+            kill_pipe(pipe_q4_k_gemm_sg_);
             kill_pipe(pipe_q6_k_);
             kill_pipe(pipe_q6_k_fp16_);
+            kill_pipe(pipe_quant_x_q8_);
             kill_pipe(pipe_f32_);
             kill_pipe(pipe_img_);
             kill_pipe(pipe_hash_);
             kill_pipe(pipe_rmsnorm_);
             kill_pipe(pipe_rmsnorm_sg_);
+            kill_pipe(pipe_rms_q8_sg_);
+            kill_pipe(pipe_add_rms_sg_);
+            kill_pipe(pipe_add_rms_q8_sg_);
             kill_pipe(pipe_layernorm_);
             kill_pipe(pipe_rope_);
             kill_pipe(pipe_imrope_);
             kill_pipe(pipe_elem_);
+            kill_pipe(pipe_swiglu_q8_);
             kill_pipe(pipe_gqa_);
             kill_pipe(pipe_gqa_sg_);
             kill_pipe(pipe_add_);
             kill_pipe(pipe_kv_write_);
             kill_pipe(pipe_kv_write_q4_);
+            kill_pipe(pipe_rope_k_kv_w_);
             kill_pipe(pipe_lfm2_shortconv_);
             if (pipe_layout_) fn_.destroy_pipe_layout(device_, pipe_layout_, nullptr);
             if (desc_pool_) fn_.destroy_desc_pool(device_, desc_pool_, nullptr);
@@ -2683,6 +3765,8 @@ private:
     VkDeviceSize non_coherent_atom_ = 64;
     uint32_t phys_api_version_ = VK_API_VERSION_1_0;
     bool has_subgroup_arith_ = false;
+    bool has_subgroup_shuffle_ = false;
+    bool has_int_dot_prod_ = false;
     bool has_shader_fp16_ = false;
     uint32_t subgroup_size_ = 0;
     VkDeviceSize max_storage_buffer_range_ = 128ULL * 1024ULL * 1024ULL;
@@ -2702,32 +3786,47 @@ private:
     VkPipeline pipe_q4_0_ = VK_NULL_HANDLE;
     VkPipeline pipe_q4_0_sg_ = VK_NULL_HANDLE;
     VkPipeline pipe_q4_0_fp16_ = VK_NULL_HANDLE;
+    VkPipeline pipe_q4_0_dp4a_ = VK_NULL_HANDLE;
+    VkPipeline pipe_q4_0_gemm_sg_ = VK_NULL_HANDLE;
     VkPipeline pipe_q8_0_ = VK_NULL_HANDLE;
+    VkPipeline pipe_q8_0_sg_ = VK_NULL_HANDLE;
     VkPipeline pipe_q8_0_fp16_ = VK_NULL_HANDLE;
+    VkPipeline pipe_q8_0_dp4a_ = VK_NULL_HANDLE;
+    VkPipeline pipe_q8_0_gemm_sg_ = VK_NULL_HANDLE;
     VkPipeline pipe_q4_k_ = VK_NULL_HANDLE;
+    VkPipeline pipe_q4_k_sg_ = VK_NULL_HANDLE;
     VkPipeline pipe_q4_k_fp16_ = VK_NULL_HANDLE;
+    VkPipeline pipe_q4_k_gemm_sg_ = VK_NULL_HANDLE;
     VkPipeline pipe_q6_k_ = VK_NULL_HANDLE;
     VkPipeline pipe_q6_k_fp16_ = VK_NULL_HANDLE;
+    VkPipeline pipe_quant_x_q8_ = VK_NULL_HANDLE;
     VkPipeline pipe_f32_ = VK_NULL_HANDLE;
     VkPipeline pipe_img_ = VK_NULL_HANDLE;
     VkPipeline pipe_hash_ = VK_NULL_HANDLE;
     VkPipeline pipe_rmsnorm_ = VK_NULL_HANDLE;
     VkPipeline pipe_rmsnorm_sg_ = VK_NULL_HANDLE;
+    VkPipeline pipe_rms_q8_sg_ = VK_NULL_HANDLE;
+    VkPipeline pipe_add_rms_sg_ = VK_NULL_HANDLE;
+    VkPipeline pipe_add_rms_q8_sg_ = VK_NULL_HANDLE;
     VkPipeline pipe_layernorm_ = VK_NULL_HANDLE;
     VkPipeline pipe_rope_ = VK_NULL_HANDLE;
     VkPipeline pipe_imrope_ = VK_NULL_HANDLE;
     VkPipeline pipe_elem_ = VK_NULL_HANDLE;
+    VkPipeline pipe_swiglu_q8_ = VK_NULL_HANDLE;
     VkPipeline pipe_gqa_ = VK_NULL_HANDLE;
     VkPipeline pipe_gqa_sg_ = VK_NULL_HANDLE;
     VkPipeline pipe_add_ = VK_NULL_HANDLE;
     VkPipeline pipe_kv_write_ = VK_NULL_HANDLE;
     VkPipeline pipe_kv_write_q4_ = VK_NULL_HANDLE;
+    VkPipeline pipe_rope_k_kv_w_ = VK_NULL_HANDLE;
     VkPipeline pipe_lfm2_shortconv_ = VK_NULL_HANDLE;
 
     GpuBuffer in_buf_ {};
     GpuBuffer in2_buf_ {};
     GpuBuffer aux_buf_ {};
     GpuBuffer out_buf_ {};
+    GpuBuffer xq_buf_ {};
+    GpuBuffer xm_buf_ {};
     GpuBuffer weight_stage_buf_ {};
     GpuBuffer mmap_weight_buf_ {};
     GpuBuffer dummy_buf_ {};
@@ -2747,6 +3846,10 @@ private:
     std::vector<OutWeightChunk> g_out_chunks_;
     VkDescriptorPool graph_desc_pool_ = VK_NULL_HANDLE;
     VkDescriptorSet g_ds_out_norm_ = VK_NULL_HANDLE;
+    VkDescriptorSet g_ds_out_norm_q8_ = VK_NULL_HANDLE;
+    bool g_dp4a_ready_ = false;
+    uint32_t g_xq_meta_word_off_ = 0;
+    VkDeviceSize g_xq_off_ = 0, g_xm_off_ = 0, g_xq_total_sz_ = 0;
     GpuBuffer graph_act_buf_ {};
     GpuBuffer graph_kv_k_buf_ {};
     GpuBuffer graph_kv_v_buf_ {};

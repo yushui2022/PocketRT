@@ -1,0 +1,86 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+// Fused RMSNorm + Block-32 Q8_0 SoA Quantization for dp4a QKV / Gate-Up / LM Head:
+//   Writes [xq_words (at offset 0) | x_meta (at meta_word_off)] into binding 3 in ONE pass,
+//   eliminating quantize_x_q8 dispatch + 1 pipeline barrier + FP32 x_norm writeback!
+// Requires: local_size_x = 64, (dim & 63u) == 0, subgroup_size_ >= 64, SHUFFLE_BIT.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer InputBuf  { float x_data[]; };
+layout(std430, binding = 1) readonly buffer WeightBuf { float w_data[]; };
+layout(std430, binding = 3) writeonly buffer OutQBuf  { uint xq_packed[]; };
+
+layout(push_constant) uniform NormQ8Push {
+    uint batch_m;
+    uint dim;
+    float eps;
+    float scale;
+    uint meta_word_off;
+    uint pad0;
+} pc;
+
+int rha(float v) {
+    return (v >= 0.0) ? int(floor(v + 0.5)) : -int(floor(-v + 0.5));
+}
+
+void main() {
+    uint m = gl_WorkGroupID.x;
+    if (m >= pc.batch_m) return;
+
+    uint tid = gl_LocalInvocationID.x;
+    uint base = m * pc.dim;
+    float ss = 0.0;
+    for (uint i = tid; i < pc.dim; i += 64u) {
+        float v = x_data[base + i];
+        ss = fma(v, v, ss);
+    }
+
+    float sum = subgroupAdd(ss);
+    float inv_rms = inversesqrt(sum / float(pc.dim) + pc.eps);
+
+    uint nb = pc.dim >> 5;
+    uint grp = tid >> 5;     // 0 or 1 (two 32-lane blocks per 64-thread WG)
+    uint slane = tid & 31u;  // 0..31 element inside BlockQ8_0
+
+    for (uint b = grp; b < nb; b += 2u) {
+        uint col = (b << 5) + slane;
+        float v = x_data[base + col] * inv_rms * w_data[col];
+
+        float amax = abs(v);
+        amax = max(amax, subgroupShuffleXor(amax, 16u));
+        amax = max(amax, subgroupShuffleXor(amax, 8u));
+        amax = max(amax, subgroupShuffleXor(amax, 4u));
+        amax = max(amax, subgroupShuffleXor(amax, 2u));
+        amax = max(amax, subgroupShuffleXor(amax, 1u));
+
+        float d = amax / 127.0;
+        float id = (d != 0.0) ? (1.0 / d) : 0.0;
+        int q = clamp(rha(v * id), -127, 127);
+
+        int qsum = q;
+        qsum += subgroupShuffleXor(qsum, 16u);
+        qsum += subgroupShuffleXor(qsum, 8u);
+        qsum += subgroupShuffleXor(qsum, 4u);
+        qsum += subgroupShuffleXor(qsum, 2u);
+        qsum += subgroupShuffleXor(qsum, 1u);
+
+        int q1 = subgroupShuffleXor(q, 1u);
+        int q2 = subgroupShuffleXor(q, 2u);
+        int q3 = subgroupShuffleXor(q, 3u);
+        uint mb = m * nb + b;
+        if ((slane & 3u) == 0u) {
+            xq_packed[(mb << 3) + (slane >> 2)] =
+                (uint(q) & 0xFFu) | ((uint(q1) & 0xFFu) << 8) |
+                ((uint(q2) & 0xFFu) << 16) | ((uint(q3) & 0xFFu) << 24);
+        }
+        if (slane == 0u) {
+            uint mo = pc.meta_word_off + (mb << 1);
+            xq_packed[mo + 0u] = floatBitsToUint(d);
+            xq_packed[mo + 1u] = floatBitsToUint(-8.0 * d * float(qsum));
+        }
+    }
+}

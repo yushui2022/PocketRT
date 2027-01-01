@@ -242,7 +242,7 @@ Validated against unoptimized FP32 scalar reference (`CPU-FP32-Reference-Oracle`
 
 ### 5A. Live 4-Family Real-Model VLM/LLM Optimization on Physical Xiaomi Redmi K70 (`SM8550` · Snapdragon 8 Gen 2 · Adreno 740 · 16 GB · Android 16 / HyperOS 3.0)
 
-Verified live over USB ADB with real official GGUFs + `448×448` Starbucks receipt (`test_receipt.png`), comparing initial Android baseline vs. **ARMv8.6/v9 `8×8 BFMMLA` (`365 GFLOPS`) + Parallel Android ViT + 4-Row `Q4_K`/`Q6_K` `SDOT` + 24-Shader Adreno 740 Vulkan 1.1+ Unified Graph** (`0` decode heap allocations across all runs):
+Verified live over USB ADB with real official GGUFs + `448×448` Starbucks receipt (`test_receipt.png`), comparing initial Android baseline vs. **ARMv8.6/v9 `8×8 BFMMLA` (`365 GFLOPS`) + Parallel Android ViT + 4-Row `Q4_K`/`Q6_K` `SDOT` + 37-Shader Adreno 740 Vulkan 1.1+ Unified Graph (`dp4a` + wide-wave GEMM + 12→8 fused barriers)** (`0` decode heap allocations across all runs):
 
 | Official GGUF & Task (Redmi K70 · `n_ctx=2048`) | Baseline (Before) | **After (`PRT_BACKEND_AUTO` Hybrid)** | **Speedup / Win** | Kernel Dirty RAM (`/proc/self/smaps_rollup`) |
 | :--- | :---: | :---: | :---: | :---: |
@@ -274,6 +274,10 @@ Verified live over USB ADB with real official GGUFs + `448×448` Starbucks recei
 | **RK3568 (Mali-G52)** | `Bench 3` CPU Jump-Ahead FSM | `1,909.11 ms` (`0.69×`) | **`611.00 ms` (`224.2 tok/s`, `1.42×` speedup)** |
 | **RK3568 (Mali-G52)** | `Bench 3` Vulkan Layer-Fused `1CmdBuf` | `3,744.00 ms` | **`2,886.51 ms` (`1.30×` speedup)** |
 | **RK3568 (Mali-G52)** | Oracle + 4GB Strict Gate | — | **`5/5 PASS (cos=1.000000)` · Dirty RAM `17.1 MB / 350 MB` · `0` decode allocs** |
+
+**PR #22 Vulkan `SPV_KHR_integer_dot_product` (`dp4a`), Wide-Wave `TILE_M=4` GEMM & 12→8 Barrier Fusion Ablation (`@xwhder`)**:
+- **Adreno 740 (`SM8550`, Vulkan 1.3.128, dual-64-lane wave64/128-safe `OpSDot`)**: `Q4_0` 16-op GPU HW `[4096×2048]` `0.693 ms` (`SG=OFF`) → `0.310 ms` (`SG=ON`) → **`0.2038 ms` (`21.56 GB/s`, `3.40×` peak)**; `Q8_0` GEMV **`2.40×–3.21×`**; `Q4_K` GEMV **`2.60×–2.69×`**; fused `rmsnorm_q8_sg` + `add_rmsnorm_q8_sg` + `swiglu_q8` accelerates `Bench 3` Layer-Fused Vulkan **`1.31×–1.34×`** back-to-back with `0` extra barriers (`277.14 ms` / `494.3 eff tok/s` Jump-Ahead).
+- **ARM Mali-G52 (`RK3568`, Vulkan 1.1.149, wave8 Bifrost)**: `Q4_0` **`1.42×`**, `Q8_0` **`2.24×`**, `Q4_K` **`2.86×`**, `GQA-Q8KV` **`3.00×`**, `Bench 3` Layer-Fused Jump-Ahead **`3,662 → 2,262 ms` (`1.62×`)**.
 
 ### 5C. Android `arm64-v8a` Binary, ELF & Showcase APK Audit (`./scripts/build_android_aar.sh` & `./scripts/build_android_showcase_apk.sh`)
 

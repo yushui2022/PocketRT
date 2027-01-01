@@ -84,6 +84,62 @@ int main() {
     }
     ::munmap(raw_q4, q4_bytes);
 
+    // 1b. Q8_0, Q4_K, RMSNorm & GQA-Q8KV kernel benchmarks (SG vs baseline A/B via POCKETRT_DISABLE_VK_SG)
+    if (gpu_b) {
+        const size_t q8_bytes = tensor_row_bytes(TensorType::Q8_0, n_elems);
+        const size_t qk_bytes = tensor_row_bytes(TensorType::Q4_K, n_elems);
+        std::vector<BlockQ8_0> w_q8(n_elems / QK8_0);
+        std::vector<BlockQ4_K> w_qk(n_elems / QK_K);
+        for (uint32_t r = 0; r < out_dim; ++r) {
+            quantize_row_q8_0(tmp_row.data(), w_q8.data() + static_cast<size_t>(r) * (in_dim / QK8_0), in_dim);
+            quantize_row_q4_K(tmp_row.data(), w_qk.data() + static_cast<size_t>(r) * (in_dim / QK_K), in_dim);
+        }
+        auto bench_typed = [&](const char* label, TensorType t, const void* wp, size_t wb, int warm, int iters) {
+            for (int i = 0; i < warm; ++i) gpu_b->matvec(t, wp, x.data(), y.data(), out_dim, in_dim, arena);
+            auto t0 = Clock::now();
+            for (int i = 0; i < iters; ++i) gpu_b->matvec(t, wp, x.data(), y.data(), out_dim, in_dim, arena);
+            double ms = ms_between(t0, Clock::now()) / iters;
+            double gbps = (static_cast<double>(wb) / (1024.0 * 1024.0 * 1024.0)) / (ms / 1000.0);
+            std::printf("  %-38s : %7.3f ms/op | %7.2f GB/s effective BW\n", label, ms, gbps);
+        };
+        std::printf("\n[Bench 1b] Q8_0 / Q4_K [4096 x 2048], Prefill M=8, RMSNorm & GQA-Q8KV (GPU standalone):\n");
+        bench_typed("Q8_0 GEMV (8.70 MB)", TensorType::Q8_0, w_q8.data(), q8_bytes, 5, 25);
+        bench_typed("Q4_K GEMV (4.61 MB)", TensorType::Q4_K, w_qk.data(), qk_bytes, 5, 25);
+
+        std::vector<float> x8(8u * in_dim, 0.15f), y8(8u * out_dim, 0.0f);
+        auto bench_m8 = [&](const char* label, TensorType t, const void* wp, int warm, int iters) {
+            for (int i = 0; i < warm; ++i) gpu_b->matmul(t, wp, x8.data(), y8.data(), 8u, out_dim, in_dim, arena);
+            auto t0 = Clock::now();
+            for (int i = 0; i < iters; ++i) gpu_b->matmul(t, wp, x8.data(), y8.data(), 8u, out_dim, in_dim, arena);
+            double ms = ms_between(t0, Clock::now()) / iters;
+            double gflops = (2.0 * 8.0 * out_dim * in_dim) / (ms * 1e6);
+            std::printf("  %-38s : %7.3f ms/op | %7.1f GFLOP/s\n", label, ms, gflops);
+        };
+        bench_m8("Q8_0 GEMM [M=8, 4096x2048]", TensorType::Q8_0, w_q8.data(), 3, 15);
+        bench_m8("Q4_K GEMM [M=8, 4096x2048]", TensorType::Q4_K, w_qk.data(), 3, 15);
+
+        const uint32_t rm_m = 64, rm_d = 2048;
+        std::vector<float> rx(rm_m * rm_d, 0.25f), rw(rm_d, 1.0f), ry(rm_m * rm_d, 0.0f);
+        for (int i = 0; i < 5; ++i) gpu_b->rmsnorm(rx.data(), rw.data(), ry.data(), rm_m, rm_d, 1e-5f);
+        auto tr0 = Clock::now();
+        for (int i = 0; i < 30; ++i) gpu_b->rmsnorm(rx.data(), rw.data(), ry.data(), rm_m, rm_d, 1e-5f);
+        double rm_ms = ms_between(tr0, Clock::now()) / 30.0;
+        std::printf("  %-38s : %7.3f ms/op\n", "RMSNorm [64 x 2048]", rm_ms);
+
+        QuantizedKVCache kv;
+        const uint32_t ctx = 256, nh = 16, nkvh = 4, hd = 128;
+        kv.init(1, ctx + 4, nkvh, hd);
+        std::vector<float> kf(ctx * nkvh * hd, 0.1f), vf(ctx * nkvh * hd, 0.2f);
+        kv.write_kv_batch(0, 0, ctx, kf.data(), vf.data());
+        std::vector<float> q1(nh * hd, 0.15f), kn(nkvh * hd, 0.1f), vn(nkvh * hd, 0.2f), ao(nh * hd, 0.0f);
+        const float sc = 1.0f / std::sqrt(static_cast<float>(hd));
+        for (int i = 0; i < 3; ++i) gpu_b->gqa_attention_q8kv(0, q1.data(), kn.data(), vn.data(), ao.data(), 1, ctx - 1, nh, nkvh, hd, sc, kv, arena);
+        auto tg0 = Clock::now();
+        for (int i = 0; i < 20; ++i) gpu_b->gqa_attention_q8kv(0, q1.data(), kn.data(), vn.data(), ao.data(), 1, ctx - 1, nh, nkvh, hd, sc, kv, arena);
+        double gqa_ms = ms_between(tg0, Clock::now()) / 20.0;
+        std::printf("  %-38s : %7.3f ms/op\n", "GQA-Q8KV [M=1, ctx=256, 16h/4kv, d=128]", gqa_ms);
+    }
+
     // 2. Fused 1080p NV12 -> 448x448 ViT Preprocess Benchmark
     if (gpu_b) {
         const uint32_t sw = 1920, sh = 1080, dw = 448, dh = 448;

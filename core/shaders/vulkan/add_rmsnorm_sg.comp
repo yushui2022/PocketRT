@@ -1,0 +1,55 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Fused Residual Add + RMSNorm (local_size_x = 64):
+//   x[i] += scale * proj[i];
+//   y[i]  = RMSNorm(x) * weight[i];
+// Eliminates 1 global pipeline barrier AND 1 DRAM round-trip of `x` per call
+// (2 barriers/layer eliminated in forward_llm_graph: res1+ffn_norm & res2+next_norm).
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer ProjBuf   { float proj_data[]; };
+layout(std430, binding = 1) readonly buffer WeightBuf { float w_data[]; };
+layout(std430, binding = 2) buffer ResidualBuf        { float x_data[]; };
+layout(std430, binding = 3) writeonly buffer NormBuf  { float y_data[]; };
+
+layout(push_constant) uniform AddNormPush {
+    uint batch_m;
+    uint dim;
+    float eps;
+    float scale;
+} pc;
+
+shared float s_sg[8];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint m = gl_WorkGroupID.x;
+    if (m >= pc.batch_m) return;
+
+    uint base = m * pc.dim;
+    float ss = 0.0;
+    for (uint i = tid; i < pc.dim; i += 64u) {
+        float v = fma(pc.scale, proj_data[base + i], x_data[base + i]);
+        x_data[base + i] = v;
+        ss = fma(v, v, ss);
+    }
+
+    float sg_sum = subgroupAdd(ss);
+    float total = sg_sum;
+    uint num_sg = 64u / gl_SubgroupSize;
+    if (num_sg > 1u) {
+        if (subgroupElect()) s_sg[tid / gl_SubgroupSize] = sg_sum;
+        memoryBarrierShared();
+        barrier();
+        total = 0.0;
+        for (uint s = 0u; s < num_sg; ++s) total += s_sg[s];
+    }
+
+    float inv_rms = inversesqrt(total / float(pc.dim) + pc.eps);
+    for (uint i = tid; i < pc.dim; i += 64u) {
+        y_data[base + i] = x_data[base + i] * inv_rms * w_data[i];
+    }
+}

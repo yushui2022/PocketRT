@@ -317,6 +317,21 @@ void test_kernel_differential_oracle() {
     }
 
     if (gpu) {
+        // Also exercise M=1 decode path (dp4a Q4_0/Q8_0 on Adreno, FP32 SG elsewhere).
+        auto check_m1 = [&](TensorType t, const void* wp, const char* lbl) {
+            std::vector<float> yr(out_dim), yg(out_dim);
+            ref->matvec(t, wp, x_f32.data(), yr.data(), out_dim, in_dim, arena);
+            gpu->matvec(t, wp, x_f32.data(), yg.data(), out_dim, in_dim, arena);
+            const double cs = cosine_similarity(yr.data(), yg.data(), out_dim);
+            const float err = max_abs_diff(yr.data(), yg.data(), out_dim);
+            CHECK(cs > 0.999 && err < 0.1f, "%s M=1 %s cosine=%.6f max_err=%.2e", lbl, gpu_label, cs, err);
+            std::printf("  PASS %-6s M=1 | %s cos=%.6f (max_err=%.2e)\n", lbl, gpu_label, cs, err);
+        };
+        check_m1(TensorType::Q4_0, w_q4.data(), "Q4_0");
+        check_m1(TensorType::Q8_0, w_q8.data(), "Q8_0");
+    }
+
+    if (gpu) {
         // Verify non-matmul compute shaders: RMSNorm, LayerNorm, RoPE (NeoX + pair), SwiGLU, GELU, GELU-erf, GQA Q8-KV
         const uint32_t m_op = 4, dim = 256, n_heads = 4, n_kv_heads = 2, hd = 64;
         auto op_x = make_det_floats(m_op * dim, 1.2f, 31);
@@ -384,6 +399,39 @@ void test_kernel_differential_oracle() {
         const double cos_a = cosine_similarity(a_ref.data(), a_gpu.data(), a_ref.size());
         CHECK(err < 1e-3f && cos_a > 0.9999, "gqa_attention_q8kv cos=%.6f max_err=%.2e", cos_a, err);
         std::printf("  PASS gqa_q8kv  | %s cos=%.6f (max_err=%.2e)\n", gpu_label, cos_a, err);
+
+        // Also verify GQA Q8-KV at head_dim=256 (covers all 4 register slots in gqa_attention_q8kv_sg)
+        const uint32_t hd256 = 256, nh2 = 2, nkvh2 = 1;
+        QuantizedKVCache kv_r2, kv_g2;
+        CHECK(kv_r2.init(1, 32, nkvh2, hd256) && kv_g2.init(1, 32, nkvh2, hd256), "KV256 init failed");
+        auto k2 = make_det_floats(8 * nkvh2 * hd256, 0.4f, 61);
+        auto v2 = make_det_floats(8 * nkvh2 * hd256, 0.4f, 62);
+        kv_r2.write_kv_batch(0, 0, 8, k2.data(), v2.data());
+        kv_g2.write_kv_batch(0, 0, 8, k2.data(), v2.data());
+        auto q2 = make_det_floats(2 * nh2 * hd256, 0.5f, 63);
+        auto kn2 = make_det_floats(2 * nkvh2 * hd256, 0.5f, 64);
+        auto vn2 = make_det_floats(2 * nkvh2 * hd256, 0.5f, 65);
+        std::vector<float> ar2(2 * nh2 * hd256), ag2(2 * nh2 * hd256);
+        const float sc2 = 1.0f / std::sqrt(static_cast<float>(hd256));
+        ref->gqa_attention_q8kv(0, q2.data(), kn2.data(), vn2.data(), ar2.data(), 2, 8, nh2, nkvh2, hd256, sc2, kv_r2, arena);
+        gpu->gqa_attention_q8kv(0, q2.data(), kn2.data(), vn2.data(), ag2.data(), 2, 8, nh2, nkvh2, hd256, sc2, kv_g2, arena);
+        err = max_abs_diff(ar2.data(), ag2.data(), ar2.size());
+        CHECK(err < 1e-3f && cosine_similarity(ar2.data(), ag2.data(), ar2.size()) > 0.9999, "gqa_q8kv(hd=256) max_err=%.2e", err);
+        std::printf("  PASS gqa_d256  | %s max_err=%.2e\n", gpu_label, err);
+
+        // Verify Vulkan matvec_pair / matvec_rows forwarding matches reference
+        std::vector<float> gp_a(out_dim), gp_b(out_dim), rp_a(out_dim), rp_b(out_dim);
+        ref->matvec_pair(TensorType::Q4_0, w_q4.data(), w_q4.data(), x_f32.data(), rp_a.data(), rp_b.data(), out_dim, out_dim, in_dim, arena);
+        gpu->matvec_pair(TensorType::Q4_0, w_q4.data(), w_q4.data(), x_f32.data(), gp_a.data(), gp_b.data(), out_dim, out_dim, in_dim, arena);
+        CHECK(cosine_similarity(rp_a.data(), gp_a.data(), out_dim) > 0.999 &&
+              cosine_similarity(rp_b.data(), gp_b.data(), out_dim) > 0.999, "GPU matvec_pair mismatch");
+        std::vector<uint32_t> sp_ids = {1, 5, 19, 128, 383};
+        std::vector<float> sr_ref(out_dim, -999.0f), sr_gpu(out_dim, -999.0f);
+        ref->matvec_rows(TensorType::Q8_0, w_q8.data(), x_f32.data(), sr_ref.data(), sp_ids.data(), static_cast<uint32_t>(sp_ids.size()), in_dim, arena);
+        gpu->matvec_rows(TensorType::Q8_0, w_q8.data(), x_f32.data(), sr_gpu.data(), sp_ids.data(), static_cast<uint32_t>(sp_ids.size()), in_dim, arena);
+        for (uint32_t rid : sp_ids) {
+            CHECK(std::fabs(sr_ref[rid] - sr_gpu[rid]) < 0.05f, "GPU matvec_rows mismatch at %u", rid);
+        }
     }
 
     // Verify fused matvec_pair + sparse matvec_rows (Q4_0, Q4_K, Q8_0) + DeltaNet & ViT attention NEON kernels
