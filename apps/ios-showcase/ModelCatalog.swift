@@ -38,6 +38,8 @@ struct RunTelemetry: Equatable {
     var kvCacheMB: Double = 0
     var arenaPeakMB: Double = 0
     var dirtyRamMB: Double = 0
+    var contextUsedTokens: UInt32 = 0
+    var contextMaxTokens: UInt32 = 0
     var decodeAllocs: UInt64 = 0
     var usedANE: Bool = false
     var isValidJSON: Bool = false
@@ -97,6 +99,58 @@ final class EngineManager: ObservableObject {
             return String(format: "%.1fK", Double(n) / 1024.0)
         }
         return "\(n)"
+    }
+
+    static func quantTag(from url: URL) -> String {
+        let name = url.deletingPathExtension().lastPathComponent.uppercased()
+        let known = [
+            "IQ4_XS", "IQ4_NL", "Q2_K", "Q3_K_M", "Q3_K_S", "Q3_K",
+            "Q4_K_M", "Q4_K_S", "Q4_K", "Q4_0", "Q4_1",
+            "Q5_K_M", "Q5_K_S", "Q5_K", "Q5_0", "Q5_1",
+            "Q6_K", "Q8_0", "BF16", "F16", "FP16", "F32"
+        ]
+        for q in known where name.contains(q) { return q }
+        return "GGUF"
+    }
+
+    static func formatMemoryFootprint(_ mb: Double) -> String {
+        if mb >= 1024.0 {
+            return String(format: "%.2f GB", mb / 1024.0)
+        }
+        return String(format: "%.1f MB", max(0.1, mb))
+    }
+
+    static func formatContextUsage(used: UInt32, maxTokens: UInt32) -> String {
+        guard maxTokens > 0 else { return "\(used)" }
+        let pct = (Double(used) / Double(maxTokens)) * 100.0
+        let pctStr: String
+        if used == 0 {
+            pctStr = "0%"
+        } else if pct < 1.0 {
+            pctStr = String(format: "%.1f%%", max(0.1, pct))
+        } else {
+            pctStr = String(format: "%.0f%%", min(100.0, pct))
+        }
+        return "\(used) / \(formatTokCount(maxTokens)) (\(pctStr))"
+    }
+
+    var activeAcceleratorShortLabel: String {
+        if let m = selectedModel, useANE && m.hasANE {
+            return "Metal + ANE"
+        }
+        return "Metal GPU"
+    }
+
+    var activeExecutionSummary: String {
+        if let m = selectedModel, useANE && m.hasANE {
+            return "CPU + Metal GPU + 16核 ANE"
+        }
+        return "CPU + Metal Unified GPU"
+    }
+
+    func formattedSpeakerTitle(for model: LocalModelEntry) -> String {
+        let q = Self.quantTag(from: model.modelURL)
+        return "\(model.displayName) (\(q), \(activeAcceleratorShortLabel))"
     }
 
     nonisolated static func chatTemplateLabel(_ tmpl: prt_chat_template_t) -> String {
@@ -990,6 +1044,8 @@ final class EngineManager: ObservableObject {
                 tel.kvCacheMB = Double(memSt.kv_cache_allocated_bytes) / (1024.0 * 1024.0)
                 tel.arenaPeakMB = Double(memSt.arena_peak_used_bytes) / (1024.0 * 1024.0)
                 tel.dirtyRamMB = Double(memSt.os_phys_footprint_bytes) / (1024.0 * 1024.0)
+                tel.contextUsedTokens = prt_session_current_context_tokens(sess)
+                tel.contextMaxTokens = prt_session_max_context_tokens(sess)
                 tel.decodeAllocs = memSt.decode_heap_alloc_count
                 tel.usedANE = usedANE
                 tel.isValidJSON = validJSON

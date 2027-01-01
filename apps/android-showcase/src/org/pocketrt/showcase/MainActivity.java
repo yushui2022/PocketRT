@@ -17,6 +17,9 @@ import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.os.PowerManager;
 import android.provider.OpenableColumns;
+import android.text.SpannableStringBuilder;
+import android.text.Spanned;
+import android.text.style.ForegroundColorSpan;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -94,8 +97,19 @@ public final class MainActivity extends Activity {
         final String modelName;
         final Bitmap attachedImage;
         double tokPerSec;
+        double prefillTokPerSec;
+        double totalElapsedSec;
+        String backendSummary = "";
+        int forwardSteps;
+        int specDrafted;
+        int specAccepted;
+        double visionEncodeMs;
+        double peakMemoryMb;
+        int ctxUsed;
+        int ctxMax;
         int genTokens;
         double ttftMs;
+        long streamStartNs;
         boolean streaming;
         boolean cancelled;
 
@@ -105,6 +119,7 @@ public final class MainActivity extends Activity {
             this.modelName = modelName;
             this.attachedImage = img;
             this.streaming = streaming;
+            this.streamStartNs = System.nanoTime();
         }
     }
 
@@ -228,6 +243,49 @@ public final class MainActivity extends Activity {
         return String.valueOf(n);
     }
 
+    private static String formatMemoryFootprint(double mb) {
+        if (mb >= 1024.0) {
+            return String.format(Locale.US, "%.2f GB", mb / 1024.0);
+        }
+        return String.format(Locale.US, "%.1f MB", Math.max(0.1, mb));
+    }
+
+    private static String formatContextUsage(int used, int maxTokens) {
+        if (maxTokens <= 0) return String.valueOf(used);
+        double pct = (used * 100.0) / maxTokens;
+        String pctStr;
+        if (used <= 0) pctStr = "0%";
+        else if (pct < 1.0) pctStr = String.format(Locale.US, "%.1f%%", Math.max(0.1, pct));
+        else pctStr = String.format(Locale.US, "%.0f%%", Math.min(100.0, pct));
+        return String.format(Locale.US, "%d / %s (%s)", used, formatTokCount(maxTokens), pctStr);
+    }
+
+    private static String extractQuantTag(String pathOrName) {
+        if (pathOrName == null) return "GGUF";
+        String up = pathOrName.toUpperCase(Locale.US);
+        String[] known = {
+                "IQ4_XS", "IQ4_NL", "Q2_K", "Q3_K_M", "Q3_K_S", "Q3_K",
+                "Q4_K_M", "Q4_K_S", "Q4_K", "Q4_0", "Q4_1",
+                "Q5_K_M", "Q5_K_S", "Q5_K", "Q5_0", "Q5_1",
+                "Q6_K", "Q8_0", "BF16", "F16", "FP16", "F32"
+        };
+        for (String q : known) {
+            if (up.contains(q)) return q;
+        }
+        return "GGUF";
+    }
+
+    private static String kvQuantShortLabel(int code) {
+        switch (code) {
+            case 5: return "2-Zone LSE";
+            case 4: return "K8V3";
+            case 3: return "Turbo3";
+            case 2: return "Q4_0";
+            case 1: return "Q8_0";
+            default: return "自适应 KV";
+        }
+    }
+
     private static String chatTemplateLabel(int code) {
         switch (code) {
             case 2: return "Llama-3";
@@ -273,6 +331,14 @@ public final class MainActivity extends Activity {
     private volatile String chatCompactedSummary = "";
     private volatile int chatCompactedMsgCount = 0;
     private volatile String kvOwnedByChatSessionId = null;
+    private volatile String probedChipName = Build.HARDWARE != null && !Build.HARDWARE.isEmpty() ? Build.HARDWARE : Build.MODEL;
+    private volatile boolean probedHasI8mm = false;
+    private volatile boolean probedHasDotProd = true;
+    private volatile boolean probedHasVulkan = false;
+    private volatile boolean probedHasQnn = false;
+    private volatile int lastKnownCtxUsed = 0;
+    private volatile int lastKnownCtxMax = 0;
+    private volatile double lastKnownDirtyMb = 0.0;
 
     // Extract state
     private int extractPresetIdx = 0;
@@ -324,6 +390,7 @@ public final class MainActivity extends Activity {
     private TextView tvChatTemplateTag;
     private TextView tvChatApiTag;
     private Button btnNewChat;
+    private TextView tvChatChipBanner;
     private ScrollView svChat;
     private LinearLayout llChatWelcome;
     private TextView tvChatWelcomeSub;
@@ -1805,7 +1872,15 @@ public final class MainActivity extends Activity {
 
         LinearLayout canvas = new LinearLayout(this);
         canvas.setOrientation(LinearLayout.VERTICAL);
-        canvas.setPadding(dp(AppSpacing.S16), dp(AppSpacing.S16), dp(AppSpacing.S16), dp(AppSpacing.S16));
+        canvas.setPadding(dp(AppSpacing.S16), dp(AppSpacing.S12), dp(AppSpacing.S16), dp(AppSpacing.S16));
+
+        // Centered Hardware Chip / Accelerator / KV Inference Mode Banner
+        tvChatChipBanner = DesignSystem.text(this, "", AppType.CAPTION, AppType.W_MEDIUM, AppColors.ON_SURFACE_VARIANT, false);
+        tvChatChipBanner.setGravity(Gravity.CENTER);
+        tvChatChipBanner.setSingleLine(true);
+        tvChatChipBanner.setPadding(0, 0, 0, dp(AppSpacing.S12));
+        canvas.addView(tvChatChipBanner, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        refreshChatChipBanner();
 
         // Clean Welcome View (Kangaroo mark + 3 tappable starter cards)
         llChatWelcome = new LinearLayout(this);
@@ -1982,7 +2057,55 @@ public final class MainActivity extends Activity {
         return String.format(Locale.US, "T=%.1f · R=%.2f · %d", chatTemperature, chatRepeatPenalty, chatMaxTokens);
     }
 
+    private String activeAcceleratorShortLabel() {
+        int activeBe = (engineHandle != 0L) ? PocketNative.nativeActiveBackend(engineHandle) : selectedBackendCode();
+        if (activeBe == 4) {
+            return probedHasQnn ? "Vulkan + Hexagon NPU" : "Vulkan GPU";
+        }
+        String simd = probedHasI8mm ? "KleidiAI BFMMLA" : (probedHasDotProd ? "KleidiAI SDOT" : "Arm64 NEON");
+        return probedHasQnn ? (simd + " + QNN NPU") : simd;
+    }
+
+    private String activeExecutionSummary(boolean usedVision) {
+        int activeBe = (engineHandle != 0L) ? PocketNative.nativeActiveBackend(engineHandle) : selectedBackendCode();
+        if (activeBe == 4) {
+            return (usedVision && probedHasQnn) ? "CPU + Vulkan GPU + Hexagon NPU" : "CPU + Vulkan Compute GPU";
+        }
+        String cpuPart = probedHasI8mm ? "CPU (BFMMLA/SDOT)" : "CPU (KleidiAI NEON)";
+        if (usedVision && probedHasQnn) return cpuPart + " + Hexagon HTP NPU";
+        if (usedVision && probedHasVulkan) return cpuPart + " + Vulkan 预处理";
+        return cpuPart;
+    }
+
+    private String formattedSpeakerTitle(ModelEntry entry) {
+        String q = extractQuantTag(entry.modelPath);
+        return entry.label + " (" + q + ", " + activeAcceleratorShortLabel() + ")";
+    }
+
+    private void refreshChatChipBanner() {
+        if (tvChatChipBanner == null) return;
+        String chip = (probedChipName == null || probedChipName.isEmpty()) ? Build.MODEL : probedChipName;
+        String accel = activeAcceleratorShortLabel();
+        int kvCode = (sessionHandle != 0L) ? PocketNative.nativeSessionKvQuant(sessionHandle) : profKvQuant;
+        String kvText = kvQuantShortLabel(kvCode);
+        if (!kvText.endsWith("KV")) kvText = kvText + " KV";
+
+        SpannableStringBuilder ssb = new SpannableStringBuilder();
+        String p0 = "当前芯片 ";
+        ssb.append(p0);
+        int cStart = ssb.length();
+        ssb.append(chip);
+        ssb.setSpan(new ForegroundColorSpan(AppColors.PRIMARY), cStart, ssb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        ssb.append(" · ");
+        int aStart = ssb.length();
+        ssb.append(accel);
+        ssb.setSpan(new ForegroundColorSpan(AppColors.SUCCESS), aStart, ssb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        ssb.append(" · ").append(kvText).append(" 混合推理");
+        tvChatChipBanner.setText(ssb);
+    }
+
     private void refreshChatHeader() {
+        refreshChatChipBanner();
         if (tvChatWelcomeSub != null) {
             tvChatWelcomeSub.setText(models.isEmpty()
                     ? "Import a local .gguf model from the top bar to start chatting on-device."
@@ -2002,6 +2125,16 @@ public final class MainActivity extends Activity {
         for (ChatStore.StoredMessage sm : s.messages) {
             ChatMsg cm = new ChatMsg(sm.isUser, sm.text, sm.modelName, null, false);
             cm.tokPerSec = sm.tokPerSec;
+            cm.prefillTokPerSec = sm.prefillTokPerSec;
+            cm.totalElapsedSec = sm.totalElapsedSec;
+            cm.backendSummary = sm.backendSummary != null ? sm.backendSummary : "";
+            cm.forwardSteps = sm.forwardSteps;
+            cm.specDrafted = sm.specDrafted;
+            cm.specAccepted = sm.specAccepted;
+            cm.visionEncodeMs = sm.visionEncodeMs;
+            cm.peakMemoryMb = sm.peakMemoryMb;
+            cm.ctxUsed = sm.ctxUsed;
+            cm.ctxMax = sm.ctxMax;
             cm.genTokens = sm.genTokens;
             cm.ttftMs = sm.ttftMs;
             cm.cancelled = sm.cancelled;
@@ -2016,6 +2149,16 @@ public final class MainActivity extends Activity {
         for (ChatMsg cm : chatMessages) {
             ChatStore.StoredMessage sm = new ChatStore.StoredMessage(cm.isUser, cm.text, cm.modelName);
             sm.tokPerSec = cm.tokPerSec;
+            sm.prefillTokPerSec = cm.prefillTokPerSec;
+            sm.totalElapsedSec = cm.totalElapsedSec;
+            sm.backendSummary = cm.backendSummary;
+            sm.forwardSteps = cm.forwardSteps;
+            sm.specDrafted = cm.specDrafted;
+            sm.specAccepted = cm.specAccepted;
+            sm.visionEncodeMs = cm.visionEncodeMs;
+            sm.peakMemoryMb = cm.peakMemoryMb;
+            sm.ctxUsed = cm.ctxUsed;
+            sm.ctxMax = cm.ctxMax;
             sm.genTokens = cm.genTokens;
             sm.ttftMs = cm.ttftMs;
             sm.cancelled = cm.cancelled;
@@ -2327,6 +2470,9 @@ public final class MainActivity extends Activity {
     }
 
     private void updateChatKvTag(int used, int max) {
+        lastKnownCtxUsed = used;
+        lastKnownCtxMax = max;
+        refreshChatChipBanner();
         if (tvChatKvTag == null) return;
         if (max <= 0) {
             tvChatKvTag.setVisibility(View.GONE);
@@ -2491,7 +2637,7 @@ public final class MainActivity extends Activity {
         final String thought = parts[0];
         final String answer = parts[1];
 
-        // Speaker header: 20dp Kangaroo + Model Name + Copy action
+        // Speaker header: 20dp Kangaroo + Model Name (Quant, Backend)
         LinearLayout hdr = new LinearLayout(this);
         hdr.setOrientation(LinearLayout.HORIZONTAL);
         hdr.setGravity(Gravity.CENTER_VERTICAL);
@@ -2501,23 +2647,9 @@ public final class MainActivity extends Activity {
         LinearLayout.LayoutParams lpMl = new LinearLayout.LayoutParams(dp(20), dp(20));
         lpMl.setMargins(0, 0, dp(AppSpacing.S8), 0);
         hdr.addView(miniLogo, lpMl);
-        hdr.addView(DesignSystem.text(this, msg.modelName, AppType.CAPTION, AppType.W_MEDIUM, AppColors.ON_SURFACE_VARIANT, false),
-                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        if (!msg.streaming && !answer.isEmpty()) {
-            TextView tvCopy = DesignSystem.text(this, "Copy", AppType.CAPTION, AppType.W_MEDIUM, AppColors.ON_SURFACE_VARIANT, false);
-            tvCopy.setPadding(dp(AppSpacing.S8), dp(AppSpacing.S4), dp(AppSpacing.S4), dp(AppSpacing.S4));
-            tvCopy.setOnClickListener(v -> {
-                DesignSystem.copyToClipboard(this, "PocketRT Reply", answer);
-                tvCopy.setText("Copied");
-                tvCopy.setTextColor(AppColors.SUCCESS);
-                ui.postDelayed(() -> {
-                    tvCopy.setText("Copy");
-                    tvCopy.setTextColor(AppColors.ON_SURFACE_VARIANT);
-                }, 1400);
-            });
-            hdr.addView(tvCopy);
-        }
+        TextView tvSpeaker = DesignSystem.text(this, msg.modelName, AppType.CAPTION, AppType.W_MEDIUM, AppColors.ON_SURFACE_VARIANT, false);
+        tvSpeaker.setSingleLine(true);
+        hdr.addView(tvSpeaker, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         wrap.addView(hdr);
 
         // Pure-white asymmetric Assistant card
@@ -2566,14 +2698,92 @@ public final class MainActivity extends Activity {
         }
         wrap.addView(card, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        // Per-message telemetry footer
-        if (!msg.streaming && msg.genTokens > 0) {
-            String meta = msg.cancelled
-                    ? String.format(Locale.US, "Stopped · %d tok", msg.genTokens)
-                    : String.format(Locale.US, "%.1f tok/s · %d tok · %.0f ms TTFT", msg.tokPerSec, msg.genTokens, msg.ttftMs);
-            TextView tvMeta = DesignSystem.text(this, meta, AppType.CAPTION, AppType.W_REGULAR, AppColors.ON_SURFACE_VARIANT, true);
-            tvMeta.setPadding(dp(AppSpacing.S4), dp(AppSpacing.S4), 0, 0);
-            wrap.addView(tvMeta);
+        // Live streaming progress OR 3-line telemetry footer + Copy/Share action bar
+        if (msg.streaming) {
+            double liveSec = Math.max(0.0, (System.nanoTime() - msg.streamStartNs) / 1e9);
+            String liveCtx = lastKnownCtxMax > 0
+                    ? " · 上下文 " + formatContextUsage(lastKnownCtxUsed, lastKnownCtxMax)
+                    : "";
+            TextView tvLive = DesignSystem.text(this,
+                    String.format(Locale.US, "正在本地推理 · 已用 %.1fs%s", liveSec, liveCtx),
+                    AppType.CAPTION, AppType.W_REGULAR, AppColors.ON_SURFACE_VARIANT, true);
+            tvLive.setPadding(dp(AppSpacing.S4), dp(AppSpacing.S8), 0, 0);
+            wrap.addView(tvLive);
+        } else if (msg.genTokens > 0) {
+            LinearLayout tele = new LinearLayout(this);
+            tele.setOrientation(LinearLayout.VERTICAL);
+            tele.setPadding(dp(AppSpacing.S4), dp(AppSpacing.S8), 0, 0);
+
+            String line1;
+            if (msg.cancelled) {
+                line1 = String.format(Locale.US, "已终止 · Decode %.1f tok/s · 已生成 %d tok", msg.tokPerSec, msg.genTokens);
+            } else if (msg.prefillTokPerSec > 0 || msg.totalElapsedSec > 0) {
+                String prePart = msg.prefillTokPerSec > 0
+                        ? String.format(Locale.US, "Prefill %.1f tok/s · ", msg.prefillTokPerSec) : "";
+                String totPart = msg.totalElapsedSec > 0
+                        ? String.format(Locale.US, " · 总耗时 %.1fs", msg.totalElapsedSec) : "";
+                line1 = prePart + String.format(Locale.US, "Decode %.1f tok/s", msg.tokPerSec) + totPart;
+            } else {
+                line1 = String.format(Locale.US, "Decode %.1f tok/s · %d tok · 首字 %.0f ms", msg.tokPerSec, msg.genTokens, msg.ttftMs);
+            }
+
+            String beSum = (msg.backendSummary != null && !msg.backendSummary.isEmpty())
+                    ? msg.backendSummary : activeExecutionSummary(false);
+            int steps = msg.forwardSteps > 0 ? msg.forwardSteps : msg.genTokens;
+            String line2 = beSum + " · 成功执行 " + steps + " 步算子";
+            if (msg.specAccepted > 0 && msg.specDrafted > 0) {
+                line2 += " · 投机 " + msg.specAccepted + "/" + msg.specDrafted;
+            }
+            if (msg.visionEncodeMs > 0.5) {
+                line2 += String.format(Locale.US, " · 视觉 %.0fms", msg.visionEncodeMs);
+            }
+
+            double memMb = msg.peakMemoryMb > 0 ? msg.peakMemoryMb : lastKnownDirtyMb;
+            int uCtx = msg.ctxUsed > 0 ? msg.ctxUsed : lastKnownCtxUsed;
+            int mCtx = msg.ctxMax > 0 ? msg.ctxMax : lastKnownCtxMax;
+            String line3 = "峰值内存 " + formatMemoryFootprint(memMb)
+                    + (mCtx > 0 ? (" · 上下文 " + formatContextUsage(uCtx, mCtx)) : (" · 生成 " + msg.genTokens + " tok"));
+
+            TextView tvL1 = DesignSystem.text(this, line1, AppType.CAPTION, AppType.W_REGULAR, AppColors.ON_SURFACE_VARIANT, true);
+            TextView tvL2 = DesignSystem.text(this, line2, AppType.CAPTION, AppType.W_REGULAR, AppColors.ON_SURFACE_VARIANT, true);
+            TextView tvL3 = DesignSystem.text(this, line3, AppType.CAPTION, AppType.W_REGULAR, AppColors.ON_SURFACE_VARIANT, true);
+            tvL2.setPadding(0, dp(2), 0, dp(2));
+            tele.addView(tvL1);
+            tele.addView(tvL2);
+            tele.addView(tvL3);
+
+            if (!answer.isEmpty()) {
+                LinearLayout actRow = new LinearLayout(this);
+                actRow.setOrientation(LinearLayout.HORIZONTAL);
+                actRow.setGravity(Gravity.CENTER_VERTICAL);
+                actRow.setPadding(0, dp(AppSpacing.S8), 0, 0);
+
+                TextView tvCopy = DesignSystem.text(this, "⧉ 复制回复", AppType.CAPTION, AppType.W_MEDIUM, AppColors.PRIMARY, false);
+                tvCopy.setPadding(0, dp(AppSpacing.S4), dp(AppSpacing.S16), dp(AppSpacing.S4));
+                tvCopy.setOnClickListener(v -> {
+                    DesignSystem.copyToClipboard(this, "PocketRT Reply", answer);
+                    tvCopy.setText("✓ 已复制");
+                    tvCopy.setTextColor(AppColors.SUCCESS);
+                    ui.postDelayed(() -> {
+                        tvCopy.setText("⧉ 复制回复");
+                        tvCopy.setTextColor(AppColors.PRIMARY);
+                    }, 1400);
+                });
+
+                TextView tvShare = DesignSystem.text(this, "↗ 分享", AppType.CAPTION, AppType.W_MEDIUM, AppColors.PRIMARY, false);
+                tvShare.setPadding(0, dp(AppSpacing.S4), dp(AppSpacing.S8), dp(AppSpacing.S4));
+                tvShare.setOnClickListener(v -> {
+                    Intent sendIntent = new Intent(Intent.ACTION_SEND);
+                    sendIntent.setType("text/plain");
+                    sendIntent.putExtra(Intent.EXTRA_TEXT, answer);
+                    startActivity(Intent.createChooser(sendIntent, "分享回复"));
+                });
+
+                actRow.addView(tvCopy);
+                actRow.addView(tvShare);
+                tele.addView(actRow);
+            }
+            wrap.addView(tele);
         }
         return wrap;
     }
@@ -3045,11 +3255,23 @@ public final class MainActivity extends Activity {
                 boolean dp = j.optBoolean("dotprod", false);
                 boolean i8 = j.optBoolean("i8mm", false);
                 boolean vk = j.optBoolean("vulkan", false);
+                boolean qnn = j.optBoolean("qnn", false);
+                probedChipName = dev;
+                probedHasDotProd = dp;
+                probedHasI8mm = i8;
+                probedHasVulkan = vk;
+                probedHasQnn = qnn;
                 String line = String.format(Locale.US, "%s · %.1f GB · %d cores · DotProd %s · I8MM %s · Vulkan %s",
                         dev, ramGb, cores, dp ? "on" : "off", i8 ? "on" : "off", vk ? "on" : "off");
-                ui.post(() -> tvDeviceSpec.setText(line));
+                ui.post(() -> {
+                    tvDeviceSpec.setText(line);
+                    refreshChatChipBanner();
+                });
             } catch (Throwable t) {
-                ui.post(() -> tvDeviceSpec.setText(Build.MODEL));
+                ui.post(() -> {
+                    tvDeviceSpec.setText(Build.MODEL);
+                    refreshChatChipBanner();
+                });
             }
         });
     }
@@ -3105,12 +3327,14 @@ public final class MainActivity extends Activity {
         long[] ms = PocketNative.nativeGetMemoryStats(eng);
         double dirtyMb = ms[1] / 1048576.0;
         double mmapMb = ms[0] / 1048576.0;
+        lastKnownDirtyMb = dirtyMb;
         final int initUsedCtx = restoredCtx;
         ui.post(() -> {
             tvStatus.setText(String.format(Locale.US, "%s · %.0f ms · %s · %d ctx · %.0f MB mmap",
                     target.label, loadMs, backendLabel(activeBe), maxCtx, mmapMb));
             tvMemTag.setText(String.format(Locale.US, "%.1f MB", dirtyMb));
             updateChatKvTag(initUsedCtx, maxCtx);
+            refreshChatChipBanner();
         });
         return true;
     }
@@ -3171,7 +3395,7 @@ public final class MainActivity extends Activity {
         styleToggleChip(btnChatAttach, false);
 
         ChatMsg userMsg = new ChatMsg(true, userText, "You", attachedThumb, false);
-        final ChatMsg assistantMsg = new ChatMsg(false, "", entry.label, null, true);
+        final ChatMsg assistantMsg = new ChatMsg(false, "", formattedSpeakerTitle(entry), null, true);
         chatMessages.add(userMsg);
         chatMessages.add(assistantMsg);
         renderChatMessages();
@@ -3255,7 +3479,7 @@ public final class MainActivity extends Activity {
                 final String[] contentsArr = histContents.toArray(new String[0]);
 
                 PocketNative.nativeClearCancelSession(sessionHandle);
-                double[] m = new double[13];
+                double[] m = new double[14];
                 String formatted = PocketNative.nativeFormatChatPrompt(
                         engineHandle, 0, rolesArr, contentsArr, true, !skipThink);
                 if (formatted == null || formatted.isEmpty()) {
@@ -3297,9 +3521,33 @@ public final class MainActivity extends Activity {
                         ? reply.trim()
                         : (liveAcc.length() > 0 ? liveAcc.toString().trim() : "(empty)");
                 double ttft = ttftHolder[0] > 0 ? ttftHolder[0] : m[2];
+                double prefillMs = m[2];
+                double decodeMs = m[3];
+                double visMs = m[0] + m[1];
+                double promptToks = m[13];
+                final double prefillTps = (prefillMs > 0.0 && promptToks > 0.0)
+                        ? (promptToks / (prefillMs / 1000.0)) : 0.0;
+                double measuredSec = (visMs + prefillMs + decodeMs) / 1000.0;
+                double wallSec = Math.max(0.05, (System.nanoTime() - tStart) / 1e9);
+                final double totalSec = measuredSec > 0.01 ? measuredSec : wallSec;
+                final String execSum = activeExecutionSummary(bmp != null);
+                final int fwdSteps = (int) m[8];
+                final int spDraft = (int) m[11];
+                final int spAcc = (int) m[12];
+                lastKnownDirtyMb = dirtyMb;
                 ui.post(() -> {
                     assistantMsg.text = finalOut;
                     assistantMsg.tokPerSec = m[6];
+                    assistantMsg.prefillTokPerSec = prefillTps;
+                    assistantMsg.totalElapsedSec = totalSec;
+                    assistantMsg.backendSummary = execSum;
+                    assistantMsg.forwardSteps = fwdSteps;
+                    assistantMsg.specDrafted = spDraft;
+                    assistantMsg.specAccepted = spAcc;
+                    assistantMsg.visionEncodeMs = visMs;
+                    assistantMsg.peakMemoryMb = dirtyMb;
+                    assistantMsg.ctxUsed = ctxUsed;
+                    assistantMsg.ctxMax = ctxMax;
                     assistantMsg.genTokens = (int) m[4];
                     assistantMsg.ttftMs = ttft;
                     assistantMsg.streaming = false;
