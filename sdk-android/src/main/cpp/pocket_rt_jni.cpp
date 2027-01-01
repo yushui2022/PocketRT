@@ -131,7 +131,7 @@ Java_org_pocketrt_PocketNative_nativeCreateEngineEx(
     cfg.backend = static_cast<prt_backend_type_t>(backendType);
     cfg.memory_tier = static_cast<prt_memory_tier_t>(memoryTier);
     cfg.max_context_tokens = static_cast<uint32_t>(maxContextTokens > 0 ? maxContextTokens : 0);
-    cfg.kv_quant = static_cast<prt_kv_quant_t>(kvQuant >= 0 && kvQuant <= 3 ? kvQuant : 0);
+    cfg.kv_quant = static_cast<prt_kv_quant_t>(kvQuant >= 0 && kvQuant <= 4 ? kvQuant : 0);
     cfg.mmproj_gguf_path = (mmproj_cstr && mmproj_cstr[0] != '\0') ? mmproj_cstr : nullptr;
     cfg.qnn_plugin_lib_path = (qnn_cstr && qnn_cstr[0] != '\0') ? qnn_cstr : nullptr;
     if (cfg.qnn_plugin_lib_path) {
@@ -208,6 +208,73 @@ Java_org_pocketrt_PocketNative_nativeCurrentContextTokens(JNIEnv*, jclass, jlong
     return session ? static_cast<jint>(prt_session_current_context_tokens(session)) : 0;
 }
 
+JNIEXPORT jint JNICALL
+Java_org_pocketrt_PocketNative_nativeSessionKvQuant(JNIEnv*, jclass, jlong sessionHandle) {
+    auto* session = reinterpret_cast<const prt_session_t*>(sessionHandle);
+    return session ? static_cast<jint>(prt_session_kv_quant(session)) : 0;
+}
+
+JNIEXPORT jint JNICALL
+Java_org_pocketrt_PocketNative_nativeDetectedChatTemplate(JNIEnv*, jclass, jlong engineHandle) {
+    auto* engine = reinterpret_cast<const prt_engine_t*>(engineHandle);
+    return engine ? static_cast<jint>(prt_engine_chat_template(engine)) : 1;
+}
+
+JNIEXPORT jstring JNICALL
+Java_org_pocketrt_PocketNative_nativeFormatChatPrompt(
+    JNIEnv* env,
+    jclass,
+    jlong engineHandle,
+    jint templateCode,
+    jobjectArray jRoles,
+    jobjectArray jContents,
+    jboolean addGenPrompt,
+    jboolean enableThinking
+) {
+    if (!jRoles || !jContents) return nullptr;
+    const jsize n = env->GetArrayLength(jRoles);
+    if (n != env->GetArrayLength(jContents) || n < 0) return nullptr;
+
+    std::vector<std::string> roles(static_cast<size_t>(n));
+    std::vector<std::string> contents(static_cast<size_t>(n));
+    std::vector<prt_chat_message_t> msgs(static_cast<size_t>(n));
+    for (jsize i = 0; i < n; ++i) {
+        auto jr = static_cast<jstring>(env->GetObjectArrayElement(jRoles, i));
+        auto jc = static_cast<jstring>(env->GetObjectArrayElement(jContents, i));
+        if (jr) {
+            const char* rc = env->GetStringUTFChars(jr, nullptr);
+            if (rc) { roles[static_cast<size_t>(i)] = rc; env->ReleaseStringUTFChars(jr, rc); }
+            env->DeleteLocalRef(jr);
+        }
+        if (jc) {
+            const char* cc = env->GetStringUTFChars(jc, nullptr);
+            if (cc) { contents[static_cast<size_t>(i)] = cc; env->ReleaseStringUTFChars(jc, cc); }
+            env->DeleteLocalRef(jc);
+        }
+        msgs[static_cast<size_t>(i)].role = roles[static_cast<size_t>(i)].c_str();
+        msgs[static_cast<size_t>(i)].content = contents[static_cast<size_t>(i)].c_str();
+    }
+
+    auto* engine = reinterpret_cast<const prt_engine_t*>(engineHandle);
+    const auto tmpl = static_cast<prt_chat_template_t>(templateCode >= 0 && templateCode <= 7 ? templateCode : 0);
+    size_t needed = 0;
+    prt_status_t st = prt_format_chat_prompt(
+        engine, tmpl, msgs.empty() ? nullptr : msgs.data(), msgs.size(),
+        addGenPrompt == JNI_TRUE, enableThinking == JNI_TRUE,
+        nullptr, 0, &needed
+    );
+    if (st != PRT_OK) return nullptr;
+
+    std::vector<char> buf(needed + 1, '\0');
+    st = prt_format_chat_prompt(
+        engine, tmpl, msgs.empty() ? nullptr : msgs.data(), msgs.size(),
+        addGenPrompt == JNI_TRUE, enableThinking == JNI_TRUE,
+        buf.data(), buf.size(), &needed
+    );
+    if (st != PRT_OK) return nullptr;
+    return env->NewStringUTF(buf.data());
+}
+
 JNIEXPORT void JNICALL
 Java_org_pocketrt_PocketNative_nativeTrimUnusedKv(JNIEnv*, jclass, jlong sessionHandle) {
     auto* session = reinterpret_cast<prt_session_t*>(sessionHandle);
@@ -251,14 +318,17 @@ Java_org_pocketrt_PocketNative_nativeGetMemoryStats(JNIEnv* env, jclass, jlong e
     if (engine) {
         prt_engine_get_memory_stats(engine, &stats);
     }
-    jlong vals[4] = {
+    jlong vals[7] = {
         static_cast<jlong>(stats.mmap_clean_weight_bytes),
         static_cast<jlong>(stats.os_phys_footprint_bytes),
         static_cast<jlong>(stats.budget_limit_bytes),
-        static_cast<jlong>(stats.decode_heap_alloc_count)
+        static_cast<jlong>(stats.decode_heap_alloc_count),
+        static_cast<jlong>(stats.arena_capacity_bytes),
+        static_cast<jlong>(stats.arena_peak_used_bytes),
+        static_cast<jlong>(stats.kv_cache_allocated_bytes)
     };
-    jlongArray arr = env->NewLongArray(4);
-    env->SetLongArrayRegion(arr, 0, 4, vals);
+    jlongArray arr = env->NewLongArray(7);
+    env->SetLongArrayRegion(arr, 0, 7, vals);
     return arr;
 }
 

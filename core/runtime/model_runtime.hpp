@@ -541,16 +541,22 @@ private:
     std::atomic<bool> is_foreground_{true};
     std::atomic<uint64_t> last_kv_committed_bytes_{0};
     std::atomic<uint64_t> last_arena_peak_bytes_{0};
+    std::atomic<uint64_t> last_arena_capacity_bytes_{0};
 public:
-    void record_session_mem_telemetry(uint64_t kv_committed, uint64_t arena_peak) noexcept {
+    prt_chat_template_t detected_chat_template() const noexcept;
+    void record_session_mem_telemetry(uint64_t kv_committed, uint64_t arena_peak, uint64_t arena_cap = 0) noexcept {
         last_kv_committed_bytes_.store(kv_committed, std::memory_order_relaxed);
         last_arena_peak_bytes_.store(arena_peak, std::memory_order_relaxed);
+        if (arena_cap > 0) last_arena_capacity_bytes_.store(arena_cap, std::memory_order_relaxed);
     }
     uint64_t last_kv_committed_bytes() const noexcept {
         return last_kv_committed_bytes_.load(std::memory_order_relaxed);
     }
     uint64_t last_arena_peak_bytes() const noexcept {
         return last_arena_peak_bytes_.load(std::memory_order_relaxed);
+    }
+    uint64_t last_arena_capacity_bytes() const noexcept {
+        return last_arena_capacity_bytes_.load(std::memory_order_relaxed);
     }
 };
 
@@ -566,7 +572,7 @@ public:
     void reset(bool keep_pinned_prefix) noexcept;
     void trim_unused_kv() noexcept {
         kv_cache_.trim_unused_pages();
-        engine_.record_session_mem_telemetry(kv_cache_.committed_bytes(), arena_.peak_used());
+        engine_.record_session_mem_telemetry(kv_cache_.committed_bytes(), arena_.peak_used(), arena_.capacity());
     }
     void cancel() noexcept { cancel_requested_.store(true, std::memory_order_release); }
     void clear_cancel() noexcept { cancel_requested_.store(false, std::memory_order_release); }

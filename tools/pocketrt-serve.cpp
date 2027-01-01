@@ -234,11 +234,13 @@ bool sse_token_cb(const char* tok_utf8, uint32_t, bool, void* ud) {
     return true;
 }
 
-std::string format_messages_chatml(const pocketrt::JsonNode& msgs, bool no_think) {
-    std::string out;
+std::string format_messages_auto(const prt_engine_t* engine, const pocketrt::JsonNode& msgs, bool no_think) {
+    std::vector<std::string> roles;
+    std::vector<std::string> contents;
+    roles.reserve(msgs.arr_items.size());
+    contents.reserve(msgs.arr_items.size());
     for (const auto& m : msgs.arr_items) {
         if (m.kind != pocketrt::JsonNode::Kind::OBJECT) continue;
-        const std::string role = m.get_str("role", "user");
         std::string content;
         if (const auto* cn = m.find("content")) {
             if (cn->kind == pocketrt::JsonNode::Kind::STRING) {
@@ -253,10 +255,29 @@ std::string format_messages_chatml(const pocketrt::JsonNode& msgs, bool no_think
                 }
             }
         }
-        out += "<|im_start|>" + role + "\n" + content + "<|im_end|>\n";
+        roles.push_back(m.get_str("role", "user"));
+        contents.push_back(std::move(content));
     }
-    out += "<|im_start|>assistant\n";
-    if (no_think) out += "<think>\n\n</think>\n\n";
+    std::vector<prt_chat_message_t> c_msgs(roles.size());
+    for (size_t i = 0; i < roles.size(); ++i) {
+        c_msgs[i].role = roles[i].c_str();
+        c_msgs[i].content = contents[i].c_str();
+    }
+    size_t need = 0;
+    if (prt_format_chat_prompt(
+            engine, PRT_CHAT_TEMPLATE_AUTO,
+            c_msgs.empty() ? nullptr : c_msgs.data(), c_msgs.size(),
+            /*add_generation_prompt=*/true, /*enable_thinking=*/!no_think,
+            nullptr, 0, &need) != PRT_OK) {
+        return std::string();
+    }
+    std::string out(need, '\0');
+    (void)prt_format_chat_prompt(
+        engine, PRT_CHAT_TEMPLATE_AUTO,
+        c_msgs.empty() ? nullptr : c_msgs.data(), c_msgs.size(),
+        /*add_generation_prompt=*/true, /*enable_thinking=*/!no_think,
+        out.empty() ? nullptr : &out[0], out.size() + 1, &need
+    );
     return out;
 }
 
@@ -346,7 +367,7 @@ void handle_client(int fd, ServerState& st) {
             }
         }
 
-        const std::string prompt = format_messages_chatml(*msgs, no_think);
+        const std::string prompt = format_messages_auto(st.engine, *msgs, no_think);
         const std::string req_id = "chatcmpl-prt-" + std::to_string(st.req_seq.fetch_add(1));
         const int64_t created = static_cast<int64_t>(std::time(nullptr));
 

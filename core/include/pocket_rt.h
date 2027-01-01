@@ -92,6 +92,22 @@ typedef enum prt_model_family_e {
     PRT_FAMILY_QWEN4_MOE  = 5  /* Qwen4-35B-A3B / Qwen3.5-35B-A3B Sparse MoE    */
 } prt_model_family_t;
 
+typedef enum prt_chat_template_e {
+    PRT_CHAT_TEMPLATE_AUTO        = 0, /* Auto-detect from GGUF tokenizer.chat_template & arch */
+    PRT_CHAT_TEMPLATE_CHATML      = 1, /* Qwen2.5/3/3.5/4, MiniCPM, LFM2.5, Yi (<|im_start|>)  */
+    PRT_CHAT_TEMPLATE_LLAMA3      = 2, /* Llama-3 / 3.1 / 3.2 / 3.3 (<|start_header_id|>)      */
+    PRT_CHAT_TEMPLATE_GEMMA       = 3, /* Gemma-2 / Gemma-3 (<start_of_turn>user / model)      */
+    PRT_CHAT_TEMPLATE_PHI3        = 4, /* Phi-3 / Phi-3.5 / Phi-4-mini (<|user|> ... <|end|>)  */
+    PRT_CHAT_TEMPLATE_MISTRAL     = 5, /* Mistral / Ministral / Mixtral ([INST] ... [/INST])   */
+    PRT_CHAT_TEMPLATE_DEEPSEEK_R1 = 6, /* DeepSeek-R1 / R1-Distill (<｜User｜><｜Assistant｜>)  */
+    PRT_CHAT_TEMPLATE_SMOLVLM     = 7  /* SmolVLM / SmolVLM2 / Idefics3 (<end_of_utterance>)   */
+} prt_chat_template_t;
+
+typedef struct prt_chat_message_s {
+    const char* role;     /* "system", "user", "assistant", or "tool" */
+    const char* content;  /* NUL-terminated UTF-8 message content     */
+} prt_chat_message_t;
+
 /* ── Capability & Telemetry Structs ───────────────────────────────────── */
 
 typedef struct prt_capabilities_s {
@@ -208,6 +224,7 @@ PRT_API prt_status_t prt_engine_create(
 PRT_API void prt_engine_destroy(prt_engine_t* engine);
 
 PRT_API prt_model_family_t prt_engine_model_family(const prt_engine_t* engine);
+PRT_API prt_chat_template_t prt_engine_chat_template(const prt_engine_t* engine);
 PRT_API prt_backend_type_t prt_engine_active_backend(const prt_engine_t* engine);
 PRT_API uint64_t prt_engine_weight_bytes(const prt_engine_t* engine);
 PRT_API prt_status_t prt_engine_get_memory_stats(
@@ -260,6 +277,44 @@ PRT_API prt_status_t prt_session_save_kv_snapshot(
 PRT_API prt_status_t prt_session_load_kv_snapshot(
     prt_session_t* session,
     const char* snapshot_path
+);
+
+/*
+ * Format an OpenAI-style array of chat messages into the model's exact prompt string.
+ * - optional_engine: used when tmpl == PRT_CHAT_TEMPLATE_AUTO and to resolve model-specific
+ *   BOS / <think> tags (e.g. Qwen3/4, MiniCPM-V 4.7/5, DeepSeek-R1); may be NULL when tmpl != AUTO.
+ * - If out_prompt_buf == NULL or out_prompt_buf_cap == 0, writes required UTF-8 byte length
+ *   (excluding NUL) to *out_prompt_len and returns PRT_OK.
+ */
+PRT_API prt_status_t prt_format_chat_prompt(
+    const prt_engine_t* optional_engine,
+    prt_chat_template_t tmpl,
+    const prt_chat_message_t* messages,
+    size_t num_messages,
+    bool add_generation_prompt,
+    bool enable_thinking,
+    char* out_prompt_buf,
+    size_t out_prompt_buf_cap,
+    size_t* out_prompt_len
+);
+
+/*
+ * High-level multi-turn chat generation with automatic GGUF chat template formatting
+ * and O(1) Longest-Common-Prefix (LCP) KV cache reuse across turns.
+ */
+PRT_API prt_status_t prt_session_chat(
+    prt_session_t* session,
+    const prt_chat_message_t* messages,
+    size_t num_messages,
+    const prt_image_view_t* optional_image,
+    const prt_generation_options_t* options,
+    bool enable_thinking,
+    prt_token_callback_fn callback,
+    void* callback_user_data,
+    char* out_text_buf,
+    size_t out_text_buf_cap,
+    size_t* out_text_len,
+    prt_perf_metrics_t* out_metrics
 );
 
 /*

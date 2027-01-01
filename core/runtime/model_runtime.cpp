@@ -1485,7 +1485,7 @@ prt_status_t SessionImpl::init() {
     }
     cached_tokens_.clear();
     cached_tokens_.reserve(ctx_tokens);
-    engine_.record_session_mem_telemetry(kv_cache_.committed_bytes(), arena_.peak_used());
+    engine_.record_session_mem_telemetry(kv_cache_.committed_bytes(), arena_.peak_used(), arena_.capacity());
     return PRT_OK;
 }
 
@@ -2676,7 +2676,7 @@ prt_status_t SessionImpl::generate(
         out_metrics,
         (canvas.projector != VisionProjectorType::None || canvas.is_minicpmv47_canvas) ? &canvas : nullptr
     );
-    engine_.record_session_mem_telemetry(kv_cache_.committed_bytes(), arena_.peak_used());
+    engine_.record_session_mem_telemetry(kv_cache_.committed_bytes(), arena_.peak_used(), arena_.capacity());
     return st;
 }
 

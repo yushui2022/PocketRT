@@ -18,6 +18,10 @@ public:
     uint32_t eos_id() const noexcept { return eos_id_; }
     bool should_add_bos() const noexcept { return should_add_bos_; }
     bool is_eos(uint32_t id) const noexcept;
+    bool has_think_token() const noexcept { return has_think_token_; }
+    bool has_special_token(const char* literal) const noexcept;
+    const std::string& raw_chat_template() const noexcept { return raw_chat_template_; }
+    const std::string& bos_token_raw() const noexcept { return bos_token_raw_; }
 
     // Encode UTF-8 string into token IDs
     std::vector<uint32_t> encode(const std::string& text, bool add_bos = false) const;
@@ -40,8 +44,11 @@ private:
     uint32_t bos_id_ = 1;
     uint32_t eos_id_ = 2;
     bool should_add_bos_ = true;
+    bool has_think_token_ = false;
     bool ignore_merges_ = false; // Qwen4 exact-piece short-circuit before BPE merges
     uint32_t max_digit_group_ = 1; // Qwen2 pre-tokenizer: \p{N}; Llama-3 / llama-bpe: \p{N}{1,3}
+    std::string raw_chat_template_;
+    std::string bos_token_raw_;
     std::vector<uint32_t> extra_eos_ids_;
 
     std::vector<std::string> id_to_decoded_;
