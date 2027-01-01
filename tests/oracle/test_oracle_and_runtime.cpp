@@ -2685,6 +2685,224 @@ void test_universal_chat_templates_and_multiturn_chat() {
     ::unlink(gguf_path.c_str());
 }
 
+// ── 17. Universal Open-Source Model Architectures (Gemma-3, Phi-3/4, Mistral, DeepSeek) ──
+void test_universal_model_architectures_oracle() {
+    std::printf("\n[Suite 17/17] Universal Open-Source Architectures (Gemma-3 GeGLU/4-Norm, Phi-4 Fused-QKV/GU, Mistral, DeepSeek)...\n");
+
+    auto make_base_vocab = []() {
+        std::vector<std::string> vocab = {
+            "<pad>", "<bos>", "<eos>", "<start_of_turn>", "<end_of_turn>",
+            "<|system|>", "<|user|>", "<|assistant|>", "<|end|>",
+            "[INST]", "[/INST]", "<s>", "</s>",
+            "<\xEF\xBD\x9C" "begin\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>",
+            "<\xEF\xBD\x9C" "end\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>",
+            "<\xEF\xBD\x9C" "User\xEF\xBD\x9C>",
+            "<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>",
+            "<think>", "</think>"
+        };
+        for (int c = 32; c < 127; ++c) vocab.emplace_back(1, static_cast<char>(c));
+        while (vocab.size() < 256) vocab.push_back("tok" + std::to_string(vocab.size()));
+        return vocab;
+    };
+
+    auto add_q4 = [](GGUFBuilder& b, const std::string& name, uint32_t out_d, uint32_t in_d, float sc, int seed) {
+        auto f = make_det_floats(static_cast<size_t>(out_d) * in_d, sc, seed);
+        std::vector<BlockQ4_0> q(static_cast<size_t>(out_d) * (in_d / QK4_0));
+        for (uint32_t r = 0; r < out_d; ++r) {
+            quantize_row_q4_0(f.data() + static_cast<size_t>(r) * in_d, q.data() + static_cast<size_t>(r) * (in_d / QK4_0), in_d);
+        }
+        b.add_tensor(name, TensorType::Q4_0, {in_d, out_d}, q.data(), q.size() * sizeof(BlockQ4_0));
+    };
+    auto add_norm = [](GGUFBuilder& b, const std::string& name, uint32_t dim, float base_val, int seed) {
+        std::vector<float> w(dim);
+        for (uint32_t i = 0; i < dim; ++i) {
+            w[i] = base_val + 0.15f * std::sin(static_cast<float>(i * 11 + seed * 7) * 0.2f);
+        }
+        b.add_tensor(name, TensorType::F32, {dim}, w.data(), w.size() * sizeof(float));
+    };
+
+    auto verify_arch_parity = [&](const std::string& path,
+                                  prt_model_family_t expect_fam,
+                                  prt_chat_template_t expect_tmpl,
+                                  float temp,
+                                  const char* tag) {
+        const prt_chat_message_t msgs[2] = {
+            {"system", "Concise assistant."},
+            {"user", "Edge AI?"}
+        };
+        auto run_one = [&](prt_backend_type_t be) -> std::string {
+            prt_engine_config_t cfg = prt_default_engine_config();
+            cfg.backend = be;
+            cfg.memory_tier = PRT_MEM_TIER_4GB_STRICT;
+            cfg.max_context_tokens = 256;
+            prt_engine_t* eng = nullptr;
+            prt_session_t* sess = nullptr;
+            CHECK(prt_engine_create(path.c_str(), &cfg, &eng) == PRT_OK, "%s (%d) create failed", tag, int(be));
+            CHECK(prt_engine_model_family(eng) == expect_fam, "%s expected family=%d, got %d",
+                  tag, int(expect_fam), int(prt_engine_model_family(eng)));
+            CHECK(prt_engine_chat_template(eng) == expect_tmpl, "%s expected tmpl=%d, got %d",
+                  tag, int(expect_tmpl), int(prt_engine_chat_template(eng)));
+            CHECK(prt_session_create(eng, &sess) == PRT_OK, "%s session create failed", tag);
+
+            prt_generation_options_t opts = prt_default_generation_options();
+            opts.max_new_tokens = 12;
+            opts.temperature = temp;
+            opts.seed = 42;
+            opts.enable_speculative_decode = false;
+
+            char out[512] = {0};
+            DecodeAllocationTracker::reset_violations();
+            CHECK(prt_session_chat(sess, msgs, 2, nullptr, &opts, false, nullptr, nullptr, out, sizeof(out), nullptr, nullptr) == PRT_OK,
+                  "%s chat failed on backend %d", tag, int(be));
+            const uint64_t allocs = DecodeAllocationTracker::violation_count();
+            CHECK(allocs == 0, "%s backend %d decode allocs=%llu", tag, int(be), static_cast<unsigned long long>(allocs));
+            prt_session_destroy(sess);
+            prt_engine_destroy(eng);
+            return std::string(out);
+        };
+
+        const std::string ref_out  = run_one(PRT_BACKEND_CPU_REF);
+        const std::string neon_out = run_one(PRT_BACKEND_KLEIDIAI_CPU);
+        CHECK(!ref_out.empty(), "%s produced empty output", tag);
+        CHECK(neon_out == ref_out, "%s NEON vs Ref diverged: [%s] vs [%s]", tag, neon_out.c_str(), ref_out.c_str());
+#if defined(__APPLE__)
+        const std::string mtl_out  = run_one(PRT_BACKEND_METAL);
+        CHECK(mtl_out == ref_out, "%s Metal vs Ref diverged: [%s] vs [%s]", tag, mtl_out.c_str(), ref_out.c_str());
+#endif
+        std::printf("  PASS %-20s : Family=%d | Tmpl=%d | Temp=%.1f | Ref==NEON==Metal (%zu B) | Allocs=0\n",
+                    tag, int(expect_fam), int(expect_tmpl), temp, ref_out.size());
+    };
+
+    // A. Gemma-3 (6 layers -> local SWA 10k + global layer-5 1M RoPE, GeGLU, 4-Norm, QK-Norm, sqrt(h) emb, softcap=30)
+    {
+        const std::string p = get_tmp_path("pocketrt_arch_gemma3.gguf");
+        const auto vocab = make_base_vocab();
+        const uint32_t h = 128, ffn = 256, nl = 6, nh = 2, nkv = 1, hd = 64;
+        GGUFBuilder b;
+        b.add_string("general.architecture", "gemma3");
+        b.add_string("tokenizer.ggml.model", "spm");
+        b.add_string_array("tokenizer.ggml.tokens", vocab);
+        b.add_u32("gemma3.embedding_length", h);
+        b.add_u32("gemma3.block_count", nl);
+        b.add_u32("gemma3.feed_forward_length", ffn);
+        b.add_u32("gemma3.attention.head_count", nh);
+        b.add_u32("gemma3.attention.head_count_kv", nkv);
+        b.add_u32("gemma3.attention.key_length", hd);
+        b.add_u32("gemma3.attention.sliding_window", 512);
+        b.add_f32("gemma3.attention.layer_norm_rms_epsilon", 1e-6f);
+        b.add_f32("gemma3.rope.freq_base", 1000000.0f);
+        b.add_f32("gemma3.rope.freq_base_swa", 10000.0f);
+        b.add_f32("gemma3.final_logit_softcapping", 1.5f); // Tight cap strongly exercises cap * tanh(x / cap)!
+
+        add_q4(b, "token_embd.weight", static_cast<uint32_t>(vocab.size()), h, 0.08f, 301);
+        add_norm(b, "output_norm.weight", h, 1.0f, 302);
+        for (uint32_t l = 0; l < nl; ++l) {
+            const std::string pfx = "blk." + std::to_string(l) + ".";
+            const int sd = 310 + static_cast<int>(l) * 20;
+            add_norm(b, pfx + "attn_norm.weight", h, 1.0f, sd + 0);
+            add_q4(b,   pfx + "attn_q.weight", nh * hd, h, 0.05f, sd + 1);
+            add_q4(b,   pfx + "attn_k.weight", nkv * hd, h, 0.05f, sd + 2);
+            add_q4(b,   pfx + "attn_v.weight", nkv * hd, h, 0.05f, sd + 3);
+            add_norm(b, pfx + "attn_q_norm.weight", hd, 1.0f, sd + 4);
+            add_norm(b, pfx + "attn_k_norm.weight", hd, 1.0f, sd + 5);
+            add_q4(b,   pfx + "attn_output.weight", h, nh * hd, 0.05f, sd + 6);
+            add_norm(b, pfx + "post_attention_norm.weight", h, 0.9f, sd + 7);
+            add_norm(b, pfx + "ffn_norm.weight", h, 1.05f, sd + 8);
+            add_q4(b,   pfx + "ffn_gate.weight", ffn, h, 0.05f, sd + 9);
+            add_q4(b,   pfx + "ffn_up.weight", ffn, h, 0.05f, sd + 10);
+            add_q4(b,   pfx + "ffn_down.weight", h, ffn, 0.05f, sd + 11);
+            add_norm(b, pfx + "post_ffw_norm.weight", h, 0.85f, sd + 12);
+        }
+        CHECK(b.write_to_file(p), "Failed to write gemma3 GGUF");
+        verify_arch_parity(p, PRT_FAMILY_GEMMA, PRT_CHAT_TEMPLATE_GEMMA, 0.0f, "Gemma-3 (Greedy)");
+        verify_arch_parity(p, PRT_FAMILY_GEMMA, PRT_CHAT_TEMPLATE_GEMMA, 0.7f, "Gemma-3 (Softcap)");
+        ::unlink(p.c_str());
+    }
+
+    // B. Phi-3 / Phi-4-mini (Zero-Copy Fused attn_qkv.weight & ffn_up.weight [2*ffn] + Partial RoPE 48/64)
+    {
+        const std::string p = get_tmp_path("pocketrt_arch_phi4.gguf");
+        const auto vocab = make_base_vocab();
+        const uint32_t h = 128, ffn = 256, nl = 2, nh = 2, nkv = 1, hd = 64;
+        GGUFBuilder b;
+        b.add_string("general.architecture", "phi3");
+        b.add_string("tokenizer.ggml.model", "spm");
+        b.add_string_array("tokenizer.ggml.tokens", vocab);
+        b.add_u32("phi3.embedding_length", h);
+        b.add_u32("phi3.block_count", nl);
+        b.add_u32("phi3.feed_forward_length", ffn);
+        b.add_u32("phi3.attention.head_count", nh);
+        b.add_u32("phi3.attention.head_count_kv", nkv);
+        b.add_u32("phi3.attention.key_length", hd);
+        b.add_u32("phi3.rope.dimension_count", 48); // Phi-4-mini 0.75 partial rotary factor!
+        b.add_f32("phi3.attention.layer_norm_rms_epsilon", 1e-5f);
+        b.add_f32("phi3.rope.freq_base", 10000.0f);
+
+        add_q4(b, "token_embd.weight", static_cast<uint32_t>(vocab.size()), h, 0.08f, 501);
+        add_norm(b, "output_norm.weight", h, 1.0f, 502);
+        add_q4(b, "output.weight", static_cast<uint32_t>(vocab.size()), h, 0.06f, 503);
+        for (uint32_t l = 0; l < nl; ++l) {
+            const std::string pfx = "blk." + std::to_string(l) + ".";
+            const int sd = 510 + static_cast<int>(l) * 10;
+            add_norm(b, pfx + "attn_norm.weight", h, 1.0f, sd + 0);
+            add_q4(b,   pfx + "attn_qkv.weight", (nh + 2 * nkv) * hd, h, 0.05f, sd + 1); // Fused QKV!
+            add_q4(b,   pfx + "attn_output.weight", h, nh * hd, 0.05f, sd + 2);
+            add_norm(b, pfx + "ffn_norm.weight", h, 1.0f, sd + 3);
+            add_q4(b,   pfx + "ffn_up.weight", 2 * ffn, h, 0.05f, sd + 4);              // Fused [Gate | Up]!
+            add_q4(b,   pfx + "ffn_down.weight", h, ffn, 0.05f, sd + 5);
+        }
+        CHECK(b.write_to_file(p), "Failed to write phi3/phi4 GGUF");
+        verify_arch_parity(p, PRT_FAMILY_PHI, PRT_CHAT_TEMPLATE_PHI3, 0.0f, "Phi-4-mini (Fused)");
+        ::unlink(p.c_str());
+    }
+
+    // C. Mistral & DeepSeek-R1-Distill (Interleaved NORM RoPE + GQA + Native Templates)
+    for (const char* arch : {"mistral", "deepseek2"}) {
+        const std::string a(arch);
+        const std::string p = get_tmp_path(("pocketrt_arch_" + a + ".gguf").c_str());
+        const auto vocab = make_base_vocab();
+        const uint32_t h = 128, ffn = 256, nl = 2, nh = 4, nkv = 2, hd = 32;
+        GGUFBuilder b;
+        b.add_string("general.architecture", a);
+        b.add_string("tokenizer.ggml.model", "spm");
+        b.add_string_array("tokenizer.ggml.tokens", vocab);
+        b.add_u32(a + ".embedding_length", h);
+        b.add_u32(a + ".block_count", nl);
+        b.add_u32(a + ".feed_forward_length", ffn);
+        b.add_u32(a + ".attention.head_count", nh);
+        b.add_u32(a + ".attention.head_count_kv", nkv);
+        b.add_u32(a + ".attention.key_length", hd);
+        b.add_f32(a + ".attention.layer_norm_rms_epsilon", 1e-5f);
+        b.add_f32(a + ".rope.freq_base", 10000.0f);
+
+        add_q4(b, "token_embd.weight", static_cast<uint32_t>(vocab.size()), h, 0.08f, 701);
+        add_norm(b, "output_norm.weight", h, 1.0f, 702);
+        add_q4(b, "output.weight", static_cast<uint32_t>(vocab.size()), h, 0.14f, 709);
+        for (uint32_t l = 0; l < nl; ++l) {
+            const std::string pfx = "blk." + std::to_string(l) + ".";
+            const int sd = 710 + static_cast<int>(l) * 10;
+            add_norm(b, pfx + "attn_norm.weight", h, 1.0f, sd + 0);
+            add_q4(b,   pfx + "attn_q.weight", nh * hd, h, 0.05f, sd + 1);
+            add_q4(b,   pfx + "attn_k.weight", nkv * hd, h, 0.05f, sd + 2);
+            add_q4(b,   pfx + "attn_v.weight", nkv * hd, h, 0.05f, sd + 3);
+            add_q4(b,   pfx + "attn_output.weight", h, nh * hd, 0.05f, sd + 4);
+            add_norm(b, pfx + "ffn_norm.weight", h, 1.0f, sd + 5);
+            add_q4(b,   pfx + "ffn_gate.weight", ffn, h, 0.05f, sd + 6);
+            add_q4(b,   pfx + "ffn_up.weight", ffn, h, 0.05f, sd + 7);
+            add_q4(b,   pfx + "ffn_down.weight", h, ffn, 0.05f, sd + 8);
+        }
+        CHECK(b.write_to_file(p), "Failed to write %s GGUF", arch);
+        verify_arch_parity(
+            p,
+            a == "mistral" ? PRT_FAMILY_LLAMA : PRT_FAMILY_DEEPSEEK,
+            a == "mistral" ? PRT_CHAT_TEMPLATE_MISTRAL : PRT_CHAT_TEMPLATE_DEEPSEEK_R1,
+            0.0f,
+            a == "mistral" ? "Mistral (NORM)" : "DeepSeek-R1-Distill"
+        );
+        ::unlink(p.c_str());
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2705,9 +2923,10 @@ int main() {
     test_auto_lcp_prefix_cache_reuse();
     test_128k_context_and_yarn_rope();
     test_universal_chat_templates_and_multiturn_chat();
+    test_universal_model_architectures_oracle();
 
     if (g_failures == 0) {
-        std::printf("\nALL 16 POCKETRT ORACLE & RUNTIME SUITES PASSED (0 failures).\n");
+        std::printf("\nALL 17 POCKETRT ORACLE & RUNTIME SUITES PASSED (0 failures).\n");
         return 0;
     }
     std::fprintf(stderr, "\nFAILED with %d error(s).\n", g_failures);

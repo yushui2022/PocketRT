@@ -9,6 +9,7 @@
 #include "../structured/json_schema_fsm.hpp"
 #include "../vision/image_pipeline.hpp"
 
+#include <deque>
 #include <memory>
 #include <string>
 #include <vector>
@@ -77,6 +78,10 @@ struct ModelHyperparams {
     float scale_emb = 1.0f;
     float scale_depth_factor = 1.0f; // MiniCPM muP residual scale: scale_depth / sqrt(n_layers)
     float logit_scale = 1.0f;        // MiniCPM muP output scale: 1 / (hidden_dim / dim_model_base)
+    float attn_scale_override = 0.0f;// Optional explicit `<arch>.attention.scale`
+    float final_logit_softcap = 0.0f;// Gemma-2 final logit tanh softcap (`cap * tanh(x / cap)`)
+    bool is_gemma = false;           // Google Gemma / Gemma-2 / Gemma-3
+    bool ffn_gelu = false;           // GeGLU (`gelu_tanh(gate) * up`) vs SwiGLU (`silu(gate) * up`)
     uint32_t rope_dims = 0;          // partial rotary dims (0 = full head_dim)
     int32_t mrope_sections[4] = {11, 11, 10, 0}; // IMRoPE / MRoPE dimension sections
     bool rope_section_order_zyxt = false;        // MiniCPM-V 4.7 sets "zyxt" (time last)
@@ -178,8 +183,10 @@ struct LLMLayerWeights {
     const TensorView* w_up = nullptr;
     const TensorView* w_down = nullptr;
 
-    // Qwen3.5 / Qwen4 hybrid extras (supports both separate and merged linear-attn projections)
-    const TensorView* post_attn_norm = nullptr; // pre-FFN RMSNorm ("post_attention_norm")
+    // Qwen3.5 / Qwen4 hybrid & Gemma-2/3 4-Norm extras
+    const TensorView* post_attn_norm = nullptr; // post-attention (Gemma-2/3) or pre-FFN (Qwen3.5) RMSNorm
+    const TensorView* post_ffn_norm = nullptr;  // Gemma-2/3 post-FFN RMSNorm ("post_ffw_norm")
+    float rope_theta = 0.0f;                    // optional per-layer RoPE freq_base (Gemma-3 local/global)
     const TensorView* ssm_qkv = nullptr;        // attn_qkv  [n_embd -> 2*key_dim + value_dim]
     const TensorView* ssm_z = nullptr;          // attn_gate [n_embd -> value_dim]
     const TensorView* ssm_qkv_gate = nullptr;   // merged attn_qkv_gate [n_embd -> 2*key_dim + 2*value_dim]
@@ -442,6 +449,7 @@ private:
     prt_status_t bind_lfm2_hybrid_layers();
     prt_status_t bind_external_mmproj();
     prt_status_t parse_hyperparams_and_bind_weights();
+    const TensorView* slice_tensor_rows(const TensorView* src, uint32_t row_offset, uint32_t row_count);
     void encode_single_slice_vit(
         const float* chw_rgb,
         const uint64_t* patch_hashes,
@@ -510,6 +518,7 @@ private:
     const TensorView* per_layer_tok_embd_ = nullptr;
     float per_layer_tok_embd_scale_ = 1.0f;
     std::vector<float> ple_conv1d_f32_; // pre-decoded F32 copy of 32 KB F16 ple_conv1d.weight
+    std::deque<TensorView> synthetic_views_; // zero-copy row slices for fused QKV / Gate-Up weights (Phi-3/4)
     bool flash_streaming_moe_ = false;  // enable madvise WILLNEED/DONTNEED expert paging on tight RAM
     std::vector<LLMLayerWeights> llm_layers_;
     Qwen4MtpWeights mtp_weights_{};

@@ -86,10 +86,14 @@ typedef enum prt_pixel_format_e {
 typedef enum prt_model_family_e {
     PRT_FAMILY_UNKNOWN    = 0,
     PRT_FAMILY_MINICPM_V  = 1, /* MiniCPM-V 4.7 1B / MiniCPM-OCR 1.0 / MiniCPM5 */
-    PRT_FAMILY_QWEN3_VL   = 2, /* Qwen2-VL / Qwen3-VL 0.6B - 2B                 */
-    PRT_FAMILY_LFM2_VL    = 3, /* LiquidAI LFM2.5-VL 450M - 1.6B                */
-    PRT_FAMILY_SMOLVLM2   = 4, /* HuggingFace SmolVLM2 500M                     */
-    PRT_FAMILY_QWEN4_MOE  = 5  /* Qwen4-35B-A3B / Qwen3.5-35B-A3B Sparse MoE    */
+    PRT_FAMILY_QWEN3_VL   = 2, /* Qwen2 / Qwen2.5 / Qwen3 / Qwen3-VL 0.6B - 8B  */
+    PRT_FAMILY_LFM2_VL    = 3, /* LiquidAI LFM2 / LFM2.5-VL 450M - 1.6B         */
+    PRT_FAMILY_SMOLVLM2   = 4, /* HuggingFace SmolVLM / SmolVLM2 256M - 2.2B    */
+    PRT_FAMILY_QWEN4_MOE  = 5, /* Qwen4-35B-A3B / Qwen3.5-35B-A3B Sparse MoE    */
+    PRT_FAMILY_LLAMA      = 6, /* Llama-2/3/3.1/3.2 / Mistral / Ministral / Yi  */
+    PRT_FAMILY_GEMMA      = 7, /* Google Gemma / Gemma-2 / Gemma-3 (1B - 12B)   */
+    PRT_FAMILY_PHI        = 8, /* Microsoft Phi-3 / Phi-3.5 / Phi-4-mini        */
+    PRT_FAMILY_DEEPSEEK   = 9  /* DeepSeek-R1-Distill / DeepSeek dense family   */
 } prt_model_family_t;
 
 typedef enum prt_chat_template_e {

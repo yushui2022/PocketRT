@@ -43,7 +43,7 @@ struct LmArgmaxParamsHost {
     uint32_t vocab_size, in_dim, row_stride, batch_m;
     float scale;
 };
-struct RmsParamsHost { uint64_t w_off; uint32_t batch_m, dim; float eps; };
+struct RmsParamsHost { uint64_t w_off; uint32_t batch_m, dim; float eps; uint32_t add_res; float res_scale; };
 struct QkRopeKvParamsHost {
     uint64_t qn_off, kn_off, k_layer_off, v_layer_off;
     uint32_t batch_m, start_pos, nh, nkv, hd, rope_dims, rope_base, flags;
@@ -423,6 +423,7 @@ public:
                 }
             } else {
                 if (!check_ref(lw.ffn_norm, true) ||
+                    !check_ref(lw.post_attn_norm, false) || !check_ref(lw.post_ffn_norm, false) ||
                     !check_linear(lw.wq, h, true) || !check_linear(lw.wk, h, true) || !check_linear(lw.wv, h, true) ||
                     !check_ref(lw.bq, false) || !check_ref(lw.bk, false) || !check_ref(lw.bv, false) ||
                     !check_ref(lw.q_norm, false) || !check_ref(lw.k_norm, false) ||
@@ -549,6 +550,10 @@ public:
                 else if (sl == 0 || sl == 1 || sl == 6) {
                     if (!get_float_mv_pso(sl, false) || !get_float_mv_pso(sl, true)) return false;
                 }
+            }
+            if (desc.ffn_gelu) {
+                if (!pso_geglu_) pso_geglu_ = make_pso(@"prt_geglu");
+                if (!pso_geglu_) return false;
             }
             if (desc.is_moe) {
                 if (!pso_moe_topk_) pso_moe_topk_ = make_pso(@"prt_moe_topk_softmax");
@@ -745,8 +750,10 @@ public:
         const uint64_t kv_layer_stride   = rp.kv_cache->raw_kv_layer_stride_bytes();
         const uint64_t kv_v_layer_stride = rp.kv_cache->raw_v_layer_stride_bytes();
         const uint64_t kv_half_bytes     = rp.kv_cache->raw_kv_half_bytes();
-        const float attn_scale = (gd.rope_yarn_attn_factor * gd.rope_yarn_attn_factor) /
-                                 std::sqrt(static_cast<float>(hd));
+        const float base_attn_scale = (gd.attn_scale_override > 0.0f)
+            ? gd.attn_scale_override
+            : (1.0f / std::sqrt(static_cast<float>(hd)));
+        const float attn_scale = (gd.rope_yarn_attn_factor * gd.rope_yarn_attn_factor) * base_attn_scale;
 
         auto* sb_bytes = static_cast<uint8_t*>([graph_scratch_ contents]);
         std::memcpy(sb_bytes + L.x, rp.input_embeds, size_t(M) * h * sizeof(float));
@@ -813,8 +820,9 @@ public:
                 [enc memoryBarrierWithResources:res_s_qsa count:2];
             };
 
-            auto enc_rmsnorm = [&](size_t x_off, const GraphTensorRef& w, size_t y_off, uint32_t rows, uint32_t dim) {
-                RmsParamsHost rp_h { woff(w), rows, dim, gd.rms_eps };
+            auto enc_rmsnorm = [&](size_t x_off, const GraphTensorRef& w, size_t y_off, uint32_t rows, uint32_t dim,
+                                   uint32_t add_res = 0u, float res_scale = 1.0f) {
+                RmsParamsHost rp_h { woff(w), rows, dim, gd.rms_eps, add_res, res_scale };
                 [enc setComputePipelineState:pso_rmsnorm_];
                 [enc setBuffer:graph_scratch_ offset:x_off atIndex:0];
                 [enc setBuffer:graph_wbuf_    offset:0     atIndex:1];
@@ -882,7 +890,7 @@ public:
                     enc_rmsnorm(L.x, norm_w, L.xn, M, h);
                     barrier();
                 }
-                const bool fused_gu = (M < 8u && lw.w_gate.type == lw.w_up.type &&
+                const bool fused_gu = (!gd.ffn_gelu && M < 8u && lw.w_gate.type == lw.w_up.type &&
                     (lw.w_gate.type == TensorType::Q4_0 || lw.w_gate.type == TensorType::Q8_0 || lw.w_gate.type == TensorType::Q4_K));
                 if (fused_gu) {
                     const int ri = fuse_rms_decode ? 1 : 0;
@@ -902,7 +910,7 @@ public:
                     enc_linear(lw.w_up,   ffn_in, L.up,   M, ffn, h, 0u, 1.0f, {}, ffn_rms);
                     barrier();
                     uint32_t n_el = M * ffn;
-                    [enc setComputePipelineState:pso_swiglu_];
+                    [enc setComputePipelineState:(gd.ffn_gelu ? pso_geglu_ : pso_swiglu_)];
                     [enc setBuffer:graph_scratch_ offset:L.gate atIndex:0];
                     [enc setBuffer:graph_scratch_ offset:L.up   atIndex:1];
                     [enc setBuffer:graph_scratch_ offset:L.act  atIndex:2];
@@ -910,8 +918,15 @@ public:
                     [enc dispatchThreadgroups:MTLSizeMake((n_el + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                     barrier();
                 }
-                enc_linear(lw.w_down, L.act, L.x, M, h, ffn, 1u, res_scale);
-                barrier();
+                if (lw.post_ffn_norm.data) {
+                    enc_linear(lw.w_down, L.act, L.xn, M, h, ffn, 0u, 1.0f);
+                    barrier();
+                    enc_rmsnorm(L.xn, lw.post_ffn_norm, L.x, M, h, 1u, res_scale);
+                    barrier();
+                } else {
+                    enc_linear(lw.w_down, L.act, L.x, M, h, ffn, 1u, res_scale);
+                    barrier();
+                }
             };
 
             auto enc_moe_ffn = [&](const LlmLayerGraphDesc& lw, size_t x_in_off, size_t out_off,
@@ -1118,10 +1133,12 @@ public:
                                               const GraphTensorRef& qn, const GraphTensorRef& kn,
                                               bool q_interleaved_gate,
                                               const LlmLayerGraphDesc* qsa_lw = nullptr,
-                                              bool qsa_need_sparse = false) {
+                                              bool qsa_need_sparse = false,
+                                              float layer_rope_theta = 0.0f) {
                 const uint64_t kl_off = uint64_t(kv_slot) * kv_layer_stride;
                 const uint64_t vl_off = kv_half_bytes + uint64_t(kv_slot) * kv_v_layer_stride;
                 const uint32_t rdims = gd.rope_dims ? gd.rope_dims : hd;
+                const float eff_theta = (layer_rope_theta > 0.0f) ? layer_rope_theta : gd.rope_theta;
                 const int32_t sect_d = std::max<int32_t>(1, gd.mrope_sections[0] + gd.mrope_sections[1] + gd.mrope_sections[2] + gd.mrope_sections[3]);
                 uint32_t flg = 0u;
                 if (gd.rope_neox || rp.pos_4d != nullptr) flg |= 1u;
@@ -1137,7 +1154,7 @@ public:
                     woff(qn), woff(kn), kl_off, vl_off,
                     M, rp.start_pos, nh, nkv, hd, rdims, rp.rope_base, flg,
                     gd.mrope_sections[0], gd.mrope_sections[1], gd.mrope_sections[2], sect_d,
-                    gd.rope_theta, gd.rms_eps,
+                    eff_theta, gd.rms_eps,
                     gd.rope_scaling_type, gd.rope_orig_ctx, gd.rope_scaling_factor, 0u
                 };
                 [enc setComputePipelineState:pso_qk_rope_kv_];
@@ -1528,10 +1545,17 @@ public:
                     barrier();
 
                     enc_qk_rope_kv_and_gqa(l, L.big, L.big, L.kbuf, L.vbuf, L.mid1,
-                                           lw.q_norm, lw.k_norm, false);
+                                           lw.q_norm, lw.k_norm, false, nullptr, false, lw.rope_theta);
 
-                    enc_linear(lw.wo, L.mid1, L.x, M, h, q_dim, 1u, gd.scale_depth_factor);
-                    barrier();
+                    if (lw.post_attn_norm.data) {
+                        enc_linear(lw.wo, L.mid1, L.xn, M, h, q_dim, 0u, 1.0f);
+                        barrier();
+                        enc_rmsnorm(L.xn, lw.post_attn_norm, L.x, M, h, 1u, gd.scale_depth_factor);
+                        barrier();
+                    } else {
+                        enc_linear(lw.wo, L.mid1, L.x, M, h, q_dim, 1u, gd.scale_depth_factor);
+                        barrier();
+                    }
                     enc_ffn(lw, lw.ffn_norm, gd.scale_depth_factor);
 
                     if (has_ds && l < rp.deepstack_n_layers) {
@@ -1658,15 +1682,30 @@ public:
                 *rp.out_argmax_computed = true;
             } else if (rp.out_logits) {
                 const auto* gpu_logits = reinterpret_cast<const float*>(sb_bytes + L.logits);
+                const float softcap = gd.final_logit_softcap;
+                const float inv_sc  = (softcap > 0.0f) ? (1.0f / softcap) : 0.0f;
                 if (rp.compute_all_logits && M > 1u) {
-                    std::memcpy(rp.out_logits, gpu_logits, size_t(M) * gd.vocab_size * sizeof(float));
+                    const size_t tot = size_t(M) * gd.vocab_size;
+                    std::memcpy(rp.out_logits, gpu_logits, tot * sizeof(float));
+                    if (softcap > 0.0f) {
+                        for (size_t i = 0; i < tot; ++i) rp.out_logits[i] = softcap * std::tanh(rp.out_logits[i] * inv_sc);
+                    }
                 } else if (use_sparse) {
                     for (uint32_t k = 0; k < rp.num_active_logit_rows; ++k) {
                         const uint32_t rid = rp.active_logit_rows[k];
-                        if (rid < gd.vocab_size) rp.out_logits[rid] = gpu_logits[rid];
+                        if (rid < gd.vocab_size) {
+                            float lv = gpu_logits[rid];
+                            if (softcap > 0.0f) lv = softcap * std::tanh(lv * inv_sc);
+                            rp.out_logits[rid] = lv;
+                        }
                     }
                 } else {
                     std::memcpy(rp.out_logits, gpu_logits, size_t(gd.vocab_size) * sizeof(float));
+                    if (softcap > 0.0f) {
+                        for (uint32_t i = 0; i < gd.vocab_size; ++i) {
+                            rp.out_logits[i] = softcap * std::tanh(rp.out_logits[i] * inv_sc);
+                        }
+                    }
                 }
             }
             return true;
@@ -1709,8 +1748,10 @@ public:
         const uint64_t kv_layer_stride   = mp.kv_cache->raw_kv_layer_stride_bytes();
         const uint64_t kv_v_layer_stride = mp.kv_cache->raw_v_layer_stride_bytes();
         const uint64_t kv_half_bytes     = mp.kv_cache->raw_kv_half_bytes();
-        const float attn_scale = (gd.rope_yarn_attn_factor * gd.rope_yarn_attn_factor) /
-                                 std::sqrt(static_cast<float>(hd));
+        const float base_attn_scale = (gd.attn_scale_override > 0.0f)
+            ? gd.attn_scale_override
+            : (1.0f / std::sqrt(static_cast<float>(hd)));
+        const float attn_scale = (gd.rope_yarn_attn_factor * gd.rope_yarn_attn_factor) * base_attn_scale;
         const int out_slot = tensor_type_to_slot(gd.output_weight.type);
 
         id<MTLComputePipelineState> gqa_pso       = get_gqa_pso(hd);
@@ -2739,9 +2780,10 @@ public:
         fallback_->layernorm(x, weight, bias, y, batch_m, dim, eps);
     }
     void rope_inplace(float* qk, uint32_t batch_m, uint32_t num_heads, uint32_t head_dim, const uint32_t* pos_ids, float rope_theta, bool neox_style,
-                      uint32_t rope_scaling_type = 0, float rope_scaling_factor = 1.0f, uint32_t rope_orig_ctx = 0) override {
+                      uint32_t rope_scaling_type = 0, float rope_scaling_factor = 1.0f, uint32_t rope_orig_ctx = 0,
+                      uint32_t rope_dims = 0) override {
         fallback_->rope_inplace(qk, batch_m, num_heads, head_dim, pos_ids, rope_theta, neox_style,
-                                rope_scaling_type, rope_scaling_factor, rope_orig_ctx);
+                                rope_scaling_type, rope_scaling_factor, rope_orig_ctx, rope_dims);
     }
     void swiglu(const float* gate, const float* up, float* out, uint32_t n) override {
         fallback_->swiglu(gate, up, out, n);
@@ -3157,6 +3199,7 @@ private:
     id<MTLComputePipelineState> pso_rmsnorm_          = nil;
     id<MTLComputePipelineState> pso_qk_rope_kv_       = nil;
     id<MTLComputePipelineState> pso_swiglu_           = nil;
+    id<MTLComputePipelineState> pso_geglu_            = nil;
     id<MTLComputePipelineState> pso_mul_sig_ig_       = nil;
     id<MTLComputePipelineState> pso_ds_add_           = nil;
     id<MTLComputePipelineState> pso_lfm2_conv_        = nil;

@@ -1785,7 +1785,7 @@ kernel void prt_gemm_sg32x32(
 // 3. FUSED ON-GPU TRANSFORMER + HYBRID RECURRENT PRIMITIVES
 // ============================================================================
 
-struct RmsParams { ulong w_off; uint batch_m; uint dim; float eps; };
+struct RmsParams { ulong w_off; uint batch_m; uint dim; float eps; uint add_res; float res_scale; };
 kernel void prt_rmsnorm(
     device const float* x     [[buffer(0)]],
     device const uchar* w_raw [[buffer(1)]],
@@ -1808,7 +1808,11 @@ kernel void prt_rmsnorm(
     if (tiisg == 0) sbuf[sgitg] = ss;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float inv = rsqrt(((sbuf[0] + sbuf[1]) + (sbuf[2] + sbuf[3])) / float(p.dim) + p.eps);
-    for (uint i = tid; i < p.dim; i += 128u) yr[i] = xr[i] * inv * wr[i];
+    if (p.add_res != 0u) {
+        for (uint i = tid; i < p.dim; i += 128u) yr[i] = fma(xr[i] * inv * wr[i], p.res_scale, yr[i]);
+    } else {
+        for (uint i = tid; i < p.dim; i += 128u) yr[i] = xr[i] * inv * wr[i];
+    }
 }
 
 // ULTRA-FUSED QK-Norm + RoPE/IMRoPE + Quantized KV-Write (Q8_0 / Q4_0 / Turbo3 Hadamard Lloyd-Max)
@@ -2386,6 +2390,14 @@ kernel void prt_swiglu(device const float* gate [[buffer(0)]], device const floa
     if (gid >= n) return;
     const float g = gate[gid];
     out[gid] = (g / (1.0f + exp(-g))) * up[gid];
+}
+
+kernel void prt_geglu(device const float* gate [[buffer(0)]], device const float* up [[buffer(1)]],
+                      device float* out [[buffer(2)]], constant uint& n [[buffer(3)]], uint gid [[thread_position_in_grid]]) {
+    if (gid >= n) return;
+    const float g = gate[gid];
+    const float t = clamp(0.7978845608f * g * (1.0f + 0.044715f * g * g), -15.0f, 15.0f);
+    out[gid] = (0.5f * g * (1.0f + tanh(t))) * up[gid];
 }
 
 struct MulSigGateParams { uint batch_m; uint nh; uint hd; };

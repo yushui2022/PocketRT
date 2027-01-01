@@ -7,12 +7,41 @@
 
 namespace pocketrt {
 
+const TensorView* EngineImpl::slice_tensor_rows(const TensorView* src, uint32_t row_offset, uint32_t row_count) {
+    if (!src || !src->data || row_count == 0) return nullptr;
+    TensorView sub = *src;
+    size_t off_bytes = 0;
+    size_t sub_bytes = 0;
+    if (src->n_dims == 2) {
+        if (static_cast<uint64_t>(row_offset) + row_count > src->dims[1]) return nullptr;
+        const size_t rb = tensor_row_bytes(src->type, static_cast<uint32_t>(src->dims[0]));
+        if (rb == 0) return nullptr;
+        off_bytes = static_cast<size_t>(row_offset) * rb;
+        sub_bytes = static_cast<size_t>(row_count) * rb;
+        sub.dims[1] = row_count;
+    } else if (src->n_dims == 1 && src->type == TensorType::F32) {
+        if (static_cast<uint64_t>(row_offset) + row_count > src->dims[0]) return nullptr;
+        off_bytes = static_cast<size_t>(row_offset) * sizeof(float);
+        sub_bytes = static_cast<size_t>(row_count) * sizeof(float);
+        sub.dims[0] = row_count;
+    } else {
+        return nullptr;
+    }
+    if (off_bytes + sub_bytes > src->byte_size) return nullptr;
+    sub.offset_from_data += off_bytes;
+    sub.byte_size = sub_bytes;
+    sub.data = static_cast<const uint8_t*>(src->data) + off_bytes;
+    synthetic_views_.push_back(std::move(sub));
+    return &synthetic_views_.back();
+}
+
 prt_status_t EngineImpl::parse_hyperparams_and_bind_weights() {
     hp_ = ModelHyperparams{};
+    synthetic_views_.clear();
     const std::string arch = gguf_.get_string("general.architecture", "llama");
     hp_.arch_name = arch;
 
-    if (arch.find("minicpm") != std::string::npos) {
+    if (arch.find("minicpm") != std::string::npos || arch == "pocketrt_vlm") {
         hp_.family = PRT_FAMILY_MINICPM_V;
     } else if (arch == "qwen4exp" || arch == "qwen35moe" || arch == "qwen3moe") {
         hp_.family = PRT_FAMILY_QWEN4_MOE;
@@ -20,10 +49,20 @@ prt_status_t EngineImpl::parse_hyperparams_and_bind_weights() {
         hp_.family = PRT_FAMILY_QWEN3_VL;
     } else if (arch.find("lfm") != std::string::npos) {
         hp_.family = PRT_FAMILY_LFM2_VL;
-    } else if (arch.find("smolvlm") != std::string::npos || arch.find("gemma") != std::string::npos) {
+    } else if (arch.find("smolvlm") != std::string::npos) {
         hp_.family = PRT_FAMILY_SMOLVLM2;
-    } else if (arch == "llama" || arch == "pocketrt_vlm") {
-        hp_.family = PRT_FAMILY_MINICPM_V;
+    } else if (arch == "gemma" || arch == "gemma2" || arch == "gemma3" || arch == "gemma3n") {
+        hp_.family   = PRT_FAMILY_GEMMA;
+        hp_.is_gemma = true;
+        hp_.ffn_gelu = true;
+    } else if (arch == "phi2" || arch == "phi3" || arch == "phi4") {
+        hp_.family = PRT_FAMILY_PHI;
+    } else if (arch == "deepseek" || arch == "deepseek2") {
+        hp_.family = PRT_FAMILY_DEEPSEEK;
+    } else if (arch == "llama" || arch == "mistral" || arch == "ministral" ||
+               arch == "internlm2" || arch == "starcoder2" || arch == "yi" ||
+               arch == "baichuan" || arch == "granite") {
+        hp_.family = PRT_FAMILY_LLAMA;
     } else {
         return PRT_ERR_UNSUPPORTED_ARCH;
     }
@@ -67,7 +106,23 @@ prt_status_t EngineImpl::parse_hyperparams_and_bind_weights() {
     hp_.n_ctx_train = static_cast<uint32_t>(gguf_.get_u64(key("context_length"), 0));
     hp_.rms_eps    = gguf_.get_f32(key("attention.layer_norm_rms_epsilon"), 1e-5f);
     hp_.rope_theta = gguf_.get_f32(key("rope.freq_base"), 10000.0f);
-    hp_.scale_emb  = gguf_.get_f32(key("embedding_scale"), 1.0f);
+    hp_.rope_dims  = static_cast<uint32_t>(gguf_.get_u64(key("rope.dimension_count"), hp_.head_dim));
+    if (hp_.rope_dims == 0 || hp_.rope_dims > hp_.head_dim || (hp_.rope_dims & 1u) != 0u) {
+        return PRT_ERR_CORRUPT_GGUF;
+    }
+    if (gguf_.has_meta(key("embedding_scale"))) {
+        hp_.scale_emb = gguf_.get_f32(key("embedding_scale"), 1.0f);
+    } else if (hp_.is_gemma) {
+        hp_.scale_emb = std::sqrt(static_cast<float>(hp_.hidden_dim));
+    } else {
+        hp_.scale_emb = 1.0f;
+    }
+    hp_.attn_scale_override = gguf_.get_f32(key("attention.scale"), 0.0f);
+    hp_.final_logit_softcap = gguf_.get_f32(key("final_logit_softcapping"), 0.0f);
+    if (gguf_.get_string(key("Activation"), "") == "gelu" ||
+        gguf_.get_bool(key("use_gelu"), false)) {
+        hp_.ffn_gelu = true;
+    }
 
     // Optional native GGUF RoPE context-scaling metadata (Linear PI / YaRN NTK-by-parts)
     {
@@ -90,9 +145,11 @@ prt_status_t EngineImpl::parse_hyperparams_and_bind_weights() {
         }
     }
 
-    // llama.cpp converters permute Q/K for LLaMA-family & MiniCPM checkpoints -> interleaved (NORM) RoPE;
-    // Qwen2 / Qwen2.5 / Qwen3 / Qwen3-VL / Qwen3.5 / LFM2 keep rotate-half (NEOX) RoPE.
-    hp_.rope_neox = !(arch == "llama" || arch == "minicpm" || arch == "pocketrt_vlm");
+    // llama.cpp converters permute Q/K for LLaMA/Mistral/DeepSeek/MiniCPM/InternLM2/Granite -> interleaved (NORM) RoPE;
+    // Qwen* / Gemma* / Phi* / LFM2 / StarCoder2 keep split-half (NEOX) RoPE.
+    hp_.rope_neox = !(arch == "llama" || arch == "minicpm" || arch == "minicpm3" || arch == "pocketrt_vlm" ||
+                      arch == "mistral" || arch == "ministral" || arch == "deepseek" || arch == "deepseek2" ||
+                      arch == "internlm2" || arch == "baichuan" || arch == "granite");
 
     // Qwen3-VL 3D IMRoPE + DeepStack visual injection metadata
     if (arch == "qwen3vl") {
@@ -137,6 +194,13 @@ prt_status_t EngineImpl::parse_hyperparams_and_bind_weights() {
         prt_status_t hst = bind_lfm2_hybrid_layers();
         if (hst != PRT_OK) return hst;
     } else {
+    const uint32_t q_dim  = hp_.n_heads * hp_.head_dim;
+    const uint32_t kv_dim = hp_.n_kv_heads * hp_.head_dim;
+    const bool gemma3_swa = (arch == "gemma3") &&
+                            (gguf_.get_u64(key("attention.sliding_window"), 0) > 0 ||
+                             gguf_.has_meta(key("rope.freq_base_swa")));
+    const float gemma3_swa_theta = gguf_.get_f32(key("rope.freq_base_swa"), 10000.0f);
+
     llm_layers_.resize(hp_.n_layers);
     for (uint32_t l = 0; l < hp_.n_layers; ++l) {
         char pfx[32];
@@ -150,15 +214,53 @@ prt_status_t EngineImpl::parse_hyperparams_and_bind_weights() {
         lw.bq        = gguf_.find_tensor(p + "attn_q.bias");
         lw.bk        = gguf_.find_tensor(p + "attn_k.bias");
         lw.bv        = gguf_.find_tensor(p + "attn_v.bias");
+
+        // Zero-copy sub-tensor slicing for fused attn_qkv.weight / .bias (Phi-3 / Phi-3.5 / Phi-4-mini / InternLM2)
+        if (!lw.wq && !lw.wk && !lw.wv) {
+            if (const TensorView* qkv = gguf_.find_tensor(p + "attn_qkv.weight")) {
+                lw.wq = slice_tensor_rows(qkv, 0u, q_dim);
+                lw.wk = slice_tensor_rows(qkv, q_dim, kv_dim);
+                lw.wv = slice_tensor_rows(qkv, q_dim + kv_dim, kv_dim);
+            }
+            if (const TensorView* qkv_b = gguf_.find_tensor(p + "attn_qkv.bias")) {
+                lw.bq = slice_tensor_rows(qkv_b, 0u, q_dim);
+                lw.bk = slice_tensor_rows(qkv_b, q_dim, kv_dim);
+                lw.bv = slice_tensor_rows(qkv_b, q_dim + kv_dim, kv_dim);
+            }
+        }
+
         lw.q_norm    = gguf_.find_tensor(p + "attn_q_norm.weight");
         lw.k_norm    = gguf_.find_tensor(p + "attn_k_norm.weight");
         lw.wo        = gguf_.find_tensor(p + "attn_output.weight");
+        lw.post_attn_norm = gguf_.find_tensor(p + "post_attention_norm.weight");
         lw.ffn_norm  = gguf_.find_tensor(p + "ffn_norm.weight");
+        if (!lw.ffn_norm && lw.post_attn_norm) {
+            lw.ffn_norm = lw.post_attn_norm;
+            lw.post_attn_norm = nullptr;
+        }
+        lw.post_ffn_norm = gguf_.find_tensor(p + "post_ffw_norm.weight");
+        if (!lw.post_ffn_norm) lw.post_ffn_norm = gguf_.find_tensor(p + "post_ffn_norm.weight");
+
         lw.w_gate    = gguf_.find_tensor(p + "ffn_gate.weight");
         lw.w_up      = gguf_.find_tensor(p + "ffn_up.weight");
+        // Zero-copy sub-tensor slicing for fused [gate | up] ffn_up.weight (Phi-3 / Phi-3.5 / Phi-4-mini)
+        if (!lw.w_gate && lw.w_up && lw.w_up->n_dims == 2 && lw.w_up->dims[1] == 2ULL * hp_.ffn_dim) {
+            const TensorView* fused_gu = lw.w_up;
+            lw.w_gate = slice_tensor_rows(fused_gu, 0u, hp_.ffn_dim);
+            lw.w_up   = slice_tensor_rows(fused_gu, hp_.ffn_dim, hp_.ffn_dim);
+        }
         lw.w_down    = gguf_.find_tensor(p + "ffn_down.weight");
+
+        if (gemma3_swa) {
+            lw.rope_theta = (((l + 1u) % 6u) == 0u) ? hp_.rope_theta : gemma3_swa_theta;
+        }
+
         if (!lw.attn_norm || !lw.wq || !lw.wk || !lw.wv || !lw.wo ||
             !lw.ffn_norm || !lw.w_gate || !lw.w_up || !lw.w_down) {
+            return PRT_ERR_CORRUPT_GGUF;
+        }
+        if ((lw.post_attn_norm && lw.post_attn_norm->type != TensorType::F32) ||
+            (lw.post_ffn_norm && lw.post_ffn_norm->type != TensorType::F32)) {
             return PRT_ERR_CORRUPT_GGUF;
         }
     }

@@ -3039,10 +3039,11 @@ public:
         bool neox_style,
         uint32_t rope_scaling_type = 0,
         float rope_scaling_factor = 1.0f,
-        uint32_t rope_orig_ctx = 0
+        uint32_t rope_orig_ctx = 0,
+        uint32_t rope_dims = 0
     ) override {
         ref_->rope_inplace(qk, batch_m, num_heads, head_dim, pos_ids, rope_theta, neox_style,
-                           rope_scaling_type, rope_scaling_factor, rope_orig_ctx);
+                           rope_scaling_type, rope_scaling_factor, rope_orig_ctx, rope_dims);
     }
 
     void swiglu(const float* gate, const float* up, float* out, uint32_t n) override {
