@@ -76,7 +76,7 @@ for entry in "${SHADERS[@]}"; do
   "$GLSLC" --target-env="$target" -O "$SHADER_DIR/${name}.comp" -o "$raw"
   final="$raw"
   if [[ -n "$SPIRV_OPT" ]]; then
-    if "$SPIRV_OPT" -Os --strip-debug "$raw" -o "$opt"; then
+    if "$SPIRV_OPT" --target-env="$target" -Os --strip-debug "$raw" -o "$opt"; then
       final="$opt"
     fi
   fi

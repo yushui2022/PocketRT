@@ -75,15 +75,19 @@ final class EngineManager: ObservableObject {
     @Published var gpuName: String = "Apple GPU"
     @Published var streamedText: String = ""
     @Published var lastTelemetry = RunTelemetry()
+    @Published var kvOwnedByChatSessionID: UUID? = nil
 
     private static let externalBookmarksKey = "pocketrt.externalModelBookmarks"
 
     private final class NativeHolder: @unchecked Sendable {
+        let ptrLock = NSLock()
         var enginePtr: OpaquePointer?
         var sessionPtr: OpaquePointer?
         var loadedWithANE: Bool = false
         var loadedKVMode: UInt32 = 0
         var loadedMaxContext: UInt32 = 0
+        var pendingSnapshotPath: String? = nil
+        var pendingSnapshotSessionID: UUID? = nil
         var scopedURLs: [String: URL] = [:]
     }
 
@@ -189,8 +193,14 @@ final class EngineManager: ObservableObject {
         if let obs = memWarnObserver { NotificationCenter.default.removeObserver(obs) }
         let holder = native
         worker.sync {
-            if let s = holder.sessionPtr { prt_session_destroy(s); holder.sessionPtr = nil }
-            if let e = holder.enginePtr { prt_engine_destroy(e); holder.enginePtr = nil }
+            holder.ptrLock.lock()
+            let s = holder.sessionPtr
+            let e = holder.enginePtr
+            holder.sessionPtr = nil
+            holder.enginePtr = nil
+            holder.ptrLock.unlock()
+            if let s { prt_session_destroy(s) }
+            if let e { prt_engine_destroy(e) }
             for (_, u) in holder.scopedURLs {
                 u.stopAccessingSecurityScopedResource()
             }
@@ -204,6 +214,8 @@ final class EngineManager: ObservableObject {
 
     func refreshMemory() {
         dirtyRamMB = prt_showcase_dirty_ram_mb()
+        native.ptrLock.lock()
+        defer { native.ptrLock.unlock() }
         if let s = native.sessionPtr {
             maxContextTokens = prt_session_max_context_tokens(s)
             currentContextTokens = prt_session_current_context_tokens(s)
@@ -222,6 +234,8 @@ final class EngineManager: ObservableObject {
     }
 
     func notifyForeground(_ fg: Bool) {
+        native.ptrLock.lock()
+        defer { native.ptrLock.unlock() }
         if let s = native.sessionPtr {
             maxContextTokens = prt_session_max_context_tokens(s)
             currentContextTokens = prt_session_current_context_tokens(s)
@@ -232,7 +246,10 @@ final class EngineManager: ObservableObject {
     }
 
     func cancelActive() {
-        if let s = native.sessionPtr {
+        native.ptrLock.lock()
+        let s = native.sessionPtr
+        native.ptrLock.unlock()
+        if let s {
             prt_session_cancel(s)
             statusLine = "Cancelling..."
         }
@@ -250,7 +267,10 @@ final class EngineManager: ObservableObject {
         }
     }
 
-    func resetSession() {
+    func resetSession(ownerChatSessionID: UUID? = nil) {
+        kvOwnedByChatSessionID = ownerChatSessionID
+        native.pendingSnapshotPath = nil
+        native.pendingSnapshotSessionID = nil
         let holder = native
         worker.async { [weak self] in
             if let s = holder.sessionPtr {
@@ -264,8 +284,8 @@ final class EngineManager: ObservableObject {
         }
     }
 
-    func compactActiveSession(maxSummaryTokens: UInt32 = 128) async -> (summary: String, beforeTokens: UInt32, afterTokens: UInt32, ok: Bool) {
-        guard !isRunning else { return ("", currentContextTokens, currentContextTokens, false) }
+    func compactActiveSession(maxSummaryTokens: UInt32 = 128, ownerChatSessionID: UUID? = nil) async -> (summary: String, beforeTokens: UInt32, afterTokens: UInt32, ok: Bool) {
+        guard !isRunning && !isLoadingModel else { return ("", currentContextTokens, currentContextTokens, false) }
         isRunning = true
         statusLine = "Compacting resident KV context..."
         let holder = native
@@ -275,12 +295,13 @@ final class EngineManager: ObservableObject {
                     cont.resume(returning: ("", 0, 0, false))
                     return
                 }
+                prt_session_clear_cancel(s)
                 let before = prt_session_current_context_tokens(s)
                 guard before > 0 else {
                     cont.resume(returning: ("", 0, 0, false))
                     return
                 }
-                var outBuf = [CChar](repeating: 0, count: 4096)
+                var outBuf = [CChar](repeating: 0, count: max(8192, Int(maxSummaryTokens) * 16))
                 var outLen: Int = 0
                 var cMet = prt_perf_metrics_t()
                 let st = prt_session_compact_context(s, nil, maxSummaryTokens, &outBuf, outBuf.count, &outLen, &cMet)
@@ -290,6 +311,9 @@ final class EngineManager: ObservableObject {
             }
         }
         isRunning = false
+        if res.3, let ownerChatSessionID {
+            kvOwnedByChatSessionID = ownerChatSessionID
+        }
         refreshMemory()
         if res.3 {
             statusLine = "Compacted KV · \(res.1) → \(res.2) tok"
@@ -309,11 +333,15 @@ final class EngineManager: ObservableObject {
         }
     }
 
-    func restoreKVSnapshot(from url: URL) {
+    func restoreKVSnapshot(from url: URL, ownerChatSessionID: UUID? = nil) {
         let holder = native
         let path = url.path
+        holder.pendingSnapshotPath = path
+        holder.pendingSnapshotSessionID = ownerChatSessionID
         worker.async { [weak self] in
             guard let s = holder.sessionPtr else { return }
+            holder.pendingSnapshotPath = nil
+            holder.pendingSnapshotSessionID = nil
             let ok = FileManager.default.fileExists(atPath: path) &&
                 (path.withCString { prt_session_load_kv_snapshot(s, $0) } == PRT_OK)
             if !ok {
@@ -322,6 +350,7 @@ final class EngineManager: ObservableObject {
             let restoredToks = prt_session_current_context_tokens(s)
             Task { @MainActor [weak self] in
                 self?.streamedText = ""
+                self?.kvOwnedByChatSessionID = (ok && restoredToks > 0) ? ownerChatSessionID : nil
                 self?.refreshMemory()
                 if ok && restoredToks > 0 {
                     self?.statusLine = "Restored \(restoredToks) KV tokens from snapshot"
@@ -375,39 +404,15 @@ final class EngineManager: ObservableObject {
             ))
         }
 
-        // Also surface any user-imported GGUFs in Documents/ (auto-pairing matching mmproj*.gguf)
+        // Collect all mmproj*.gguf across both Documents/ and Zero-Copy external bookmarks first so cross-pairing works!
         var allMmprojs: [URL] = []
-        if let items = try? fm.contentsOfDirectory(at: docs, includingPropertiesForKeys: [.fileSizeKey]) {
-            let mmprojs = items.filter {
-                $0.pathExtension.lowercased() == "gguf" && $0.lastPathComponent.lowercased().contains("mmproj")
-            }
-            allMmprojs.append(contentsOf: mmprojs)
-            for url in items where url.pathExtension.lowercased() == "gguf" {
-                let fname = url.lastPathComponent
-                if seenFiles.contains(fname) || fname.lowercased().contains("mmproj") { continue }
-                seenFiles.insert(fname)
-                let low = fname.lowercased()
-                let pairedMM = mmprojs.first { m in
-                    let ml = m.lastPathComponent.lowercased()
-                    return (low.contains("minicpm") && (ml.contains("minicpm") || ml == "mmproj-model-f16.gguf")) ||
-                           (low.contains("qwen3") && ml.contains("qwen3")) ||
-                           (low.contains("lfm2") && ml.contains("lfm2")) ||
-                           (low.contains("smolvlm") && ml.contains("smolvlm"))
-                }
-                let bytes = (try? fm.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.doubleValue ?? 0
-                let mmBytes = pairedMM.flatMap { (try? fm.attributesOfItem(atPath: $0.path)[.size] as? NSNumber)?.doubleValue } ?? 0
-                found.append(LocalModelEntry(
-                    id: fname, displayName: url.deletingPathExtension().lastPathComponent,
-                    badge: pairedMM != nil ? "Custom VLM GGUF" : "Custom GGUF",
-                    modelURL: url, mmprojURL: pairedMM, aneBundleURL: nil,
-                    sizeMB: (bytes + mmBytes) / (1024.0 * 1024.0)
-                ))
-            }
+        let docsItems = (try? fm.contentsOfDirectory(at: docs, includingPropertiesForKeys: [.fileSizeKey])) ?? []
+        for item in docsItems where item.pathExtension.lowercased() == "gguf" && item.lastPathComponent.lowercased().contains("mmproj") {
+            allMmprojs.append(item)
         }
 
-        // Surface Zero-Copy security-scoped external GGUF bookmarks (0 bytes duplicated in Documents/)
+        var resolvedExternal: [URL] = []
         if var savedMap = UserDefaults.standard.dictionary(forKey: Self.externalBookmarksKey) as? [String: Data] {
-            var resolvedExternal: [URL] = []
             var mapMutated = false
             for (fname, bmData) in savedMap {
                 var stale = false
@@ -439,28 +444,53 @@ final class EngineManager: ObservableObject {
             if mapMutated {
                 UserDefaults.standard.set(savedMap, forKey: Self.externalBookmarksKey)
             }
-            for extURL in resolvedExternal where extURL.pathExtension.lowercased() == "gguf" {
-                let fname = extURL.lastPathComponent
-                if seenFiles.contains(fname) || fname.lowercased().contains("mmproj") { continue }
-                seenFiles.insert(fname)
-                let low = fname.lowercased()
-                let pairedMM = allMmprojs.first { m in
-                    let ml = m.lastPathComponent.lowercased()
-                    return (low.contains("minicpm") && (ml.contains("minicpm") || ml == "mmproj-model-f16.gguf")) ||
-                           (low.contains("qwen3") && ml.contains("qwen3")) ||
-                           (low.contains("lfm2") && ml.contains("lfm2")) ||
-                           (low.contains("smolvlm") && ml.contains("smolvlm"))
-                }
-                let bytes = (try? fm.attributesOfItem(atPath: extURL.path)[.size] as? NSNumber)?.doubleValue ?? 0
-                let mmBytes = pairedMM.flatMap { (try? fm.attributesOfItem(atPath: $0.path)[.size] as? NSNumber)?.doubleValue } ?? 0
-                found.append(LocalModelEntry(
-                    id: "ext:" + fname,
-                    displayName: extURL.deletingPathExtension().lastPathComponent,
-                    badge: pairedMM != nil ? "Custom VLM · Linked" : "Custom GGUF · Linked",
-                    modelURL: extURL, mmprojURL: pairedMM, aneBundleURL: nil,
-                    sizeMB: (bytes + mmBytes) / (1024.0 * 1024.0)
-                ))
+        }
+
+        // Surface user-imported GGUFs in Documents/ (auto-pairing matching mmproj*.gguf from Documents/ or external bookmarks)
+        for url in docsItems where url.pathExtension.lowercased() == "gguf" {
+            let fname = url.lastPathComponent
+            if seenFiles.contains(fname) || fname.lowercased().contains("mmproj") { continue }
+            seenFiles.insert(fname)
+            let low = fname.lowercased()
+            let pairedMM = allMmprojs.first { m in
+                let ml = m.lastPathComponent.lowercased()
+                return (low.contains("minicpm") && (ml.contains("minicpm") || ml == "mmproj-model-f16.gguf")) ||
+                       (low.contains("qwen3") && ml.contains("qwen3")) ||
+                       (low.contains("lfm2") && ml.contains("lfm2")) ||
+                       (low.contains("smolvlm") && ml.contains("smolvlm"))
             }
+            let bytes = (try? fm.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.doubleValue ?? 0
+            let mmBytes = pairedMM.flatMap { (try? fm.attributesOfItem(atPath: $0.path)[.size] as? NSNumber)?.doubleValue } ?? 0
+            found.append(LocalModelEntry(
+                id: fname, displayName: url.deletingPathExtension().lastPathComponent,
+                badge: pairedMM != nil ? "Custom VLM GGUF" : "Custom GGUF",
+                modelURL: url, mmprojURL: pairedMM, aneBundleURL: nil,
+                sizeMB: (bytes + mmBytes) / (1024.0 * 1024.0)
+            ))
+        }
+
+        // Surface Zero-Copy security-scoped external GGUF bookmarks (0 bytes duplicated in Documents/)
+        for extURL in resolvedExternal where extURL.pathExtension.lowercased() == "gguf" {
+            let fname = extURL.lastPathComponent
+            if seenFiles.contains(fname) || fname.lowercased().contains("mmproj") { continue }
+            seenFiles.insert(fname)
+            let low = fname.lowercased()
+            let pairedMM = allMmprojs.first { m in
+                let ml = m.lastPathComponent.lowercased()
+                return (low.contains("minicpm") && (ml.contains("minicpm") || ml == "mmproj-model-f16.gguf")) ||
+                       (low.contains("qwen3") && ml.contains("qwen3")) ||
+                       (low.contains("lfm2") && ml.contains("lfm2")) ||
+                       (low.contains("smolvlm") && ml.contains("smolvlm"))
+            }
+            let bytes = (try? fm.attributesOfItem(atPath: extURL.path)[.size] as? NSNumber)?.doubleValue ?? 0
+            let mmBytes = pairedMM.flatMap { (try? fm.attributesOfItem(atPath: $0.path)[.size] as? NSNumber)?.doubleValue } ?? 0
+            found.append(LocalModelEntry(
+                id: "ext:" + fname,
+                displayName: extURL.deletingPathExtension().lastPathComponent,
+                badge: pairedMM != nil ? "Custom VLM · Linked" : "Custom GGUF · Linked",
+                modelURL: extURL, mmprojURL: pairedMM, aneBundleURL: nil,
+                sizeMB: (bytes + mmBytes) / (1024.0 * 1024.0)
+            ))
         }
 
         models = found
@@ -484,10 +514,14 @@ final class EngineManager: ObservableObject {
         if FileManager.default.isReadableFile(atPath: url.path),
            let bmData = try? url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil) {
             var savedMap = (UserDefaults.standard.dictionary(forKey: Self.externalBookmarksKey) as? [String: Data]) ?? [:]
-            if let old = native.scopedURLs[fname], old != url {
-                old.stopAccessingSecurityScopedResource()
-            }
-            if accessed {
+            if let old = native.scopedURLs[fname] {
+                if old != url {
+                    old.stopAccessingSecurityScopedResource()
+                    if accessed { native.scopedURLs[fname] = url }
+                } else if accessed {
+                    url.stopAccessingSecurityScopedResource()
+                }
+            } else if accessed {
                 native.scopedURLs[fname] = url
             }
             savedMap[fname] = bmData
@@ -524,10 +558,16 @@ final class EngineManager: ObservableObject {
         let ctxOverride = maxContextOverride
         let holder = native
 
-        let ok: Bool = await withCheckedContinuation { cont in
+        let (ok, restoredOwnerID): (Bool, UUID?) = await withCheckedContinuation { cont in
             worker.async {
-                if let oldS = holder.sessionPtr { prt_session_destroy(oldS); holder.sessionPtr = nil }
-                if let oldE = holder.enginePtr { prt_engine_destroy(oldE); holder.enginePtr = nil }
+                holder.ptrLock.lock()
+                let oldS = holder.sessionPtr
+                let oldE = holder.enginePtr
+                holder.sessionPtr = nil
+                holder.enginePtr = nil
+                holder.ptrLock.unlock()
+                if let oldS { prt_session_destroy(oldS) }
+                if let oldE { prt_engine_destroy(oldE) }
 
                 var cfg = prt_default_engine_config()
                 cfg.backend = PRT_BACKEND_AUTO
@@ -555,31 +595,46 @@ final class EngineManager: ObservableObject {
                 }
 
                 guard st == PRT_OK, let e = rawE else {
-                    cont.resume(returning: false)
+                    cont.resume(returning: (false, nil))
                     return
                 }
                 var rawS: OpaquePointer?
                 if prt_session_create(e, &rawS) != PRT_OK || rawS == nil {
                     prt_engine_destroy(e)
-                    cont.resume(returning: false)
+                    cont.resume(returning: (false, nil))
                     return
                 }
+                var restoredID: UUID? = nil
+                if let s = rawS, let snapPath = holder.pendingSnapshotPath {
+                    let ownerID = holder.pendingSnapshotSessionID
+                    holder.pendingSnapshotPath = nil
+                    holder.pendingSnapshotSessionID = nil
+                    if FileManager.default.fileExists(atPath: snapPath),
+                       (snapPath.withCString { prt_session_load_kv_snapshot(s, $0) } == PRT_OK),
+                       prt_session_current_context_tokens(s) > 0 {
+                        restoredID = ownerID
+                    }
+                }
+                holder.ptrLock.lock()
                 holder.enginePtr = e
                 holder.sessionPtr = rawS
                 holder.loadedWithANE = wantANE
                 holder.loadedKVMode = kvMode
                 holder.loadedMaxContext = ctxOverride
-                cont.resume(returning: true)
+                holder.ptrLock.unlock()
+                cont.resume(returning: (true, restoredID))
             }
         }
 
         isLoadingModel = false
         if ok {
             loadedModelID = model.id
+            kvOwnedByChatSessionID = restoredOwnerID
             refreshMemory()
             statusLine = "Loaded \(model.displayName) · Dirty \(String(format: "%.1f", dirtyRamMB)) MB"
         } else {
             loadedModelID = nil
+            kvOwnedByChatSessionID = nil
             statusLine = "Failed to load \(model.displayName)"
         }
         return ok
@@ -593,13 +648,14 @@ final class EngineManager: ObservableObject {
         guard let model = selectedModel else {
             return ([], 0, "No local GGUF model selected")
         }
-        guard await ensureLoaded(model) else {
-            return ([], 0, "Failed to load \(model.displayName)")
-        }
         if texts.isEmpty {
             return ([], 0, "Empty embedding input")
         }
         isRunning = true
+        guard await ensureLoaded(model) else {
+            isRunning = false
+            return ([], 0, "Failed to load \(model.displayName)")
+        }
         let holder = native
         let res: ([[Float]], UInt32, String?) = await withCheckedContinuation { cont in
             worker.async {
@@ -658,15 +714,19 @@ final class EngineManager: ObservableObject {
         minPOverride: Float? = nil,
         repeatPenaltyOverride: Float? = nil,
         systemPromptOverride: String? = nil,
+        ownerChatSessionID: UUID? = nil,
         onTokenStream: (@Sendable (String) -> Void)? = nil
     ) async -> (text: String, telemetry: RunTelemetry) {
         guard let model = selectedModel else {
             statusLine = "No GGUF model found in Documents/"
             return ("", RunTelemetry())
         }
-        guard await ensureLoaded(model) else { return ("", RunTelemetry()) }
-
         isRunning = true
+        guard await ensureLoaded(model) else {
+            isRunning = false
+            return ("", RunTelemetry())
+        }
+        kvOwnedByChatSessionID = ownerChatSessionID
         streamedText = ""
         let jumpAhead = useJumpAhead
         let skipThink = skipThinking
@@ -693,7 +753,8 @@ final class EngineManager: ObservableObject {
         var packedMeta: [PackedRgbaMeta] = []
         let resolvedImages: [UIImage] = !images.isEmpty ? images : (image.map { [$0] } ?? [])
         if pixelBuffer == nil && model.isMultimodal && !resolvedImages.isEmpty {
-            for ui in resolvedImages {
+            for rawUI in resolvedImages {
+                let ui = Self.normalizeAndClampImage(rawUI, maxEdge: 4096)
                 guard let cg = ui.cgImage else { continue }
                 let w = cg.width, h = cg.height
                 guard w > 0 && h > 0 else { continue }
@@ -747,13 +808,20 @@ final class EngineManager: ObservableObject {
                     return
                 }
                 let hasImageInput = (pbBox.buf != nil) || !metaList.isEmpty
+                let expectedImages = (pbBox.buf != nil) ? 1 : metaList.count
                 let effectivePrompt: String
                 if let msgs = explicitMessages, !msgs.isEmpty {
                     var adjusted = msgs
                     if hasImageInput, let lastIdx = adjusted.lastIndex(where: { $0.role == "user" }) {
-                        let body = adjusted[lastIdx].content
-                        if !body.contains("<image>") && !body.contains("<|image_pad|>") && !body.contains("<__media__>") {
-                            adjusted[lastIdx].content = "<image>\n" + body
+                        var existingMarkers = 0
+                        for m in adjusted {
+                            existingMarkers += Self.countSubstrings(in: m.content, needle: "<image>")
+                            existingMarkers += Self.countSubstrings(in: m.content, needle: "<|image_pad|>")
+                            existingMarkers += Self.countSubstrings(in: m.content, needle: "<__media__>")
+                        }
+                        let missing = max(0, expectedImages - existingMarkers)
+                        if missing > 0 {
+                            adjusted[lastIdx].content = String(repeating: "<image>\n", count: missing) + adjusted[lastIdx].content
                         }
                     }
                     effectivePrompt = Self.formatPromptWithEngine(
@@ -796,7 +864,7 @@ final class EngineManager: ObservableObject {
                 opts.enable_speculative_decode = useSpec && (jsonSchema == nil)
                 opts.continue_conversation = continueConversation
 
-                var outBuf = [CChar](repeating: 0, count: 32768)
+                var outBuf = [CChar](repeating: 0, count: max(65536, Int(maxTokens) * 16))
                 var outLen: Int = 0
                 var cMet = prt_perf_metrics_t()
 
@@ -942,5 +1010,34 @@ final class EngineManager: ObservableObject {
             statusLine = "Error: \(String(cString: prt_status_message(result.2)))"
         }
         return (result.0, result.1)
+    }
+
+    nonisolated private static func countSubstrings(in haystack: String, needle: String) -> Int {
+        guard !needle.isEmpty else { return 0 }
+        var count = 0
+        var searchRange = haystack.startIndex..<haystack.endIndex
+        while let found = haystack.range(of: needle, options: [], range: searchRange) {
+            count += 1
+            searchRange = found.upperBound..<haystack.endIndex
+        }
+        return count
+    }
+
+    private static func normalizeAndClampImage(_ img: UIImage, maxEdge: CGFloat) -> UIImage {
+        let pxW = img.size.width * img.scale
+        let pxH = img.size.height * img.scale
+        let maxSide = max(pxW, pxH)
+        if img.imageOrientation == .up && maxSide <= maxEdge && img.cgImage != nil {
+            return img
+        }
+        let ratio = (maxSide > maxEdge && maxSide > 0) ? (maxEdge / maxSide) : 1.0
+        let outSize = CGSize(width: max(1.0, (pxW * ratio).rounded()),
+                             height: max(1.0, (pxH * ratio).rounded()))
+        let fmt = UIGraphicsImageRendererFormat()
+        fmt.scale = 1.0
+        fmt.opaque = false
+        return UIGraphicsImageRenderer(size: outSize, format: fmt).image { _ in
+            img.draw(in: CGRect(origin: .zero, size: outSize))
+        }
     }
 }

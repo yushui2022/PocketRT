@@ -41,6 +41,8 @@ public final class ChatStore {
         public String title;
         public long updatedAtMs;
         public String modelName;
+        public String compactedSummary = "";
+        public int compactedMsgCount = 0;
         public final List<StoredMessage> messages = new ArrayList<>();
 
         public Session(String id, String title, long updatedAtMs, String modelName) {
@@ -137,10 +139,20 @@ public final class ChatStore {
     }
 
     public void updateActive(List<StoredMessage> msgs, String modelName) {
+        updateSession(activeId, msgs, modelName, null, -1);
+    }
+
+    public void updateSession(
+            String sessionId,
+            List<StoredMessage> msgs,
+            String modelName,
+            String compactedSummary,
+            int compactedMsgCount
+    ) {
         Session target = null;
         int idx = -1;
         for (int i = 0; i < sessions.size(); ++i) {
-            if (sessions.get(i).id.equals(activeId)) {
+            if (sessions.get(i).id.equals(sessionId)) {
                 target = sessions.get(i);
                 idx = i;
                 break;
@@ -151,6 +163,10 @@ public final class ChatStore {
         target.messages.addAll(msgs);
         target.updatedAtMs = System.currentTimeMillis();
         if (modelName != null && !modelName.isEmpty()) target.modelName = modelName;
+        if (compactedSummary != null) {
+            target.compactedSummary = compactedSummary;
+            target.compactedMsgCount = Math.max(0, compactedMsgCount);
+        }
         for (StoredMessage m : msgs) {
             if (m.isUser && m.text != null) {
                 String clean = m.text.replace('\n', ' ').trim();
@@ -183,6 +199,8 @@ public final class ChatStore {
                         o.optString("title", "New Chat"),
                         o.optLong("updatedAtMs", System.currentTimeMillis()),
                         o.optString("modelName", ""));
+                s.compactedSummary = o.optString("compactedSummary", "");
+                s.compactedMsgCount = o.optInt("compactedMsgCount", 0);
                 JSONArray mArr = o.optJSONArray("messages");
                 if (mArr != null) {
                     for (int j = 0; j < mArr.length(); ++j) {
@@ -213,6 +231,10 @@ public final class ChatStore {
                 o.put("title", s.title);
                 o.put("updatedAtMs", s.updatedAtMs);
                 o.put("modelName", s.modelName);
+                if (s.compactedSummary != null && !s.compactedSummary.isEmpty()) {
+                    o.put("compactedSummary", s.compactedSummary);
+                    o.put("compactedMsgCount", s.compactedMsgCount);
+                }
                 JSONArray mArr = new JSONArray();
                 for (StoredMessage m : s.messages) {
                     JSONObject mo = new JSONObject();

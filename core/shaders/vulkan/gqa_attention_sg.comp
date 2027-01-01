@@ -120,6 +120,7 @@ void main() {
             barrier();
             total = 0.0;
             for (uint s = 0u; s < num_sg; ++s) total += s_sg[s];
+            barrier();
         }
         float score = total * pc.scale;
         float m_new = max(m_prev, score);

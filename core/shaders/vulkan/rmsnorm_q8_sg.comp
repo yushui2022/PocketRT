@@ -23,6 +23,8 @@ layout(push_constant) uniform NormQ8Push {
     uint pad0;
 } pc;
 
+shared float s_sg[2];
+
 int rha(float v) {
     return (v >= 0.0) ? int(floor(v + 0.5)) : -int(floor(-v + 0.5));
 }
@@ -40,6 +42,11 @@ void main() {
     }
 
     float sum = subgroupAdd(ss);
+    if (gl_SubgroupSize == 32u) {
+        if (subgroupElect()) s_sg[tid >> 5] = sum;
+        barrier();
+        sum = s_sg[0] + s_sg[1];
+    }
     float inv_rms = inversesqrt(sum / float(pc.dim) + pc.eps);
 
     uint nb = pc.dim >> 5;

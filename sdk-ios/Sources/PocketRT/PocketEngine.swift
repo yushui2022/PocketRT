@@ -147,6 +147,7 @@ public struct PocketToolCall: Codable, Sendable, Equatable {
 public final class PocketEngine: @unchecked Sendable {
     private let handle: OpaquePointer
     private var sharedSession: OpaquePointer?
+    private let sessionPtrLock = NSLock()
     private let queue = DispatchQueue(label: "org.pocketrt.engine", qos: .userInitiated)
 
     public static var version: String {
@@ -198,19 +199,37 @@ public final class PocketEngine: @unchecked Sendable {
     }
 
     deinit {
-        if let s = sharedSession { prt_session_destroy(s) }
+        sessionPtrLock.lock()
+        let s = sharedSession
+        sharedSession = nil
+        sessionPtrLock.unlock()
+        if let s { prt_session_destroy(s) }
         prt_engine_destroy(handle)
     }
 
     private func ensureSharedSessionLocked() throws -> OpaquePointer {
-        if let s = sharedSession { return s }
+        sessionPtrLock.lock()
+        if let s = sharedSession {
+            sessionPtrLock.unlock()
+            return s
+        }
+        sessionPtrLock.unlock()
         var s: OpaquePointer?
         let sc = prt_session_create(handle, &s)
         guard sc == PRT_OK, let valid = s else {
             throw PocketRTError.status(sc, String(cString: prt_status_message(sc)))
         }
+        sessionPtrLock.lock()
         sharedSession = valid
+        sessionPtrLock.unlock()
         return valid
+    }
+
+    /// Resolved compute backend executing on this engine instance.
+    public var activeBackend: PocketBackend {
+        queue.sync {
+            PocketBackend(rawValue: prt_engine_active_backend(handle).rawValue) ?? .auto
+        }
     }
 
     /// Auto-detected chat template family from GGUF metadata.
@@ -319,6 +338,25 @@ public final class PocketEngine: @unchecked Sendable {
         }
     }
 
+    /// Pre-encode and pin an immutable system prompt prefix in the active session's KV cache.
+    public func pinSystemPrefix(_ systemPrompt: String) async throws {
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            queue.async {
+                do {
+                    let sess = try self.ensureSharedSessionLocked()
+                    let st = systemPrompt.withCString { prt_session_pin_system_prefix(sess, $0) }
+                    if st == PRT_OK {
+                        cont.resume(returning: ())
+                    } else {
+                        cont.resume(throwing: PocketRTError.status(st, String(cString: prt_status_message(st))))
+                    }
+                } catch {
+                    cont.resume(throwing: error)
+                }
+            }
+        }
+    }
+
     /// Reset the reusable multi-turn conversation session and reclaim unused KV pages.
     public func resetConversation(keepPinnedPrefix: Bool = false) {
         queue.sync {
@@ -390,21 +428,16 @@ public final class PocketEngine: @unchecked Sendable {
     public func loadKVSnapshot(from url: URL) async throws {
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             queue.async {
-                if self.sharedSession == nil {
-                    var s: OpaquePointer?
-                    let sc = prt_session_create(self.handle, &s)
-                    guard sc == PRT_OK, let valid = s else {
-                        cont.resume(throwing: PocketRTError.status(sc, String(cString: prt_status_message(sc))))
-                        return
+                do {
+                    let s = try self.ensureSharedSessionLocked()
+                    let st = url.path.withCString { prt_session_load_kv_snapshot(s, $0) }
+                    if st == PRT_OK {
+                        cont.resume(returning: ())
+                    } else {
+                        cont.resume(throwing: PocketRTError.status(st, String(cString: prt_status_message(st))))
                     }
-                    self.sharedSession = valid
-                }
-                guard let s = self.sharedSession else { return }
-                let st = url.path.withCString { prt_session_load_kv_snapshot(s, $0) }
-                if st == PRT_OK {
-                    cont.resume(returning: ())
-                } else {
-                    cont.resume(throwing: PocketRTError.status(st, String(cString: prt_status_message(st))))
+                } catch {
+                    cont.resume(throwing: error)
                 }
             }
         }
@@ -412,7 +445,10 @@ public final class PocketEngine: @unchecked Sendable {
 
     /// Thread-safe atomic cancellation for an active `generate` call.
     public func cancelActive() {
-        if let s = sharedSession {
+        sessionPtrLock.lock()
+        let s = sharedSession
+        sessionPtrLock.unlock()
+        if let s {
             prt_session_cancel(s)
         }
     }
@@ -449,7 +485,8 @@ public final class PocketEngine: @unchecked Sendable {
                     opts.penalty_last_n = penaltyLastN
                     opts.continue_conversation = continueConversation
 
-                    var outBuf = [CChar](repeating: 0, count: 65536)
+                    let outCap = max(65536, Int(maxNewTokens) * 16)
+                    var outBuf = [CChar](repeating: 0, count: outCap)
                     var outLen: Int = 0
                     var cMetrics = prt_perf_metrics_t()
 
@@ -580,7 +617,8 @@ public final class PocketEngine: @unchecked Sendable {
                     opts.penalty_last_n = penaltyLastN
                     opts.continue_conversation = false // Auto-LCP reuses shared prefix across multi-turn messages!
 
-                    var outBuf = [CChar](repeating: 0, count: 65536)
+                    let outCap = max(65536, Int(maxNewTokens) * 16)
+                    var outBuf = [CChar](repeating: 0, count: outCap)
                     var outLen: Int = 0
                     var cMetrics = prt_perf_metrics_t()
 
@@ -699,7 +737,7 @@ public final class PocketEngine: @unchecked Sendable {
                     }
                     defer { prt_session_destroy(sess) }
 
-                    var outBuf = [CChar](repeating: 0, count: 16384)
+                    var outBuf = [CChar](repeating: 0, count: 65536)
                     var outLen: Int = 0
                     var cMetrics = prt_perf_metrics_t()
 
@@ -746,31 +784,33 @@ public final class PocketEngine: @unchecked Sendable {
         jsonSchema: String,
         instruction: String = "Extract structured fields as JSON."
     ) throws -> (json: String, metrics: PocketPerfMetrics) {
-        var session: OpaquePointer?
-        let sCode = prt_session_create(handle, &session)
-        guard sCode == PRT_OK, let sess = session else {
-            throw PocketRTError.status(sCode, String(cString: prt_status_message(sCode)))
-        }
-        defer { prt_session_destroy(sess) }
-
-        var view = prt_image_view_t()
-        view.width = UInt32(CVPixelBufferGetWidth(pixelBuffer))
-        view.height = UInt32(CVPixelBufferGetHeight(pixelBuffer))
-        view.platform_native_handle = Unmanaged.passUnretained(pixelBuffer).toOpaque()
-
-        var outBuf = [CChar](repeating: 0, count: 16384)
-        var outLen: Int = 0
-        var cMetrics = prt_perf_metrics_t()
-
-        let code = instruction.withCString { instCStr in
-            jsonSchema.withCString { schemaCStr in
-                prt_extract_json(sess, &view, instCStr, schemaCStr, &outBuf, outBuf.count, &outLen, &cMetrics)
+        try queue.sync {
+            var session: OpaquePointer?
+            let sCode = prt_session_create(handle, &session)
+            guard sCode == PRT_OK, let sess = session else {
+                throw PocketRTError.status(sCode, String(cString: prt_status_message(sCode)))
             }
+            defer { prt_session_destroy(sess) }
+
+            var view = prt_image_view_t()
+            view.width = UInt32(CVPixelBufferGetWidth(pixelBuffer))
+            view.height = UInt32(CVPixelBufferGetHeight(pixelBuffer))
+            view.platform_native_handle = Unmanaged.passUnretained(pixelBuffer).toOpaque()
+
+            var outBuf = [CChar](repeating: 0, count: 65536)
+            var outLen: Int = 0
+            var cMetrics = prt_perf_metrics_t()
+
+            let code = instruction.withCString { instCStr in
+                jsonSchema.withCString { schemaCStr in
+                    prt_extract_json(sess, &view, instCStr, schemaCStr, &outBuf, outBuf.count, &outLen, &cMetrics)
+                }
+            }
+            guard code == PRT_OK else {
+                throw PocketRTError.status(code, String(cString: prt_status_message(code)))
+            }
+            return (String(cString: outBuf), PocketPerfMetrics(cMetrics))
         }
-        guard code == PRT_OK else {
-            throw PocketRTError.status(code, String(cString: prt_status_message(code)))
-        }
-        return (String(cString: outBuf), PocketPerfMetrics(cMetrics))
     }
 
     /// Scenario 2: In-App Offline Function Calling & Intent Router (<300ms zero-cloud dispatch).
@@ -788,7 +828,7 @@ public final class PocketEngine: @unchecked Sendable {
                 }
                 defer { prt_session_destroy(sess) }
 
-                var outBuf = [CChar](repeating: 0, count: 16384)
+                var outBuf = [CChar](repeating: 0, count: 65536)
                 var outLen: Int = 0
                 var cMetrics = prt_perf_metrics_t()
 

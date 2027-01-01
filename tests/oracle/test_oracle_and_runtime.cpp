@@ -2735,7 +2735,7 @@ void test_universal_chat_templates_and_multiturn_chat() {
 
 // ── 17. Universal Open-Source Model Architectures (Gemma-3, Phi-3/4, Mistral, DeepSeek) ──
 void test_universal_model_architectures_oracle() {
-    std::printf("\n[Suite 17/17] Universal Open-Source Architectures (Gemma-3 GeGLU/4-Norm, Phi-4 Fused-QKV/GU, Mistral, DeepSeek)...\n");
+    std::printf("\n[Suite 17/22] Universal Open-Source Architectures (Gemma-3 GeGLU/4-Norm, Phi-4 Fused-QKV/GU, Mistral, DeepSeek)...\n");
 
     auto make_base_vocab = []() {
         std::vector<std::string> vocab = {
@@ -2959,7 +2959,7 @@ void test_universal_model_architectures_oracle() {
 
 // ── 18. On-Device RAG & Semantic Search Embeddings Oracle (MEAN/CLS/LAST) ───
 void test_on_device_rag_embeddings_oracle() {
-    std::printf("\n[Suite 18/18] On-Device RAG Embeddings API (MEAN / CLS / LAST + Unit L2 + Ref==NEON==Metal)...\n");
+    std::printf("\n[Suite 18/22] On-Device RAG Embeddings API (MEAN / CLS / LAST + Unit L2 + Ref==NEON==Metal)...\n");
 
     const std::string gguf_path = get_tmp_path("pocketrt_embed_test.gguf");
     CHECK(build_test_multimodal_gguf(gguf_path, "qwen3", 128, 256, 2, 32), "Failed to build embedding test GGUF");
@@ -3029,7 +3029,7 @@ void test_on_device_rag_embeddings_oracle() {
 }
 
 void test_iq4_quants_and_multi_image_vlm_oracle() {
-    std::printf("\n[Suite 19/19] IQ4_NL & IQ4_XS Importance-Matrix Quants + Multi-Image VLM Parity...\n");
+    std::printf("\n[Suite 19/22] IQ4_NL & IQ4_XS Importance-Matrix Quants + Multi-Image VLM Parity...\n");
     const char* gpu_lbl = "GPU";
     auto gpu  = create_standalone_gpu_backend(&gpu_lbl);
     auto ref  = create_cpu_ref_backend();
@@ -3290,7 +3290,7 @@ extern "C" PRT_API void prt_qnn_plugin_shutdown(void) {
 namespace {
 
 void test_qnn_htp_bridge_and_hyperos_guard_oracle() {
-    std::printf("\n[Suite 20/21] Qualcomm QNN HTP Bridge, HyperOS NPU Budget Guard & DSP Circuit Breaker...\n");
+    std::printf("\n[Suite 20/22] Qualcomm QNN HTP Bridge, HyperOS NPU Budget Guard & DSP Circuit Breaker...\n");
 
     register_qnn_htp_inproc_callbacks_for_test(&prt_qnn_plugin_init, &prt_qnn_plugin_encode, &prt_qnn_plugin_shutdown);
 
@@ -3389,7 +3389,7 @@ void test_qnn_htp_bridge_and_hyperos_guard_oracle() {
 }
 
 void test_rolling_context_compaction_oracle() {
-    std::printf("\n[Suite 21/21] Rolling Context Compaction, Pinned Prefix Preservation & KV Reclamation...\n");
+    std::printf("\n[Suite 21/22] Rolling Context Compaction, Pinned Prefix Preservation & KV Reclamation...\n");
 
     const std::string gguf_path = get_tmp_path("pocketrt_suite21_compact.gguf");
     CHECK(build_test_multimodal_gguf(gguf_path, "qwen3", 128, 256, 2, 32), "Suite 21 GGUF build failed");
@@ -3504,7 +3504,7 @@ void test_rolling_context_compaction_oracle() {
 }
 
 void test_anti_repetition_and_modern_samplers_oracle() {
-    std::printf("\n[22/22] Anti-Repetition & Modern Samplers (repeat_penalty, min_p, top_p, top_k + Zero-Alloc Spec Parity)...\n");
+    std::printf("\n[Suite 22/22] Anti-Repetition & Modern Samplers (repeat_penalty, min_p, top_p, top_k + Zero-Alloc Spec Parity)...\n");
 
     const std::string gguf_path = get_tmp_path("pocketrt_samplers_test.gguf");
     {

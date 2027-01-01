@@ -87,7 +87,7 @@ foreach ($s in $Shaders) {
 
     $FinalSpv = $RawSpv
     if ($SpirvOpt) {
-        & $SpirvOpt -Os --strip-debug $RawSpv -o $OptSpv
+        & $SpirvOpt "--target-env=$($s.Target)" -Os --strip-debug $RawSpv -o $OptSpv
         if ($LASTEXITCODE -eq 0) { $FinalSpv = $OptSpv }
     }
     if ($SpirvVal) {

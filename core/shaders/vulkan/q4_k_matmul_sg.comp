@@ -78,8 +78,9 @@ float eval_q4k_subblock(uint boff, uint sub, uint grp, uint is_hi, float x_sum,
 }
 
 void main() {
-    uint num_sg = 64u / gl_SubgroupSize;
-    uint sg_idx = gl_WorkGroupID.x * num_sg + (gl_LocalInvocationID.x / gl_SubgroupSize);
+    uint eff_sg = min(gl_SubgroupSize, 64u);
+    uint num_sg = max(1u, 64u / eff_sg);
+    uint sg_idx = gl_WorkGroupID.x * num_sg + (gl_LocalInvocationID.x / eff_sg);
     uint row_base = sg_idx * 2u;
     uint m = gl_WorkGroupID.y;
     if (row_base >= pc.out_dim || m >= pc.batch_m) return;
@@ -90,12 +91,12 @@ void main() {
     uint x_v4_base = (pc.x_elem_off + m * pc.in_dim) >> 2;
     bool has1 = (row_base + 1u) < pc.out_dim;
 
-    uint lane = gl_SubgroupInvocationID;
+    uint lane = gl_LocalInvocationID.x % eff_sg;
     uint sub = lane & 7u;
     uint grp = sub >> 1;
     uint is_hi = sub & 1u;
     uint blk_start = lane >> 3;
-    uint blk_step = gl_SubgroupSize >> 3;
+    uint blk_step = eff_sg >> 3;
 
     float s0 = 0.0, s1 = 0.0;
     for (uint b = blk_start; b < nb; b += blk_step) {

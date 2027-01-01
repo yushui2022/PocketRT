@@ -28,6 +28,8 @@ layout(push_constant) uniform MatmulPush {
     uint y_elem_off;
 } pc;
 
+shared vec4 s_half[2];
+
 void main() {
     uint m = gl_WorkGroupID.y;
     if (m >= pc.batch_m) return;
@@ -86,11 +88,24 @@ void main() {
         #undef EVAL_Q8_PAIR
     }
 
-    for (uint off = 32u; off > 0u; off >>= 1) {
+    for (uint off = 16u; off > 0u; off >>= 1) {
         s0 += subgroupShuffleXor(s0, off);
         s1 += subgroupShuffleXor(s1, off);
         s2 += subgroupShuffleXor(s2, off);
         s3 += subgroupShuffleXor(s3, off);
+    }
+    if (gl_SubgroupSize >= 64u) {
+        s0 += subgroupShuffleXor(s0, 32u);
+        s1 += subgroupShuffleXor(s1, 32u);
+        s2 += subgroupShuffleXor(s2, 32u);
+        s3 += subgroupShuffleXor(s3, 32u);
+    } else {
+        if (lane == 32u) s_half[grp] = vec4(s0, s1, s2, s3);
+        barrier();
+        if (lane == 0u) {
+            vec4 h = s_half[grp];
+            s0 += h.x; s1 += h.y; s2 += h.z; s3 += h.w;
+        }
     }
 
     if (lane == 0u) {

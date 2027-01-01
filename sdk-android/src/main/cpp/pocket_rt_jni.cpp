@@ -17,11 +17,29 @@
 
 namespace {
 
+std::string json_escape_cstr(const char* s) {
+    if (!s) return "";
+    std::string out;
+    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(s); *p; ++p) {
+        switch (*p) {
+            case '"':  out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (*p >= 0x20) out.push_back(static_cast<char>(*p));
+                break;
+        }
+    }
+    return out;
+}
+
 void write_metrics(JNIEnv* env, jdoubleArray outMetricsArray, const prt_perf_metrics_t& metrics) {
     if (!outMetricsArray) return;
     const jsize len = env->GetArrayLength(outMetricsArray);
     if (len < 8) return;
-    jdouble mvals[13] = {
+    jdouble mvals[14] = {
         metrics.vision_preprocess_ms,
         metrics.vision_encode_ms,
         metrics.prefill_ms,
@@ -34,9 +52,10 @@ void write_metrics(JNIEnv* env, jdoubleArray outMetricsArray, const prt_perf_met
         static_cast<jdouble>(metrics.visual_patches_total),
         static_cast<jdouble>(metrics.visual_patches_cached),
         static_cast<jdouble>(metrics.speculative_tokens_drafted),
-        static_cast<jdouble>(metrics.speculative_tokens_accepted)
+        static_cast<jdouble>(metrics.speculative_tokens_accepted),
+        static_cast<jdouble>(metrics.prompt_tokens)
     };
-    const jsize copy_len = (len >= 13) ? 13 : ((len >= 11) ? 11 : 8);
+    const jsize copy_len = (len >= 14) ? 14 : ((len >= 13) ? 13 : ((len >= 11) ? 11 : 8));
     env->SetDoubleArrayRegion(outMetricsArray, 0, copy_len, mvals);
 }
 
@@ -53,12 +72,13 @@ JNIEXPORT jstring JNICALL
 Java_org_pocketrt_PocketNative_nativeProbeCapabilitiesJson(JNIEnv* env, jclass) {
     prt_capabilities_t caps {};
     prt_probe_capabilities(&caps);
+    const std::string dev_esc = json_escape_cstr(caps.device_name);
     char buf[512];
     std::snprintf(
         buf, sizeof(buf),
         "{\"device\":\"%s\",\"ram_bytes\":%llu,\"cores\":%u,\"tier\":%u,"
         "\"neon\":%s,\"dotprod\":%s,\"i8mm\":%s,\"vulkan\":%s,\"qnn\":%s}",
-        caps.device_name,
+        dev_esc.c_str(),
         static_cast<unsigned long long>(caps.total_physical_ram_bytes),
         caps.cpu_logical_cores,
         static_cast<unsigned>(caps.recommended_tier),
@@ -404,16 +424,19 @@ Java_org_pocketrt_PocketNative_nativeGenerateBitmap(
     if (jBitmap) {
         AndroidBitmapInfo info {};
         void* pixels = nullptr;
-        if (AndroidBitmap_getInfo(env, jBitmap, &info) == ANDROID_BITMAP_RESULT_SUCCESS &&
-            info.format == ANDROID_BITMAP_FORMAT_RGBA_8888 &&
-            AndroidBitmap_lockPixels(env, jBitmap, &pixels) == ANDROID_BITMAP_RESULT_SUCCESS) {
-            bitmap_locked = true;
-            img_view.format = PRT_PIXEL_RGBA8888;
-            img_view.width = info.width;
-            img_view.height = info.height;
-            img_view.stride_bytes = info.stride;
-            img_view.plane0_data = static_cast<const uint8_t*>(pixels);
+        if (AndroidBitmap_getInfo(env, jBitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS ||
+            info.format != ANDROID_BITMAP_FORMAT_RGBA_8888 ||
+            AndroidBitmap_lockPixels(env, jBitmap, &pixels) != ANDROID_BITMAP_RESULT_SUCCESS || !pixels) {
+            env->ReleaseStringUTFChars(jPrompt, prompt_cstr);
+            if (own_session) prt_session_destroy(session);
+            return nullptr;
         }
+        bitmap_locked = true;
+        img_view.format = PRT_PIXEL_RGBA8888;
+        img_view.width = info.width;
+        img_view.height = info.height;
+        img_view.stride_bytes = info.stride;
+        img_view.plane0_data = static_cast<const uint8_t*>(pixels);
     }
 #else
     (void)jBitmap;
@@ -424,7 +447,7 @@ Java_org_pocketrt_PocketNative_nativeGenerateBitmap(
     opts.temperature = temperature;
     opts.continue_conversation = (continueConversation == JNI_TRUE);
 
-    std::vector<char> out_buf(65536, '\0');
+    std::vector<char> out_buf(std::max<size_t>(65536, static_cast<size_t>(opts.max_new_tokens) * 16u), '\0');
     size_t out_len = 0;
     prt_perf_metrics_t metrics {};
 
@@ -507,16 +530,19 @@ Java_org_pocketrt_PocketNative_nativeGenerateStreamBitmap(
     if (jBitmap) {
         AndroidBitmapInfo info {};
         void* pixels = nullptr;
-        if (AndroidBitmap_getInfo(env, jBitmap, &info) == ANDROID_BITMAP_RESULT_SUCCESS &&
-            info.format == ANDROID_BITMAP_FORMAT_RGBA_8888 &&
-            AndroidBitmap_lockPixels(env, jBitmap, &pixels) == ANDROID_BITMAP_RESULT_SUCCESS) {
-            bitmap_locked = true;
-            img_view.format = PRT_PIXEL_RGBA8888;
-            img_view.width = info.width;
-            img_view.height = info.height;
-            img_view.stride_bytes = info.stride;
-            img_view.plane0_data = static_cast<const uint8_t*>(pixels);
+        if (AndroidBitmap_getInfo(env, jBitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS ||
+            info.format != ANDROID_BITMAP_FORMAT_RGBA_8888 ||
+            AndroidBitmap_lockPixels(env, jBitmap, &pixels) != ANDROID_BITMAP_RESULT_SUCCESS || !pixels) {
+            env->ReleaseStringUTFChars(jPrompt, prompt_cstr);
+            if (own_session) prt_session_destroy(session);
+            return nullptr;
         }
+        bitmap_locked = true;
+        img_view.format = PRT_PIXEL_RGBA8888;
+        img_view.width = info.width;
+        img_view.height = info.height;
+        img_view.stride_bytes = info.stride;
+        img_view.plane0_data = static_cast<const uint8_t*>(pixels);
     }
 #else
     (void)jBitmap;
@@ -541,7 +567,7 @@ Java_org_pocketrt_PocketNative_nativeGenerateStreamBitmap(
         }
     }
 
-    std::vector<char> out_buf(65536, '\0');
+    std::vector<char> out_buf(std::max<size_t>(65536, static_cast<size_t>(opts.max_new_tokens) * 16u), '\0');
     size_t out_len = 0;
     prt_perf_metrics_t metrics {};
 
@@ -603,6 +629,7 @@ Java_org_pocketrt_PocketNative_nativeGenerateBitmapsEx(
     std::vector<prt_image_view_t> img_views;
 #if defined(__ANDROID__)
     std::vector<jobject> locked_refs;
+    bool bmp_lock_failed = false;
     for (jsize i = 0; i < n_bmps; ++i) {
         jobject bmp = env->GetObjectArrayElement(jBitmaps, i);
         if (!bmp) continue;
@@ -610,7 +637,7 @@ Java_org_pocketrt_PocketNative_nativeGenerateBitmapsEx(
         void* pixels = nullptr;
         if (AndroidBitmap_getInfo(env, bmp, &info) == ANDROID_BITMAP_RESULT_SUCCESS &&
             info.format == ANDROID_BITMAP_FORMAT_RGBA_8888 &&
-            AndroidBitmap_lockPixels(env, bmp, &pixels) == ANDROID_BITMAP_RESULT_SUCCESS) {
+            AndroidBitmap_lockPixels(env, bmp, &pixels) == ANDROID_BITMAP_RESULT_SUCCESS && pixels) {
             prt_image_view_t v {};
             v.format = PRT_PIXEL_RGBA8888;
             v.width = info.width;
@@ -621,7 +648,18 @@ Java_org_pocketrt_PocketNative_nativeGenerateBitmapsEx(
             locked_refs.push_back(bmp);
         } else {
             env->DeleteLocalRef(bmp);
+            bmp_lock_failed = true;
+            break;
         }
+    }
+    if (bmp_lock_failed) {
+        for (jobject lb : locked_refs) {
+            AndroidBitmap_unlockPixels(env, lb);
+            env->DeleteLocalRef(lb);
+        }
+        env->ReleaseStringUTFChars(jPrompt, prompt_cstr);
+        if (own_session) prt_session_destroy(session);
+        return nullptr;
     }
 #else
     (void)n_bmps;
@@ -651,7 +689,7 @@ Java_org_pocketrt_PocketNative_nativeGenerateBitmapsEx(
         }
     }
 
-    std::vector<char> out_buf(65536, '\0');
+    std::vector<char> out_buf(std::max<size_t>(65536, static_cast<size_t>(opts.max_new_tokens) * 16u), '\0');
     size_t out_len = 0;
     prt_perf_metrics_t metrics {};
 
@@ -734,16 +772,20 @@ Java_org_pocketrt_PocketNative_nativeExtractJsonBitmap(
     if (jBitmap) {
         AndroidBitmapInfo info {};
         void* pixels = nullptr;
-        if (AndroidBitmap_getInfo(env, jBitmap, &info) == ANDROID_BITMAP_RESULT_SUCCESS &&
-            info.format == ANDROID_BITMAP_FORMAT_RGBA_8888 &&
-            AndroidBitmap_lockPixels(env, jBitmap, &pixels) == ANDROID_BITMAP_RESULT_SUCCESS) {
-            bitmap_locked = true;
-            img_view.format = PRT_PIXEL_RGBA8888;
-            img_view.width = info.width;
-            img_view.height = info.height;
-            img_view.stride_bytes = info.stride;
-            img_view.plane0_data = static_cast<const uint8_t*>(pixels);
+        if (AndroidBitmap_getInfo(env, jBitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS ||
+            info.format != ANDROID_BITMAP_FORMAT_RGBA_8888 ||
+            AndroidBitmap_lockPixels(env, jBitmap, &pixels) != ANDROID_BITMAP_RESULT_SUCCESS || !pixels) {
+            env->ReleaseStringUTFChars(jSchema, schema_cstr);
+            if (inst_cstr) env->ReleaseStringUTFChars(jInstruction, inst_cstr);
+            if (own_session) prt_session_destroy(session);
+            return nullptr;
         }
+        bitmap_locked = true;
+        img_view.format = PRT_PIXEL_RGBA8888;
+        img_view.width = info.width;
+        img_view.height = info.height;
+        img_view.stride_bytes = info.stride;
+        img_view.plane0_data = static_cast<const uint8_t*>(pixels);
     }
 #else
     (void)jBitmap;
@@ -901,11 +943,12 @@ Java_org_pocketrt_PocketNative_nativeRunHardwareBenchJson(JNIEnv* env, jclass) {
     }
 
     const double dirty_mb = static_cast<double>(pocketrt::query_os_phys_footprint_bytes()) / 1048576.0;
+    const std::string gpu_esc = json_escape_cstr(gpu_name.c_str());
     char buf[512];
     std::snprintf(
         buf, sizeof(buf),
         "{\"gpu\":\"%s\",\"neon_ms\":%.3f,\"neon_gbps\":%.2f,\"vk_ms\":%.3f,\"vk_gbps\":%.2f,\"nv12_ms\":%.3f,\"dirty_mb\":%.1f}",
-        gpu_name.c_str(), neon_ms, neon_gbps, vk_hw_ms, vk_gbps, nv12_ms, dirty_mb
+        gpu_esc.c_str(), neon_ms, neon_gbps, vk_hw_ms, vk_gbps, nv12_ms, dirty_mb
     );
     return env->NewStringUTF(buf);
 }

@@ -99,14 +99,27 @@ final class LocalApiServer: ObservableObject {
             if let sep = acc.range(of: Data("\r\n\r\n".utf8)) {
                 let headerData = acc[..<sep.lowerBound]
                 let headerStr = String(data: headerData, encoding: .utf8) ?? ""
-                let contentLen = Self.parseContentLength(headerStr)
-                let bodyStart = sep.upperBound
-                let currentBodyLen = acc.count - bodyStart
-                if currentBodyLen >= contentLen || isComplete {
-                    let bodyData = acc.subdata(in: bodyStart..<min(acc.count, bodyStart + contentLen))
-                    self.dispatchHTTP(conn: conn, header: headerStr, body: bodyData)
+                guard let contentLen = Self.parseContentLength(headerStr), contentLen >= 0 else {
+                    self.sendJSON(conn: conn, status: "400 Bad Request", body: "{\"error\":\"Invalid Content-Length\"}")
                     return
                 }
+                if contentLen > 16_777_216 {
+                    self.sendJSON(conn: conn, status: "413 Payload Too Large", body: "{\"error\":\"Body too large\"}")
+                    return
+                }
+                let bodyStart = sep.upperBound
+                let currentBodyLen = acc.count - bodyStart
+                if currentBodyLen >= contentLen {
+                    let bodyData = acc.subdata(in: bodyStart..<(bodyStart + contentLen))
+                    self.dispatchHTTP(conn: conn, header: headerStr, body: bodyData)
+                    return
+                } else if isComplete {
+                    self.sendJSON(conn: conn, status: "400 Bad Request", body: "{\"error\":\"Incomplete request body\"}")
+                    return
+                }
+            } else if acc.count > 32768 {
+                self.sendJSON(conn: conn, status: "431 Request Header Fields Too Large", body: "{\"error\":\"Header too large\"}")
+                return
             }
             if isComplete {
                 conn.cancel()
@@ -154,11 +167,11 @@ final class LocalApiServer: ObservableObject {
                     self.sendJSON(conn: conn, status: "400 Bad Request", body: "{\"error\":\"Invalid OpenAI messages payload\"}")
                     return
                 }
-                guard eng.selectedModel != nil else {
+                guard let selModel = eng.selectedModel else {
                     self.sendJSON(conn: conn, status: "400 Bad Request", body: "{\"error\":\"No local GGUF model selected\"}")
                     return
                 }
-                guard !eng.isRunning else {
+                guard !eng.isRunning && !eng.isLoadingModel else {
                     self.sendJSON(conn: conn, status: "429 Too Many Requests", body: "{\"error\":\"Engine busy\"}")
                     return
                 }
@@ -171,8 +184,16 @@ final class LocalApiServer: ObservableObject {
                 let minP = (obj["min_p"] as? NSNumber)?.floatValue
                 let repPen = ((obj["repetition_penalty"] as? NSNumber) ?? (obj["repeat_penalty"] as? NSNumber))?.floatValue
                 let parsed = Self.parseOpenAIMessages(msgs)
+                if let imgErr = parsed.error {
+                    self.sendJSON(conn: conn, status: "400 Bad Request", body: "{\"error\":\"\(Self.jsonEscape(imgErr))\"}")
+                    return
+                }
                 let chatMsgs = parsed.messages
                 let apiImages = parsed.images
+                if !apiImages.isEmpty && !selModel.isMultimodal {
+                    self.sendJSON(conn: conn, status: "400 Bad Request", body: "{\"error\":\"Selected model has no multimodal mmproj loaded\"}")
+                    return
+                }
                 let fallbackPrompt = chatMsgs.last?.content ?? ""
                 let reqId = "chatcmpl-\(UUID().uuidString.prefix(8))"
                 let created = Int(Date().timeIntervalSince1970)
@@ -254,7 +275,7 @@ final class LocalApiServer: ObservableObject {
                     self.sendJSON(conn: conn, status: "400 Bad Request", body: "{\"error\":\"No local GGUF model selected\"}")
                     return
                 }
-                guard !eng.isRunning else {
+                guard !eng.isRunning && !eng.isLoadingModel else {
                     self.sendJSON(conn: conn, status: "429 Too Many Requests", body: "{\"error\":\"Engine busy\"}")
                     return
                 }
@@ -301,11 +322,12 @@ final class LocalApiServer: ObservableObject {
         })
     }
 
-    private nonisolated static func parseContentLength(_ header: String) -> Int {
+    private nonisolated static func parseContentLength(_ header: String) -> Int? {
         for line in header.components(separatedBy: "\r\n") {
             let low = line.lowercased()
             if low.hasPrefix("content-length:") {
-                return Int(line.dropFirst(15).trimmingCharacters(in: .whitespaces)) ?? 0
+                let raw = line.dropFirst(15).trimmingCharacters(in: .whitespaces)
+                return Int(raw)
             }
         }
         return 0
@@ -322,7 +344,7 @@ final class LocalApiServer: ObservableObject {
 
     private nonisolated static func parseOpenAIMessages(
         _ messages: [[String: Any]]
-    ) -> (messages: [(role: String, content: String)], images: [UIImage]) {
+    ) -> (messages: [(role: String, content: String)], images: [UIImage], error: String?) {
         var out: [(role: String, content: String)] = []
         var images: [UIImage] = []
         out.reserveCapacity(messages.count)
@@ -343,10 +365,11 @@ final class LocalApiServer: ObservableObject {
                         } else {
                             urlStr = part["image_url"] as? String
                         }
-                        if let u = urlStr, let img = decodeDataURLImage(u) {
-                            images.append(img)
-                            segments.append("<image>")
+                        guard let u = urlStr, let img = decodeDataURLImage(u) else {
+                            return ([], [], "Invalid or unsupported image_url (expected data:image/...;base64,...)")
                         }
+                        images.append(img)
+                        segments.append("<image>")
                     }
                 }
                 out.append((role: role, content: segments.joined(separator: "\n")))
@@ -354,7 +377,7 @@ final class LocalApiServer: ObservableObject {
                 out.append((role: role, content: ""))
             }
         }
-        return (out, images)
+        return (out, images, nil)
     }
 
     private nonisolated static func jsonEscape(_ s: String) -> String {

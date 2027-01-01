@@ -17,6 +17,8 @@ struct ChatSessionRecord: Codable, Identifiable, Equatable {
     var updatedAt: TimeInterval
     var modelName: String
     var messages: [PersistedChatMessage]
+    var compactedSummary: String? = nil
+    var compactedMessageCount: Int? = nil
 }
 
 /// Atomic local JSON persistence for multi-session offline chat history (zero external deps).
@@ -114,11 +116,36 @@ final class ChatStore: ObservableObject {
         persist()
     }
 
-    func updateActive(messages: [PersistedChatMessage], modelName: String) {
-        guard let idx = sessions.firstIndex(where: { $0.id == activeSessionID }) else { return }
+    func updateActive(
+        messages: [PersistedChatMessage],
+        modelName: String,
+        compactedSummary: String? = nil,
+        compactedMessageCount: Int? = nil
+    ) {
+        updateSession(
+            id: activeSessionID,
+            messages: messages,
+            modelName: modelName,
+            compactedSummary: compactedSummary,
+            compactedMessageCount: compactedMessageCount
+        )
+    }
+
+    func updateSession(
+        id: UUID,
+        messages: [PersistedChatMessage],
+        modelName: String,
+        compactedSummary: String? = nil,
+        compactedMessageCount: Int? = nil
+    ) {
+        guard let idx = sessions.firstIndex(where: { $0.id == id }) else { return }
         sessions[idx].messages = messages
         sessions[idx].updatedAt = Date().timeIntervalSince1970
         if !modelName.isEmpty { sessions[idx].modelName = modelName }
+        if let cs = compactedSummary {
+            sessions[idx].compactedSummary = cs.isEmpty ? nil : cs
+            sessions[idx].compactedMessageCount = cs.isEmpty ? nil : compactedMessageCount
+        }
         if let firstUser = messages.first(where: { $0.isUser }) {
             let clean = firstUser.text
                 .replacingOccurrences(of: "\n", with: " ")

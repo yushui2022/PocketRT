@@ -270,8 +270,9 @@ public final class MainActivity extends Activity {
     private float chatRepeatPenalty = 1.10f;
     private String chatSystemPrompt = "";
     private Bitmap chatPendingBitmap = null;
-    private String chatCompactedSummary = "";
-    private int chatCompactedMsgCount = 0;
+    private volatile String chatCompactedSummary = "";
+    private volatile int chatCompactedMsgCount = 0;
+    private volatile String kvOwnedByChatSessionId = null;
 
     // Extract state
     private int extractPresetIdx = 0;
@@ -1447,6 +1448,7 @@ public final class MainActivity extends Activity {
                     ui.post(() -> renderBenchError("Failed to load " + entry.label));
                     return;
                 }
+                kvOwnedByChatSessionId = null;
                 int kvMax = PocketNative.nativeMaxContextTokens(sessionHandle);
                 if (kvMax <= 0) kvMax = 2048;
                 int safeCap = Math.max(192, kvMax - 96);
@@ -1551,6 +1553,7 @@ public final class MainActivity extends Activity {
                     ui.post(() -> renderBenchError("Failed to load " + entry.label));
                     return;
                 }
+                kvOwnedByChatSessionId = null;
                 final String prompt = formatSingleUserPromptLocked(buildPromptForTier(tier), true);
                 double firstPassTps = 0.0;
                 JSONObject lastJson = null;
@@ -1994,6 +1997,8 @@ public final class MainActivity extends Activity {
         if (chatStore == null) return;
         chatMessages.clear();
         ChatStore.Session s = chatStore.getActiveSession();
+        chatCompactedSummary = (s.compactedSummary != null) ? s.compactedSummary : "";
+        chatCompactedMsgCount = s.compactedMsgCount;
         for (ChatStore.StoredMessage sm : s.messages) {
             ChatMsg cm = new ChatMsg(sm.isUser, sm.text, sm.modelName, null, false);
             cm.tokPerSec = sm.tokPerSec;
@@ -2005,7 +2010,7 @@ public final class MainActivity extends Activity {
         renderChatMessages();
     }
 
-    private void persistActiveChatSession(String modelName) {
+    private void persistChatSession(String sessionId, String modelName, String compactedSummary, int compactedCount) {
         if (chatStore == null) return;
         List<ChatStore.StoredMessage> out = new ArrayList<>();
         for (ChatMsg cm : chatMessages) {
@@ -2016,7 +2021,7 @@ public final class MainActivity extends Activity {
             sm.cancelled = cm.cancelled;
             out.add(sm);
         }
-        chatStore.updateActive(out, modelName);
+        chatStore.updateSession(sessionId, out, modelName, compactedSummary, compactedCount);
     }
 
     private void openSessionsDialog() {
@@ -2082,18 +2087,20 @@ public final class MainActivity extends Activity {
             row.addView(btnDel);
 
             row.setOnClickListener(v -> {
-                chatCompactedSummary = "";
-                chatCompactedMsgCount = 0;
-                chatStore.selectSession(s.id);
+                final String targetId = s.id;
+                chatStore.selectSession(targetId);
                 dlg.dismiss();
                 loadActiveChatSessionIntoUi();
-                final java.io.File snap = chatStore.snapshotFile(s.id);
+                final java.io.File snap = chatStore.snapshotFile(targetId);
                 worker.execute(() -> {
                     if (sessionHandle != 0L) {
                         boolean restored = snap.isFile() &&
                                 PocketNative.nativeLoadKvSnapshot(sessionHandle, snap.getAbsolutePath());
                         if (!restored) {
                             PocketNative.nativeResetSession(sessionHandle, false);
+                            kvOwnedByChatSessionId = null;
+                        } else {
+                            kvOwnedByChatSessionId = targetId;
                         }
                         int used = PocketNative.nativeCurrentContextTokens(sessionHandle);
                         int max = PocketNative.nativeMaxContextTokens(sessionHandle);
@@ -2115,6 +2122,12 @@ public final class MainActivity extends Activity {
         localApiServer = new LocalApiServer(new LocalApiServer.Delegate() {
             @Override public String getVersion() { return PocketNative.nativeVersion(); }
             @Override public String getActiveModelName() { return currentModelTitle(); }
+            @Override public boolean hasActiveModel() { return !models.isEmpty(); }
+            @Override public boolean activeModelHasVision() {
+                return !models.isEmpty() && selectedModelIdx >= 0 && selectedModelIdx < models.size()
+                        && models.get(selectedModelIdx).hasVision;
+            }
+            @Override public boolean isBusy() { return busy.get(); }
             @Override public List<String> getAvailableModelNames() {
                 List<String> out = new ArrayList<>();
                 for (ModelEntry m : models) out.add(m.label);
@@ -2153,6 +2166,7 @@ public final class MainActivity extends Activity {
                             if (!ensureEngineLoadedLocked(entry, be, kvQ)) {
                                 box[0] = new LocalApiServer.CompletionResult("", 0, 0, 0, "Failed to load model");
                             } else {
+                                kvOwnedByChatSessionId = null;
                                 Bitmap[] activeImgs = (entry.hasVision && images != null && images.length > 0) ? images : null;
                                 if (activeImgs != null) {
                                     PocketNative.nativeResetSession(sessionHandle, false);
@@ -2164,7 +2178,7 @@ public final class MainActivity extends Activity {
                                 }
                                 // Keep KV live for text turns so core automatic LCP prefix reuse skips shared System Prompt & history!
                                 PocketNative.nativeClearCancelSession(sessionHandle);
-                                double[] m = new double[13];
+                                double[] m = new double[14];
                                 PocketNative.TokenCallback cb = (streamSink != null) ? piece -> {
                                     streamSink.onToken(piece);
                                     return true;
@@ -2174,7 +2188,8 @@ public final class MainActivity extends Activity {
                                         temperature, topK, topP, minP, repeatPenalty, 64,
                                         false, cb, m);
                                 box[0] = new LocalApiServer.CompletionResult(
-                                        out != null ? out.trim() : "", (int) m[3], (int) m[4], m[6], null);
+                                        out != null ? out.trim() : "", (int) m[13], (int) m[4], m[6],
+                                        out == null ? "Generation failed" : null);
                             }
                         } catch (Throwable t) {
                             box[0] = new LocalApiServer.CompletionResult("", 0, 0, 0, t.getMessage());
@@ -2337,28 +2352,35 @@ public final class MainActivity extends Activity {
 
     private void compactChatSessionAsync() {
         if (sessionHandle == 0L || !busy.compareAndSet(false, true)) return;
+        final String targetSessionId = (chatStore != null) ? chatStore.getActiveId() : "";
         final int snapMsgCount = chatMessages.size();
+        final String modelName = currentModelTitle();
         setButtonsRunning(true);
         tvStatus.setText("Compacting resident KV context...");
         worker.execute(() -> {
             try {
+                PocketNative.nativeClearCancelSession(sessionHandle);
                 int before = PocketNative.nativeCurrentContextTokens(sessionHandle);
                 int max = PocketNative.nativeMaxContextTokens(sessionHandle);
                 if (before <= 0) return;
-                double[] cm = new double[13];
+                double[] cm = new double[14];
                 String summary = PocketNative.nativeCompactContext(sessionHandle, null, 128, cm);
                 int after = PocketNative.nativeCurrentContextTokens(sessionHandle);
                 if (summary != null && !summary.trim().isEmpty()) {
                     final String cleanSum = summary.trim();
+                    kvOwnedByChatSessionId = targetSessionId;
                     if (chatStore != null && after > 0) {
-                        java.io.File snap = chatStore.snapshotFile(chatStore.getActiveId());
+                        java.io.File snap = chatStore.snapshotFile(targetSessionId);
                         PocketNative.nativeSaveKvSnapshot(sessionHandle, snap.getAbsolutePath());
                     }
                     long[] ms = PocketNative.nativeGetMemoryStats(engineHandle);
                     final double dirtyMb = ms[1] / 1048576.0;
                     ui.post(() -> {
-                        chatCompactedSummary = cleanSum;
-                        chatCompactedMsgCount = snapMsgCount;
+                        if (chatStore != null && targetSessionId.equals(chatStore.getActiveId())) {
+                            chatCompactedSummary = cleanSum;
+                            chatCompactedMsgCount = snapMsgCount;
+                            persistChatSession(targetSessionId, modelName, cleanSum, snapMsgCount);
+                        }
                         tvMemTag.setText(String.format(Locale.US, "%.1f MB", dirtyMb));
                         tvStatus.setText(String.format(Locale.US, "Compacted KV · %d → %d tok", before, after));
                         updateChatKvTag(after, max);
@@ -2373,11 +2395,16 @@ public final class MainActivity extends Activity {
 
     private void startNewChat() {
         if (busy.get()) return;
-        if (chatStore != null) chatStore.createNewSession(currentModelTitle());
+        String newId = null;
+        if (chatStore != null) {
+            newId = chatStore.createNewSession(currentModelTitle()).id;
+        }
+        final String ownerId = newId;
         chatMessages.clear();
         chatPendingBitmap = null;
         chatCompactedSummary = "";
         chatCompactedMsgCount = 0;
+        kvOwnedByChatSessionId = ownerId;
         if (ivChatAttachThumb != null) ivChatAttachThumb.setImageDrawable(null);
         if (llChatAttachStrip != null) llChatAttachStrip.setVisibility(View.GONE);
         if (btnChatAttach != null) styleToggleChip(btnChatAttach, false);
@@ -3065,10 +3092,13 @@ public final class MainActivity extends Activity {
         double loadMs = (System.nanoTime() - t0) / 1e6;
         int activeBe = PocketNative.nativeActiveBackend(eng);
         int restoredCtx = 0;
+        kvOwnedByChatSessionId = null;
         if (chatStore != null && !chatStore.getActiveSession().messages.isEmpty()) {
-            java.io.File snap = chatStore.snapshotFile(chatStore.getActiveId());
+            String actId = chatStore.getActiveId();
+            java.io.File snap = chatStore.snapshotFile(actId);
             if (snap.isFile() && PocketNative.nativeLoadKvSnapshot(sess, snap.getAbsolutePath())) {
                 restoredCtx = PocketNative.nativeCurrentContextTokens(sess);
+                if (restoredCtx > 0) kvOwnedByChatSessionId = actId;
             }
         }
         int maxCtx = PocketNative.nativeMaxContextTokens(sess);
@@ -3129,6 +3159,9 @@ public final class MainActivity extends Activity {
         final float topP = chatTopP;
         final float repPen = chatRepeatPenalty;
         final String sysPrompt = chatSystemPrompt != null ? chatSystemPrompt.trim() : "";
+        final String targetSessionId = (chatStore != null) ? chatStore.getActiveId() : "";
+        final String initCompactedSum = chatCompactedSummary;
+        final int initCompactedCnt = chatCompactedMsgCount;
         final List<ChatMsg> historySnapshot = new ArrayList<>(chatMessages.subList(0, preSendCount));
 
         etPrompt.setText("");
@@ -3161,24 +3194,30 @@ public final class MainActivity extends Activity {
                     });
                     return;
                 }
+                final boolean kvMatchesSession = targetSessionId.equals(kvOwnedByChatSessionId);
+                String activeCompactedSum = initCompactedSum;
+                int activeCompactedCnt = initCompactedCnt;
                 int curKv = PocketNative.nativeCurrentContextTokens(sessionHandle);
                 int maxKv = PocketNative.nativeMaxContextTokens(sessionHandle);
                 // Auto-compact instead of wiping conversation memory when approaching context ceiling!
-                if (bmp == null && curKv > 48 && maxKv > 0 && curKv + 192 >= maxKv) {
+                if (kvMatchesSession && bmp == null && curKv > 48 && maxKv > 0 && curKv + 192 >= maxKv) {
                     ui.post(() -> tvStatus.setText("Auto-compacting KV context..."));
-                    double[] cm = new double[13];
+                    double[] cm = new double[14];
                     String autoSum = PocketNative.nativeCompactContext(sessionHandle, null, 128, cm);
                     if (autoSum != null && !autoSum.trim().isEmpty()) {
-                        chatCompactedSummary = autoSum.trim();
-                        chatCompactedMsgCount = preSendCount;
+                        activeCompactedSum = autoSum.trim();
+                        activeCompactedCnt = preSendCount;
                     }
                     curKv = PocketNative.nativeCurrentContextTokens(sessionHandle);
                 }
+                final String finalCompactedSum = activeCompactedSum;
+                final int finalCompactedCnt = activeCompactedCnt;
 
-                boolean allowLcpReuse = reuseTurnHistory && curKv > 0 && (maxKv <= 0 || curKv + 192 < maxKv);
+                boolean allowLcpReuse = kvMatchesSession && reuseTurnHistory && curKv > 0 && (maxKv <= 0 || curKv + 192 < maxKv);
                 if (!allowLcpReuse) {
                     PocketNative.nativeResetSession(sessionHandle, false);
                 }
+                kvOwnedByChatSessionId = targetSessionId;
 
                 final List<String> histRoles = new ArrayList<>();
                 final List<String> histContents = new ArrayList<>();
@@ -3188,12 +3227,12 @@ public final class MainActivity extends Activity {
                 }
                 if (bmp == null) {
                     int startIdx = 0;
-                    if (!chatCompactedSummary.isEmpty() && chatCompactedMsgCount <= historySnapshot.size()) {
+                    if (!finalCompactedSum.isEmpty() && finalCompactedCnt <= historySnapshot.size()) {
                         histRoles.add("user");
                         histContents.add("Memory:");
                         histRoles.add("assistant");
-                        histContents.add(chatCompactedSummary);
-                        startIdx = chatCompactedMsgCount;
+                        histContents.add(finalCompactedSum);
+                        startIdx = finalCompactedCnt;
                     }
                     for (int idx = startIdx; idx < historySnapshot.size(); ++idx) {
                         ChatMsg prev = historySnapshot.get(idx);
@@ -3249,8 +3288,8 @@ public final class MainActivity extends Activity {
                 double dirtyMb = ms[1] / 1048576.0;
                 int ctxUsed = PocketNative.nativeCurrentContextTokens(sessionHandle);
                 int ctxMax = PocketNative.nativeMaxContextTokens(sessionHandle);
-                if (chatStore != null && ctxUsed > 0) {
-                    java.io.File snap = chatStore.snapshotFile(chatStore.getActiveId());
+                if (chatStore != null && ctxUsed > 0 && !targetSessionId.isEmpty()) {
+                    java.io.File snap = chatStore.snapshotFile(targetSessionId);
                     PocketNative.nativeSaveKvSnapshot(sessionHandle, snap.getAbsolutePath());
                 }
 
@@ -3266,7 +3305,11 @@ public final class MainActivity extends Activity {
                     assistantMsg.streaming = false;
                     tvMemTag.setText(String.format(Locale.US, "%.1f MB", dirtyMb));
                     updateChatKvTag(ctxUsed, ctxMax);
-                    persistActiveChatSession(entry.label);
+                    if (chatStore != null && targetSessionId.equals(chatStore.getActiveId())) {
+                        chatCompactedSummary = finalCompactedSum;
+                        chatCompactedMsgCount = finalCompactedCnt;
+                        persistChatSession(targetSessionId, entry.label, finalCompactedSum, finalCompactedCnt);
+                    }
                     renderChatMessages();
                 });
             } finally {
@@ -3322,6 +3365,7 @@ public final class MainActivity extends Activity {
         worker.execute(() -> {
             try {
                 if (!ensureEngineLoadedLocked(entry, be, kvQ)) return;
+                kvOwnedByChatSessionId = null;
                 if (pdfList.size() > 1) {
                     JSONArray pageArr = new JSONArray();
                     boolean allOk = true;
@@ -3544,42 +3588,61 @@ public final class MainActivity extends Activity {
         });
     }
 
+    private Bitmap decodeSampledUriBitmap(Uri uri, int maxEdge) {
+        BitmapFactory.Options bounds = new BitmapFactory.Options();
+        bounds.inJustDecodeBounds = true;
+        try (InputStream is = getContentResolver().openInputStream(uri)) {
+            if (is == null) return null;
+            BitmapFactory.decodeStream(is, null, bounds);
+        } catch (Throwable t) {
+            return null;
+        }
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null;
+        int sample = 1;
+        while (Math.max(bounds.outWidth / sample, bounds.outHeight / sample) > maxEdge) {
+            sample *= 2;
+        }
+        BitmapFactory.Options opts = new BitmapFactory.Options();
+        opts.inSampleSize = sample;
+        opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
+        try (InputStream is = getContentResolver().openInputStream(uri)) {
+            if (is == null) return null;
+            Bitmap bmp = BitmapFactory.decodeStream(is, null, opts);
+            if (bmp == null) return null;
+            return bmp.getConfig() == Bitmap.Config.ARGB_8888 ? bmp : bmp.copy(Bitmap.Config.ARGB_8888, false);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         if (resultCode != RESULT_OK || data == null || data.getData() == null) return;
         Uri uri = data.getData();
         if (requestCode == REQ_PICK_IMAGE) {
-            try (InputStream is = getContentResolver().openInputStream(uri)) {
-                BitmapFactory.Options opts = new BitmapFactory.Options();
-                opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
-                Bitmap bmp = BitmapFactory.decodeStream(is, null, opts);
-                if (bmp != null) {
-                    selectedPdfPages.clear();
-                    selectedPdfName = "";
-                    selectedBitmap = bmp;
-                    ivPreview.setImageBitmap(bmp);
-                    ivPreview.setVisibility(View.VISIBLE);
-                    btnClearImage.setVisibility(View.VISIBLE);
-                    tvImageStatus.setText(String.format(Locale.US, "Selected image (%d×%d)", bmp.getWidth(), bmp.getHeight()));
-                }
-            } catch (Throwable t) {
+            Bitmap bmp = decodeSampledUriBitmap(uri, 4096);
+            if (bmp != null) {
+                selectedPdfPages.clear();
+                selectedPdfName = "";
+                selectedBitmap = bmp;
+                ivPreview.setImageBitmap(bmp);
+                ivPreview.setVisibility(View.VISIBLE);
+                btnClearImage.setVisibility(View.VISIBLE);
+                tvImageStatus.setText(String.format(Locale.US, "Selected image (%d×%d)", bmp.getWidth(), bmp.getHeight()));
+            } else {
                 tvImageStatus.setText("Failed to decode image");
             }
         } else if (requestCode == REQ_PICK_PDF) {
             rasterizePdfFromUriAsync(uri);
         } else if (requestCode == REQ_PICK_CHAT_IMAGE) {
-            try (InputStream is = getContentResolver().openInputStream(uri)) {
-                BitmapFactory.Options opts = new BitmapFactory.Options();
-                opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
-                Bitmap bmp = BitmapFactory.decodeStream(is, null, opts);
-                if (bmp != null) {
-                    chatPendingBitmap = bmp;
-                    ivChatAttachThumb.setImageBitmap(bmp);
-                    llChatAttachStrip.setVisibility(View.VISIBLE);
-                    styleToggleChip(btnChatAttach, true);
-                }
-            } catch (Throwable ignored) {}
+            Bitmap bmp = decodeSampledUriBitmap(uri, 4096);
+            if (bmp != null) {
+                chatPendingBitmap = bmp;
+                ivChatAttachThumb.setImageBitmap(bmp);
+                llChatAttachStrip.setVisibility(View.VISIBLE);
+                styleToggleChip(btnChatAttach, true);
+            }
         } else if (requestCode == REQ_PICK_GGUF) {
             importGgufFromUriAsync(uri);
         }
@@ -3620,7 +3683,7 @@ public final class MainActivity extends Activity {
                         int outW = Math.max(32, (int) Math.round(page.getWidth() * scale));
                         int outH = Math.max(32, (int) Math.round(page.getHeight() * scale));
                         Bitmap pageBmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888);
-                        pageBmp.eraseColor(0xFFFFFFFF);
+                        pageBmp.eraseColor(AppColors.SURFACE);
                         page.render(pageBmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY);
                         rendered.add(pageBmp);
                     }

@@ -25,7 +25,7 @@ extern "C" {
 #endif
 
 #define PRT_ABI_VERSION_MAJOR 0
-#define PRT_ABI_VERSION_MINOR 1
+#define PRT_ABI_VERSION_MINOR 2
 #define PRT_ABI_VERSION_PATCH 0
 
 /* ── Status Codes ─────────────────────────────────────────────────────── */
@@ -179,7 +179,7 @@ typedef struct prt_engine_config_s {
     bool enable_template_patch_cache;   /* Reuse shared screenshot header patches */
     bool enable_prefix_kv_pinning;      /* Lock system/schema KV prefix across runs*/
     const char* mmproj_gguf_path;       /* Optional external vision mmproj .gguf  */
-    prt_kv_quant_t kv_quant;            /* KV cache quantization (AUTO/Q8_0/Q4_0/TURBO3) */
+    prt_kv_quant_t kv_quant;            /* KV cache quantization (AUTO/Q8_0/Q4_0/TURBO3/K8V3) */
     uint32_t sliding_window_sink_tokens;/* 0 = strict cap; >0 = Attention Sink + sliding eviction */
 } prt_engine_config_t;
 
@@ -203,11 +203,11 @@ typedef struct prt_generation_options_s {
     bool enable_speculative_decode;     /* Default true: lossless N-gram verify   */
     uint32_t speculative_draft_tokens;  /* 0 = auto (3 drafts -> M=4 SDOT GEMM)   */
     bool continue_conversation;         /* Default false: reset KV to prefix; true: incremental multi-turn */
-    uint32_t top_k;                     /* 0 = disabled; default 40 when temperature > 0 */
-    float top_p;                        /* <=0 or >=1 = disabled; default 0.95f nucleus sampling */
-    float min_p;                        /* <=0 or >=1 = disabled; default 0.05f (p_i >= min_p * p_max) */
-    float repeat_penalty;               /* <=1.0f = disabled; >1.0f (e.g. 1.10f) penalizes recent tokens */
-    uint32_t penalty_last_n;            /* Recent prompt+output window for repeat_penalty (default 64; 0 = off) */
+    uint32_t top_k;                     /* 0 = disabled (default); >0 keeps top-K candidates when temperature > 0 */
+    float top_p;                        /* <=0 or >=1 = disabled (default 1.0f); (0,1) enables nucleus sampling */
+    float min_p;                        /* <=0 or >=1 = disabled (default 0.0f); (0,1) keeps p_i >= min_p * p_max */
+    float repeat_penalty;               /* <=1.0f = disabled (default 1.0f); >1.0f (e.g. 1.10f) penalizes recent tokens */
+    uint32_t penalty_last_n;            /* Recent prompt+output window for repeat_penalty (default 64, max 256; 0 = off) */
 } prt_generation_options_t;
 
 /* Return false from callback to abort generation early. */

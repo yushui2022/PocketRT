@@ -446,6 +446,7 @@ void QuantizedKVCache::clear(bool keep_pinned_prefix) noexcept {
     if (keep_pinned_prefix) {
         cur_len_ = pinned_len_;
         rope_pos_ = pinned_rope_pos_;
+        total_evicted_tokens_ = 0;
         mtp_kv_len_ = pinned_len_;
     } else {
         pinned_len_ = 0;

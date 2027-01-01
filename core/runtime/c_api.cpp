@@ -554,7 +554,16 @@ static prt_status_t copy_output_string(
     return PRT_OK;
 }
 
-static void strip_leading_bos_markers(std::string& s) {
+static void strip_leading_bos_markers(std::string& s, const char* dyn_bos = nullptr) {
+    if (dyn_bos && dyn_bos[0] != '\0') {
+        const size_t blen = std::strlen(dyn_bos);
+        // Only strip dynamic BOS if it is not ChatML's `<|im_start|>` followed by lowercase role `user`/`system`
+        if (s.size() >= blen && s.compare(0, blen, dyn_bos) == 0 &&
+            !(blen == 12 && std::strcmp(dyn_bos, "<|im_start|>") == 0 &&
+              s.size() > 12 && s[12] >= 'a' && s[12] <= 'z')) {
+            s.erase(0, blen);
+        }
+    }
     static constexpr const char* kMarkers[] = {
         "<|begin_of_text|>",
         "<\xEF\xBD\x9C" "begin\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>",
@@ -565,6 +574,9 @@ static void strip_leading_bos_markers(std::string& s) {
             s.erase(0, len);
         }
     }
+    if (s.compare(0, 17, "<|im_start|>User:") == 0) {
+        s.erase(0, 12);
+    }
 }
 
 static std::string clean_summary_output(const std::string& raw) {
@@ -574,6 +586,10 @@ static std::string clean_summary_output(const std::string& raw) {
         const size_t think_close = s.find("</think>", think_open + 7);
         if (think_close != std::string::npos) {
             s.erase(think_open, (think_close + 8) - think_open);
+        } else if (think_open > 0) {
+            s.erase(think_open);
+        } else {
+            s.erase(0, 7);
         }
     }
     size_t a = 0;
@@ -603,10 +619,12 @@ prt_status_t prt_session_compact_context(
     }
 
     const uint32_t max_seq = session->impl->kv_cache().max_seq_len();
-    uint32_t max_sum = max_summary_tokens > 0 ? max_summary_tokens : 128u;
-    if (max_seq > 96u && max_sum > max_seq / 3u) {
-        max_sum = std::max(16u, max_seq / 3u);
+    if (max_seq <= pinned_toks + 24u) {
+        return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
     }
+    const uint32_t avail = max_seq - pinned_toks - 16u;
+    uint32_t max_sum = max_summary_tokens > 0 ? max_summary_tokens : 128u;
+    max_sum = std::min<uint32_t>(max_sum, std::max<uint32_t>(8u, avail / 2u));
 
     const char* inst = (summary_instruction_utf8 && summary_instruction_utf8[0] != '\0')
         ? summary_instruction_utf8
@@ -623,7 +641,8 @@ prt_status_t prt_session_compact_context(
         turn_prompt
     );
     if (fst != PRT_OK) return fst;
-    strip_leading_bos_markers(turn_prompt);
+    const std::string& bos_raw = session->impl->engine().tokenizer().bos_token_raw();
+    strip_leading_bos_markers(turn_prompt, bos_raw.c_str());
     turn_prompt.insert(0, "\n");
 
     const uint32_t est_prompt_toks = static_cast<uint32_t>(
@@ -647,8 +666,6 @@ prt_status_t prt_session_compact_context(
     std::string summary = clean_summary_output(raw_summary);
     if (summary.empty()) summary = "(Compacted session)";
 
-    session->impl->reset(/*keep_pinned_prefix=*/true);
-
     prt_chat_message_t mem_msgs[2] = {
         {"user", "Memory:"},
         {"assistant", summary.c_str()}
@@ -665,8 +682,17 @@ prt_status_t prt_session_compact_context(
     );
     if (sst != PRT_OK) return sst;
     if (pinned_toks > 0) {
-        strip_leading_bos_markers(seed_text);
+        strip_leading_bos_markers(seed_text, bos_raw.c_str());
     }
+    // Verify seed_text fits inside [pinned_toks .. max_seq - 1) BEFORE resetting resident KV!
+    const size_t seed_tok_cnt = session->impl->engine().tokenizer().encode(
+        seed_text, session->impl->engine().tokenizer().should_add_bos() && (pinned_toks == 0)
+    ).size();
+    if (pinned_toks + seed_tok_cnt >= max_seq) {
+        return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+    }
+
+    session->impl->reset(/*keep_pinned_prefix=*/true);
 
     prt_status_t pst = session->impl->prefill_context_suffix(seed_text.c_str());
     if (pst != PRT_OK) return pst;
@@ -1018,6 +1044,7 @@ prt_status_t prt_extract_json_batch_pipelined(
         agg.vision_encode_ms += im.vision_encode_ms;
         agg.prefill_ms += im.prefill_ms;
         agg.decode_ms += im.decode_ms;
+        agg.prompt_tokens += im.prompt_tokens;
         agg.visual_tokens += im.visual_tokens;
         agg.visual_patches_total += im.visual_patches_total;
         agg.visual_patches_cached += im.visual_patches_cached;

@@ -14,29 +14,27 @@
 namespace pocketrt {
 
 bool has_runtime_arm_dotprod() noexcept {
-#if (defined(__aarch64__) || defined(_M_ARM64)) && defined(__ARM_FEATURE_DOTPROD)
-#  if defined(__APPLE__)
+#if (defined(__aarch64__) || defined(_M_ARM64)) && defined(__APPLE__) && defined(__clang__)
     static const bool cached = []() noexcept {
         int32_t v = 0;
         size_t sz = sizeof(v);
         if (::sysctlbyname("hw.optional.arm.FEAT_DotProd", &v, &sz, nullptr, 0) == 0) {
             return v != 0;
         }
-        return true;
+        return false;
     }();
     return cached;
-#  elif defined(__ANDROID__) || defined(__linux__)
+#elif (defined(__aarch64__) || defined(_M_ARM64)) && defined(__ARM_FEATURE_DOTPROD) && (defined(__ANDROID__) || defined(__linux__))
     static const bool cached = []() noexcept {
-#    ifdef HWCAP_ASIMDDP
+#  ifdef HWCAP_ASIMDDP
         return (::getauxval(AT_HWCAP) & HWCAP_ASIMDDP) != 0;
-#    else
+#  else
         return (::getauxval(AT_HWCAP) & (1UL << 20)) != 0;
-#    endif
+#  endif
     }();
     return cached;
-#  else
+#elif (defined(__aarch64__) || defined(_M_ARM64)) && defined(__ARM_FEATURE_DOTPROD)
     return true;
-#  endif
 #else
     return false;
 #endif
@@ -67,9 +65,13 @@ bool has_runtime_arm_i8mm() noexcept {
 #endif
 }
 
-// This TU is compiled with -march=armv8.2-a+dotprod on Arm64 Android/Linux only,
-// and only ever invoked after has_runtime_arm_dotprod() returns true (zero SIGILL risk on ARMv8.0!).
-#if (defined(__aarch64__) || defined(_M_ARM64)) && defined(__ARM_FEATURE_DOTPROD)
+// Compiled with -march=armv8.2-a+dotprod on Arm64 Android/Linux, and target("dotprod") attribute on Apple Clang
+// (so remote iOS 16+ SwiftPM builds enable SDOT with zero unsafeFlags!), strictly gated by has_runtime_arm_dotprod().
+#if (defined(__aarch64__) || defined(_M_ARM64)) && (defined(__ARM_FEATURE_DOTPROD) || (defined(__APPLE__) && defined(__clang__)))
+#if defined(__APPLE__) && defined(__clang__) && !defined(__ARM_FEATURE_DOTPROD)
+#pragma clang attribute push (__attribute__((target("dotprod"))), apply_to=function)
+#define POCKETRT_PUSHED_DOTPROD_ATTR 1
+#endif
 
 float dot_q8_0_q8_0_1r_dp(const BlockQ8_0* __restrict w, const BlockQ8_0* __restrict x, const float* __restrict xd, uint32_t nb) noexcept {
     float32x4_t acc_f = vdupq_n_f32(0.0f);
@@ -1035,6 +1037,11 @@ void dot_iq4_xs_q8_0_2r_dp(
     out0 = tot0;
     out1 = tot1;
 }
+
+#ifdef POCKETRT_PUSHED_DOTPROD_ATTR
+#pragma clang attribute pop
+#undef POCKETRT_PUSHED_DOTPROD_ATTR
+#endif
 
 #elif defined(__aarch64__) || defined(_M_ARM64)
 // Link-safe unreachable stubs when this TU is compiled without +dotprod (e.g. generic arm64 SwiftPM).

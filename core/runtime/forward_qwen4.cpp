@@ -23,6 +23,7 @@ void EngineImpl::run_moe_ffn(
     const uint32_t h      = hp_.hidden_dim;
     const uint32_t n_exp  = hp_.n_experts;
     const uint32_t top_k  = hp_.n_experts_used;
+    if (top_k == 0 || n_exp == 0 || top_k > n_exp) return;
     const uint32_t e_ffn  = hp_.expert_ffn_dim;
     const uint32_t s_ffn  = hp_.shared_ffn_dim;
     const uint32_t max_ff = std::max(e_ffn, s_ffn);
