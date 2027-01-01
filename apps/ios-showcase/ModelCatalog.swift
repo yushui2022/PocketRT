@@ -76,12 +76,15 @@ final class EngineManager: ObservableObject {
     @Published var streamedText: String = ""
     @Published var lastTelemetry = RunTelemetry()
 
+    private static let externalBookmarksKey = "pocketrt.externalModelBookmarks"
+
     private final class NativeHolder: @unchecked Sendable {
         var enginePtr: OpaquePointer?
         var sessionPtr: OpaquePointer?
         var loadedWithANE: Bool = false
         var loadedKVMode: UInt32 = 0
         var loadedMaxContext: UInt32 = 0
+        var scopedURLs: [String: URL] = [:]
     }
 
     static func formatTokCount(_ n: UInt32) -> String {
@@ -188,6 +191,10 @@ final class EngineManager: ObservableObject {
         worker.sync {
             if let s = holder.sessionPtr { prt_session_destroy(s); holder.sessionPtr = nil }
             if let e = holder.enginePtr { prt_engine_destroy(e); holder.enginePtr = nil }
+            for (_, u) in holder.scopedURLs {
+                u.stopAccessingSecurityScopedResource()
+            }
+            holder.scopedURLs.removeAll()
         }
     }
 
@@ -255,6 +262,41 @@ final class EngineManager: ObservableObject {
                 self?.statusLine = "New session · KV cleared"
             }
         }
+    }
+
+    func compactActiveSession(maxSummaryTokens: UInt32 = 128) async -> (summary: String, beforeTokens: UInt32, afterTokens: UInt32, ok: Bool) {
+        guard !isRunning else { return ("", currentContextTokens, currentContextTokens, false) }
+        isRunning = true
+        statusLine = "Compacting resident KV context..."
+        let holder = native
+        let res: (String, UInt32, UInt32, Bool) = await withCheckedContinuation { cont in
+            worker.async {
+                guard let s = holder.sessionPtr else {
+                    cont.resume(returning: ("", 0, 0, false))
+                    return
+                }
+                let before = prt_session_current_context_tokens(s)
+                guard before > 0 else {
+                    cont.resume(returning: ("", 0, 0, false))
+                    return
+                }
+                var outBuf = [CChar](repeating: 0, count: 4096)
+                var outLen: Int = 0
+                var cMet = prt_perf_metrics_t()
+                let st = prt_session_compact_context(s, nil, maxSummaryTokens, &outBuf, outBuf.count, &outLen, &cMet)
+                let after = prt_session_current_context_tokens(s)
+                let summary = (st == PRT_OK) ? String(cString: outBuf) : ""
+                cont.resume(returning: (summary, before, after, st == PRT_OK))
+            }
+        }
+        isRunning = false
+        refreshMemory()
+        if res.3 {
+            statusLine = "Compacted KV · \(res.1) → \(res.2) tok"
+        } else {
+            statusLine = "KV compaction skipped"
+        }
+        return res
     }
 
     func saveKVSnapshot(to url: URL) {
@@ -334,13 +376,16 @@ final class EngineManager: ObservableObject {
         }
 
         // Also surface any user-imported GGUFs in Documents/ (auto-pairing matching mmproj*.gguf)
+        var allMmprojs: [URL] = []
         if let items = try? fm.contentsOfDirectory(at: docs, includingPropertiesForKeys: [.fileSizeKey]) {
             let mmprojs = items.filter {
                 $0.pathExtension.lowercased() == "gguf" && $0.lastPathComponent.lowercased().contains("mmproj")
             }
+            allMmprojs.append(contentsOf: mmprojs)
             for url in items where url.pathExtension.lowercased() == "gguf" {
                 let fname = url.lastPathComponent
                 if seenFiles.contains(fname) || fname.lowercased().contains("mmproj") { continue }
+                seenFiles.insert(fname)
                 let low = fname.lowercased()
                 let pairedMM = mmprojs.first { m in
                     let ml = m.lastPathComponent.lowercased()
@@ -360,6 +405,64 @@ final class EngineManager: ObservableObject {
             }
         }
 
+        // Surface Zero-Copy security-scoped external GGUF bookmarks (0 bytes duplicated in Documents/)
+        if var savedMap = UserDefaults.standard.dictionary(forKey: Self.externalBookmarksKey) as? [String: Data] {
+            var resolvedExternal: [URL] = []
+            var mapMutated = false
+            for (fname, bmData) in savedMap {
+                var stale = false
+                guard let extURL = try? URL(
+                    resolvingBookmarkData: bmData,
+                    options: [],
+                    relativeTo: nil,
+                    bookmarkDataIsStale: &stale
+                ) else {
+                    savedMap.removeValue(forKey: fname)
+                    mapMutated = true
+                    continue
+                }
+                if native.scopedURLs[fname] == nil {
+                    if extURL.startAccessingSecurityScopedResource() {
+                        native.scopedURLs[fname] = extURL
+                    }
+                }
+                guard fm.isReadableFile(atPath: extURL.path) else { continue }
+                if stale, let refreshed = try? extURL.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil) {
+                    savedMap[fname] = refreshed
+                    mapMutated = true
+                }
+                resolvedExternal.append(extURL)
+                if extURL.pathExtension.lowercased() == "gguf" && extURL.lastPathComponent.lowercased().contains("mmproj") {
+                    allMmprojs.append(extURL)
+                }
+            }
+            if mapMutated {
+                UserDefaults.standard.set(savedMap, forKey: Self.externalBookmarksKey)
+            }
+            for extURL in resolvedExternal where extURL.pathExtension.lowercased() == "gguf" {
+                let fname = extURL.lastPathComponent
+                if seenFiles.contains(fname) || fname.lowercased().contains("mmproj") { continue }
+                seenFiles.insert(fname)
+                let low = fname.lowercased()
+                let pairedMM = allMmprojs.first { m in
+                    let ml = m.lastPathComponent.lowercased()
+                    return (low.contains("minicpm") && (ml.contains("minicpm") || ml == "mmproj-model-f16.gguf")) ||
+                           (low.contains("qwen3") && ml.contains("qwen3")) ||
+                           (low.contains("lfm2") && ml.contains("lfm2")) ||
+                           (low.contains("smolvlm") && ml.contains("smolvlm"))
+                }
+                let bytes = (try? fm.attributesOfItem(atPath: extURL.path)[.size] as? NSNumber)?.doubleValue ?? 0
+                let mmBytes = pairedMM.flatMap { (try? fm.attributesOfItem(atPath: $0.path)[.size] as? NSNumber)?.doubleValue } ?? 0
+                found.append(LocalModelEntry(
+                    id: "ext:" + fname,
+                    displayName: extURL.deletingPathExtension().lastPathComponent,
+                    badge: pairedMM != nil ? "Custom VLM · Linked" : "Custom GGUF · Linked",
+                    modelURL: extURL, mmprojURL: pairedMM, aneBundleURL: nil,
+                    sizeMB: (bytes + mmBytes) / (1024.0 * 1024.0)
+                ))
+            }
+        }
+
         models = found
         if selectedModel == nil || !found.contains(where: { $0.id == selectedModel?.id }) {
             selectedModel = found.first(where: { $0.isMultimodal }) ?? found.first
@@ -367,16 +470,42 @@ final class EngineManager: ObservableObject {
     }
 
     func importModelFile(from url: URL) {
+        let fname = url.lastPathComponent
+        let docsStd = documentsURL.standardizedFileURL.path
+        let srcStd = url.standardizedFileURL.path
+        if srcStd.hasPrefix(docsStd + "/") {
+            refreshModels()
+            statusLine = "Ready · \(fname)"
+            return
+        }
+
         let accessed = url.startAccessingSecurityScopedResource()
+        // Zero-copy fast path: persist a security-scoped bookmark & mmap directly in-place without duplicating multi-GB GGUFs!
+        if FileManager.default.isReadableFile(atPath: url.path),
+           let bmData = try? url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil) {
+            var savedMap = (UserDefaults.standard.dictionary(forKey: Self.externalBookmarksKey) as? [String: Data]) ?? [:]
+            if let old = native.scopedURLs[fname], old != url {
+                old.stopAccessingSecurityScopedResource()
+            }
+            if accessed {
+                native.scopedURLs[fname] = url
+            }
+            savedMap[fname] = bmData
+            UserDefaults.standard.set(savedMap, forKey: Self.externalBookmarksKey)
+            refreshModels()
+            statusLine = "Linked \(fname) · Zero-Copy mmap"
+            return
+        }
+
         defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-        let dst = documentsURL.appendingPathComponent(url.lastPathComponent)
+        let dst = documentsURL.appendingPathComponent(fname)
         do {
             if FileManager.default.fileExists(atPath: dst.path) {
                 try FileManager.default.removeItem(at: dst)
             }
             try FileManager.default.copyItem(at: url, to: dst)
             refreshModels()
-            statusLine = "Imported \(url.lastPathComponent)"
+            statusLine = "Imported \(fname)"
         } catch {
             statusLine = "Import failed: \(error.localizedDescription)"
         }
@@ -514,6 +643,7 @@ final class EngineManager: ObservableObject {
 
     func runInference(
         image: UIImage?,
+        images: [UIImage] = [],
         pixelBuffer: CVPixelBuffer? = nil,
         prompt: String,
         chatMessages: [(role: String, content: String)]? = nil,
@@ -553,26 +683,35 @@ final class EngineManager: ObservableObject {
         let holder = native
         statusLine = jsonSchema != nil ? "Extracting strict JSON..." : "Running on-device inference..."
 
-        // Convert UIImage to RGBA if no CVPixelBuffer supplied
-        var rgbaData: Data?
-        var imgW: UInt32 = 0
-        var imgH: UInt32 = 0
-        if pixelBuffer == nil, let ui = image, let cg = ui.cgImage {
-            let w = cg.width, h = cg.height
-            var buf = Data(count: w * h * 4)
-            buf.withUnsafeMutableBytes { raw in
-                if let ctx = CGContext(
-                    data: raw.baseAddress, width: w, height: h,
-                    bitsPerComponent: 8, bytesPerRow: w * 4,
-                    space: CGColorSpaceCreateDeviceRGB(),
-                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-                ) {
-                    ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+        // Pack 1..N UIImages into a single contiguous RGBA buffer if no CVPixelBuffer supplied
+        struct PackedRgbaMeta: Sendable {
+            let offset: Int
+            let width: UInt32
+            let height: UInt32
+        }
+        var packedRgba = Data()
+        var packedMeta: [PackedRgbaMeta] = []
+        let resolvedImages: [UIImage] = !images.isEmpty ? images : (image.map { [$0] } ?? [])
+        if pixelBuffer == nil && model.isMultimodal && !resolvedImages.isEmpty {
+            for ui in resolvedImages {
+                guard let cg = ui.cgImage else { continue }
+                let w = cg.width, h = cg.height
+                guard w > 0 && h > 0 else { continue }
+                var buf = Data(count: w * h * 4)
+                buf.withUnsafeMutableBytes { raw in
+                    if let ctx = CGContext(
+                        data: raw.baseAddress, width: w, height: h,
+                        bitsPerComponent: 8, bytesPerRow: w * 4,
+                        space: CGColorSpaceCreateDeviceRGB(),
+                        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                    ) {
+                        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+                    }
                 }
+                let off = packedRgba.count
+                packedRgba.append(buf)
+                packedMeta.append(PackedRgbaMeta(offset: off, width: UInt32(w), height: UInt32(h)))
             }
-            rgbaData = buf
-            imgW = UInt32(w)
-            imgH = UInt32(h)
         }
 
         final class StreamBox: @unchecked Sendable {
@@ -598,8 +737,8 @@ final class EngineManager: ObservableObject {
         }
         let box = StreamBox(self, streamToUI, Int(maxTokens) + 16, onTokenStream)
         let pbBox = PixelBufBox(pixelBuffer)
-        let rgbaCopy = rgbaData
-        let wCopy = imgW, hCopy = imgH
+        let rgbaBlob = packedRgba
+        let metaList = packedMeta
 
         let result: (String, RunTelemetry, prt_status_t) = await withCheckedContinuation { cont in
             worker.async {
@@ -607,7 +746,7 @@ final class EngineManager: ObservableObject {
                     cont.resume(returning: ("", RunTelemetry(), PRT_ERR_INTERNAL))
                     return
                 }
-                let hasImageInput = (pbBox.buf != nil) || (rgbaCopy != nil && wCopy > 0 && hCopy > 0)
+                let hasImageInput = (pbBox.buf != nil) || !metaList.isEmpty
                 let effectivePrompt: String
                 if let msgs = explicitMessages, !msgs.isEmpty {
                     var adjusted = msgs
@@ -690,15 +829,21 @@ final class EngineManager: ObservableObject {
                 }
                 let ud = Unmanaged.passUnretained(box).toOpaque()
 
-                let invokeWithView: (UnsafePointer<prt_image_view_t>?) -> prt_status_t = { imgPtr in
+                let invokeWithViews: (UnsafePointer<prt_image_view_t>?, Int) -> prt_status_t = { imgsPtr, imgCount in
                     effectivePrompt.withCString { pC in
                         if let schema = jsonSchema {
                             return schema.withCString { sC in
                                 opts.json_schema = sC
-                                return prt_session_generate(sess, pC, imgPtr, &opts, cb, ud, &outBuf, outBuf.count, &outLen, &cMet)
+                                if imgCount > 1 {
+                                    return prt_session_generate_images(sess, pC, imgsPtr, imgCount, &opts, cb, ud, &outBuf, outBuf.count, &outLen, &cMet)
+                                }
+                                return prt_session_generate(sess, pC, imgsPtr, &opts, cb, ud, &outBuf, outBuf.count, &outLen, &cMet)
                             }
                         } else {
-                            return prt_session_generate(sess, pC, imgPtr, &opts, cb, ud, &outBuf, outBuf.count, &outLen, &cMet)
+                            if imgCount > 1 {
+                                return prt_session_generate_images(sess, pC, imgsPtr, imgCount, &opts, cb, ud, &outBuf, outBuf.count, &outLen, &cMet)
+                            }
+                            return prt_session_generate(sess, pC, imgsPtr, &opts, cb, ud, &outBuf, outBuf.count, &outLen, &cMet)
                         }
                     }
                 }
@@ -709,19 +854,29 @@ final class EngineManager: ObservableObject {
                     view.width = UInt32(CVPixelBufferGetWidth(pb))
                     view.height = UInt32(CVPixelBufferGetHeight(pb))
                     view.platform_native_handle = Unmanaged.passUnretained(pb).toOpaque()
-                    st = withUnsafePointer(to: &view) { invokeWithView($0) }
-                } else if let rgba = rgbaCopy, wCopy > 0, hCopy > 0 {
-                    st = rgba.withUnsafeBytes { raw in
-                        var view = prt_image_view_t()
-                        view.format = PRT_PIXEL_RGBA8888
-                        view.width = wCopy
-                        view.height = hCopy
-                        view.stride_bytes = wCopy * 4
-                        view.plane0_data = raw.bindMemory(to: UInt8.self).baseAddress
-                        return withUnsafePointer(to: &view) { invokeWithView($0) }
+                    st = withUnsafePointer(to: &view) { invokeWithViews($0, 1) }
+                } else if !metaList.isEmpty {
+                    st = rgbaBlob.withUnsafeBytes { raw in
+                        guard let base = raw.bindMemory(to: UInt8.self).baseAddress else {
+                            return invokeWithViews(nil, 0)
+                        }
+                        var views: [prt_image_view_t] = []
+                        views.reserveCapacity(metaList.count)
+                        for m in metaList {
+                            var v = prt_image_view_t()
+                            v.format = PRT_PIXEL_RGBA8888
+                            v.width = m.width
+                            v.height = m.height
+                            v.stride_bytes = m.width * 4
+                            v.plane0_data = base.advanced(by: m.offset)
+                            views.append(v)
+                        }
+                        return views.withUnsafeBufferPointer { vBuf in
+                            invokeWithViews(vBuf.baseAddress, vBuf.count)
+                        }
                     }
                 } else {
-                    st = invokeWithView(nil)
+                    st = invokeWithViews(nil, 0)
                 }
 
                 var memSt = prt_memory_stats_t()

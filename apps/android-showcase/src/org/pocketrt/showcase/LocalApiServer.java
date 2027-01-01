@@ -1,5 +1,9 @@
 package org.pocketrt.showcase;
 
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.util.Base64;
+
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -68,6 +72,7 @@ public final class LocalApiServer {
         CompletionResult runChatCompletion(
                 String[] roles,
                 String[] contents,
+                Bitmap[] images,
                 int maxTokens,
                 float temperature,
                 int topK,
@@ -205,7 +210,7 @@ public final class LocalApiServer {
                     try { contentLen = Integer.parseInt(lines[i].substring(15).trim()); } catch (Throwable ignored) {}
                 }
             }
-            if (contentLen > 2_097_152) {
+            if (contentLen > 16_777_216) {
                 writeJson(out, "413 Payload Too Large", "{\"error\":\"Body too large\"}");
                 return;
             }
@@ -265,9 +270,11 @@ public final class LocalApiServer {
                         : (float) req.optDouble("repeat_penalty", 1.10);
                 List<String> roleList = new ArrayList<>();
                 List<String> contentList = new ArrayList<>();
-                extractOpenAiMessages(msgs, roleList, contentList);
+                List<Bitmap> imageList = new ArrayList<>();
+                extractOpenAiMessages(msgs, roleList, contentList, imageList);
                 String[] roles = roleList.toArray(new String[0]);
                 String[] contents = contentList.toArray(new String[0]);
+                Bitmap[] images = imageList.isEmpty() ? null : imageList.toArray(new Bitmap[0]);
                 String reqId = "chatcmpl-" + UUID.randomUUID().toString().substring(0, 8);
                 long created = System.currentTimeMillis() / 1000L;
                 String modelName = delegate.getActiveModelName();
@@ -278,7 +285,7 @@ public final class LocalApiServer {
                     out.write(sseHdr.getBytes(StandardCharsets.UTF_8));
                     out.flush();
                     CompletionResult res = delegate.runChatCompletion(
-                            roles, contents, maxTok, temp, topK, topP, minP, repPen, piece -> {
+                            roles, contents, images, maxTok, temp, topK, topP, minP, repPen, piece -> {
                         try {
                             JSONObject delta = new JSONObject().put("content", piece);
                             JSONObject ch = new JSONObject().put("index", 0).put("delta", delta).put("finish_reason", JSONObject.NULL);
@@ -303,7 +310,7 @@ public final class LocalApiServer {
                     delegate.onServerStateChanged(true, endpointUrl, cnt, lastStatus);
                 } else {
                     CompletionResult res = delegate.runChatCompletion(
-                            roles, contents, maxTok, temp, topK, topP, minP, repPen, null);
+                            roles, contents, images, maxTok, temp, topK, topP, minP, repPen, null);
                     if (res.error != null) {
                         writeJson(out, "503 Service Unavailable", new JSONObject().put("error", res.error).toString());
                         lastStatus = res.error;
@@ -401,7 +408,30 @@ public final class LocalApiServer {
         out.flush();
     }
 
-    private void extractOpenAiMessages(JSONArray msgs, List<String> outRoles, List<String> outContents) {
+    private static Bitmap decodeDataUrlBitmap(String rawUrl) {
+        if (rawUrl == null) return null;
+        String s = rawUrl.trim();
+        if (!s.toLowerCase(Locale.US).startsWith("data:image/")) return null;
+        int comma = s.indexOf(',');
+        if (comma < 0 || comma + 1 >= s.length()) return null;
+        try {
+            byte[] decoded = Base64.decode(s.substring(comma + 1), Base64.DEFAULT);
+            BitmapFactory.Options opts = new BitmapFactory.Options();
+            opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
+            Bitmap bmp = BitmapFactory.decodeByteArray(decoded, 0, decoded.length, opts);
+            if (bmp == null) return null;
+            return bmp.getConfig() == Bitmap.Config.ARGB_8888 ? bmp : bmp.copy(Bitmap.Config.ARGB_8888, false);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private void extractOpenAiMessages(
+            JSONArray msgs,
+            List<String> outRoles,
+            List<String> outContents,
+            List<Bitmap> outImages
+    ) {
         for (int i = 0; i < msgs.length(); ++i) {
             JSONObject m = msgs.optJSONObject(i);
             if (m == null) continue;
@@ -415,9 +445,25 @@ public final class LocalApiServer {
                 StringBuilder sb = new StringBuilder();
                 for (int k = 0; k < parts.length(); ++k) {
                     JSONObject part = parts.optJSONObject(k);
-                    if (part != null && "text".equals(part.optString("type"))) {
+                    if (part == null) continue;
+                    String ptype = part.optString("type", "");
+                    if ("text".equals(ptype)) {
                         if (sb.length() > 0) sb.append('\n');
                         sb.append(part.optString("text", ""));
+                    } else if ("image_url".equals(ptype)) {
+                        String urlStr = null;
+                        Object iu = part.opt("image_url");
+                        if (iu instanceof JSONObject) {
+                            urlStr = ((JSONObject) iu).optString("url", null);
+                        } else if (iu instanceof String) {
+                            urlStr = (String) iu;
+                        }
+                        Bitmap bmp = decodeDataUrlBitmap(urlStr);
+                        if (bmp != null) {
+                            outImages.add(bmp);
+                            if (sb.length() > 0) sb.append('\n');
+                            sb.append("<image>");
+                        }
                     }
                 }
                 content = sb.toString();

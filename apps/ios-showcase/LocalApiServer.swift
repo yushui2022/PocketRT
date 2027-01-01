@@ -1,5 +1,6 @@
 import Foundation
 import Network
+import UIKit
 
 /// Opt-in on-device OpenAI-compatible HTTP server (GET /health, GET /v1/models, POST /v1/chat/completions
 /// with both JSON and SSE streaming) built purely with Apple Network.framework in the Showcase app layer.
@@ -91,7 +92,7 @@ final class LocalApiServer: ObservableObject {
             if err != nil { conn.cancel(); return }
             var acc = buffer
             if let data { acc.append(data) }
-            if acc.count > 2_097_152 {
+            if acc.count > 16_777_216 {
                 self.sendJSON(conn: conn, status: "413 Payload Too Large", body: "{\"error\":\"Body too large\"}")
                 return
             }
@@ -169,7 +170,9 @@ final class LocalApiServer: ObservableObject {
                 let topP = (obj["top_p"] as? NSNumber)?.floatValue
                 let minP = (obj["min_p"] as? NSNumber)?.floatValue
                 let repPen = ((obj["repetition_penalty"] as? NSNumber) ?? (obj["repeat_penalty"] as? NSNumber))?.floatValue
-                let chatMsgs = Self.parseOpenAIMessages(msgs)
+                let parsed = Self.parseOpenAIMessages(msgs)
+                let chatMsgs = parsed.messages
+                let apiImages = parsed.images
                 let fallbackPrompt = chatMsgs.last?.content ?? ""
                 let reqId = "chatcmpl-\(UUID().uuidString.prefix(8))"
                 let created = Int(Date().timeIntervalSince1970)
@@ -179,14 +182,15 @@ final class LocalApiServer: ObservableObject {
                     let sseHdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
                     conn.send(content: Data(sseHdr.utf8), completion: .idempotent)
                     let res = await eng.runInference(
-                        image: nil,
+                        image: apiImages.first,
+                        images: apiImages,
                         prompt: fallbackPrompt,
                         chatMessages: chatMsgs,
                         jsonSchema: nil,
                         maxTokens: maxTok,
                         streamToUI: false,
                         continueConversation: false,
-                        allowPrefixReuse: true,
+                        allowPrefixReuse: apiImages.isEmpty,
                         temperatureOverride: temp,
                         topKOverride: topK,
                         topPOverride: topP,
@@ -202,14 +206,15 @@ final class LocalApiServer: ObservableObject {
                     self.sendRawAndClose(conn: conn, data: Data(done.utf8))
                 } else {
                     let res = await eng.runInference(
-                        image: nil,
+                        image: apiImages.first,
+                        images: apiImages,
                         prompt: fallbackPrompt,
                         chatMessages: chatMsgs,
                         jsonSchema: nil,
                         maxTokens: maxTok,
                         streamToUI: false,
                         continueConversation: false,
-                        allowPrefixReuse: true,
+                        allowPrefixReuse: apiImages.isEmpty,
                         temperatureOverride: temp,
                         topKOverride: topK,
                         topPOverride: topP,
@@ -306,26 +311,50 @@ final class LocalApiServer: ObservableObject {
         return 0
     }
 
-    private nonisolated static func parseOpenAIMessages(_ messages: [[String: Any]]) -> [(role: String, content: String)] {
+    private nonisolated static func decodeDataURLImage(_ rawURL: String) -> UIImage? {
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.lowercased().hasPrefix("data:image/"),
+              let comma = trimmed.firstIndex(of: ",") else { return nil }
+        let b64 = String(trimmed[trimmed.index(after: comma)...])
+        guard let data = Data(base64Encoded: b64, options: .ignoreUnknownCharacters) else { return nil }
+        return UIImage(data: data)
+    }
+
+    private nonisolated static func parseOpenAIMessages(
+        _ messages: [[String: Any]]
+    ) -> (messages: [(role: String, content: String)], images: [UIImage]) {
         var out: [(role: String, content: String)] = []
+        var images: [UIImage] = []
         out.reserveCapacity(messages.count)
         for m in messages {
             let role = (m["role"] as? String) ?? "user"
             if let s = m["content"] as? String {
                 out.append((role: role, content: s))
             } else if let parts = m["content"] as? [[String: Any]] {
-                let textParts = parts.compactMap { part -> String? in
-                    if (part["type"] as? String) == "text" {
-                        return part["text"] as? String
+                var segments: [String] = []
+                for part in parts {
+                    let ptype = (part["type"] as? String) ?? ""
+                    if ptype == "text", let t = part["text"] as? String {
+                        segments.append(t)
+                    } else if ptype == "image_url" {
+                        let urlStr: String?
+                        if let dict = part["image_url"] as? [String: Any] {
+                            urlStr = dict["url"] as? String
+                        } else {
+                            urlStr = part["image_url"] as? String
+                        }
+                        if let u = urlStr, let img = decodeDataURLImage(u) {
+                            images.append(img)
+                            segments.append("<image>")
+                        }
                     }
-                    return nil
                 }
-                out.append((role: role, content: textParts.joined(separator: "\n")))
+                out.append((role: role, content: segments.joined(separator: "\n")))
             } else {
                 out.append((role: role, content: ""))
             }
         }
-        return out
+        return (out, images)
     }
 
     private nonisolated static func jsonEscape(_ s: String) -> String {
