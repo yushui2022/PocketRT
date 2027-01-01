@@ -319,6 +319,7 @@ prt_status_t GGUFModelFile::open_mmap(const char* path) {
             case TensorType::Q6_K:
             case TensorType::IQ4_NL:
             case TensorType::IQ4_XS:
+            case TensorType::I8:
                 break;
             default:
                 close();

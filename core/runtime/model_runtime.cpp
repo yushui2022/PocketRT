@@ -479,6 +479,7 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
             gl[l].ffn_up_exps        = ref(lw.ffn_up_exps);
             gl[l].ffn_gate_up_exps   = ref(lw.ffn_gate_up_exps);
             gl[l].ffn_down_exps      = ref(lw.ffn_down_exps);
+            gl[l].moe_expert_stride  = lw.moe_expert_stride;
             gl[l].ffn_gate_inp_shexp = ref(lw.ffn_gate_inp_shexp);
             gl[l].ffn_gate_shexp     = ref(lw.ffn_gate_shexp);
             gl[l].ffn_up_shexp       = ref(lw.ffn_up_shexp);
@@ -594,6 +595,7 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
             gd.mtp_layer.ffn_up_exps         = ref(ml.ffn_up_exps);
             gd.mtp_layer.ffn_gate_up_exps    = ref(ml.ffn_gate_up_exps);
             gd.mtp_layer.ffn_down_exps       = ref(ml.ffn_down_exps);
+            gd.mtp_layer.moe_expert_stride   = ml.moe_expert_stride;
             gd.mtp_layer.ffn_gate_inp_shexp  = ref(ml.ffn_gate_inp_shexp);
             gd.mtp_layer.ffn_gate_shexp      = ref(ml.ffn_gate_shexp);
             gd.mtp_layer.ffn_up_shexp        = ref(ml.ffn_up_shexp);

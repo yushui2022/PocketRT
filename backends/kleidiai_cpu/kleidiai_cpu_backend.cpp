@@ -240,6 +240,11 @@ inline void dequantize_row_any(TensorType w_type, const uint8_t* src, float* dst
         case TensorType::Q6_K:   dequantize_row_q6_K(reinterpret_cast<const BlockQ6_K*>(src), dst, in_dim); break;
         case TensorType::IQ4_NL: dequantize_row_iq4_nl(reinterpret_cast<const BlockIQ4_NL*>(src), dst, in_dim); break;
         case TensorType::IQ4_XS: dequantize_row_iq4_xs(reinterpret_cast<const BlockIQ4_XS*>(src), dst, in_dim); break;
+        case TensorType::I8: {
+            const auto* s8 = reinterpret_cast<const int8_t*>(src);
+            for (uint32_t i = 0; i < in_dim; ++i) dst[i] = static_cast<float>(s8[i]);
+            break;
+        }
         case TensorType::F32:    std::memcpy(dst, src, in_dim * sizeof(float)); break;
     }
 }

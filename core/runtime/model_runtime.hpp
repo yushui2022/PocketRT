@@ -219,6 +219,7 @@ struct LLMLayerWeights {
     const TensorView* ffn_up_exps = nullptr;        // [n_embd, expert_ffn, n_experts]
     const TensorView* ffn_gate_up_exps = nullptr;   // optional merged [n_embd, 2*expert_ffn, n_experts]
     const TensorView* ffn_down_exps = nullptr;      // [expert_ffn, n_embd, n_experts]
+    size_t moe_expert_stride = 0;                   // >0 for zero-copy `les.moe.layout` expert-major packed carriers
     const TensorView* ffn_gate_inp_shexp = nullptr; // [n_embd]
     const TensorView* ffn_gate_shexp = nullptr;     // [n_embd, shared_ffn]
     const TensorView* ffn_up_shexp = nullptr;       // [n_embd, shared_ffn]
@@ -484,6 +485,7 @@ private:
     );
     prt_status_t bind_qwen35_hybrid_layers(const std::string& arch_prefix, bool is_moe);
     prt_status_t bind_qwen4_moe_layers();
+    prt_status_t bind_les_moe_packed_layers();
     prt_status_t bind_lfm2_hybrid_layers();
     prt_status_t bind_lastkv_metadata_and_adapters(const std::string& arch_prefix);
     prt_status_t bind_external_mmproj();

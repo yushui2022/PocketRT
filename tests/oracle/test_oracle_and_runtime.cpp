@@ -5214,7 +5214,7 @@ void test_moe_grouped_prefill_and_async_les_oracle() {
 
 // ── 27. MFlashKV Compact QSA Indexer (-90% RAM, >512 Ring Wrap) & Quest Page Bounding-Box Sparsity ──
 void test_mflashkv_compact_qsa_and_quest_oracle() {
-    std::printf("\n[Suite 27/27] MFlashKV Compact QSA (512-Ring + FP16 Pool, -90%% RAM) & Quest Page Bounding-Box Sparsity...\n");
+    std::printf("\n[Suite 27/28] MFlashKV Compact QSA (512-Ring + FP16 Pool, -90%% RAM) & Quest Page Bounding-Box Sparsity...\n");
 
     // 27A-1. Verify 128K Qwen4 QSA virtual/physical footprint collapse: 839 MB -> ~86.5 MB (and ~8.65 MB under LastKV!)
     {
@@ -5504,6 +5504,321 @@ void test_mflashkv_compact_qsa_and_quest_oracle() {
     }
 }
 
+// ── 28. Zero-Loss 16KB Page-Aligned MoE GGUF Repack & OpenBMB `les.moe.layout` v1 (`LCO-*`) Zero-Copy Loader ──
+void test_moe_16kb_repack_and_les_lco_loader_oracle() {
+    std::printf("\n[Suite 28/28] 16KB Page-Aligned MoE Repack & OpenBMB les.moe.layout v1 (LCO-*) Zero-Copy Loader...\n");
+
+    const std::string p_raw    = get_tmp_path("pocketrt_moe_raw32_s28.gguf");
+    const std::string p_std16k = get_tmp_path("pocketrt_moe_std16k_s28.gguf");
+    const std::string p_lco    = get_tmp_path("pocketrt_moe_les_lco_s28.gguf");
+    const std::string p_badcap = get_tmp_path("pocketrt_moe_badcap_s28.gguf");
+    const std::string p_badver = get_tmp_path("pocketrt_moe_badver_s28.gguf");
+    const std::string p_badstr = get_tmp_path("pocketrt_moe_badstr_s28.gguf");
+
+    std::vector<std::string> vocab = {"<pad>", "<bos>", "<eos>"};
+    for (int c = 32; c < 127; ++c) vocab.emplace_back(1, static_cast<char>(c));
+    while (vocab.size() < 128) vocab.push_back("m" + std::to_string(vocab.size()));
+
+    // h=256, e_ffn=256 lets Layer 0 exercise mixed K-quants (`Q2_K` gate/up + `Q3_K` down)
+    // while Layer 1 exercises mixed legacy quants (`Q4_0` gate/up + `Q4_1` down)!
+    const uint32_t h = 256, hd = 64, nh = 4, nkv = 2;
+    const uint32_t Sk = 32, Sv = 32, Hk = 2, Hv = 4, Kc = 4;
+    const uint32_t conv_ch = 2u * Hk * Sk + Hv * Sv, v_dim = Hv * Sv;
+    const uint32_t n_exp = 8, top_k = 2, e_ffn = 256, s_ffn = 64;
+
+    // Pre-quantize identical expert slices once so all 3 GGUF variants contain the exact same bytes
+    std::vector<BlockQ2_K> l0_g(size_t(n_exp) * e_ffn * (h / QK_K));
+    std::vector<BlockQ2_K> l0_u(size_t(n_exp) * e_ffn * (h / QK_K));
+    std::vector<BlockQ3_K> l0_d(size_t(n_exp) * h     * (e_ffn / QK_K));
+    {
+        auto fg = make_det_floats(size_t(n_exp) * e_ffn * h, 0.08f, 4801);
+        auto fu = make_det_floats(size_t(n_exp) * e_ffn * h, 0.08f, 4802);
+        auto fd = make_det_floats(size_t(n_exp) * h * e_ffn, 0.08f, 4803);
+        for (size_t r = 0; r < size_t(n_exp) * e_ffn; ++r) {
+            quantize_row_q2_K(fg.data() + r * h, l0_g.data() + r * (h / QK_K), h);
+            quantize_row_q2_K(fu.data() + r * h, l0_u.data() + r * (h / QK_K), h);
+        }
+        for (size_t r = 0; r < size_t(n_exp) * h; ++r) {
+            quantize_row_q3_K(fd.data() + r * e_ffn, l0_d.data() + r * (e_ffn / QK_K), e_ffn);
+        }
+    }
+
+    std::vector<BlockQ4_0> l1_g(size_t(n_exp) * e_ffn * (h / QK4_0));
+    std::vector<BlockQ4_0> l1_u(size_t(n_exp) * e_ffn * (h / QK4_0));
+    std::vector<BlockQ4_1> l1_d(size_t(n_exp) * h     * (e_ffn / QK4_1));
+    {
+        auto fg = make_det_floats(size_t(n_exp) * e_ffn * h, 0.07f, 4811);
+        auto fu = make_det_floats(size_t(n_exp) * e_ffn * h, 0.07f, 4812);
+        auto fd = make_det_floats(size_t(n_exp) * h * e_ffn, 0.07f, 4813);
+        for (size_t r = 0; r < size_t(n_exp) * e_ffn; ++r) {
+            quantize_row_q4_0(fg.data() + r * h, l1_g.data() + r * (h / QK4_0), h);
+            quantize_row_q4_0(fu.data() + r * h, l1_u.data() + r * (h / QK4_0), h);
+        }
+        for (size_t r = 0; r < size_t(n_exp) * h; ++r) {
+            quantize_row_q4_1(fd.data() + r * e_ffn, l1_d.data() + r * (e_ffn / QK4_1), e_ffn);
+        }
+    }
+
+    // mode: 0 = raw 32B split, 1 = 16KB resident-first merged gate_up, 2 = 16KB LES v1 LCO-* packed,
+    //       3 = unknown les.moe.requires, 4 = bad les.moe.version=99, 5 = corrupt expert_stride mismatch
+    auto write_variant = [&](const std::string& path, int mode) {
+        GGUFBuilder b;
+        const uint32_t align = (mode == 0) ? 32u : 16384u;
+        b.add_u32("general.alignment", align);
+        b.add_string("general.architecture", "qwen35moe");
+        b.add_string("tokenizer.ggml.model", "spm");
+        b.add_string_array("tokenizer.ggml.tokens", vocab);
+        b.add_u32("qwen35moe.context_length", 512);
+        b.add_u32("qwen35moe.embedding_length", h);
+        b.add_u32("qwen35moe.block_count", 2);
+        b.add_u32("qwen35moe.attention.head_count", nh);
+        b.add_u32("qwen35moe.attention.head_count_kv", nkv);
+        b.add_u32("qwen35moe.attention.key_length", hd);
+        b.add_u32("qwen35moe.rope.dimension_count", 32);
+        b.add_f32("qwen35moe.attention.layer_norm_rms_epsilon", 1e-6f);
+        b.add_f32("qwen35moe.rope.freq_base", 1000000.0f);
+        b.add_u32("qwen35moe.full_attention_interval", 2);
+        b.add_u32("qwen35moe.ssm.conv_kernel", Kc);
+        b.add_u32("qwen35moe.ssm.state_size", Sk);
+        b.add_u32("qwen35moe.ssm.group_count", Hk);
+        b.add_u32("qwen35moe.ssm.time_step_rank", Hv);
+        b.add_u32("qwen35moe.ssm.inner_size", v_dim);
+        b.add_u32("qwen35moe.expert_count", n_exp);
+        b.add_u32("qwen35moe.expert_used_count", top_k);
+        b.add_u32("qwen35moe.expert_feed_forward_length", e_ffn);
+        b.add_u32("qwen35moe.expert_shared_feed_forward_length", s_ffn);
+
+        auto add_f32_vec = [&](const std::string& name, std::vector<uint64_t> dims, float val) {
+            size_t n = 1;
+            for (uint64_t d : dims) n *= size_t(d);
+            std::vector<float> v(n, val);
+            b.add_tensor(name, TensorType::F32, dims, v.data(), v.size() * sizeof(float));
+        };
+        auto add_f32_det = [&](const std::string& name, std::vector<uint64_t> dims, float sc, int seed) {
+            size_t n = 1;
+            for (uint64_t d : dims) n *= size_t(d);
+            auto v = make_det_floats(n, sc, seed);
+            b.add_tensor(name, TensorType::F32, dims, v.data(), v.size() * sizeof(float));
+        };
+        auto add_q4_2d = [&](const std::string& name, uint32_t out_d, uint32_t in_d, float sc, int seed) {
+            auto f = make_det_floats(size_t(out_d) * in_d, sc, seed);
+            std::vector<BlockQ4_0> q(size_t(out_d) * (in_d / QK4_0));
+            for (uint32_t r = 0; r < out_d; ++r)
+                quantize_row_q4_0(f.data() + size_t(r) * in_d, q.data() + size_t(r) * (in_d / QK4_0), in_d);
+            b.add_tensor(name, TensorType::Q4_0, {in_d, out_d}, q.data(), q.size() * sizeof(BlockQ4_0));
+        };
+
+        // Resident hot tensors first!
+        add_q4_2d("token_embd.weight", uint32_t(vocab.size()), h, 0.10f, 4820);
+        add_f32_vec("output_norm.weight", {h}, 1.0f);
+        add_q4_2d("output.weight", uint32_t(vocab.size()), h, 0.25f, 4821);
+
+        for (uint32_t l = 0; l < 2; ++l) {
+            const std::string pre = "blk." + std::to_string(l) + ".";
+            add_f32_vec(pre + "attn_norm.weight", {h}, 1.0f);
+            add_f32_vec(pre + "post_attention_norm.weight", {h}, 1.0f);
+            add_f32_det(pre + "ffn_gate_inp.weight", {h, n_exp}, 0.18f, 4830 + int(l) * 10);
+            add_f32_det(pre + "ffn_gate_inp_shexp.weight", {h}, 0.10f, 4831 + int(l) * 10);
+            add_q4_2d(pre + "ffn_gate_shexp.weight", s_ffn, h, 0.05f, 4832 + int(l) * 10);
+            add_q4_2d(pre + "ffn_up_shexp.weight",   s_ffn, h, 0.05f, 4833 + int(l) * 10);
+            add_q4_2d(pre + "ffn_down_shexp.weight", h, s_ffn, 0.05f, 4834 + int(l) * 10);
+            if (l == 0) {
+                add_q4_2d(pre + "attn_qkv.weight", conv_ch, h, 0.05f, 4840);
+                add_q4_2d(pre + "attn_gate.weight", v_dim, h, 0.05f, 4841);
+                add_f32_det(pre + "ssm_alpha.weight", {h, Hv}, 0.05f, 4842);
+                add_f32_det(pre + "ssm_beta.weight",  {h, Hv}, 0.05f, 4843);
+                add_f32_vec(pre + "ssm_a", {Hv}, -0.30f);
+                add_f32_vec(pre + "ssm_dt.bias", {Hv}, 0.10f);
+                add_f32_det(pre + "ssm_conv1d.weight", {Kc, conv_ch}, 0.15f, 4844);
+                add_f32_vec(pre + "ssm_norm.weight", {Sv}, 1.0f);
+                add_q4_2d(pre + "ssm_out.weight", h, v_dim, 0.05f, 4845);
+            } else {
+                add_q4_2d(pre + "attn_q.weight", 2u * nh * hd, h, 0.06f, 4850);
+                add_q4_2d(pre + "attn_k.weight", nkv * hd, h, 0.06f, 4851);
+                add_q4_2d(pre + "attn_v.weight", nkv * hd, h, 0.06f, 4852);
+                add_f32_vec(pre + "attn_q_norm.weight", {hd}, 1.0f);
+                add_f32_vec(pre + "attn_k_norm.weight", {hd}, 1.0f);
+                add_q4_2d(pre + "attn_output.weight", h, nh * hd, 0.06f, 4853);
+            }
+        }
+
+        if (mode == 0) {
+            b.add_tensor("blk.0.ffn_gate_exps.weight", TensorType::Q2_K, {h, e_ffn, n_exp}, l0_g.data(), l0_g.size() * sizeof(BlockQ2_K));
+            b.add_tensor("blk.0.ffn_up_exps.weight",   TensorType::Q2_K, {h, e_ffn, n_exp}, l0_u.data(), l0_u.size() * sizeof(BlockQ2_K));
+            b.add_tensor("blk.0.ffn_down_exps.weight", TensorType::Q3_K, {e_ffn, h, n_exp}, l0_d.data(), l0_d.size() * sizeof(BlockQ3_K));
+            b.add_tensor("blk.1.ffn_gate_exps.weight", TensorType::Q4_0, {h, e_ffn, n_exp}, l1_g.data(), l1_g.size() * sizeof(BlockQ4_0));
+            b.add_tensor("blk.1.ffn_up_exps.weight",   TensorType::Q4_0, {h, e_ffn, n_exp}, l1_u.data(), l1_u.size() * sizeof(BlockQ4_0));
+            b.add_tensor("blk.1.ffn_down_exps.weight", TensorType::Q4_1, {e_ffn, h, n_exp}, l1_d.data(), l1_d.size() * sizeof(BlockQ4_1));
+        } else if (mode == 1) {
+            // Interleave [gate_e | up_e] per expert into standard `ffn_gate_up_exps.weight`
+            const size_t l0_gb = e_ffn * (h / QK_K) * sizeof(BlockQ2_K);
+            std::vector<uint8_t> l0_gu(n_exp * 2 * l0_gb);
+            for (uint32_t e = 0; e < n_exp; ++e) {
+                std::memcpy(l0_gu.data() + e * 2 * l0_gb,         reinterpret_cast<const uint8_t*>(l0_g.data()) + e * l0_gb, l0_gb);
+                std::memcpy(l0_gu.data() + e * 2 * l0_gb + l0_gb, reinterpret_cast<const uint8_t*>(l0_u.data()) + e * l0_gb, l0_gb);
+            }
+            const size_t l1_gb = e_ffn * (h / QK4_0) * sizeof(BlockQ4_0);
+            std::vector<uint8_t> l1_gu(n_exp * 2 * l1_gb);
+            for (uint32_t e = 0; e < n_exp; ++e) {
+                std::memcpy(l1_gu.data() + e * 2 * l1_gb,         reinterpret_cast<const uint8_t*>(l1_g.data()) + e * l1_gb, l1_gb);
+                std::memcpy(l1_gu.data() + e * 2 * l1_gb + l1_gb, reinterpret_cast<const uint8_t*>(l1_u.data()) + e * l1_gb, l1_gb);
+            }
+            b.add_tensor("blk.0.ffn_gate_up_exps.weight", TensorType::Q2_K, {h, 2u * e_ffn, n_exp}, l0_gu.data(), l0_gu.size());
+            b.add_tensor("blk.0.ffn_down_exps.weight",    TensorType::Q3_K, {e_ffn, h, n_exp},      l0_d.data(),  l0_d.size() * sizeof(BlockQ3_K));
+            b.add_tensor("blk.1.ffn_gate_up_exps.weight", TensorType::Q4_0, {h, 2u * e_ffn, n_exp}, l1_gu.data(), l1_gu.size());
+            b.add_tensor("blk.1.ffn_down_exps.weight",    TensorType::Q4_1, {e_ffn, h, n_exp},      l1_d.data(),  l1_d.size() * sizeof(BlockQ4_1));
+        } else {
+            // OpenBMB `les.moe.layout` v1 (`LCO-*`): single `TensorType::I8` carrier packing `[gate_e | up_e | down_e]`
+            const size_t l0_gb = e_ffn * (h / QK_K) * sizeof(BlockQ2_K);
+            const size_t l0_db = h * (e_ffn / QK_K) * sizeof(BlockQ3_K);
+            const size_t l0_st = 2 * l0_gb + l0_db;
+            std::vector<uint8_t> l0_pk(n_exp * l0_st);
+            for (uint32_t e = 0; e < n_exp; ++e) {
+                uint8_t* dst = l0_pk.data() + e * l0_st;
+                std::memcpy(dst,             reinterpret_cast<const uint8_t*>(l0_g.data()) + e * l0_gb, l0_gb);
+                std::memcpy(dst + l0_gb,     reinterpret_cast<const uint8_t*>(l0_u.data()) + e * l0_gb, l0_gb);
+                std::memcpy(dst + 2 * l0_gb, reinterpret_cast<const uint8_t*>(l0_d.data()) + e * l0_db, l0_db);
+            }
+
+            const size_t l1_gb = e_ffn * (h / QK4_0) * sizeof(BlockQ4_0);
+            const size_t l1_db = h * (e_ffn / QK4_1) * sizeof(BlockQ4_1);
+            const size_t l1_st = 2 * l1_gb + l1_db;
+            std::vector<uint8_t> l1_pk(n_exp * l1_st);
+            for (uint32_t e = 0; e < n_exp; ++e) {
+                uint8_t* dst = l1_pk.data() + e * l1_st;
+                std::memcpy(dst,             reinterpret_cast<const uint8_t*>(l1_g.data()) + e * l1_gb, l1_gb);
+                std::memcpy(dst + l1_gb,     reinterpret_cast<const uint8_t*>(l1_u.data()) + e * l1_gb, l1_gb);
+                std::memcpy(dst + 2 * l1_gb, reinterpret_cast<const uint8_t*>(l1_d.data()) + e * l1_db, l1_db);
+            }
+
+            b.add_u32("les.moe.version", (mode == 4) ? 99u : 1u);
+            if (mode == 3) {
+                b.add_string_array("les.moe.requires", {"moe.expert_major_packed_v1", "moe.future_v99"});
+            } else {
+                b.add_string_array("les.moe.requires", {"moe.expert_major_packed_v1"});
+            }
+            const size_t json_l0_st = (mode == 5) ? (l0_st + 64u) : l0_st; // intentional mismatch for mode==5 hardening check
+            char layout_buf[2048];
+            std::snprintf(
+                layout_buf, sizeof(layout_buf),
+                "{\"les_version\":1,\"layout\":\"expert_major_packed\",\"alignment\":16384,"
+                "\"layers\":["
+                "{\"layer\":0,\"n_expert\":%u,\"n_expert_used\":%u,\"n_ff_exp\":%u,\"groups\":[{"
+                "\"expert_begin\":0,\"expert_count\":%u,\"expert_stride\":%zu,\"tensor_name\":\"blk.0.moe_exps_packed.weight\","
+                "\"tensors\":["
+                "{\"tensor_family\":\"ffn_gate_exps\",\"offset_in_expert\":0,\"bytes_per_expert\":%zu,\"type\":\"Q2_K\"},"
+                "{\"tensor_family\":\"ffn_up_exps\",\"offset_in_expert\":%zu,\"bytes_per_expert\":%zu,\"type\":\"Q2_K\"},"
+                "{\"tensor_family\":\"ffn_down_exps\",\"offset_in_expert\":%zu,\"bytes_per_expert\":%zu,\"type\":\"Q3_K\"}"
+                "]}]},"
+                "{\"layer\":1,\"n_expert\":%u,\"n_expert_used\":%u,\"n_ff_exp\":%u,\"groups\":[{"
+                "\"expert_begin\":0,\"expert_count\":%u,\"expert_stride\":%zu,\"tensor_name\":\"blk.1.moe_exps_packed.weight\","
+                "\"tensors\":["
+                "{\"tensor_family\":\"ffn_gate_exps\",\"offset_in_expert\":0,\"bytes_per_expert\":%zu,\"type\":\"Q4_0\"},"
+                "{\"tensor_family\":\"ffn_up_exps\",\"offset_in_expert\":%zu,\"bytes_per_expert\":%zu,\"type\":\"Q4_0\"},"
+                "{\"tensor_family\":\"ffn_down_exps\",\"offset_in_expert\":%zu,\"bytes_per_expert\":%zu,\"type\":\"Q4_1\"}"
+                "]}]}"
+                "]}",
+                n_exp, top_k, e_ffn, n_exp, json_l0_st, l0_gb, l0_gb, l0_gb, 2 * l0_gb, l0_db,
+                n_exp, top_k, e_ffn, n_exp, l1_st,      l1_gb, l1_gb, l1_gb, 2 * l1_gb, l1_db
+            );
+            b.add_string("les.moe.layout", layout_buf);
+            b.add_tensor("blk.0.moe_exps_packed.weight", TensorType::I8, {l0_st, 1, 1, n_exp}, l0_pk.data(), l0_pk.size());
+            b.add_tensor("blk.1.moe_exps_packed.weight", TensorType::I8, {l1_st, 1, 1, n_exp}, l1_pk.data(), l1_pk.size());
+        }
+        CHECK(b.write_to_file(path, align), "Failed to write Suite 28 GGUF mode=%d", mode);
+    };
+
+    write_variant(p_raw,    0);
+    write_variant(p_std16k, 1);
+    write_variant(p_lco,    2);
+    write_variant(p_badcap, 3);
+    write_variant(p_badver, 4);
+    write_variant(p_badstr, 5);
+
+    // 28A-1. Verify 16KB physical page alignment of every mmap'd tensor pointer in `p_std16k` & `p_lco`
+    for (const std::string& mp : {p_std16k, p_lco}) {
+        GGUFModelFile mf;
+        CHECK(mf.open_mmap(mp.c_str()) == PRT_OK, "open_mmap failed on %s", mp.c_str());
+        for (const char* tn : {"token_embd.weight", "output.weight", "blk.0.ffn_gate_inp.weight"}) {
+            const TensorView* tv = mf.find_tensor(tn);
+            CHECK(tv && (reinterpret_cast<uintptr_t>(tv->data) % 16384ULL) == 0ULL,
+                  "Tensor %s in %s not 16KB page-aligned!", tn, mp.c_str());
+        }
+    }
+
+    // 28A-2. Bit-exact output parity across Raw-32B, Std-16KB-Merged, and LCO-LES-v1 across Ref / NEON / Metal!
+    auto run_moe_model = [&](const std::string& mp, prt_backend_type_t bt) -> std::string {
+        prt_engine_config_t cfg = prt_default_engine_config();
+        cfg.backend = bt;
+        cfg.memory_tier = PRT_MEM_TIER_4GB_STRICT; // exercises MoeAsyncPrefetcher single-range [gate|up|down] madvise!
+        cfg.kv_quant = PRT_KV_QUANT_Q8_0;
+        cfg.max_context_tokens = 256;
+        prt_engine_t* e = nullptr;
+        prt_session_t* s = nullptr;
+        CHECK(prt_engine_create(mp.c_str(), &cfg, &e) == PRT_OK, "s28 engine create failed on %s", mp.c_str());
+        CHECK(prt_session_create(e, &s) == PRT_OK, "s28 session create failed");
+
+        prt_generation_options_t o = prt_default_generation_options();
+        o.max_new_tokens = 8;
+        o.temperature = 0.0f;
+        o.enable_speculative_decode = false;
+        char out[256] = {0};
+        DecodeAllocationTracker::reset_violations();
+        CHECK(prt_session_generate(s, "Zero-loss 16KB MoE GGUF repack & OpenBMB LCO-LES v1 zero-copy check!",
+                                   nullptr, &o, nullptr, nullptr, out, sizeof(out), nullptr, nullptr) == PRT_OK, "s28 generate");
+        CHECK(DecodeAllocationTracker::violation_count() == 0, "s28 decode allocs != 0");
+        prt_session_destroy(s);
+        prt_engine_destroy(e);
+        return std::string(out);
+    };
+
+    const std::string ref_raw = run_moe_model(p_raw,    PRT_BACKEND_CPU_REF);
+    const std::string ref_std = run_moe_model(p_std16k, PRT_BACKEND_CPU_REF);
+    const std::string ref_lco = run_moe_model(p_lco,    PRT_BACKEND_CPU_REF);
+    CHECK(!ref_raw.empty() && ref_raw == ref_std && ref_raw == ref_lco,
+          "CpuRef parity failed: raw=[%s] std16k=[%s] lco=[%s]", ref_raw.c_str(), ref_std.c_str(), ref_lco.c_str());
+
+    const std::string neon_raw = run_moe_model(p_raw,    PRT_BACKEND_KLEIDIAI_CPU);
+    const std::string neon_std = run_moe_model(p_std16k, PRT_BACKEND_KLEIDIAI_CPU);
+    const std::string neon_lco = run_moe_model(p_lco,    PRT_BACKEND_KLEIDIAI_CPU);
+    CHECK(neon_raw == neon_std && neon_raw == neon_lco && neon_raw == ref_raw,
+          "KleidiAI-NEON parity failed: raw=[%s] std16k=[%s] lco=[%s] ref=[%s]",
+          neon_raw.c_str(), neon_std.c_str(), neon_lco.c_str(), ref_raw.c_str());
+
+#if defined(__APPLE__)
+    const std::string mtl_raw = run_moe_model(p_raw,    PRT_BACKEND_METAL);
+    const std::string mtl_std = run_moe_model(p_std16k, PRT_BACKEND_METAL);
+    const std::string mtl_lco = run_moe_model(p_lco,    PRT_BACKEND_METAL);
+    CHECK(mtl_raw == mtl_std && mtl_raw == mtl_lco && mtl_raw == ref_raw,
+          "Metal GPU parity failed: raw=[%s] std16k=[%s] lco=[%s] ref=[%s]",
+          mtl_raw.c_str(), mtl_std.c_str(), mtl_lco.c_str(), ref_raw.c_str());
+    std::printf("  PASS LCO-ZeroCopy  | Mixed Q2_K/Q3_K + Q4_0/Q4_1: Raw32 == Std16K == LES-v1 across Ref/NEON/Metal | Allocs=0\n");
+#else
+    std::printf("  PASS LCO-ZeroCopy  | Mixed Q2_K/Q3_K + Q4_0/Q4_1: Raw32 == Std16K == LES-v1 across Ref/NEON | Allocs=0\n");
+#endif
+
+    // 28B. Capability Negotiation & Corrupt-Layout Hardening
+    {
+        prt_engine_config_t cfg = prt_default_engine_config();
+        cfg.backend = PRT_BACKEND_KLEIDIAI_CPU;
+        prt_engine_t* e = nullptr;
+        CHECK(prt_engine_create(p_badcap.c_str(), &cfg, &e) == PRT_ERR_UNSUPPORTED_ARCH && e == nullptr,
+              "Expected PRT_ERR_UNSUPPORTED_ARCH on unknown les.moe.requires");
+        CHECK(prt_engine_create(p_badver.c_str(), &cfg, &e) == PRT_ERR_UNSUPPORTED_ARCH && e == nullptr,
+              "Expected PRT_ERR_UNSUPPORTED_ARCH on les.moe.version=99");
+        CHECK(prt_engine_create(p_badstr.c_str(), &cfg, &e) == PRT_ERR_CORRUPT_GGUF && e == nullptr,
+              "Expected PRT_ERR_CORRUPT_GGUF on mismatched expert_stride");
+        std::printf("  PASS LES-Hardening | Unknown requires/version -> UNSUPPORTED_ARCH | Bad stride -> CORRUPT_GGUF\n");
+    }
+
+    ::unlink(p_raw.c_str());
+    ::unlink(p_std16k.c_str());
+    ::unlink(p_lco.c_str());
+    ::unlink(p_badcap.c_str());
+    ::unlink(p_badver.c_str());
+    ::unlink(p_badstr.c_str());
+}
+
 } // namespace
 
 int main() {
@@ -5535,9 +5850,10 @@ int main() {
     test_lastkv_official_golden_parity_5cases_oracle();
     test_moe_grouped_prefill_and_async_les_oracle();
     test_mflashkv_compact_qsa_and_quest_oracle();
+    test_moe_16kb_repack_and_les_lco_loader_oracle();
 
     if (g_failures == 0) {
-        std::printf("\nALL 27 POCKETRT ORACLE & RUNTIME SUITES PASSED (0 failures).\n");
+        std::printf("\nALL 28 POCKETRT ORACLE & RUNTIME SUITES PASSED (0 failures).\n");
         return 0;
     }
     std::fprintf(stderr, "\nFAILED with %d error(s).\n", g_failures);

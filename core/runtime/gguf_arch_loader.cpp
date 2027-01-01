@@ -7,6 +7,148 @@
 
 namespace pocketrt {
 
+namespace {
+
+bool parse_ggml_type_name(const std::string& s, TensorType& out) noexcept {
+    if      (s == "F32")    { out = TensorType::F32;    return true; }
+    else if (s == "F16")    { out = TensorType::F16;    return true; }
+    else if (s == "BF16")   { out = TensorType::BF16;   return true; }
+    else if (s == "Q4_0")   { out = TensorType::Q4_0;   return true; }
+    else if (s == "Q4_1")   { out = TensorType::Q4_1;   return true; }
+    else if (s == "Q5_0")   { out = TensorType::Q5_0;   return true; }
+    else if (s == "Q8_0")   { out = TensorType::Q8_0;   return true; }
+    else if (s == "Q2_K")   { out = TensorType::Q2_K;   return true; }
+    else if (s == "Q3_K")   { out = TensorType::Q3_K;   return true; }
+    else if (s == "Q4_K")   { out = TensorType::Q4_K;   return true; }
+    else if (s == "Q5_K")   { out = TensorType::Q5_K;   return true; }
+    else if (s == "Q6_K")   { out = TensorType::Q6_K;   return true; }
+    else if (s == "IQ4_NL") { out = TensorType::IQ4_NL; return true; }
+    else if (s == "IQ4_XS") { out = TensorType::IQ4_XS; return true; }
+    else if (s == "I8")     { out = TensorType::I8;     return true; }
+    return false;
+}
+
+// Compact zero-dependency JSON value parser for `les.moe.layout` metadata (<1.8 KB under -Oz).
+struct LesJsonVal {
+    enum Kind : uint8_t { kNull = 0, kInt, kStr, kArr, kObj } kind = kNull;
+    int64_t ival = 0;
+    std::string sval;
+    std::vector<LesJsonVal> arr;
+    std::vector<std::pair<std::string, LesJsonVal>> obj;
+
+    const LesJsonVal* find(const char* key) const noexcept {
+        if (kind != kObj) return nullptr;
+        for (const auto& kv : obj) if (kv.first == key) return &kv.second;
+        return nullptr;
+    }
+    int64_t get_i64(const char* key, int64_t def = -1) const noexcept {
+        const auto* v = find(key);
+        return (v && v->kind == kInt) ? v->ival : def;
+    }
+    std::string get_str(const char* key, const char* def = "") const {
+        const auto* v = find(key);
+        return (v && v->kind == kStr) ? v->sval : std::string(def);
+    }
+};
+
+struct LesJsonParser {
+    const char* p = nullptr;
+    const char* end = nullptr;
+
+    void skip_ws() noexcept {
+        while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) ++p;
+    }
+    bool parse_str(std::string& out) {
+        skip_ws();
+        if (p >= end || *p != '"') return false;
+        ++p;
+        out.clear();
+        while (p < end) {
+            const char c = *p++;
+            if (c == '"') return true;
+            if (c == '\\') {
+                if (p >= end) return false;
+                const char e = *p++;
+                if      (e == '"' || e == '\\' || e == '/') out.push_back(e);
+                else if (e == 'n') out.push_back('\n');
+                else if (e == 't') out.push_back('\t');
+                else if (e == 'r') out.push_back('\r');
+                else return false;
+            } else {
+                out.push_back(c);
+            }
+        }
+        return false;
+    }
+    bool parse_val(LesJsonVal& out, int depth = 0) {
+        if (depth > 12) return false;
+        skip_ws();
+        if (p >= end) return false;
+        if (*p == '"') {
+            out.kind = LesJsonVal::kStr;
+            return parse_str(out.sval);
+        }
+        if (*p == '{') {
+            ++p;
+            out.kind = LesJsonVal::kObj;
+            out.obj.clear();
+            skip_ws();
+            if (p < end && *p == '}') { ++p; return true; }
+            while (p < end) {
+                std::string k;
+                if (!parse_str(k)) return false;
+                skip_ws();
+                if (p >= end || *p != ':') return false;
+                ++p;
+                LesJsonVal v;
+                if (!parse_val(v, depth + 1)) return false;
+                out.obj.emplace_back(std::move(k), std::move(v));
+                skip_ws();
+                if (p < end && *p == ',') { ++p; continue; }
+                if (p < end && *p == '}') { ++p; return true; }
+                return false;
+            }
+            return false;
+        }
+        if (*p == '[') {
+            ++p;
+            out.kind = LesJsonVal::kArr;
+            out.arr.clear();
+            skip_ws();
+            if (p < end && *p == ']') { ++p; return true; }
+            while (p < end) {
+                LesJsonVal v;
+                if (!parse_val(v, depth + 1)) return false;
+                out.arr.push_back(std::move(v));
+                skip_ws();
+                if (p < end && *p == ',') { ++p; continue; }
+                if (p < end && *p == ']') { ++p; return true; }
+                return false;
+            }
+            return false;
+        }
+        if (*p == '-' || (*p >= '0' && *p <= '9')) {
+            char* next = nullptr;
+            const long long v = std::strtoll(p, &next, 10);
+            if (next == p) return false;
+            p = next;
+            if (p < end && (*p == '.' || *p == 'e' || *p == 'E')) {
+                (void)std::strtod(p, &next);
+                p = next;
+            }
+            out.kind = LesJsonVal::kInt;
+            out.ival = static_cast<int64_t>(v);
+            return true;
+        }
+        if (end - p >= 4 && std::strncmp(p, "true", 4) == 0)  { p += 4; out.kind = LesJsonVal::kInt; out.ival = 1; return true; }
+        if (end - p >= 5 && std::strncmp(p, "false", 5) == 0) { p += 5; out.kind = LesJsonVal::kInt; out.ival = 0; return true; }
+        if (end - p >= 4 && std::strncmp(p, "null", 4) == 0)  { p += 4; out.kind = LesJsonVal::kNull; return true; }
+        return false;
+    }
+};
+
+} // namespace
+
 const TensorView* EngineImpl::slice_tensor_rows(const TensorView* src, uint32_t row_offset, uint32_t row_count) {
     if (!src || !src->data || row_count == 0) return nullptr;
     TensorView sub = *src;
@@ -387,8 +529,6 @@ prt_status_t EngineImpl::bind_qwen35_hybrid_layers(const std::string& a, bool is
             lw.ffn_gate_shexp    = gguf_.find_tensor(p + "ffn_gate_shexp.weight");
             lw.ffn_up_shexp      = gguf_.find_tensor(p + "ffn_up_shexp.weight");
             lw.ffn_down_shexp    = gguf_.find_tensor(p + "ffn_down_shexp.weight");
-            const bool has_gu = (lw.ffn_gate_up_exps != nullptr) || (lw.ffn_gate_exps && lw.ffn_up_exps);
-            if (!lw.ffn_gate_inp || !has_gu || !lw.ffn_down_exps) return PRT_ERR_CORRUPT_GGUF;
         } else {
             lw.w_gate = gguf_.find_tensor(p + "ffn_gate.weight");
             lw.w_up   = gguf_.find_tensor(p + "ffn_up.weight");
@@ -424,6 +564,15 @@ prt_status_t EngineImpl::bind_qwen35_hybrid_layers(const std::string& a, bool is
             lw.q_norm = gguf_.find_tensor(p + "attn_q_norm.weight");
             lw.k_norm = gguf_.find_tensor(p + "attn_k_norm.weight");
             if (!lw.wq || !lw.wk || !lw.wv || !lw.wo || !lw.q_norm || !lw.k_norm) return PRT_ERR_CORRUPT_GGUF;
+        }
+    }
+    if (is_moe) {
+        prt_status_t lst = bind_les_moe_packed_layers();
+        if (lst != PRT_OK) return lst;
+        for (uint32_t l = 0; l < hp_.n_layers; ++l) {
+            const auto& lw = llm_layers_[l];
+            const bool has_gu = (lw.ffn_gate_up_exps != nullptr) || (lw.ffn_gate_exps && lw.ffn_up_exps);
+            if (!lw.ffn_gate_inp || !has_gu || !lw.ffn_down_exps) return PRT_ERR_CORRUPT_GGUF;
         }
     }
     return PRT_OK;
@@ -612,8 +761,6 @@ prt_status_t EngineImpl::bind_qwen4_moe_layers() {
             lw.ffn_gate_shexp     = gguf_.find_tensor(p + "ffn_gate_shexp.weight");
             lw.ffn_up_shexp       = gguf_.find_tensor(p + "ffn_up_shexp.weight");
             lw.ffn_down_shexp     = gguf_.find_tensor(p + "ffn_down_shexp.weight");
-            const bool has_gu = (lw.ffn_gate_up_exps != nullptr) || (lw.ffn_gate_exps && lw.ffn_up_exps);
-            if (!lw.ffn_gate_inp || !has_gu || !lw.ffn_down_exps) return PRT_ERR_CORRUPT_GGUF;
         } else {
             lw.w_gate = gguf_.find_tensor(p + "ffn_gate.weight");
             lw.w_up   = gguf_.find_tensor(p + "ffn_up.weight");
@@ -671,7 +818,21 @@ prt_status_t EngineImpl::bind_qwen4_moe_layers() {
         ml.w_gate              = gguf_.find_tensor(mp + "ffn_gate.weight");
         ml.w_up                = gguf_.find_tensor(mp + "ffn_up.weight");
         ml.w_down              = gguf_.find_tensor(mp + "ffn_down.weight");
+    }
 
+    if (hp_.is_moe) {
+        prt_status_t lst = bind_les_moe_packed_layers();
+        if (lst != PRT_OK) return lst;
+        for (uint32_t l = 0; l < hp_.n_layers; ++l) {
+            const auto& lw = llm_layers_[l];
+            const bool has_gu = (lw.ffn_gate_up_exps != nullptr) || (lw.ffn_gate_exps && lw.ffn_up_exps);
+            if (!lw.ffn_gate_inp || !has_gu || !lw.ffn_down_exps) return PRT_ERR_CORRUPT_GGUF;
+        }
+    }
+
+    if (n_nextn >= 1u) {
+        const auto& mw = mtp_weights_;
+        const auto& ml = mw.layer;
         const bool ok_hc  = ml.hc_attn_norm && ml.hc_attn_up && (ml.hc_attn_down_inject || (ml.hc_attn_down && ml.hc_attn_inject)) &&
                             ml.hc_ffn_norm  && ml.hc_ffn_up  && (ml.hc_ffn_down_inject  || (ml.hc_ffn_down  && ml.hc_ffn_inject));
         const bool ok_att = ml.wq && ml.wk && ml.wv && ml.wo && ml.q_norm && ml.k_norm;
@@ -684,6 +845,132 @@ prt_status_t EngineImpl::bind_qwen4_moe_layers() {
             hp_.mtp_layer_idx = hp_.n_layers;
             hp_.mtp_kv_slot   = hp_.n_attn_layers;
         }
+    }
+    return PRT_OK;
+}
+
+// ── Zero-Copy OpenBMB `les.moe.layout` v1 (`LCO-*` Packed Expert-Major GGUF) Reader ──
+prt_status_t EngineImpl::bind_les_moe_packed_layers() {
+    if (gguf_.has_meta("les.moe.version") && gguf_.get_u64("les.moe.version", 0) != 1u) {
+        return PRT_ERR_UNSUPPORTED_ARCH;
+    }
+    if (const auto* reqs = gguf_.get_string_array("les.moe.requires")) {
+        for (const std::string& cap : *reqs) {
+            if (cap != "moe.expert_major_packed_v1") return PRT_ERR_UNSUPPORTED_ARCH;
+        }
+    }
+    if (!gguf_.has_meta("les.moe.layout")) return PRT_OK;
+
+    const std::string layout_json = gguf_.get_string("les.moe.layout", "");
+    if (layout_json.empty()) return PRT_ERR_CORRUPT_GGUF;
+
+    LesJsonParser jp { layout_json.data(), layout_json.data() + layout_json.size() };
+    LesJsonVal root;
+    if (!jp.parse_val(root) || root.kind != LesJsonVal::kObj) return PRT_ERR_CORRUPT_GGUF;
+    if (root.get_i64("les_version", 0) != 1 || root.get_str("layout") != "expert_major_packed") {
+        return PRT_ERR_UNSUPPORTED_ARCH;
+    }
+    const int64_t align_v = root.get_i64("alignment", 0);
+    if (align_v < 2048 || (align_v & (align_v - 1)) != 0) return PRT_ERR_CORRUPT_GGUF;
+
+    const LesJsonVal* layers_v = root.find("layers");
+    if (!layers_v || layers_v->kind != LesJsonVal::kArr) return PRT_ERR_CORRUPT_GGUF;
+
+    const uint32_t h     = hp_.hidden_dim;
+    const uint32_t e_ffn = hp_.expert_ffn_dim;
+    const uint32_t n_exp = hp_.n_experts;
+
+    for (const auto& lv : layers_v->arr) {
+        if (lv.kind != LesJsonVal::kObj) return PRT_ERR_CORRUPT_GGUF;
+        const int64_t l_idx = lv.get_i64("layer", -1);
+        if (l_idx < 0) return PRT_ERR_CORRUPT_GGUF;
+        LLMLayerWeights* target_lw = nullptr;
+        if (static_cast<uint64_t>(l_idx) < llm_layers_.size()) {
+            target_lw = &llm_layers_[static_cast<size_t>(l_idx)];
+        } else if (static_cast<uint64_t>(l_idx) == llm_layers_.size()) {
+            target_lw = &mtp_weights_.layer;
+        } else {
+            return PRT_ERR_CORRUPT_GGUF;
+        }
+
+        if (lv.get_i64("n_expert", -1) != static_cast<int64_t>(n_exp) ||
+            lv.get_i64("n_ff_exp", -1) != static_cast<int64_t>(e_ffn)) {
+            return PRT_ERR_CORRUPT_GGUF;
+        }
+        const LesJsonVal* groups_v = lv.find("groups");
+        if (!groups_v || groups_v->kind != LesJsonVal::kArr || groups_v->arr.size() != 1u) {
+            return PRT_ERR_UNSUPPORTED_ARCH;
+        }
+        const LesJsonVal& gv = groups_v->arr[0];
+        if (gv.get_i64("expert_begin", -1) != 0 ||
+            gv.get_i64("expert_count", -1) != static_cast<int64_t>(n_exp)) {
+            return PRT_ERR_CORRUPT_GGUF;
+        }
+        const int64_t exp_stride_i = gv.get_i64("expert_stride", 0);
+        if (exp_stride_i <= 0 || (exp_stride_i % 32) != 0) return PRT_ERR_CORRUPT_GGUF;
+        const size_t exp_stride = static_cast<size_t>(exp_stride_i);
+
+        const std::string carrier_name = gv.get_str("tensor_name");
+        const TensorView* carrier = gguf_.find_tensor(carrier_name);
+        if (!carrier || carrier->type != TensorType::I8 || !carrier->data ||
+            carrier->byte_size != exp_stride * static_cast<size_t>(n_exp)) {
+            return PRT_ERR_CORRUPT_GGUF;
+        }
+
+        const LesJsonVal* tens_v = gv.find("tensors");
+        if (!tens_v || tens_v->kind != LesJsonVal::kArr || tens_v->arr.size() < 3u) {
+            return PRT_ERR_CORRUPT_GGUF;
+        }
+
+        const TensorView* gate_tv = nullptr;
+        const TensorView* up_tv   = nullptr;
+        const TensorView* down_tv = nullptr;
+        for (const auto& tv_j : tens_v->arr) {
+            const std::string fam   = tv_j.get_str("tensor_family");
+            const std::string tname = tv_j.get_str("type");
+            const int64_t off_i     = tv_j.get_i64("offset_in_expert", -1);
+            const int64_t bpe_i     = tv_j.get_i64("bytes_per_expert", -1);
+            TensorType qt = TensorType::F32;
+            if (off_i < 0 || bpe_i <= 0 || (off_i % 32) != 0 || (bpe_i % 32) != 0 ||
+                static_cast<size_t>(off_i) + static_cast<size_t>(bpe_i) > exp_stride ||
+                !parse_ggml_type_name(tname, qt) || qt == TensorType::I8) {
+                return PRT_ERR_CORRUPT_GGUF;
+            }
+
+            const bool is_down = (fam == "ffn_down_exps");
+            const bool is_gate = (fam == "ffn_gate_exps");
+            const bool is_up   = (fam == "ffn_up_exps");
+            if (!is_down && !is_gate && !is_up) continue;
+
+            const uint32_t in_d  = is_down ? e_ffn : h;
+            const uint32_t out_d = is_down ? h     : e_ffn;
+            const size_t expect_bpe = static_cast<size_t>(out_d) * tensor_row_bytes(qt, in_d);
+            if (static_cast<size_t>(bpe_i) != expect_bpe) return PRT_ERR_CORRUPT_GGUF;
+
+            TensorView sv {};
+            sv.name   = carrier_name + ":" + fam;
+            sv.type   = qt;
+            sv.n_dims = 3u;
+            sv.dims[0] = in_d;
+            sv.dims[1] = out_d;
+            sv.dims[2] = n_exp;
+            sv.dims[3] = 1u;
+            sv.offset_from_data = carrier->offset_from_data + static_cast<uint64_t>(off_i);
+            sv.byte_size = carrier->byte_size - static_cast<size_t>(off_i);
+            sv.data = static_cast<const uint8_t*>(carrier->data) + static_cast<size_t>(off_i);
+            synthetic_views_.push_back(std::move(sv));
+            const TensorView* ptr = &synthetic_views_.back();
+            if (is_gate)      { if (gate_tv) return PRT_ERR_CORRUPT_GGUF; gate_tv = ptr; }
+            else if (is_up)   { if (up_tv)   return PRT_ERR_CORRUPT_GGUF; up_tv   = ptr; }
+            else if (is_down) { if (down_tv) return PRT_ERR_CORRUPT_GGUF; down_tv = ptr; }
+        }
+
+        if (!gate_tv || !up_tv || !down_tv) return PRT_ERR_CORRUPT_GGUF;
+        target_lw->ffn_gate_exps     = gate_tv;
+        target_lw->ffn_up_exps       = up_tv;
+        target_lw->ffn_gate_up_exps  = nullptr;
+        target_lw->ffn_down_exps     = down_tv;
+        target_lw->moe_expert_stride = exp_stride;
     }
     return PRT_OK;
 }

@@ -11,9 +11,9 @@
 <p>
   <a href="../LICENSE"><img src="https://img.shields.io/badge/开源协议-MIT-16a34a?style=flat-square" alt="MIT"></a>
   <a href="https://github.com/yushui2022/PocketRT/releases/latest"><img src="https://img.shields.io/badge/Releases-v0.2.0_(APK_%7C_IPA_%7C_SDK)-2563eb?style=flat-square" alt="Releases"></a>
-  <a href="BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/iOS_arm64_增量-+545.3_KB-b04322?style=flat-square" alt="iOS 增量"></a>
+  <a href="BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/iOS_arm64_增量-+561.8_KB-b04322?style=flat-square" alt="iOS 增量"></a>
   <a href="BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/Android_APK_增量-~522_KB-0d9488?style=flat-square" alt="Android APK 增量"></a>
-  <img src="https://img.shields.io/badge/Oracle_校验-25%2F25_PASS-16a34a?style=flat-square" alt="25/25 PASS">
+  <img src="https://img.shields.io/badge/Oracle_校验-28%2F28_PASS-16a34a?style=flat-square" alt="28/28 PASS">
   <img src="https://img.shields.io/badge/平台-iOS_16%2B_%7C_Android_8%2B_%7C_macOS_%7C_Linux_%7C_Python-475569?style=flat-square" alt="支持平台">
 </p>
 
@@ -36,7 +36,7 @@
 
 **PocketRT** 是一个独立编写（非 `llama.cpp` fork）、纯 MIT 协议的 C++20 跨平台推理运行时与多语言原生 SDK（`Swift Package` + `Android AAR` + 零依赖 `Python ctypes`），专门用于在生产级 iOS / macOS / Android 与桌面端应用内直接嵌入 **0.5B–4B 多模态视觉模型、主流开源大模型与端侧 RAG 语义向量**（`Qwen3-VL`、`MiniCPM-V 4.7`、`LiquidAI LFM2.5-VL`、`SmolVLM2`、`Qwen2.5/3`、`Llama-3.2`、`Gemma-2/3`、`Phi-3.5/4-mini`、`Mistral/Ministral`、`DeepSeek-R1-Distill`、`Qwen3-Embedding`）以及 **35B-A3B 稀疏 MoE 大模型**（`Qwen4-35B-A3B` `qwen4exp`、`Qwen3.5-35B-A3B` `qwen35moe`），并在 **4GB 内存老机型（如 iPhone 13）** 上稳定运行。
 
-全部能力收口在单一稳定 C ABI（[`core/include/pocket_rt.h`](../core/include/pocket_rt.h)）之后，融合了 **极小二进制净增量（zlib 压缩 MSL 后 iOS `+545.3 KB` / Android APK 压缩净增量 `~522 KB` / 含 Prefab v2 的 AAR `1.02 MB` / Android 完整 Showcase APK `1.36 MB`）**、**全模型并发 Apple Metal（LLM + 四家族整图 Metal ViT + Qwen4 `blk.40` 原生 MTP 投机解码 `+42.6%` 与 128K QSA 稀疏注意力）& 38 枚 Shader 的 Adreno/Mali Vulkan 1.1+ 统一计算图（`dp4a`、宽波 `TILE_M=4` GEMM、`IQ4_NL`、`GeGLU`、128K YaRN）**、**运行时 `ARMv8.6/v9 8×8 BFMMLA`（`365 GFLOPS`）+ 4 行 `SDOT` + 2-Barrier `Q2_K`/`Q3_K` CPU MoE**（16GB 安卓手机真机实跑 35B-A3B！）、**零阻塞异步 16 核 ANE 与高通 QNN Hexagon HTP 视觉卸载**、**零堆分配防复读与现代采样链（`repeat_penalty`、`min_p`、`top_p`、`top_k`）**、以及 **Jump-Ahead 强约束 JSON 提取**，核心 SDK 运行时 100% 零网络请求。
+全部能力收口在单一稳定 C ABI（[`core/include/pocket_rt.h`](../core/include/pocket_rt.h)）之后，融合了 **极小二进制净增量（zlib 压缩 MSL 后 iOS `+561.8 KB` / Android APK 压缩净增量 `~522 KB` / 含 Prefab v2 的 AAR `1.02 MB` / Android 完整 Showcase APK `1.36 MB`）**、**全模型并发 Apple Metal（LLM + 四家族整图 Metal ViT + Qwen4 `blk.40` 原生 MTP 投机解码 `+42.6%` 与 MFlashKV 紧凑 128K QSA 稀疏注意力 `-89.7%~-99.0%` 内存）& 38 枚 Shader 的 Adreno/Mali Vulkan 1.1+ 统一计算图（`dp4a`、宽波 `TILE_M=4` GEMM、`IQ4_NL`、`GeGLU`、128K YaRN）**、**运行时 `ARMv8.6/v9 8×8 BFMMLA`（`365 GFLOPS`）+ 4 行 `SDOT` + 2-Barrier `Q2_K`/`Q3_K` CPU MoE + 专家分桶批处理 Grouped GEMM Prefill + 无锁异步 `L → L+1` LES 前瞻预取与全局 Exact-LRU + 原生零拷贝兼容面壁 `les.moe.layout`（`LCO-*`）16KB 页对齐专家包**（16GB 安卓手机真机实跑 35B-A3B！）、**零阻塞异步 16 核 ANE 与高通 QNN Hexagon HTP 视觉卸载**、**零堆分配防复读与现代采样链（`repeat_penalty`、`min_p`、`top_p`、`top_k`）**、以及 **Jump-Ahead 强约束 JSON 提取**，核心 SDK 运行时 100% 零网络请求。
 
 ---
 
@@ -78,7 +78,7 @@
 *\*`llama.cpp` 同规格 Q8_0 KV 识图解码为 `252.8 tok/s`（FP16 KV 为 `290.7 tok/s`，占 `1,391 MB`）；PocketRT Q4_0 KV 达 `291.7 tok/s`，仅占 `285.6 MB`。*
 
 **坦诚取舍（各自适合的场景）：**
-- **适合选 PocketRT 的场景**：把 0.5B–2B 视觉或 JSON 提取（乃至 35B-A3B 稀疏 MoE）直接嵌入对包体与内存敏感的商业 App——iOS 二进制小 `22×`（全特性含原生 `LastKV` 仅 `+545.3 KB`），`MAP_SHARED` 零脏页 Metal 让多模态脏内存低 `3×–8×`（4GB iPhone 13 能全 GPU 稳跑 2B VLM 而 `llama.cpp` 直接 `SIGKILL`），Apple Silicon Metal 解码在 iPhone 13 与 M5 Max 上全线领先 `1.12×–1.50×`（`Qwen4-35B-A3B` 开启原生 `blk.40` MTP 达 **`149.9 tok/s`，快过 `llama.cpp` `+53.3%`**），四家族整图 Metal ViT 达 `78–146 ms`（较 CPU AMX 提速 `2.0×–2.94×`），强约束 JSON 提取快 `3.9×–8.4×`，异步 16 核 ANE 冷加载仅 `105–219 ms`，支持 128K 按需分页、QSA 稀疏长上下文、自动滚动压缩且 decode 严格 0 堆分配。
+- **适合选 PocketRT 的场景**：把 0.5B–2B 视觉或 JSON 提取（乃至 35B-A3B 稀疏 MoE）直接嵌入对包体与内存敏感的商业 App——iOS 二进制小 `21×`（全特性含原生 `LastKV`、异步 LES/LRU、MFlashKV 紧凑 QSA 与 Quest 仅 `+561.8 KB`），`MAP_SHARED` 零脏页 Metal 让多模态脏内存低 `3×–8×`（4GB iPhone 13 能全 GPU 稳跑 2B VLM 而 `llama.cpp` 直接 `SIGKILL`），Apple Silicon Metal 解码在 iPhone 13 与 M5 Max 上全线领先 `1.12×–1.50×`（`Qwen4-35B-A3B` 开启原生 `blk.40` MTP 达 **`149.9 tok/s`，快过 `llama.cpp` `+53.3%`**），四家族整图 Metal ViT 达 `78–146 ms`（较 CPU AMX 提速 `2.0×–2.94×`），强约束 JSON 提取快 `3.9×–8.4×`，异步 16 核 ANE 冷加载仅 `105–219 ms`，支持 128K 按需分页、QSA 稀疏长上下文、自动滚动压缩且 decode 严格 0 堆分配。
 - **适合选 `llama.cpp` 的场景**：桌面级超快 Metal GPU 视觉编码（M5 Max 上 `9–27 ms` vs PocketRT ANE `45–97 ms` / 整图 Metal ViT `78–146 ms`）、超长 `M > 200` 图像 token 序列 Prefill（`LFM2.5-VL`/`Qwen3-VL-2B`），或需要覆盖 100+ 模型架构与服务端并发。
 
 > Apple M5 Max 同场对比、四家族整图 Metal ViT 矩阵、Qwen4 `blk.40` MTP（`149.9 tok/s`）+ 32K QSA 长上下文大海捞针（`3K/6.7K/12.8K`）、以及安卓真机 35B-A3B `Q2_K`（**红米 K70 `SM8550` 16GB HyperOS**：`7.49–9.40 tok/s`、`137.8 MB` 脏内存）与四家族 VLM 实测详见 [BENCHMARK_REPORT.md](BENCHMARK_REPORT.md)。本地可用 [`scripts/bench_vs_llamacpp.sh`](../scripts/bench_vs_llamacpp.sh) 一键复现。
@@ -89,8 +89,9 @@
 
 - **移动端三层正交 KV Cache 架构（「4 + 1 + 3」黄金组合）—— 真模型实测突破 98K–128K 长上下文**：
   - **底座（路线 4：128K 按需分页内存 + 自动 YaRN RoPE + `hd=256` Flash-Prefill）**：16KB 页对齐匿名 `mmap` KV 池（虚存直达 128K，写入前 0 物理内存缺页），原生解析 GGUF `rope.scaling.*` 并在超出原生训练长度时自动启用 **YaRN NTK-by-parts RoPE**（含 `mscale^2` 注意力缩放——真模型 `Qwen3-0.6B` **`48K`（`46,555` tok）越过 `40,960` 原生上限仍 100% 大海捞针命中**）；全覆盖 `hd=64/128/256` FP32-SRAM Metal Flash-Prefill（`MiniCPM-V-4.7` **`32K` `1,906 tok/s`** / **`98K` `774 tok/s`**；`Qwen4-35B-A3B` **`64K` QSA `610 tok/s`**），接入 iOS/Android 内存告警主动 `madvise` 还页。
-  - **压缩层（路线 1：架构自适应 `Turbo3` 3.5-bit、`K8V3` 6.0-bit 与免训练双区 `LSE` 精确合并 `PRT_KV_QUANT_TURBO3_2ZONE`）**：确定性随机 Walsh-Hadamard 正交旋转（RHT）+ 闭式最小二乘最优缩放因子重拟合。`PRT_KV_QUANT_AUTO` 按模型架构智能选型——混合架构模型（`MiniCPM-V-4.7` 98K 仅占 `270.9 MB` KV、`Qwen4-35B` 64K 仅占 `362.9 MB` KV，大海捞针全中）自动启用对称 **`Turbo3`**（`14 B / 32`，较 `Q8_0` 省 **-58.8%**、较 FP16 省 **-78.1%**）；稠密 24–28 层模型自动启用非对称 **`K8V3`**（`K=Q8_0 + V=Turbo3`，较 FP16 省 **-62.5%**）。新增 **`PRT_KV_QUANT_TURBO3_2ZONE`** 免训练双区架构：将常驻芯片 SLC 的无损 `FP16` 热窗口环形缓冲 + 非连续 `FP16` **多区间钉住池**（`prt_session_pin_span` 及 `<tools>...</tools>` 工具定义自动无损钉住）与远端 `3.50 bpe` `Turbo3` 池做严格无交集双区 Online-Softmax `LSE` 合并，局部与工具注意力误差降低 **`9,732×`**（Decode 0 堆分配）。
-  - **跨层共享层（原生 `LastKV` `N → 1L` 共享 Donor + `O(1)` 环形 Consumer，叠加 `Turbo3` 实现 `36×–45×` 极限 KV 压缩）**：首个在移动端原生零拷贝支持 `LastKV` GGUF（`<arch>.lastkv.*` + `FP16` `blk.<il>.lastkv.*`，官方 5 组黄金对齐测试误差 `< 1e-5`，严于 `< 1e-4` 规范）的推理运行时。支持将 `N → 1L` 跨层共享（`Qwen3.5` `8L → 1L`、`Qwen4-35B-A3B` `10L → 1L`）与 **`Turbo3` 3.5-bit** 正交叠加，使 `Qwen4-35B-A3B` 128K 全局 KV 从 `2.50 GB`（FP16）直降至 **`~56 MB`**（同步启用单池共享 QSA Indexer 再省 **-90%** QSA 内存，`.kvsnap` v3 落盘体积再缩减 **`3.23×`**）；完整内置 NEON 加速 `PartialRoPE` + SwiGLU 双子空间适配器、Qwen4 `xhdual` 跨头双 Donor（`H_kv=2`）、Split-DAG `batch_m > C` 自动因果切片与零重量化损失转换器 `tools/convert_lastkv_to_gguf.py`。
+  - **压缩层（路线 1：架构自适应 `Turbo3` 3.5-bit、`K8V3` 6.0-bit、免训练双区 `LSE` 精确合并 `PRT_KV_QUANT_TURBO3_2ZONE` 与 MIT *Quest* 页级包围盒稀疏检索）**：确定性随机 Walsh-Hadamard 正交旋转（RHT）+ 闭式最小二乘最优缩放因子重拟合。`PRT_KV_QUANT_AUTO` 按模型架构智能选型——混合架构模型（`MiniCPM-V-4.7` 98K 仅占 `270.9 MB` KV、`Qwen4-35B` 64K 仅占 `362.9 MB` KV，大海捞针全中）自动启用对称 **`Turbo3`**（`14 B / 32`，较 `Q8_0` 省 **-58.8%**、较 FP16 省 **-78.1%**）；稠密 24–28 层模型自动启用非对称 **`K8V3`**（`K=Q8_0 + V=Turbo3`，较 FP16 省 **-62.5%**）。**`PRT_KV_QUANT_TURBO3_2ZONE`** 免训练双区架构将常驻芯片 SLC 的无损 `FP16` 热窗口环形缓冲 + 非连续 `FP16` **多区间钉住池**（`prt_session_pin_span` 及 `<tools>...</tools>` 自动无损钉住）与远端 `3.50 bpe` `Turbo3` 池做严格无交集双区 Online-Softmax `LSE` 合并（局部与工具注意力误差降低 **`9,732×`**），并内置免训练 **MIT *Quest* 16-Token 页级外向舍入 `FP16` `[k_min, k_max]` 包围盒稀疏索引**（远端剪枝 `7.3×` 仍保持 `cos = 0.999722`）。
+  - **跨层共享与紧凑稀疏索引（原生 `LastKV` `N → 1L` 共享 Donor + MFlashKV 紧凑 512-Ring/`FP16` QSA Indexer `-89.7%~-99.0%` 内存）**：首个在移动端原生零拷贝支持 `LastKV` GGUF（`<arch>.lastkv.*` + `FP16` `blk.<il>.lastkv.*`，官方 5 组黄金对齐测试误差 `< 1e-5`）的推理运行时。支持将 `N → 1L` 跨层共享（`Qwen3.5` `8L → 1L`、`Qwen4-35B-A3B` `10L → 1L`）与 **`Turbo3` 3.5-bit** 正交叠加，使 `Qwen4-35B-A3B` 128K 全局 KV 从 `2.50 GB`（FP16）直降至 **`~56 MB`**；吸收 MiniMax **MFlashKV** 思路，将 Qwen4 QSA Indexer 升级为 `512` 槽位环形尾部 + `FP16` 压缩池，使 128K 10 层 QSA 内存从 `800.0 MiB` 直降至 **`82.50 MiB`（`-89.7%`）**，叠加 `LastKV` 单池共享后仅需 **`8.25 MiB`（`-99.0%`）**！
+  - **闪存流式稀疏 MoE 引擎（专家分桶批处理 Grouped GEMM + 无锁异步 `L → L+1` LES 前瞻预取 + 全局 Exact-LRU + 16KB 页对齐与 `LCO-*` 零拷贝兼容）**：零堆分配 `StaticArena` 计数排序 **Expert-Major Grouped GEMM**（`M > 1` Prefill 与投机/MTP 批校验将单专家内存/闪存重复扫描压缩为 1 次，电梯升序扫描，与 `M = 1` 逐比特 `0.00e+00` 对齐），零脏内存休眠式 SPSC I/O 线程驱动 **`L → L+1` 单调门控前瞻预取（命中率 `93.1%`，耗时 `~4 µs`/层）** 与跨层统一全局 Exact-LRU 冷专家按需驱逐（`MADV_DONTNEED`），配套 **`tools/repack_moe_gguf.py`** 零精度损失 16KB 页对齐重排工具并原生零拷贝直跑面壁 **`les.moe.layout` v1（`LCO-*`）** 专家紧邻打包 GGUF（单专家闪存随机读从 `3 → 1` 次，全通 CPU 与 Apple Metal GPU）。
   - **复用层（路线 3：`.kvsnap` v3 持久化快照 + `R07` 抗思考回滚环形检查点 + 自动 LCP 复用 + 滚动上下文压缩）**：仅落盘有效区间的原子 `.kvsnap` 快照（`PKVS` v3，含 64-bit 模型指纹、非连续钉住区间、紧凑 `LastKV` 环形状态与 FNV-1a 校验；8K–32K `MiniCPM-V-4.7` 恢复仅 `54–121 ms`），内置 **`R07` 提示词尾部环形检查点**（彻底杜绝 `--think` 长思考超过 `2W` 绕环后回滚污染缓存前缀），自动 LCP 前缀命中（8K `Qwen3-0.6B` Prefill 提速 **`101.9×`**），并全线打通**手动/自动滚动上下文压缩**（`prt_session_compact_context`），支撑手机端无限多轮对话。
 - **芯片原厂异构底座与高通 QNN Hexagon HTP**：Apple Metal、Accelerate AMX、CoreML 16 核 ANE、运行时 `FEAT_DotProd` / `AT_HWCAP` 4 行 Arm64 `SDOT` 与 `AT_HWCAP2` `ARMv8.6/v9 8×8 BFMMLA`（`365 GFLOPS`）、**38 枚经 `spirv-val` 校验的内嵌 Vulkan 1.1+ SPIR-V 着色器**（含 `dp4a` 整数点积、宽波 `TILE_M=4` GEMM、`IQ4_NL`、`GeGLU`、部分旋转/128K YaRN RoPE、Gemma-2/3 4-Norm 与 Softcap，全面兼容 Wave32/64/128 Adreno 与 Mali），以及生产级**高通 QNN / Hexagon HTP NPU 桥接层**（自动路由 `v68`/`v73` `W8A8` 与 `v75`/`v79` `FP16`、小米澎湃 HyperOS 900MB FastRPC 内存映射保护墙、异步无阻塞 DSP 预热、2 次故障自动熔断回退 CPU/Vulkan，配套 `tools/export_qnn_htp.py` 四家族统一导出器）。
 - **通用开源 GGUF 生态、现代防复读采样器、多图 VLM 与多页 PDF 提取**：
@@ -105,23 +106,24 @@
 ## 本地构建、展示 App 与复现测试
 
 ```bash
-# 1. 运行 25 项数值对拍测试（含 128K 按需分页 Turbo3/K8V3/双区 LSE + Auto-YaRN RoPE、原生 LastKV N->1L + 官方 5 组黄金对齐 <1e-5、多区间钉住与 R07 环形回滚保护、.kvsnap v3、自动 LCP 复用、滚动上下文压缩、现代防复读采样器、IQ4_NL/IQ4_XS 与多图 VLM、高通 QNN HTP 桥接与澎湃保护墙、通用对话模板、Gemma/Phi/Llama 架构、RAG Embeddings 与畸形 GGUF 加固）、五段式带宽跑分与 Swift XCTest：
+# 1. 运行 28 项数值对拍测试（含 128K 按需分页 Turbo3/K8V3/双区 LSE + MIT Quest 页级包围盒稀疏检索 + Auto-YaRN RoPE、MFlashKV 紧凑 512-Ring/FP16 QSA -90% 内存、MoE 专家分桶 Grouped GEMM + 异步 LES 前瞻预取与全局 Exact-LRU、16KB 页对齐重排与面壁 LCO-* les.moe.layout v1 零拷贝加载、原生 LastKV N->1L + 官方 5 组黄金对齐 <1e-5、多区间钉住与 R07 环形回滚保护、.kvsnap v3、自动 LCP 复用、滚动上下文压缩、现代防复读采样器、IQ4_NL/IQ4_XS 与多图 VLM、高通 QNN HTP 桥接与澎湃保护墙、通用对话模板、Gemma/Phi/Llama 架构、RAG Embeddings 与畸形 GGUF 加固）、五段式带宽跑分与 Swift XCTest：
 ./scripts/run_tests_and_bench.sh
 
 # 2. 在 Mac 上一键复现 PocketRT vs. llama.cpp 同模型同场对比：
 ./scripts/bench_vs_llamacpp.sh --llama-src /path/to/llama.cpp --llama-build /path/to/llama.cpp/build-metal --models-dir /path/to/ggufs --image receipt.png
 
-# 3. 编译三端通用 PocketRT.xcframework (4.46 MB) 并审计 iOS arm64 体积净增量 (+545.3 KB)：
+# 3. 编译三端通用 PocketRT.xcframework (4.63 MB) 并审计 iOS arm64 体积净增量 (+561.8 KB)：
 ./scripts/build_xcframework.sh && ./scripts/audit_binary_size.sh
 
 # 4. 一键编译安装 SwiftUI 真机展示 App 到 USB iPhone（或编译 1.34 MB v0.2.0 无签名 IPA 用于 Release）：
 ./scripts/run_showcase_ios.sh <DEVICE_UDID>
 ./scripts/build_ios_showcase_ipa.sh
 
-# 5. 将 mmproj 导出为 Apple 16 核 ANE (.mlmodelc) / 高通骁龙 Hexagon HTP (.bin)，或将 HuggingFace LastKV 适配器零重量化损失叠加至任意量化 GGUF：
+# 5. 将 mmproj 导出为 Apple 16 核 ANE (.mlmodelc) / 高通骁龙 Hexagon HTP (.bin)、叠加 HuggingFace LastKV 适配器，或对 MoE GGUF 做零精度损失 16KB 页对齐 / 面壁 LCO-* 专家紧邻重排：
 python3 tools/export_coreml_ane.py --mmproj mmproj.gguf --out Vision_ANE.mlpackage --quant lut8 --compile
 python3 tools/export_qnn_htp.py --mmproj mmproj.gguf --out build-qnn --htp-arch v79
 python3 tools/convert_lastkv_to_gguf.py --base-gguf Qwen3.5-4B-Q4_K_M.gguf --lastkv-dir LastKV-Qwen3.5-4B --out LastKV-Qwen3.5-4B-Q4_K_M.gguf
+python3 tools/repack_moe_gguf.py --in Qwen3.5-35B-A3B-Q2_K.gguf --out Qwen3.5-35B-A3B-Q2_K-16k.gguf --mode standard
 
 # 6. 编译 Android arm64-v8a AAR（1.02 MB 含 Prefab v2 + classes.jar，APK 净增量 ~522 KB，16KB 页对齐）+ 1.36 MB 原生 Showcase APK 并跑真机 ADB 验证：
 ./scripts/build_android_aar.sh && ./scripts/build_android_showcase_apk.sh && ./scripts/run_on_android.sh --models-dir /path/to/ggufs
