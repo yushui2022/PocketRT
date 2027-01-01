@@ -626,16 +626,88 @@ prt_status_t prt_session_generate(
     size_t* out_text_len,
     prt_perf_metrics_t* out_metrics
 ) {
-    if (!session || !session->impl) return PRT_ERR_INVALID_ARGUMENT;
+    return prt_session_generate_images(
+        session,
+        prompt_utf8,
+        optional_image,
+        optional_image ? 1 : 0,
+        options,
+        callback,
+        callback_user_data,
+        out_text_buf,
+        out_text_buf_cap,
+        out_text_len,
+        out_metrics
+    );
+}
+
+prt_status_t prt_session_generate_images(
+    prt_session_t* session,
+    const char* prompt_utf8,
+    const prt_image_view_t* images,
+    size_t num_images,
+    const prt_generation_options_t* options,
+    prt_token_callback_fn callback,
+    void* callback_user_data,
+    char* out_text_buf,
+    size_t out_text_buf_cap,
+    size_t* out_text_len,
+    prt_perf_metrics_t* out_metrics
+) {
+    if (!session || !session->impl || (num_images > 0 && !images)) return PRT_ERR_INVALID_ARGUMENT;
     prt_generation_options_t opts = options ? *options : prt_default_generation_options();
     prt_perf_metrics_t m {};
     std::string result;
-    prt_status_t st = session->impl->generate(
-        prompt_utf8, optional_image, opts, false, callback, callback_user_data, result, m
+    prt_status_t st = session->impl->generate_images(
+        prompt_utf8, images, num_images, opts, false, callback, callback_user_data, result, m
     );
     if (out_metrics) *out_metrics = m;
     if (st != PRT_OK) return st;
     return copy_output_string(result, out_text_buf, out_text_buf_cap, out_text_len);
+}
+
+prt_status_t prt_session_chat_images(
+    prt_session_t* session,
+    const prt_chat_message_t* messages,
+    size_t num_messages,
+    const prt_image_view_t* images,
+    size_t num_images,
+    const prt_generation_options_t* options,
+    bool enable_thinking,
+    prt_token_callback_fn callback,
+    void* callback_user_data,
+    char* out_text_buf,
+    size_t out_text_buf_cap,
+    size_t* out_text_len,
+    prt_perf_metrics_t* out_metrics
+) {
+    if (!session || !session->impl || (num_messages > 0 && !messages) || (num_images > 0 && !images)) {
+        return PRT_ERR_INVALID_ARGUMENT;
+    }
+    std::string formatted;
+    prt_status_t fst = pocketrt::format_chat_messages_str(
+        &session->impl->engine(),
+        PRT_CHAT_TEMPLATE_AUTO,
+        messages,
+        num_messages,
+        /*add_gen_prompt=*/true,
+        enable_thinking,
+        formatted
+    );
+    if (fst != PRT_OK) return fst;
+    return prt_session_generate_images(
+        session,
+        formatted.c_str(),
+        images,
+        num_images,
+        options,
+        callback,
+        callback_user_data,
+        out_text_buf,
+        out_text_buf_cap,
+        out_text_len,
+        out_metrics
+    );
 }
 
 prt_status_t prt_extract_json(

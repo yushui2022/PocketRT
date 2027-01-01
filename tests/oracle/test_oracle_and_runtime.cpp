@@ -2974,6 +2974,217 @@ void test_on_device_rag_embeddings_oracle() {
     ::unlink(gguf_path.c_str());
 }
 
+void test_iq4_quants_and_multi_image_vlm_oracle() {
+    std::printf("\n[Suite 19/19] IQ4_NL & IQ4_XS Importance-Matrix Quants + Multi-Image VLM Parity...\n");
+    const char* gpu_lbl = "GPU";
+    auto gpu  = create_standalone_gpu_backend(&gpu_lbl);
+    auto ref  = create_cpu_ref_backend();
+    auto neon = create_kleidiai_cpu_backend(2);
+    StaticArena arena;
+    CHECK(arena.init(16 * 1024 * 1024), "Suite 19 arena init failed");
+
+    const uint32_t out_d = 96;
+    const uint32_t in_d  = 256;
+    const uint32_t bm    = 17;
+    auto wf = make_det_floats(static_cast<size_t>(out_d) * in_d, 0.35f, 1901);
+    auto x1 = make_det_floats(in_d, 0.8f, 1902);
+    auto xm = make_det_floats(static_cast<size_t>(bm) * in_d, 0.8f, 1903);
+
+    std::vector<BlockIQ4_NL> w_nl(static_cast<size_t>(out_d) * (in_d / QK4_0));
+    std::vector<BlockIQ4_XS> w_xs(static_cast<size_t>(out_d) * (in_d / QK_K));
+    for (uint32_t r = 0; r < out_d; ++r) {
+        quantize_row_iq4_nl(wf.data() + static_cast<size_t>(r) * in_d, w_nl.data() + static_cast<size_t>(r) * (in_d / QK4_0), in_d);
+        quantize_row_iq4_xs(wf.data() + static_cast<size_t>(r) * in_d, w_xs.data() + static_cast<size_t>(r) * (in_d / QK_K),  in_d);
+    }
+
+    auto verify_iq = [&](const char* name, TensorType tt, const void* wp) {
+        std::vector<float> yr(out_d), yn(out_d), yg(out_d);
+        ref->matvec(tt, wp, x1.data(), yr.data(), out_d, in_d, arena);
+        neon->matvec(tt, wp, x1.data(), yn.data(), out_d, in_d, arena);
+        const float cos_mv_n = cosine_similarity(yr.data(), yn.data(), out_d);
+        CHECK(cos_mv_n >= 0.9999f, "%s NEON MV cos=%.6f < 0.9999", name, cos_mv_n);
+
+        std::vector<float> ymr(static_cast<size_t>(bm) * out_d), ymn(static_cast<size_t>(bm) * out_d);
+        ref->matmul(tt, wp, xm.data(), ymr.data(), bm, out_d, in_d, arena);
+        neon->matmul(tt, wp, xm.data(), ymn.data(), bm, out_d, in_d, arena);
+        const float cos_mm_n = cosine_similarity(ymr.data(), ymn.data(), ymr.size());
+        CHECK(cos_mm_n >= 0.9999f, "%s NEON MM cos=%.6f < 0.9999", name, cos_mm_n);
+
+        if (gpu) {
+            gpu->matvec(tt, wp, x1.data(), yg.data(), out_d, in_d, arena);
+            const float cos_mv_g = cosine_similarity(yr.data(), yg.data(), out_d);
+            CHECK(cos_mv_g >= 0.9999f, "%s GPU MV cos=%.6f < 0.9999", name, cos_mv_g);
+            std::vector<float> ymg(static_cast<size_t>(bm) * out_d);
+            gpu->matmul(tt, wp, xm.data(), ymg.data(), bm, out_d, in_d, arena);
+            const float cos_mm_g = cosine_similarity(ymr.data(), ymg.data(), ymr.size());
+            CHECK(cos_mm_g >= 0.9998f, "%s GPU MM cos=%.6f < 0.9998", name, cos_mm_g);
+            std::printf("  PASS %-10s   : MV cos NEON=%.6f %s=%.6f | MM(M=%u) cos=%.6f\n",
+                        name, cos_mv_n, gpu_lbl, cos_mv_g, bm, cos_mm_g);
+        } else {
+            std::printf("  PASS %-10s   : MV cos NEON=%.6f | MM(M=%u) cos=%.6f\n", name, cos_mv_n, bm, cos_mm_n);
+        }
+    };
+    verify_iq("IQ4_NL", TensorType::IQ4_NL, w_nl.data());
+    verify_iq("IQ4_XS", TensorType::IQ4_XS, w_xs.data());
+
+    // End-to-End IQ4_XS + IQ4_NL LLM model parity (Ref == NEON == Metal, 0 decode allocs)
+    {
+        const std::string iq_gguf = get_tmp_path("pocketrt_suite19_iq4xs.gguf");
+        std::vector<std::string> vocab = {"<pad>", "<bos>", "<eos>"};
+        for (int c = 0; c < 256; ++c) {
+            if (c >= 32 && c < 127) vocab.emplace_back(1, static_cast<char>(c));
+            else { char tb[8]; std::snprintf(tb, sizeof(tb), "<0x%02X>", c); vocab.emplace_back(tb); }
+        }
+        while (vocab.size() < 288) vocab.push_back("tok" + std::to_string(vocab.size()));
+        const uint32_t h = 256, ffn = 256, nh = 4, nkv = 2, hd = 64;
+        GGUFBuilder b;
+        b.add_string("general.architecture", "llama");
+        b.add_u32("llama.block_count", 2);
+        b.add_u32("llama.embedding_length", h);
+        b.add_u32("llama.feed_forward_length", ffn);
+        b.add_u32("llama.attention.head_count", nh);
+        b.add_u32("llama.attention.head_count_kv", nkv);
+        b.add_u32("llama.context_length", 256);
+        b.add_f32("llama.attention.layer_norm_rms_epsilon", 1e-5f);
+        b.add_f32("llama.rope.freq_base", 10000.0f);
+        b.add_string_array("tokenizer.ggml.tokens", vocab);
+
+        auto add_iqxs = [&](const std::string& nm, uint32_t od, uint32_t id, float sc, int sd) {
+            auto f = make_det_floats(static_cast<size_t>(od) * id, sc, sd);
+            std::vector<BlockIQ4_XS> q(static_cast<size_t>(od) * (id / QK_K));
+            for (uint32_t r = 0; r < od; ++r)
+                quantize_row_iq4_xs(f.data() + static_cast<size_t>(r) * id, q.data() + static_cast<size_t>(r) * (id / QK_K), id);
+            b.add_tensor(nm, TensorType::IQ4_XS, {id, od}, q.data(), q.size() * sizeof(BlockIQ4_XS));
+        };
+        auto add_iqnl = [&](const std::string& nm, uint32_t od, uint32_t id, float sc, int sd) {
+            auto f = make_det_floats(static_cast<size_t>(od) * id, sc, sd);
+            std::vector<BlockIQ4_NL> q(static_cast<size_t>(od) * (id / QK4_0));
+            for (uint32_t r = 0; r < od; ++r)
+                quantize_row_iq4_nl(f.data() + static_cast<size_t>(r) * id, q.data() + static_cast<size_t>(r) * (id / QK4_0), id);
+            b.add_tensor(nm, TensorType::IQ4_NL, {id, od}, q.data(), q.size() * sizeof(BlockIQ4_NL));
+        };
+        auto add_ones = [&](const std::string& nm, uint32_t d) {
+            std::vector<float> v(d, 1.0f);
+            b.add_tensor(nm, TensorType::F32, {d}, v.data(), v.size() * sizeof(float));
+        };
+        add_iqnl("token_embd.weight", static_cast<uint32_t>(vocab.size()), h, 0.12f, 1910);
+        add_ones("output_norm.weight", h);
+        add_iqxs("output.weight", static_cast<uint32_t>(vocab.size()), h, 0.14f, 1911);
+        for (uint32_t l = 0; l < 2; ++l) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            add_ones(p + "attn_norm.weight", h);
+            add_iqxs(p + "attn_q.weight", h, h, 0.08f, 1920 + l * 10);
+            add_iqnl(p + "attn_k.weight", nkv * hd, h, 0.08f, 1921 + l * 10);
+            add_iqnl(p + "attn_v.weight", nkv * hd, h, 0.08f, 1922 + l * 10);
+            add_iqxs(p + "attn_output.weight", h, h, 0.08f, 1923 + l * 10);
+            add_ones(p + "ffn_norm.weight", h);
+            add_iqxs(p + "ffn_gate.weight", ffn, h, 0.08f, 1924 + l * 10);
+            add_iqxs(p + "ffn_up.weight",   ffn, h, 0.08f, 1925 + l * 10);
+            add_iqxs(p + "ffn_down.weight", h, ffn, 0.08f, 1926 + l * 10);
+        }
+        CHECK(b.write_to_file(iq_gguf, 16384), "Suite 19 IQ4_XS GGUF write failed");
+
+        auto run_iq_e2e = [&](prt_backend_type_t bt) -> std::string {
+            DecodeAllocationTracker::reset_violations();
+            prt_engine_config_t cfg = prt_default_engine_config();
+            cfg.backend = bt;
+            cfg.max_context_tokens = 128;
+            prt_engine_t* e = nullptr;
+            prt_session_t* s = nullptr;
+            CHECK(prt_engine_create(iq_gguf.c_str(), &cfg, &e) == PRT_OK, "Suite 19 engine create failed");
+            CHECK(prt_session_create(e, &s) == PRT_OK, "Suite 19 session create failed");
+            prt_generation_options_t opts = prt_default_generation_options();
+            opts.max_new_tokens = 10;
+            opts.temperature = 0.0f;
+            opts.enable_speculative_decode = false;
+            char buf[512] = {};
+            size_t len = 0;
+            prt_perf_metrics_t m {};
+            CHECK(prt_session_generate(s, "Receipt total", nullptr, &opts, nullptr, nullptr, buf, sizeof(buf), &len, &m) == PRT_OK,
+                  "Suite 19 IQ4_XS generate failed");
+            prt_memory_stats_t ms {};
+            prt_engine_get_memory_stats(e, &ms);
+            CHECK(ms.decode_heap_alloc_count == 0, "Suite 19 IQ4_XS decode allocs=%llu",
+                  static_cast<unsigned long long>(ms.decode_heap_alloc_count));
+            prt_session_destroy(s);
+            prt_engine_destroy(e);
+            return std::string(buf, len);
+        };
+        const std::string r_out = run_iq_e2e(PRT_BACKEND_CPU_REF);
+        const std::string n_out = run_iq_e2e(PRT_BACKEND_KLEIDIAI_CPU);
+        CHECK(r_out == n_out, "Suite 19 IQ4_XS Ref vs NEON mismatch");
+#if defined(__APPLE__)
+        const std::string m_out = run_iq_e2e(PRT_BACKEND_METAL);
+        CHECK(r_out == m_out, "Suite 19 IQ4_XS Ref vs Metal mismatch");
+#endif
+        std::printf("  PASS IQ4_XS+NL E2E: Ref == NEON == Metal bit-exact (%zu B) | Allocs=0\n", r_out.size());
+        ::unlink(iq_gguf.c_str());
+    }
+
+    // Multi-Image VLM Parity (2 images interleaved via `<image>` placeholders: Ref == NEON == Metal, 0 allocs)
+    {
+        const std::string vlm_gguf = get_tmp_path("pocketrt_suite19_multivlm.gguf");
+        CHECK(build_test_multimodal_gguf(vlm_gguf, "qwen3"), "Suite 19 synthetic VLM build failed");
+
+        std::vector<uint8_t> img_a(64 * 64 * 4, 0), img_b(64 * 64 * 4, 0);
+        for (size_t i = 0; i < img_a.size(); i += 4) {
+            img_a[i + 0] = static_cast<uint8_t>((i * 7) & 0xFF);
+            img_a[i + 1] = 180;
+            img_a[i + 2] = 40;
+            img_a[i + 3] = 255;
+            img_b[i + 0] = 30;
+            img_b[i + 1] = static_cast<uint8_t>((i * 13) & 0xFF);
+            img_b[i + 2] = 220;
+            img_b[i + 3] = 255;
+        }
+        prt_image_view_t views[2] = {};
+        views[0].format = PRT_PIXEL_RGBA8888; views[0].width = 64; views[0].height = 64; views[0].stride_bytes = 64 * 4; views[0].plane0_data = img_a.data();
+        views[1].format = PRT_PIXEL_RGBA8888; views[1].width = 64; views[1].height = 64; views[1].stride_bytes = 64 * 4; views[1].plane0_data = img_b.data();
+
+        auto run_multi = [&](prt_backend_type_t bt, uint32_t& out_vtoks) -> std::string {
+            DecodeAllocationTracker::reset_violations();
+            prt_engine_config_t cfg = prt_default_engine_config();
+            cfg.backend = bt;
+            prt_engine_t* e = nullptr;
+            prt_session_t* s = nullptr;
+            CHECK(prt_engine_create(vlm_gguf.c_str(), &cfg, &e) == PRT_OK, "Suite 19 VLM create failed");
+            CHECK(prt_session_create(e, &s) == PRT_OK, "Suite 19 VLM session failed");
+            prt_generation_options_t opts = prt_default_generation_options();
+            opts.max_new_tokens = 12;
+            opts.temperature = 0.0f;
+            opts.enable_speculative_decode = false;
+            prt_chat_message_t msgs[1] = { {"user", "Compare A <image> vs B <image>"} };
+            char buf[512] = {};
+            size_t len = 0;
+            prt_perf_metrics_t m {};
+            CHECK(prt_session_chat_images(s, msgs, 1, views, 2, &opts, false, nullptr, nullptr, buf, sizeof(buf), &len, &m) == PRT_OK,
+                  "Suite 19 prt_session_chat_images failed");
+            out_vtoks = m.visual_tokens;
+            prt_memory_stats_t ms {};
+            prt_engine_get_memory_stats(e, &ms);
+            CHECK(ms.decode_heap_alloc_count == 0, "Suite 19 Multi-Image decode allocs=%llu",
+                  static_cast<unsigned long long>(ms.decode_heap_alloc_count));
+            prt_session_destroy(s);
+            prt_engine_destroy(e);
+            return std::string(buf, len);
+        };
+
+        uint32_t vt_r = 0, vt_n = 0;
+        const std::string vr = run_multi(PRT_BACKEND_CPU_REF, vt_r);
+        const std::string vn = run_multi(PRT_BACKEND_KLEIDIAI_CPU, vt_n);
+        CHECK(vt_r == 40 && vt_n == 40, "Expected 2x20=40 visual tokens, got %u / %u", vt_r, vt_n);
+        CHECK(vr == vn, "Suite 19 Multi-Image Ref vs NEON mismatch");
+#if defined(__APPLE__)
+        uint32_t vt_m = 0;
+        const std::string vm = run_multi(PRT_BACKEND_METAL, vt_m);
+        CHECK(vt_m == 40, "Expected Metal visual_tokens=40, got %u", vt_m);
+        CHECK(vr == vm, "Suite 19 Multi-Image Ref vs Metal mismatch");
+#endif
+        std::printf("  PASS Multi-Image  : 2 images (%u vis tok) | Ref == NEON == Metal (%zu B) | Allocs=0\n", vt_r, vr.size());
+        ::unlink(vlm_gguf.c_str());
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2996,9 +3207,10 @@ int main() {
     test_universal_chat_templates_and_multiturn_chat();
     test_universal_model_architectures_oracle();
     test_on_device_rag_embeddings_oracle();
+    test_iq4_quants_and_multi_image_vlm_oracle();
 
     if (g_failures == 0) {
-        std::printf("\nALL 18 POCKETRT ORACLE & RUNTIME SUITES PASSED (0 failures).\n");
+        std::printf("\nALL 19 POCKETRT ORACLE & RUNTIME SUITES PASSED (0 failures).\n");
         return 0;
     }
     std::fprintf(stderr, "\nFAILED with %d error(s).\n", g_failures);

@@ -21,10 +21,12 @@ enum class TensorType : uint32_t {
     Q8_0  = 8,
     Q2_K  = 10,
     Q3_K  = 11,
-    Q4_K  = 12,
-    Q5_K  = 13,
-    Q6_K  = 14,
-    BF16  = 30,
+    Q4_K   = 12,
+    Q5_K   = 13,
+    Q6_K   = 14,
+    IQ4_NL = 20,
+    IQ4_XS = 23,
+    BF16   = 30,
 };
 
 constexpr uint32_t QK4_0 = 32;
@@ -111,6 +113,26 @@ struct BlockQ6_K {
     uint16_t d;                 // FP16 super-block scale
 };
 static_assert(sizeof(BlockQ6_K) == 210, "BlockQ6_K must be 210 bytes");
+
+// Non-linear 4-bit importance-matrix lookup grid (upstream GGUF kvalues_iq4nl)
+inline constexpr int8_t kIQ4NLValues[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10,
+       1,   13,  25,  38,  53,  69,  89, 113
+};
+
+struct BlockIQ4_NL {
+    uint16_t d;             // IEEE-754 FP16 scale
+    uint8_t  qs[QK4_0 / 2]; // 32 x 4-bit non-linear indices into kIQ4NLValues
+};
+static_assert(sizeof(BlockIQ4_NL) == 18, "BlockIQ4_NL must be 18 bytes");
+
+struct BlockIQ4_XS {
+    uint16_t d;                  // FP16 super-block scale
+    uint16_t scales_h;           // 8 x 2-bit high scale bits
+    uint8_t  scales_l[QK_K / 64];// 8 x 4-bit low scale nibbles
+    uint8_t  qs[QK_K / 2];       // 8 x 16-byte sub-blocks of 4-bit kIQ4NLValues indices
+};
+static_assert(sizeof(BlockIQ4_XS) == 136, "BlockIQ4_XS must be 136 bytes");
 #pragma pack(pop)
 
 // Portable bit-exact IEEE-754 FP16 <-> FP32 conversion (uses hardware F16C/Arm64 when available)
@@ -179,12 +201,14 @@ inline size_t tensor_type_block_elements(TensorType t) noexcept {
         case TensorType::Q4_0: return QK4_0;
         case TensorType::Q4_1: return QK4_1;
         case TensorType::Q5_0: return QK5_0;
-        case TensorType::Q8_0: return QK8_0;
+        case TensorType::Q8_0:   return QK8_0;
+        case TensorType::IQ4_NL: return QK4_0;
         case TensorType::Q2_K:
         case TensorType::Q3_K:
         case TensorType::Q4_K:
         case TensorType::Q5_K:
-        case TensorType::Q6_K: return QK_K;
+        case TensorType::Q6_K:
+        case TensorType::IQ4_XS: return QK_K;
     }
     return 1;
 }
@@ -201,8 +225,10 @@ inline size_t tensor_type_block_bytes(TensorType t) noexcept {
         case TensorType::Q2_K: return sizeof(BlockQ2_K);
         case TensorType::Q3_K: return sizeof(BlockQ3_K);
         case TensorType::Q4_K: return sizeof(BlockQ4_K);
-        case TensorType::Q5_K: return sizeof(BlockQ5_K);
-        case TensorType::Q6_K: return sizeof(BlockQ6_K);
+        case TensorType::Q5_K:   return sizeof(BlockQ5_K);
+        case TensorType::Q6_K:   return sizeof(BlockQ6_K);
+        case TensorType::IQ4_NL: return sizeof(BlockIQ4_NL);
+        case TensorType::IQ4_XS: return sizeof(BlockIQ4_XS);
     }
     return 4;
 }
@@ -870,6 +896,110 @@ inline void quantize_row_q3_K(const float* src, BlockQ3_K* dst, size_t n) noexce
                     }
                 }
                 m = static_cast<uint8_t>(m << 1);
+            }
+        }
+    }
+}
+
+inline uint8_t nearest_iq4nl_index(float scaled_val) noexcept {
+    uint8_t best = 0;
+    float best_err = std::fabs(scaled_val - static_cast<float>(kIQ4NLValues[0]));
+    for (uint8_t idx = 1; idx < 16; ++idx) {
+        const float err = std::fabs(scaled_val - static_cast<float>(kIQ4NLValues[idx]));
+        if (err < best_err) {
+            best_err = err;
+            best = idx;
+        }
+    }
+    return best;
+}
+
+inline void dequantize_row_iq4_nl(const BlockIQ4_NL* src, float* dst, size_t n) noexcept {
+    const size_t nb = n / QK4_0;
+    for (size_t i = 0; i < nb; ++i) {
+        const float d = fp16_to_fp32(src[i].d);
+        float* y = dst + i * QK4_0;
+        for (size_t j = 0; j < QK4_0 / 2; ++j) {
+            y[j]              = d * static_cast<float>(kIQ4NLValues[src[i].qs[j] & 0x0Fu]);
+            y[j + QK4_0 / 2]  = d * static_cast<float>(kIQ4NLValues[src[i].qs[j] >> 4]);
+        }
+    }
+}
+
+inline void quantize_row_iq4_nl(const float* src, BlockIQ4_NL* dst, size_t n) noexcept {
+    const size_t nb = n / QK4_0;
+    for (size_t i = 0; i < nb; ++i) {
+        const float* x = src + i * QK4_0;
+        float vmax = x[0], vmin = x[0];
+        for (size_t j = 1; j < QK4_0; ++j) {
+            vmin = std::min(vmin, x[j]);
+            vmax = std::max(vmax, x[j]);
+        }
+        const float d = std::max(-vmin / 127.0f, vmax / 113.0f);
+        dst[i].d = fp32_to_fp16(d);
+        const float fd = fp16_to_fp32(dst[i].d);
+        const float id = fd > 0.0f ? (1.0f / fd) : 0.0f;
+        for (size_t j = 0; j < QK4_0 / 2; ++j) {
+            const uint8_t q0 = nearest_iq4nl_index(x[j] * id);
+            const uint8_t q1 = nearest_iq4nl_index(x[j + QK4_0 / 2] * id);
+            dst[i].qs[j] = static_cast<uint8_t>(q0 | (q1 << 4));
+        }
+    }
+}
+
+inline void dequantize_row_iq4_xs(const BlockIQ4_XS* src, float* dst, size_t n) noexcept {
+    const size_t nb = n / QK_K;
+    for (size_t i = 0; i < nb; ++i) {
+        const float d = fp16_to_fp32(src[i].d);
+        const uint8_t* qs = src[i].qs;
+        float* y = dst + i * QK_K;
+        for (int ib = 0; ib < 8; ++ib) {
+            const int ls = ((src[i].scales_l[ib >> 1] >> (4 * (ib & 1))) & 0x0F) |
+                           (((src[i].scales_h >> (2 * ib)) & 3) << 4);
+            const float dl = d * static_cast<float>(ls - 32);
+            for (int j = 0; j < 16; ++j) {
+                y[j]      = dl * static_cast<float>(kIQ4NLValues[qs[j] & 0x0Fu]);
+                y[j + 16] = dl * static_cast<float>(kIQ4NLValues[qs[j] >> 4]);
+            }
+            y  += 32;
+            qs += 16;
+        }
+    }
+}
+
+inline void quantize_row_iq4_xs(const float* src, BlockIQ4_XS* dst, size_t n) noexcept {
+    const size_t nb = n / QK_K;
+    for (size_t i = 0; i < nb; ++i) {
+        const float* x = src + i * QK_K;
+        float sub_sc[8];
+        float max_abs_sc = 0.0f;
+        for (int ib = 0; ib < 8; ++ib) {
+            float vmin = x[ib * 32], vmax = vmin;
+            for (int j = 1; j < 32; ++j) {
+                vmin = std::min(vmin, x[ib * 32 + j]);
+                vmax = std::max(vmax, x[ib * 32 + j]);
+            }
+            sub_sc[ib] = std::max(-vmin / 127.0f, vmax / 113.0f);
+            max_abs_sc = std::max(max_abs_sc, sub_sc[ib]);
+        }
+        const float d = max_abs_sc / 31.0f;
+        dst[i].d = fp32_to_fp16(d);
+        const float fd = fp16_to_fp32(dst[i].d);
+        dst[i].scales_h = 0;
+        std::memset(dst[i].scales_l, 0, sizeof(dst[i].scales_l));
+        for (int ib = 0; ib < 8; ++ib) {
+            const int q = fd > 0.0f ? std::clamp(static_cast<int>(std::round(sub_sc[ib] / fd)), -32, 31) : 0;
+            const uint8_t ls = static_cast<uint8_t>(q + 32); // 0..63
+            dst[i].scales_l[ib >> 1] |= static_cast<uint8_t>((ls & 0x0Fu) << (4 * (ib & 1)));
+            dst[i].scales_h |= static_cast<uint16_t>(((ls >> 4) & 3u) << (2 * ib));
+            const float dl = fd * static_cast<float>(static_cast<int>(ls) - 32);
+            const float idl = dl != 0.0f ? (1.0f / dl) : 0.0f;
+            uint8_t* qdst = dst[i].qs + ib * 16;
+            const float* xb = x + ib * 32;
+            for (int j = 0; j < 16; ++j) {
+                const uint8_t q0 = nearest_iq4nl_index(xb[j] * idl);
+                const uint8_t q1 = nearest_iq4nl_index(xb[j + 16] * idl);
+                qdst[j] = static_cast<uint8_t>(q0 | (q1 << 4));
             }
         }
     }

@@ -347,6 +347,41 @@ PRT_API prt_status_t prt_session_generate(
 );
 
 /*
+ * Multi-Image Multimodal Generation & Multi-Turn Chat:
+ * Encodes `num_images` images (`0..N`) and interleaves them at `<image>` / `<|image_pad|>` / `<__media__>`
+ * placeholders (or sequentially at the start of the user turn when placeholders are omitted).
+ */
+PRT_API prt_status_t prt_session_generate_images(
+    prt_session_t* session,
+    const char* prompt_utf8,
+    const prt_image_view_t* images,
+    size_t num_images,
+    const prt_generation_options_t* options,
+    prt_token_callback_fn callback,
+    void* callback_user_data,
+    char* out_text_buf,
+    size_t out_text_buf_cap,
+    size_t* out_text_len,
+    prt_perf_metrics_t* out_metrics
+);
+
+PRT_API prt_status_t prt_session_chat_images(
+    prt_session_t* session,
+    const prt_chat_message_t* messages,
+    size_t num_messages,
+    const prt_image_view_t* images,
+    size_t num_images,
+    const prt_generation_options_t* options,
+    bool enable_thinking,
+    prt_token_callback_fn callback,
+    void* callback_user_data,
+    char* out_text_buf,
+    size_t out_text_buf_cap,
+    size_t* out_text_len,
+    prt_perf_metrics_t* out_metrics
+);
+
+/*
  * Scenario 1: Offline Receipt / Document / Screenshot -> Strictly Valid Typed JSON.
  * Uses Compressed FSM Jump-Ahead Decoding to fast-forward deterministic JSON keys.
  */

@@ -93,6 +93,13 @@ class PocketPoolingType(IntEnum):
     LAST = 3
 
 
+class PocketPixelFormat(IntEnum):
+    RGBA8888 = 0
+    BGRA8888 = 1
+    RGB888 = 2
+    NV12 = 3
+
+
 # ── C ABI Struct Mirrors (pocket_rt.h) ──────────────────────────────────────
 
 
@@ -395,6 +402,38 @@ def _bind_cdll(lib_path: Optional[Union[str, Path]] = None) -> ctypes.CDLL:
     ]
     lib.prt_session_chat.restype = c_int
 
+    lib.prt_session_generate_images.argtypes = [
+        c_void_p,
+        c_char_p,
+        POINTER(_CImageView),
+        c_size_t,
+        POINTER(_CGenerationOptions),
+        c_void_p,
+        c_void_p,
+        c_void_p,
+        c_size_t,
+        POINTER(c_size_t),
+        POINTER(_CPerfMetrics),
+    ]
+    lib.prt_session_generate_images.restype = c_int
+
+    lib.prt_session_chat_images.argtypes = [
+        c_void_p,
+        POINTER(_CChatMessage),
+        c_size_t,
+        POINTER(_CImageView),
+        c_size_t,
+        POINTER(_CGenerationOptions),
+        c_bool,
+        c_void_p,
+        c_void_p,
+        c_void_p,
+        c_size_t,
+        POINTER(c_size_t),
+        POINTER(_CPerfMetrics),
+    ]
+    lib.prt_session_chat_images.restype = c_int
+
     lib.prt_session_generate.argtypes = [
         c_void_p,
         c_char_p,
@@ -448,6 +487,16 @@ def _bind_cdll(lib_path: Optional[Union[str, Path]] = None) -> ctypes.CDLL:
     lib.prt_cosine_similarity.restype = c_float
 
     return lib
+
+
+@dataclass
+class PocketImage:
+    """Raw RGBA8888 / RGB888 image buffer for single- or multi-image VLM inference."""
+    width: int
+    height: int
+    data: bytes
+    pixel_format: PocketPixelFormat = PocketPixelFormat.RGBA8888
+    stride_bytes: int = 0
 
 
 class PocketEngine:
@@ -622,10 +671,33 @@ class PocketEngine:
         )
         return buf.value.decode("utf-8", "replace")
 
+    @staticmethod
+    def _build_c_images(
+        images: Optional[Sequence[PocketImage]],
+    ) -> Tuple[Any, int, List[Any]]:
+        if not images:
+            return None, 0, []
+        keep: List[Any] = []
+        arr = (_CImageView * len(images))()
+        for idx, img in enumerate(images):
+            buf = ctypes.create_string_buffer(img.data, len(img.data))
+            keep.append(buf)
+            arr[idx].format = int(img.pixel_format)
+            arr[idx].width = int(img.width)
+            arr[idx].height = int(img.height)
+            bpp = 3 if img.pixel_format == PocketPixelFormat.RGB888 else 4
+            arr[idx].stride_bytes = int(img.stride_bytes) if img.stride_bytes > 0 else int(img.width) * bpp
+            arr[idx].plane0_data = ctypes.cast(buf, POINTER(c_uint8))
+            arr[idx].plane1_data = None
+            arr[idx].plane1_stride_bytes = 0
+            arr[idx].platform_native_handle = None
+        return arr, len(images), keep
+
     def generate(
         self,
         prompt: str,
         *,
+        images: Optional[Sequence[PocketImage]] = None,
         max_new_tokens: int = 256,
         temperature: float = 0.0,
         json_schema: Optional[Union[str, Mapping[str, Any]]] = None,
@@ -658,14 +730,16 @@ class PocketEngine:
             cb_keepalive = _TOKEN_CALLBACK_T(_trampoline)
             cb_ptr = ctypes.cast(cb_keepalive, c_void_p)
 
+        c_imgs, n_imgs, _img_keep = self._build_c_images(images)
         out_buf = ctypes.create_string_buffer(max(65536, int(max_new_tokens) * 16))
         out_len = c_size_t(0)
         metrics = _CPerfMetrics()
 
-        st = self._lib.prt_session_generate(
+        st = self._lib.prt_session_generate_images(
             self._session,
             prompt.encode("utf-8"),
-            None,
+            c_imgs,
+            n_imgs,
             byref(opts),
             cb_ptr,
             None,
@@ -682,6 +756,7 @@ class PocketEngine:
         self,
         messages: Sequence[Mapping[str, str]],
         *,
+        images: Optional[Sequence[PocketImage]] = None,
         max_new_tokens: int = 256,
         temperature: float = 0.0,
         enable_thinking: bool = False,
@@ -697,6 +772,7 @@ class PocketEngine:
 
         c_msgs, _keep = self._build_c_messages(messages)
         ptr = c_msgs if len(messages) > 0 else None
+        c_imgs, n_imgs, _img_keep = self._build_c_images(images)
 
         cb_ptr: c_void_p = c_void_p(0)
         cb_keepalive = None
@@ -713,11 +789,12 @@ class PocketEngine:
         out_len = c_size_t(0)
         metrics = _CPerfMetrics()
 
-        st = self._lib.prt_session_chat(
+        st = self._lib.prt_session_chat_images(
             self._session,
             ptr,
             len(messages),
-            None,
+            c_imgs,
+            n_imgs,
             byref(opts),
             bool(enable_thinking),
             cb_ptr,
