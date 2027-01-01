@@ -929,8 +929,85 @@ prt_status_t EngineImpl::forward_qwen4_moe(
             rope_rows(core, nh);
             rope_rows(kbuf, nkv);
             float* attn_out = big;
-            run_qsa_gqa_cpu(*backend_, hp_, lw, slot, cur, core, kbuf, vbuf, attn_out,
-                            M, start_pos, rope_base, inv_freq, kv, arena);
+            if (hp_.has_lastkv && l < hp_.lastkv_consumer_slot.size() && hp_.lastkv_consumer_slot[l] >= 0) {
+                StaticArena::Scope lkv_sc(arena);
+                const uint32_t kpool = hp_.indexer_kpool;
+                const uint32_t idx_d = hp_.indexer_head_size;
+                const uint32_t idx_h = hp_.indexer_n_head;
+                const uint32_t n_top_pool = (kpool > 0) ? std::max<uint32_t>(1u, hp_.indexer_top_k / kpool) : 0u;
+                const uint32_t* qsa_cells = nullptr;
+                uint32_t qsa_n_cells = 0;
+
+                // Single-Pool Donor QSA Sparse Reuse (M==1 decode beyond top-k horizon):
+                // Scores the single shared Donor `qsa_k_pool(0, ...)` without maintaining per-consumer QSA pools!
+                if (M == 1u && kpool > 1u && idx_d > 0 && idx_h > 0 &&
+                    lw.index_q_proj && lw.index_q_norm &&
+                    kv.raw_qsa_mmap_base() != nullptr && kv.qsa_num_layers() > 0 &&
+                    (start_pos / kpool) > n_top_pool) {
+                    const uint32_t n_pool = start_pos / kpool;
+                    float* q_idx     = arena.alloc_array<float>(size_t(idx_h) * idx_d);
+                    float* scores    = arena.alloc_array<float>(n_pool);
+                    uint32_t* porder = arena.alloc_array<uint32_t>(n_pool);
+                    uint32_t* cells  = arena.alloc_array<uint32_t>(n_top_pool * kpool + kpool);
+                    if (q_idx && scores && porder && cells) {
+                        backend_->matvec(lw.index_q_proj->type, lw.index_q_proj->data, cur, q_idx, idx_h * idx_d, h, arena);
+                        backend_->rmsnorm(q_idx, static_cast<const float*>(lw.index_q_norm->data), q_idx, idx_h, idx_d, eps);
+                        const float pos = static_cast<float>(rope_base);
+                        for (uint32_t ih = 0; ih < idx_h; ++ih) {
+                            float* qh = q_idx + size_t(ih) * idx_d;
+                            for (uint32_t i = 0; i < half_rot; ++i) {
+                                const float ang = pos * inv_freq[i];
+                                const float c = std::cos(ang), sn = std::sin(ang);
+                                const float x0 = qh[i], x1 = qh[i + half_rot];
+                                qh[i]            = x0 * c - x1 * sn;
+                                qh[i + half_rot] = x0 * sn + x1 * c;
+                            }
+                        }
+                        const float inv_sqrt_idx = 1.0f / std::sqrt(static_cast<float>(idx_d));
+                        for (uint32_t pid = 0; pid < n_pool; ++pid) {
+                            const float* kp = kv.qsa_k_pool(hp_.lastkv_donor_slot, pid);
+                            float sc = 0.0f;
+                            for (uint32_t ih = 0; ih < idx_h; ++ih) {
+                                const float* qh = q_idx + size_t(ih) * idx_d;
+                                float dp = 0.0f;
+                                for (uint32_t i = 0; i < idx_d; ++i) dp += qh[i] * kp[i];
+                                if (dp > 0.0f) sc += dp;
+                            }
+                            scores[pid] = sc * inv_sqrt_idx;
+                            porder[pid] = pid;
+                        }
+                        auto cmp = [&](uint32_t a, uint32_t b) {
+                            if (scores[a] != scores[b]) return scores[a] > scores[b];
+                            return a < b;
+                        };
+                        std::nth_element(porder, porder + n_top_pool, porder + n_pool, cmp);
+                        std::sort(porder, porder + n_top_pool);
+                        for (uint32_t k = 0; k < n_top_pool; ++k) {
+                            const uint32_t base_p = porder[k] * kpool;
+                            for (uint32_t j = 0; j < kpool; ++j) cells[qsa_n_cells++] = base_p + j;
+                        }
+                        for (uint32_t p = n_pool * kpool; p < start_pos; ++p) cells[qsa_n_cells++] = p;
+                        qsa_cells = cells;
+                    }
+                }
+
+                const float q4_attn_sc = (hp_.rope_yarn_attn_factor * hp_.rope_yarn_attn_factor) / std::sqrt(static_cast<float>(hd));
+                LastKVAdapterViews ad {
+                    lw.lkv_mk_rope_a, lw.lkv_mk_rope_b, lw.lkv_mk_nope, lw.lkv_mv,
+                    lw.lkv_dynq_w1, lw.lkv_dynq_w2, lw.lkv_dynq_w3,
+                    lw.lkv_dyno_w1, lw.lkv_dyno_wq, lw.lkv_dyno_w2,
+                    hp_.lastkv_rotary_dim, hp_.lastkv_dyn_rank, lw.lkv_xhdual
+                };
+                lastkv_consumer_gqa_attention(
+                    static_cast<uint32_t>(hp_.lastkv_consumer_slot[l]), hp_.lastkv_donor_slot, ad,
+                    core, kbuf, vbuf, attn_out,
+                    M, start_pos, nh, nkv, hd, q4_attn_sc, kv, arena,
+                    qsa_cells, qsa_n_cells
+                );
+            } else {
+                run_qsa_gqa_cpu(*backend_, hp_, lw, slot, cur, core, kbuf, vbuf, attn_out,
+                                M, start_pos, rope_base, inv_freq, kv, arena);
+            }
             backend_->mul_sigmoid_inplace(attn_out, zbuf, M * q_dim);
             linear(lw.wo, attn_out, proj, M, h, q_dim);
         }

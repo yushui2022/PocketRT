@@ -105,6 +105,7 @@ public:
     void add_string(const std::string& key, const std::string& val);
     void add_u32(const std::string& key, uint32_t val);
     void add_f32(const std::string& key, float val);
+    void add_bool(const std::string& key, bool val);
     void add_string_array(const std::string& key, const std::vector<std::string>& vals);
     void add_f32_array(const std::string& key, const std::vector<float>& vals);
     void add_i32_array(const std::string& key, const std::vector<int32_t>& vals);

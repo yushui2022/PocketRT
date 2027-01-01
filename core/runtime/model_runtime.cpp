@@ -1,4 +1,5 @@
 #include "runtime_helpers.hpp"
+#include "lastkv_ops.hpp"
 #include "../../backends/kleidiai_cpu/kleidiai_cpu_dotprod.hpp"
 
 #include <chrono>
@@ -289,8 +290,9 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
     // hybrid models with few attention layers safely reserve up to 128K context while faulting only
     // the physical pages actually touched, and reclaiming unused tail pages via madvise().
     {
-        const uint32_t kv_layers = (hp_.hybrid_qwen35 || hp_.hybrid_lfm2)
-            ? std::max(1u, hp_.n_attn_layers) : hp_.n_layers;
+        const uint32_t kv_layers = hp_.has_lastkv
+            ? (1u + (hp_.has_mtp ? 1u : 0u))
+            : ((hp_.hybrid_qwen35 || hp_.hybrid_lfm2) ? std::max(1u, hp_.n_attn_layers) : hp_.n_layers);
         const size_t q8_bytes_per_tok = static_cast<size_t>(kv_layers) * hp_.n_kv_heads *
             (hp_.head_dim / QK8_0) * sizeof(BlockQ8_0) * 2ULL;
         const size_t q4_bytes_per_tok = static_cast<size_t>(kv_layers) * hp_.n_kv_heads *
@@ -341,9 +343,16 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
 
         const bool is_any_t3 = (resolved_kv_quant_ == PRT_KV_QUANT_TURBO3 ||
                                 resolved_kv_quant_ == PRT_KV_QUANT_TURBO3_2ZONE);
-        const size_t eff_kv_budget = (resolved_kv_quant_ == PRT_KV_QUANT_TURBO3_2ZONE && kv_budget > 32ULL * 1024ULL * 1024ULL)
-            ? (kv_budget - 24ULL * 1024ULL * 1024ULL)
-            : kv_budget;
+        size_t aux_ring_bytes = (resolved_kv_quant_ == PRT_KV_QUANT_TURBO3_2ZONE) ? (24ULL * 1024ULL * 1024ULL) : 0ULL;
+        if (hp_.has_lastkv && hp_.lastkv_num_consumers > 0) {
+            const size_t cons_slots = static_cast<size_t>(hp_.lastkv_sink_tokens) +
+                                      3ULL * hp_.lastkv_chunk_size + 256ULL;
+            aux_ring_bytes += static_cast<size_t>(hp_.lastkv_num_consumers) * cons_slots *
+                              hp_.n_kv_heads * hp_.head_dim * sizeof(uint16_t) * 2ULL;
+        }
+        const size_t eff_kv_budget = (aux_ring_bytes > 0 && kv_budget > aux_ring_bytes + 8ULL * 1024ULL * 1024ULL)
+            ? (kv_budget - aux_ring_bytes)
+            : (aux_ring_bytes > 0 ? kv_budget / 2ULL : kv_budget);
         const size_t bytes_per_tok = std::max<size_t>(1ULL,
             (resolved_kv_quant_ == PRT_KV_QUANT_K8V3) ? k8v3_bytes_per_tok :
             is_any_t3                                 ? t3_bytes_per_tok :
@@ -404,12 +413,14 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
         ? (hc_head_norm_ && hc_head_down_ && hc_head_up_)
         : (output_norm_ != nullptr);
     const bool enable_metal_graph = (backend_->type() == PRT_BACKEND_METAL &&
+                                     !hp_.has_lastkv &&
                                      resolved_kv_quant_ != PRT_KV_QUANT_TURBO3_2ZONE &&
                                      has_out_norm && output_weight_ && !llm_layers_.empty());
     const bool prefer_vk_graph = (cfg.backend == PRT_BACKEND_VULKAN) ||
                                  backend_->supports_zero_copy_weights() ||
                                  !hw_caps.has_arm_dotprod;
     const bool enable_vulkan_graph = (!hp_.hybrid_qwen35 && !hp_.is_moe && !hp_.is_qwen4 &&
+                                      !hp_.has_lastkv &&
                                       resolved_kv_quant_ != PRT_KV_QUANT_TURBO3 &&
                                       resolved_kv_quant_ != PRT_KV_QUANT_TURBO3_2ZONE &&
                                       resolved_kv_quant_ != PRT_KV_QUANT_K8V3 &&
@@ -515,6 +526,7 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
         gd.hybrid_lfm2        = hp_.hybrid_lfm2;
         gd.is_moe             = hp_.is_moe;
         gd.is_qwen4           = hp_.is_qwen4;
+        gd.has_lastkv         = hp_.has_lastkv;
         gd.kv_is_q4           = (resolved_kv_quant_ == PRT_KV_QUANT_Q4_0);
         gd.kv_quant           = resolved_kv_quant_;
         gd.n_deepstack_layers = hp_.n_deepstack_layers;
@@ -727,6 +739,75 @@ prt_status_t EngineImpl::forward_llm_embeddings(
     if (batch_m == 0) return PRT_ERR_INVALID_ARGUMENT;
     if (start_pos + batch_m > kv_cache.max_seq_len()) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
 
+    // Split-DAG Causality Guard for LastKV (`N -> 1L` Shared Donor):
+    // When `batch_m > C`, auto-subchunking into causal slices `sub_m <= C` guarantees that
+    // earlier consumer layers (`l < donor_layer`) only ever query Donor positions `k <= q - C < chunk_start`,
+    // which `donor_layer` already computed and committed in the preceding chunk!
+    if (hp_.has_lastkv && hp_.lastkv_chunk_size > 0 && batch_m > hp_.lastkv_chunk_size) {
+        const uint32_t C = hp_.lastkv_chunk_size;
+        const uint32_t hc_dim = hp_.is_qwen4 ? (hp_.hc_mult * hp_.hidden_dim) : 0u;
+        for (uint32_t off = 0; off < batch_m; off += C) {
+            const uint32_t sub_m = std::min(C, batch_m - off);
+            const bool is_last = (off + sub_m == batch_m);
+            float* sub_logits = nullptr;
+            if (out_last_logits) {
+                if (compute_all_logits) sub_logits = out_last_logits + static_cast<size_t>(off) * hp_.vocab_size;
+                else if (is_last)       sub_logits = out_last_logits;
+            }
+            const int32_t* sub_pos4d = pos_4d ? (pos_4d + static_cast<size_t>(off) * 4ULL) : nullptr;
+            DeepStackBatchView sub_ds {};
+            const DeepStackBatchView* sub_ds_ptr = nullptr;
+            if (deepstack && deepstack->data && deepstack->count > 0) {
+                const uint32_t ov_lo = std::max(off, deepstack->batch_offset);
+                const uint32_t ov_hi = std::min(off + sub_m, deepstack->batch_offset + deepstack->count);
+                if (ov_lo < ov_hi) {
+                    sub_ds.data = deepstack->data +
+                                  static_cast<size_t>(ov_lo - deepstack->batch_offset) * deepstack->n_layers * hp_.hidden_dim;
+                    sub_ds.batch_offset = ov_lo - off;
+                    sub_ds.count = ov_hi - ov_lo;
+                    sub_ds.n_layers = deepstack->n_layers;
+                    sub_ds_ptr = &sub_ds;
+                }
+            }
+            float* sub_rec_snaps = (out_rec_step_snapshots && kv_cache.recurrent_floats() > 0)
+                ? (out_rec_step_snapshots + static_cast<size_t>(off) * kv_cache.recurrent_floats()) : nullptr;
+            uint32_t* sub_argmax = nullptr;
+            bool* sub_argmax_ok = nullptr;
+            if (out_argmax_token) {
+                if (out_argmax_all_m) { sub_argmax = out_argmax_token + off; sub_argmax_ok = is_last ? out_argmax_computed : nullptr; }
+                else if (is_last)     { sub_argmax = out_argmax_token;       sub_argmax_ok = out_argmax_computed; }
+            }
+            const uint32_t* sub_toks = batch_token_ids ? (batch_token_ids + off) : nullptr;
+            float* sub_h_nextn = (out_h_nextn && hc_dim > 0) ? (out_h_nextn + static_cast<size_t>(off) * hc_dim) : nullptr;
+            float* sub_norm_h = out_normed_hidden ? (out_normed_hidden + static_cast<size_t>(off) * hp_.hidden_dim) : nullptr;
+
+            prt_status_t st = forward_llm_embeddings(
+                input_embeds + static_cast<size_t>(off) * hp_.hidden_dim,
+                sub_m,
+                start_pos + off,
+                kv_cache,
+                arena,
+                sub_logits,
+                sub_pos4d,
+                (is_last && !compute_all_logits) ? active_logit_rows : nullptr,
+                (is_last && !compute_all_logits) ? num_active_logit_rows : 0u,
+                sub_ds_ptr,
+                compute_all_logits,
+                sub_rec_snaps,
+                sub_argmax,
+                sub_argmax_ok,
+                sub_toks,
+                sub_h_nextn,
+                out_argmax_all_m,
+                (off == 0u) ? rec_step0_snap_buf : nullptr,
+                (off == 0u) ? ple_step0_snap_buf : nullptr,
+                sub_norm_h
+            );
+            if (st != PRT_OK) return st;
+        }
+        return PRT_OK;
+    }
+
     // Fast path 1: Unified zero-copy single-MTLCommandBuffer Apple Metal GPU graph
     // (supports Dense Causal, Qwen3-VL 3D IMRoPE + DeepStack, LFM2 ShortConv, Qwen3.5 DeltaNet,
     // Sparse MoE, Qwen4 Hyper-Connections + PLE Engram + QSA 32K + MTP, Q8_0/Q4_0 KV, Sparse FSM, GPU argmax!).
@@ -840,7 +921,7 @@ prt_status_t EngineImpl::forward_llm_embeddings(
     const bool use_sparse_head = (out_last_logits && active_logit_rows && num_active_logit_rows > 0 &&
                                   num_active_logit_rows * 8u < hp_.vocab_size &&
                                   tokenizer_.vocab_size() <= hp_.vocab_size);
-    const bool graph_eligible = (!pos_4d && !deepstack && !compute_all_logits && !out_normed_hidden);
+    const bool graph_eligible = (!hp_.has_lastkv && !pos_4d && !deepstack && !compute_all_logits && !out_normed_hidden);
     if (graph_eligible) {
         bool graph_ok = false;
         if (use_sparse_head) {
@@ -937,11 +1018,27 @@ prt_status_t EngineImpl::forward_llm_embeddings(
                                    hp_.rope_scaling_type, hp_.rope_scaling_factor, hp_.rope_orig_ctx, hp_.rope_dims);
         }
 
-        backend_->gqa_attention_q8kv(
-            l, q_buf, k_buf, v_buf, attn_out,
-            batch_m, start_pos, hp_.n_heads, hp_.n_kv_heads, hp_.head_dim,
-            attn_scale, kv_cache, arena
-        );
+        if (hp_.has_lastkv && l < hp_.lastkv_consumer_slot.size() && hp_.lastkv_consumer_slot[l] >= 0) {
+            LastKVAdapterViews ad {
+                lw.lkv_mk_rope_a, lw.lkv_mk_rope_b, lw.lkv_mk_nope, lw.lkv_mv,
+                lw.lkv_dynq_w1, lw.lkv_dynq_w2, lw.lkv_dynq_w3,
+                lw.lkv_dyno_w1, lw.lkv_dyno_wq, lw.lkv_dyno_w2,
+                hp_.lastkv_rotary_dim, hp_.lastkv_dyn_rank, lw.lkv_xhdual
+            };
+            lastkv_consumer_gqa_attention(
+                static_cast<uint32_t>(hp_.lastkv_consumer_slot[l]), hp_.lastkv_donor_slot, ad,
+                q_buf, k_buf, v_buf, attn_out,
+                batch_m, start_pos, hp_.n_heads, hp_.n_kv_heads, hp_.head_dim,
+                attn_scale, kv_cache, arena
+            );
+        } else {
+            const uint32_t kv_slot = hp_.has_lastkv ? hp_.lastkv_donor_slot : l;
+            backend_->gqa_attention_q8kv(
+                kv_slot, q_buf, k_buf, v_buf, attn_out,
+                batch_m, start_pos, hp_.n_heads, hp_.n_kv_heads, hp_.head_dim,
+                attn_scale, kv_cache, arena
+            );
+        }
 
         linear_op(lw.wo, attn_out, proj_out, h, q_dim);
         if (lw.post_attn_norm && lw.post_attn_norm->type == TensorType::F32) {
@@ -1267,8 +1364,22 @@ prt_status_t EngineImpl::forward_qwen35_hybrid(
             rope_rows(kbuf, nkv);
             float* attn_out = big; // q_full is consumed
             const float q35_attn_scale = (hp_.rope_yarn_attn_factor * hp_.rope_yarn_attn_factor) / std::sqrt(float(hd));
-            backend_->gqa_attention_q8kv(slot, core, kbuf, vbuf, attn_out, M, start_pos, nh, nkv, hd,
-                                         q35_attn_scale, kv, arena);
+            if (hp_.has_lastkv && l < hp_.lastkv_consumer_slot.size() && hp_.lastkv_consumer_slot[l] >= 0) {
+                LastKVAdapterViews ad {
+                    lw.lkv_mk_rope_a, lw.lkv_mk_rope_b, lw.lkv_mk_nope, lw.lkv_mv,
+                    lw.lkv_dynq_w1, lw.lkv_dynq_w2, lw.lkv_dynq_w3,
+                    lw.lkv_dyno_w1, lw.lkv_dyno_wq, lw.lkv_dyno_w2,
+                    hp_.lastkv_rotary_dim, hp_.lastkv_dyn_rank, lw.lkv_xhdual
+                };
+                lastkv_consumer_gqa_attention(
+                    static_cast<uint32_t>(hp_.lastkv_consumer_slot[l]), hp_.lastkv_donor_slot, ad,
+                    core, kbuf, vbuf, attn_out, M, start_pos, nh, nkv, hd,
+                    q35_attn_scale, kv, arena
+                );
+            } else {
+                backend_->gqa_attention_q8kv(slot, core, kbuf, vbuf, attn_out, M, start_pos, nh, nkv, hd,
+                                             q35_attn_scale, kv, arena);
+            }
             backend_->mul_sigmoid_inplace(attn_out, zbuf, M * q_dim);
             linear(lw.wo, attn_out, proj, h, q_dim);
         }
@@ -1410,8 +1521,22 @@ prt_status_t EngineImpl::forward_lfm2_hybrid(
                                    hp_.rope_scaling_type, hp_.rope_scaling_factor, hp_.rope_orig_ctx);
             backend_->rope_inplace(k_buf, M, nkv, hd, pos_ids, hp_.rope_theta, true,
                                    hp_.rope_scaling_type, hp_.rope_scaling_factor, hp_.rope_orig_ctx);
-            backend_->gqa_attention_q8kv(slot, q_buf, k_buf, v_buf, attn_out,
-                                         M, start_pos, nh, nkv, hd, attn_scale, kv, arena);
+            if (hp_.has_lastkv && l < hp_.lastkv_consumer_slot.size() && hp_.lastkv_consumer_slot[l] >= 0) {
+                LastKVAdapterViews ad {
+                    lw.lkv_mk_rope_a, lw.lkv_mk_rope_b, lw.lkv_mk_nope, lw.lkv_mv,
+                    lw.lkv_dynq_w1, lw.lkv_dynq_w2, lw.lkv_dynq_w3,
+                    lw.lkv_dyno_w1, lw.lkv_dyno_wq, lw.lkv_dyno_w2,
+                    hp_.lastkv_rotary_dim, hp_.lastkv_dyn_rank, lw.lkv_xhdual
+                };
+                lastkv_consumer_gqa_attention(
+                    static_cast<uint32_t>(hp_.lastkv_consumer_slot[l]), hp_.lastkv_donor_slot, ad,
+                    q_buf, k_buf, v_buf, attn_out,
+                    M, start_pos, nh, nkv, hd, attn_scale, kv, arena
+                );
+            } else {
+                backend_->gqa_attention_q8kv(slot, q_buf, k_buf, v_buf, attn_out,
+                                             M, start_pos, nh, nkv, hd, attn_scale, kv, arena);
+            }
             linear(lw.wo, attn_out, proj, h, q_dim);
         }
         vec_add_scaled_inplace(x, proj, 1.0f, static_cast<size_t>(M) * h);
@@ -1478,13 +1603,21 @@ prt_status_t SessionImpl::init() {
     const auto& hp = engine_.hparams();
     const auto& pol = engine_.memory_policy();
 
-    const uint32_t kv_layers = (hp.hybrid_qwen35 || hp.hybrid_lfm2)
-        ? (std::max(1u, hp.n_attn_layers) + (hp.has_mtp ? 1u : 0u))
-        : hp.n_layers;
+    const uint32_t kv_layers = hp.has_lastkv
+        ? (1u + (hp.has_mtp ? 1u : 0u))
+        : ((hp.hybrid_qwen35 || hp.hybrid_lfm2)
+            ? (std::max(1u, hp.n_attn_layers) + (hp.has_mtp ? 1u : 0u))
+            : hp.n_layers);
     const prt_kv_quant_t kv_quant = engine_.resolved_kv_quant();
     const uint32_t ctx_tokens = engine_.resolved_max_context_tokens();
     if (!kv_cache_.init(kv_layers, ctx_tokens, hp.n_kv_heads, hp.head_dim, kv_quant)) {
         return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+    }
+    if (hp.has_lastkv) {
+        const uint32_t pin_cap = std::min<uint32_t>(ctx_tokens, (pol.tier == PRT_MEM_TIER_4GB_STRICT) ? 256u : 512u);
+        if (!kv_cache_.init_lastkv_consumers(hp.lastkv_num_consumers, hp.lastkv_chunk_size, hp.lastkv_sink_tokens, pin_cap)) {
+            return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+        }
     }
     if (hp.is_qwen4 && hp.indexer_kpool > 1u && hp.indexer_head_size > 0) {
         if (!kv_cache_.init_qsa_indexer(kv_layers, ctx_tokens, hp.indexer_head_size, hp.indexer_kpool)) {
@@ -1740,13 +1873,16 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
                 ++lcp;
             }
             if (!is_hybrid_rec && lcp > 0 && lcp >= kv_cache_.pinned_len()) {
-                if (lcp < kv_cache_.current_len()) {
-                    kv_cache_.rewind_to(static_cast<uint32_t>(lcp), static_cast<uint32_t>(lcp));
+                lcp = kv_cache_.clamp_safe_lcp_rewind(static_cast<uint32_t>(lcp));
+                if (lcp > 0 && lcp >= kv_cache_.pinned_len()) {
+                    if (lcp < kv_cache_.current_len()) {
+                        kv_cache_.rewind_to(static_cast<uint32_t>(lcp), static_cast<uint32_t>(lcp));
+                    }
+                    cached_tokens_.resize(lcp);
+                    has_pending_unfed_token_ = false;
+                    lcp_suffix_toks.assign(full_toks.begin() + static_cast<ptrdiff_t>(lcp), full_toks.end());
+                    lcp_reused = true;
                 }
-                cached_tokens_.resize(lcp);
-                has_pending_unfed_token_ = false;
-                lcp_suffix_toks.assign(full_toks.begin() + static_cast<ptrdiff_t>(lcp), full_toks.end());
-                lcp_reused = true;
             } else if (is_hybrid_rec && lcp == cached_tokens_.size() && lcp > 0) {
                 has_pending_unfed_token_ = false;
                 lcp_suffix_toks.assign(full_toks.begin() + static_cast<ptrdiff_t>(lcp), full_toks.end());

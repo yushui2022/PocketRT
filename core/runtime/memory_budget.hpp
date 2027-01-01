@@ -113,6 +113,24 @@ public:
     // Optional re-configuration of the FP16 Hot-Ring & Pinned-Span pool (active under PRT_KV_QUANT_TURBO3_2ZONE).
     bool configure_hot_ring(uint32_t window_tokens, uint32_t pinned_fp16_cap = 512u);
 
+    // Optional LastKV (`N -> 1L`) bounded consumer ring + sink + pinned-span FP16 pool for the `N - 1` consumer layers.
+    // While the 1 shared Donor layer uses `k_mmap_ / v_mmap_` across `max_seq_len`, all `num_consumers` layers
+    // use strictly O(1) bounded memory (`sink_tokens + 2 * chunk_size` rows) independent of context length!
+    bool init_lastkv_consumers(
+        uint32_t num_consumers,
+        uint32_t chunk_size,
+        uint32_t sink_tokens,
+        uint32_t pinned_fp16_cap = 512u
+    );
+    bool write_lastkv_consumer_batch(
+        uint32_t consumer_slot,
+        uint32_t start_pos,
+        uint32_t batch_m,
+        const float* k_fp32,
+        const float* v_fp32
+    ) noexcept;
+    uint32_t clamp_safe_lcp_rewind(uint32_t target_len) const noexcept;
+
     // Non-contiguous Pinned KV Spans `[start, end)` (0 heap allocations, sorted & auto-merged).
     bool add_pinned_span(uint32_t start, uint32_t end) noexcept;
     void clear_pinned_spans() noexcept;
@@ -250,6 +268,112 @@ public:
     bool is_turbo3_kv() const noexcept { return kv_quant_ == PRT_KV_QUANT_TURBO3; }
     bool is_turbo3_2zone_kv() const noexcept { return kv_quant_ == PRT_KV_QUANT_TURBO3_2ZONE; }
     bool is_k8v3_kv() const noexcept { return kv_quant_ == PRT_KV_QUANT_K8V3; }
+    bool is_lastkv_mode() const noexcept { return lastkv_mode_; }
+    uint32_t lastkv_num_consumers() const noexcept { return cons_num_layers_; }
+    uint32_t lastkv_chunk_size() const noexcept { return cons_chunk_size_; }
+    uint32_t lastkv_sink_tokens() const noexcept { return cons_sink_tokens_; }
+    uint32_t lastkv_ring_capacity() const noexcept { return cons_ring_cap_; }
+    uint32_t lastkv_pin_capacity() const noexcept { return cons_pin_cap_; }
+    uint32_t lastkv_pin_used() const noexcept { return cons_pin_used_; }
+    uint32_t lastkv_valid_floor() const noexcept { return cons_valid_floor_; }
+    uint32_t lastkv_max_written_end() const noexcept { return cons_max_written_end_; }
+    uint32_t lastkv_ckpt_end() const noexcept { return cons_ckpt_end_; }
+    uint32_t lastkv_ckpt_len() const noexcept { return cons_ckpt_len_; }
+    uint16_t* raw_cons_k_sink(uint32_t c) noexcept {
+        return cons_k_sink_ + static_cast<size_t>(c) * cons_sink_tokens_ * num_kv_heads_ * head_dim_;
+    }
+    const uint16_t* raw_cons_k_sink(uint32_t c) const noexcept {
+        return cons_k_sink_ + static_cast<size_t>(c) * cons_sink_tokens_ * num_kv_heads_ * head_dim_;
+    }
+    uint16_t* raw_cons_v_sink(uint32_t c) noexcept {
+        return cons_v_sink_ + static_cast<size_t>(c) * cons_sink_tokens_ * num_kv_heads_ * head_dim_;
+    }
+    const uint16_t* raw_cons_v_sink(uint32_t c) const noexcept {
+        return cons_v_sink_ + static_cast<size_t>(c) * cons_sink_tokens_ * num_kv_heads_ * head_dim_;
+    }
+    uint16_t* raw_cons_k_ring(uint32_t c) noexcept {
+        return cons_k_ring_ + static_cast<size_t>(c) * cons_ring_cap_ * num_kv_heads_ * head_dim_;
+    }
+    const uint16_t* raw_cons_k_ring(uint32_t c) const noexcept {
+        return cons_k_ring_ + static_cast<size_t>(c) * cons_ring_cap_ * num_kv_heads_ * head_dim_;
+    }
+    uint16_t* raw_cons_v_ring(uint32_t c) noexcept {
+        return cons_v_ring_ + static_cast<size_t>(c) * cons_ring_cap_ * num_kv_heads_ * head_dim_;
+    }
+    const uint16_t* raw_cons_v_ring(uint32_t c) const noexcept {
+        return cons_v_ring_ + static_cast<size_t>(c) * cons_ring_cap_ * num_kv_heads_ * head_dim_;
+    }
+    uint16_t* raw_cons_k_ckpt(uint32_t c) noexcept {
+        return cons_k_ckpt_ + static_cast<size_t>(c) * cons_chunk_size_ * num_kv_heads_ * head_dim_;
+    }
+    const uint16_t* raw_cons_k_ckpt(uint32_t c) const noexcept {
+        return cons_k_ckpt_ + static_cast<size_t>(c) * cons_chunk_size_ * num_kv_heads_ * head_dim_;
+    }
+    uint16_t* raw_cons_v_ckpt(uint32_t c) noexcept {
+        return cons_v_ckpt_ + static_cast<size_t>(c) * cons_chunk_size_ * num_kv_heads_ * head_dim_;
+    }
+    const uint16_t* raw_cons_v_ckpt(uint32_t c) const noexcept {
+        return cons_v_ckpt_ + static_cast<size_t>(c) * cons_chunk_size_ * num_kv_heads_ * head_dim_;
+    }
+    uint16_t* raw_cons_k_pin(uint32_t c) noexcept {
+        return cons_k_pin_ + static_cast<size_t>(c) * cons_pin_cap_ * num_kv_heads_ * head_dim_;
+    }
+    const uint16_t* raw_cons_k_pin(uint32_t c) const noexcept {
+        return cons_k_pin_ + static_cast<size_t>(c) * cons_pin_cap_ * num_kv_heads_ * head_dim_;
+    }
+    uint16_t* raw_cons_v_pin(uint32_t c) noexcept {
+        return cons_v_pin_ + static_cast<size_t>(c) * cons_pin_cap_ * num_kv_heads_ * head_dim_;
+    }
+    const uint16_t* raw_cons_v_pin(uint32_t c) const noexcept {
+        return cons_v_pin_ + static_cast<size_t>(c) * cons_pin_cap_ * num_kv_heads_ * head_dim_;
+    }
+    int16_t* raw_cons_pos_to_pin() noexcept { return cons_pos_to_pin_; }
+    const int16_t* raw_cons_pos_to_pin() const noexcept { return cons_pos_to_pin_; }
+    void restore_lastkv_consumer_cursors(
+        uint32_t valid_floor, uint32_t max_written_end,
+        uint32_t ckpt_end, uint32_t ckpt_len, uint32_t pin_used
+    ) noexcept {
+        cons_valid_floor_ = valid_floor;
+        cons_max_written_end_ = max_written_end;
+        cons_ckpt_end_ = ckpt_end;
+        cons_ckpt_len_ = ckpt_len;
+        cons_pin_used_ = pin_used;
+    }
+
+    inline bool has_consumer_cached_fp16(uint32_t pos) const noexcept {
+        if (!cons_mmap_ || pos >= max_seq_len_) return false;
+        if (pos < cons_sink_tokens_ && pos < cons_max_written_end_) return true;
+        if (cons_pos_to_pin_ && cons_pos_to_pin_[pos] >= 0) return true;
+        return pos >= cons_valid_floor_ && pos < cons_max_written_end_;
+    }
+
+    inline const uint16_t* consumer_k_fp16(uint32_t consumer_slot, uint32_t pos, uint32_t kv_head) const noexcept {
+        const size_t row_elems = static_cast<size_t>(num_kv_heads_) * head_dim_;
+        const size_t h_off = static_cast<size_t>(kv_head) * head_dim_;
+        if (pos < cons_sink_tokens_) {
+            return cons_k_sink_ + (static_cast<size_t>(consumer_slot) * cons_sink_tokens_ + pos) * row_elems + h_off;
+        }
+        const int16_t pslot = cons_pos_to_pin_ ? cons_pos_to_pin_[pos] : static_cast<int16_t>(-1);
+        if (pslot >= 0) {
+            return cons_k_pin_ + (static_cast<size_t>(consumer_slot) * cons_pin_cap_ + static_cast<size_t>(pslot)) * row_elems + h_off;
+        }
+        const uint32_t rslot = pos % cons_ring_cap_;
+        return cons_k_ring_ + (static_cast<size_t>(consumer_slot) * cons_ring_cap_ + rslot) * row_elems + h_off;
+    }
+
+    inline const uint16_t* consumer_v_fp16(uint32_t consumer_slot, uint32_t pos, uint32_t kv_head) const noexcept {
+        const size_t row_elems = static_cast<size_t>(num_kv_heads_) * head_dim_;
+        const size_t h_off = static_cast<size_t>(kv_head) * head_dim_;
+        if (pos < cons_sink_tokens_) {
+            return cons_v_sink_ + (static_cast<size_t>(consumer_slot) * cons_sink_tokens_ + pos) * row_elems + h_off;
+        }
+        const int16_t pslot = cons_pos_to_pin_ ? cons_pos_to_pin_[pos] : static_cast<int16_t>(-1);
+        if (pslot >= 0) {
+            return cons_v_pin_ + (static_cast<size_t>(consumer_slot) * cons_pin_cap_ + static_cast<size_t>(pslot)) * row_elems + h_off;
+        }
+        const uint32_t rslot = pos % cons_ring_cap_;
+        return cons_v_ring_ + (static_cast<size_t>(consumer_slot) * cons_ring_cap_ + rslot) * row_elems + h_off;
+    }
     bool has_hot_ring() const noexcept { return hot_mmap_ != nullptr && hot_window_ > 0; }
     uint32_t hot_window_tokens() const noexcept { return hot_window_; }
     uint32_t hot_ring_capacity() const noexcept { return hot_ring_cap_; }
@@ -314,7 +438,7 @@ public:
                static_cast<size_t>(kv_head) * head_dim_;
     }
 
-    size_t reserved_bytes() const noexcept { return total_reserved_bytes_ + recurrent_bytes() + hot_mmap_bytes_; }
+    size_t reserved_bytes() const noexcept { return total_reserved_bytes_ + recurrent_bytes() + hot_mmap_bytes_ + cons_mmap_bytes_; }
     size_t committed_bytes() const noexcept;
     size_t allocated_bytes() const noexcept { return committed_bytes(); }
 
@@ -377,7 +501,9 @@ private:
     void release_ple_mmap() noexcept;
     void release_qsa_mmap() noexcept;
     void release_hot_mmap() noexcept;
+    void release_cons_mmap() noexcept;
     void promote_range_to_pinned_fp16(uint32_t start, uint32_t end) noexcept;
+    void promote_range_to_consumer_pinned_fp16(uint32_t start, uint32_t end) noexcept;
 
     uint32_t num_layers_ = 0;
     uint32_t max_seq_len_ = 0;
@@ -452,6 +578,29 @@ private:
     uint16_t* pin_k_fp16_ = nullptr;
     uint16_t* pin_v_fp16_ = nullptr;
     int16_t* pos_to_pin_slot_ = nullptr;
+
+    bool lastkv_mode_ = false;
+    uint32_t cons_num_layers_ = 0;
+    uint32_t cons_chunk_size_ = 0;
+    uint32_t cons_sink_tokens_ = 0;
+    uint32_t cons_ring_cap_ = 0;
+    uint32_t cons_pin_cap_ = 0;
+    uint32_t cons_pin_used_ = 0;
+    uint32_t cons_valid_floor_ = 0;
+    uint32_t cons_max_written_end_ = 0;
+    uint32_t cons_ckpt_end_ = 0;
+    uint32_t cons_ckpt_len_ = 0;
+    size_t cons_mmap_bytes_ = 0;
+    uint8_t* cons_mmap_ = nullptr;
+    uint16_t* cons_k_sink_ = nullptr;
+    uint16_t* cons_v_sink_ = nullptr;
+    uint16_t* cons_k_ring_ = nullptr;
+    uint16_t* cons_v_ring_ = nullptr;
+    uint16_t* cons_k_ckpt_ = nullptr;
+    uint16_t* cons_v_ckpt_ = nullptr;
+    uint16_t* cons_k_pin_ = nullptr;
+    uint16_t* cons_v_pin_ = nullptr;
+    int16_t* cons_pos_to_pin_ = nullptr;
 };
 
 } // namespace pocketrt
