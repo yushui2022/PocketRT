@@ -40,6 +40,15 @@ public final class PocketNative {
     public static native void nativeClearCancelSession(long sessionHandle);
     public static native int nativeMaxContextTokens(long sessionHandle);
     public static native int nativeCurrentContextTokens(long sessionHandle);
+    public static native int nativeSessionKvQuant(long sessionHandle);
+    public static native int nativeDetectedChatTemplate(long engineHandle);
+    public static native String nativeFormatChatPrompt(
+            long engineHandle,
+            int templateCode,
+            String[] roles,
+            String[] contents,
+            boolean addGenPrompt,
+            boolean enableThinking);
     public static native void nativeTrimUnusedKv(long sessionHandle);
     public static native boolean nativePinSystemPrefix(long sessionHandle, String systemPrompt);
     public static native boolean nativeSaveKvSnapshot(long sessionHandle, String path);

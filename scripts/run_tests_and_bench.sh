@@ -31,7 +31,7 @@ KERNEL_CPP_SRCS=(
 OBJS=()
 for src in "${CORE_SRCS[@]}"; do
     obj="${BUILD_DIR}/$(basename "${src}").o"
-    clang++ -std=c++20 -Oz -ffunction-sections -fdata-sections -fvisibility=hidden \
+    clang++ -std=c++20 -Oz -fPIC -ffunction-sections -fdata-sections -fvisibility=hidden \
         -I"${ROOT_DIR}/core" -I"${ROOT_DIR}/core/include" -I"${ROOT_DIR}/core/internal" \
         -c "${src}" -o "${obj}"
     OBJS+=("${obj}")
@@ -39,7 +39,7 @@ done
 
 for src in "${KERNEL_CPP_SRCS[@]}"; do
     obj="${BUILD_DIR}/$(basename "${src}").o"
-    clang++ -std=c++20 -O3 -ffunction-sections -fdata-sections -fvisibility=hidden \
+    clang++ -std=c++20 -O3 -fPIC -ffunction-sections -fdata-sections -fvisibility=hidden \
         -I"${ROOT_DIR}/core" -I"${ROOT_DIR}/core/include" -I"${ROOT_DIR}/core/internal" \
         -c "${src}" -o "${obj}"
     OBJS+=("${obj}")
@@ -59,6 +59,11 @@ else
 fi
 
 libtool -static -o "${BUILD_DIR}/libpocketrt.a" "${OBJS[@]}" 2>/dev/null || ar rcs "${BUILD_DIR}/libpocketrt.a" "${OBJS[@]}"
+if [[ "$(uname -s)" == "Darwin" ]]; then
+    clang++ -dynamiclib "${OBJS[@]}" "${LINK_FLAGS[@]}" -o "${BUILD_DIR}/libpocketrt.dylib"
+else
+    clang++ -shared "${OBJS[@]}" "${LINK_FLAGS[@]}" -o "${BUILD_DIR}/libpocketrt.so"
+fi
 
 echo "==> [2/4] Running PocketRT Numerical Oracle & Runtime Verification Suite..."
 clang++ -std=c++20 -O2 -I"${ROOT_DIR}/core" -I"${ROOT_DIR}/core/include" \

@@ -2539,6 +2539,152 @@ void test_128k_context_and_yarn_rope() {
     }
 }
 
+// ── 16. Universal Chat Templates & Multi-Turn prt_session_chat Oracle ───────
+void test_universal_chat_templates_and_multiturn_chat() {
+    std::printf("\n[Suite 16/16] Universal Chat Templates (7 Families) + Multi-Turn prt_session_chat Oracle...\n");
+
+    const prt_chat_message_t msgs[3] = {
+        {"system", "You are PocketRT, an ultra-compact on-device inference engine."},
+        {"user", "Summarize receipt FamilyMart 38.5 CNY."},
+        {"assistant", "Merchant: FamilyMart, Total: 38.5 CNY."}
+    };
+
+    auto fmt_stateless = [&](prt_chat_template_t tmpl, size_t n, bool add_gen, bool think) -> std::string {
+        size_t need = 0;
+        CHECK(prt_format_chat_prompt(nullptr, tmpl, msgs, n, add_gen, think, nullptr, 0, &need) == PRT_OK,
+              "prt_format_chat_prompt size query failed for tmpl=%d", static_cast<int>(tmpl));
+        std::vector<char> buf(need + 1, '\0');
+        CHECK(prt_format_chat_prompt(nullptr, tmpl, msgs, n, add_gen, think, buf.data(), buf.size(), &need) == PRT_OK,
+              "prt_format_chat_prompt render failed for tmpl=%d", static_cast<int>(tmpl));
+        CHECK(std::strlen(buf.data()) == need, "prt_format_chat_prompt length mismatch");
+        return std::string(buf.data());
+    };
+
+    // 1. Exact Stateless Template Verification across all 7 mainstream families
+    const std::string s_chatml = fmt_stateless(PRT_CHAT_TEMPLATE_CHATML, 2, true, false);
+    CHECK(s_chatml ==
+          "<|im_start|>system\nYou are PocketRT, an ultra-compact on-device inference engine.<|im_end|>\n"
+          "<|im_start|>user\nSummarize receipt FamilyMart 38.5 CNY.<|im_end|>\n"
+          "<|im_start|>assistant\n",
+          "ChatML template mismatch: [%s]", s_chatml.c_str());
+
+    const std::string s_llama3 = fmt_stateless(PRT_CHAT_TEMPLATE_LLAMA3, 2, true, false);
+    CHECK(s_llama3 ==
+          "<|begin_of_text|>"
+          "<|start_header_id|>system<|end_header_id|>\n\nYou are PocketRT, an ultra-compact on-device inference engine.<|eot_id|>"
+          "<|start_header_id|>user<|end_header_id|>\n\nSummarize receipt FamilyMart 38.5 CNY.<|eot_id|>"
+          "<|start_header_id|>assistant<|end_header_id|>\n\n",
+          "Llama-3 template mismatch: [%s]", s_llama3.c_str());
+
+    const std::string s_gemma = fmt_stateless(PRT_CHAT_TEMPLATE_GEMMA, 3, true, false);
+    CHECK(s_gemma ==
+          "<start_of_turn>user\nYou are PocketRT, an ultra-compact on-device inference engine.\n\n"
+          "Summarize receipt FamilyMart 38.5 CNY.<end_of_turn>\n"
+          "<start_of_turn>model\nMerchant: FamilyMart, Total: 38.5 CNY.<end_of_turn>\n"
+          "<start_of_turn>model\n",
+          "Gemma-2/3 template mismatch: [%s]", s_gemma.c_str());
+
+    const std::string s_phi3 = fmt_stateless(PRT_CHAT_TEMPLATE_PHI3, 2, true, false);
+    CHECK(s_phi3 ==
+          "<|system|>\nYou are PocketRT, an ultra-compact on-device inference engine.<|end|>\n"
+          "<|user|>\nSummarize receipt FamilyMart 38.5 CNY.<|end|>\n"
+          "<|assistant|>\n",
+          "Phi-3/4 template mismatch: [%s]", s_phi3.c_str());
+
+    const std::string s_mistral = fmt_stateless(PRT_CHAT_TEMPLATE_MISTRAL, 3, false, false);
+    CHECK(s_mistral ==
+          "[INST] You are PocketRT, an ultra-compact on-device inference engine.\n\n"
+          "Summarize receipt FamilyMart 38.5 CNY. [/INST] Merchant: FamilyMart, Total: 38.5 CNY.</s>",
+          "Mistral template mismatch: [%s]", s_mistral.c_str());
+
+    const std::string s_dsr1_off = fmt_stateless(PRT_CHAT_TEMPLATE_DEEPSEEK_R1, 2, true, false);
+    const std::string s_dsr1_on  = fmt_stateless(PRT_CHAT_TEMPLATE_DEEPSEEK_R1, 2, true, true);
+    CHECK(s_dsr1_off.find("<\xEF\xBD\x9C" "User\xEF\xBD\x9C>") != std::string::npos &&
+          s_dsr1_off.rfind("<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C><think>\n\n</think>\n\n") != std::string::npos,
+          "DeepSeek-R1 non-thinking template mismatch: [%s]", s_dsr1_off.c_str());
+    CHECK(s_dsr1_on.rfind("<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C><think>\n") != std::string::npos,
+          "DeepSeek-R1 thinking template mismatch: [%s]", s_dsr1_on.c_str());
+
+    const std::string s_smol = fmt_stateless(PRT_CHAT_TEMPLATE_SMOLVLM, 2, true, false);
+    CHECK(s_smol ==
+          "<|im_start|>System: You are PocketRT, an ultra-compact on-device inference engine.<end_of_utterance>\n"
+          "User: Summarize receipt FamilyMart 38.5 CNY.<end_of_utterance>\n"
+          "Assistant:",
+          "SmolVLM2 template mismatch: [%s]", s_smol.c_str());
+    std::printf("  PASS 7 Chat Templates : ChatML, Llama-3, Gemma-2/3, Phi-3/4, Mistral, DeepSeek-R1, SmolVLM2\n");
+
+    // 2. End-to-End Multi-Turn prt_session_chat Auto-LCP KV Prefix Reuse + Memory Telemetry (Ref == NEON == Metal)
+    const std::string gguf_path = get_tmp_path("pocketrt_chat_api_test.gguf");
+    CHECK(build_test_multimodal_gguf(gguf_path, "qwen3", 128, 256, 2, 32), "Failed to build chat test GGUF");
+
+    auto run_chat_suite = [&](prt_backend_type_t be, const char* lbl) -> std::string {
+        prt_engine_config_t cfg = prt_default_engine_config();
+        cfg.backend = be;
+        cfg.memory_tier = PRT_MEM_TIER_4GB_STRICT;
+        cfg.max_context_tokens = 512;
+        prt_engine_t* eng = nullptr;
+        prt_session_t* sess = nullptr;
+        CHECK(prt_engine_create(gguf_path.c_str(), &cfg, &eng) == PRT_OK, "%s engine create failed", lbl);
+        CHECK(prt_engine_chat_template(eng) == PRT_CHAT_TEMPLATE_CHATML, "%s expected ChatML auto-detect", lbl);
+        CHECK(prt_session_create(eng, &sess) == PRT_OK, "%s session create failed", lbl);
+
+        prt_generation_options_t opts = prt_default_generation_options();
+        opts.max_new_tokens = 10;
+        opts.temperature = 0.0f;
+        opts.enable_speculative_decode = false;
+
+        char out1[512] = {0}, out2[512] = {0}, out2_cold[512] = {0};
+        prt_perf_metrics_t m1 {}, m2 {}, m2_cold {};
+        CHECK(prt_session_chat(sess, msgs, 2, nullptr, &opts, false, nullptr, nullptr, out1, sizeof(out1), nullptr, &m1) == PRT_OK,
+              "%s turn 1 chat failed", lbl);
+
+        const prt_chat_message_t turn2[4] = {
+            msgs[0],
+            msgs[1],
+            {"assistant", out1},
+            {"user", "Convert to USD."}
+        };
+        DecodeAllocationTracker::reset_violations();
+        CHECK(prt_session_chat(sess, turn2, 4, nullptr, &opts, false, nullptr, nullptr, out2, sizeof(out2), nullptr, &m2) == PRT_OK,
+              "%s turn 2 chat failed", lbl);
+        const uint64_t allocs = DecodeAllocationTracker::violation_count();
+        CHECK(allocs == 0, "%s turn 2 chat had %llu decode allocs", lbl, static_cast<unsigned long long>(allocs));
+        CHECK(m2.prompt_tokens < m1.prompt_tokens,
+              "%s expected Auto-LCP to reuse turn 1 KV (%u vs %u)", lbl, m2.prompt_tokens, m1.prompt_tokens);
+
+        prt_memory_stats_t ms {};
+        CHECK(prt_engine_get_memory_stats(eng, &ms) == PRT_OK, "%s get_memory_stats failed", lbl);
+        CHECK(ms.arena_capacity_bytes > 0 && ms.kv_cache_allocated_bytes > 0,
+              "%s expected non-zero arena_capacity (%llu) & kv_allocated (%llu)",
+              lbl, static_cast<unsigned long long>(ms.arena_capacity_bytes),
+              static_cast<unsigned long long>(ms.kv_cache_allocated_bytes));
+
+        prt_session_reset(sess, false);
+        CHECK(prt_session_chat(sess, turn2, 4, nullptr, &opts, false, nullptr, nullptr, out2_cold, sizeof(out2_cold), nullptr, &m2_cold) == PRT_OK,
+              "%s cold turn 2 chat failed", lbl);
+        CHECK(std::string(out2) == std::string(out2_cold),
+              "%s Auto-LCP prt_session_chat diverged from cold: [%s] vs [%s]", lbl, out2, out2_cold);
+
+        std::printf("  PASS %-13s : Turn2 LCP=%u/%u tok | Arena=%.2f MB | KV=%llu KB | Allocs=0\n",
+                    lbl, m2.prompt_tokens, m2_cold.prompt_tokens,
+                    ms.arena_capacity_bytes / 1048576.0,
+                    static_cast<unsigned long long>(ms.kv_cache_allocated_bytes / 1024ULL));
+
+        prt_session_destroy(sess);
+        prt_engine_destroy(eng);
+        return std::string(out2);
+    };
+
+    const std::string r_ref  = run_chat_suite(PRT_BACKEND_CPU_REF,      "Ref-Chat");
+    const std::string r_neon = run_chat_suite(PRT_BACKEND_KLEIDIAI_CPU, "NEON-Chat");
+    CHECK(r_neon == r_ref, "NEON vs Ref prt_session_chat diverged");
+#if defined(__APPLE__)
+    const std::string r_mtl  = run_chat_suite(PRT_BACKEND_METAL,        "Metal-Chat");
+    CHECK(r_mtl == r_ref, "Metal vs Ref prt_session_chat diverged");
+#endif
+    ::unlink(gguf_path.c_str());
+}
+
 } // namespace
 
 int main() {
@@ -2558,9 +2704,10 @@ int main() {
     test_kvsnap_session_persistence();
     test_auto_lcp_prefix_cache_reuse();
     test_128k_context_and_yarn_rope();
+    test_universal_chat_templates_and_multiturn_chat();
 
     if (g_failures == 0) {
-        std::printf("\nALL 15 POCKETRT ORACLE & RUNTIME SUITES PASSED (0 failures).\n");
+        std::printf("\nALL 16 POCKETRT ORACLE & RUNTIME SUITES PASSED (0 failures).\n");
         return 0;
     }
     std::fprintf(stderr, "\nFAILED with %d error(s).\n", g_failures);

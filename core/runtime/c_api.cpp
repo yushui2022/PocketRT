@@ -19,6 +19,274 @@
 
 // ── C ABI Implementation (`pocket_rt.h`) ────────────────────────────────────
 
+namespace pocketrt {
+
+prt_chat_template_t EngineImpl::detected_chat_template() const noexcept {
+    const std::string& ct = tokenizer_.raw_chat_template();
+    if (!ct.empty()) {
+        if (ct.find("<|im_start|>") != std::string::npos) {
+            return (ct.find("<end_of_utterance>") != std::string::npos)
+                ? PRT_CHAT_TEMPLATE_SMOLVLM
+                : PRT_CHAT_TEMPLATE_CHATML;
+        }
+        if (ct.find("<|start_header_id|>") != std::string::npos &&
+            ct.find("<|end_header_id|>") != std::string::npos) {
+            return PRT_CHAT_TEMPLATE_LLAMA3;
+        }
+        if (ct.find("<start_of_turn>") != std::string::npos) {
+            return PRT_CHAT_TEMPLATE_GEMMA;
+        }
+        if (ct.find("<|end|>") != std::string::npos &&
+            (ct.find("<|user|>") != std::string::npos ||
+             ct.find("<|assistant|>") != std::string::npos ||
+             ct.find("'<|' +") != std::string::npos)) {
+            return PRT_CHAT_TEMPLATE_PHI3;
+        }
+        if (ct.find("<\xEF\xBD\x9C" "User\xEF\xBD\x9C>") != std::string::npos ||
+            ct.find("<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>") != std::string::npos) {
+            return PRT_CHAT_TEMPLATE_DEEPSEEK_R1;
+        }
+        if (ct.find("[INST]") != std::string::npos) {
+            return PRT_CHAT_TEMPLATE_MISTRAL;
+        }
+        if (ct.find("<end_of_utterance>") != std::string::npos) {
+            return PRT_CHAT_TEMPLATE_SMOLVLM;
+        }
+    }
+
+    const std::string& arch = hp_.arch_name;
+    if (arch == "gemma" || arch == "gemma2" || arch == "gemma3") return PRT_CHAT_TEMPLATE_GEMMA;
+    if (arch == "phi2" || arch == "phi3") return PRT_CHAT_TEMPLATE_PHI3;
+    if (arch == "mistral" || arch == "ministral") return PRT_CHAT_TEMPLATE_MISTRAL;
+    if (arch == "deepseek" || arch == "deepseek2") return PRT_CHAT_TEMPLATE_DEEPSEEK_R1;
+    if (arch == "smolvlm" || hp_.family == PRT_FAMILY_SMOLVLM2) return PRT_CHAT_TEMPLATE_SMOLVLM;
+    if (arch == "llama") {
+        if (tokenizer_.has_special_token("<|start_header_id|>")) return PRT_CHAT_TEMPLATE_LLAMA3;
+        if (tokenizer_.has_special_token("[INST]")) return PRT_CHAT_TEMPLATE_MISTRAL;
+    }
+    return PRT_CHAT_TEMPLATE_CHATML;
+}
+
+namespace {
+
+prt_status_t format_chat_messages_str(
+    const EngineImpl* opt_eng,
+    prt_chat_template_t tmpl,
+    const prt_chat_message_t* messages,
+    size_t num_messages,
+    bool add_gen_prompt,
+    bool enable_thinking,
+    std::string& out
+) {
+    if (num_messages > 0 && !messages) return PRT_ERR_INVALID_ARGUMENT;
+    if (tmpl == PRT_CHAT_TEMPLATE_AUTO) {
+        tmpl = opt_eng ? opt_eng->detected_chat_template() : PRT_CHAT_TEMPLATE_CHATML;
+    }
+    if (tmpl < PRT_CHAT_TEMPLATE_CHATML || tmpl > PRT_CHAT_TEMPLATE_SMOLVLM) {
+        return PRT_ERR_INVALID_ARGUMENT;
+    }
+
+    out.clear();
+    out.reserve(num_messages * 96 + 64);
+
+    auto safe_role = [](const char* r) -> const char* { return (r && r[0] != '\0') ? r : "user"; };
+    auto safe_str  = [](const char* s) -> const char* { return s ? s : ""; };
+
+    switch (tmpl) {
+        case PRT_CHAT_TEMPLATE_CHATML: {
+            if (opt_eng) {
+                const auto& tok = opt_eng->tokenizer();
+                const std::string& rct = tok.raw_chat_template();
+                if (!tok.should_add_bos() && !tok.bos_token_raw().empty() &&
+                    rct.size() >= 12 && rct.substr(0, 24).find("bos_token") != std::string::npos) {
+                    out += tok.bos_token_raw();
+                }
+            }
+            for (size_t i = 0; i < num_messages; ++i) {
+                out += "<|im_start|>";
+                out += safe_role(messages[i].role);
+                out += '\n';
+                out += safe_str(messages[i].content);
+                out += "<|im_end|>\n";
+            }
+            if (add_gen_prompt) {
+                out += "<|im_start|>assistant\n";
+                if (opt_eng) {
+                    const auto& tok = opt_eng->tokenizer();
+                    const std::string& rct = tok.raw_chat_template();
+                    const bool is_qwen4_effort = opt_eng->hparams().is_qwen4 ||
+                                                 (rct.find("effort == 'off'") != std::string::npos);
+                    if (is_qwen4_effort) {
+                        out += enable_thinking ? "<think>" : "<think></think>";
+                    } else if (tok.has_think_token() &&
+                               (rct.empty() || rct.find("enable_thinking") != std::string::npos)) {
+                        out += enable_thinking ? "<think>\n" : "<think>\n\n</think>\n\n";
+                    }
+                }
+            }
+            break;
+        }
+
+        case PRT_CHAT_TEMPLATE_LLAMA3: {
+            if (!opt_eng || opt_eng->tokenizer().has_special_token("<|begin_of_text|>")) {
+                out += "<|begin_of_text|>";
+            }
+            for (size_t i = 0; i < num_messages; ++i) {
+                out += "<|start_header_id|>";
+                out += safe_role(messages[i].role);
+                out += "<|end_header_id|>\n\n";
+                out += safe_str(messages[i].content);
+                out += "<|eot_id|>";
+            }
+            if (add_gen_prompt) {
+                out += "<|start_header_id|>assistant<|end_header_id|>\n\n";
+            }
+            break;
+        }
+
+        case PRT_CHAT_TEMPLATE_GEMMA: {
+            std::string sys_prefix;
+            for (size_t i = 0; i < num_messages; ++i) {
+                const char* role = safe_role(messages[i].role);
+                const char* content = safe_str(messages[i].content);
+                if (std::strcmp(role, "system") == 0) {
+                    if (!sys_prefix.empty()) sys_prefix += "\n\n";
+                    sys_prefix += content;
+                    continue;
+                }
+                const char* g_role = (std::strcmp(role, "assistant") == 0 || std::strcmp(role, "model") == 0)
+                    ? "model" : "user";
+                out += "<start_of_turn>";
+                out += g_role;
+                out += '\n';
+                if (!sys_prefix.empty() && std::strcmp(g_role, "user") == 0) {
+                    out += sys_prefix;
+                    if (content[0] != '\0') {
+                        out += "\n\n";
+                        out += content;
+                    }
+                    sys_prefix.clear();
+                } else {
+                    out += content;
+                }
+                out += "<end_of_turn>\n";
+            }
+            if (!sys_prefix.empty()) {
+                out += "<start_of_turn>user\n";
+                out += sys_prefix;
+                out += "<end_of_turn>\n";
+            }
+            if (add_gen_prompt) {
+                out += "<start_of_turn>model\n";
+            }
+            break;
+        }
+
+        case PRT_CHAT_TEMPLATE_PHI3: {
+            for (size_t i = 0; i < num_messages; ++i) {
+                out += "<|";
+                out += safe_role(messages[i].role);
+                out += "|>\n";
+                out += safe_str(messages[i].content);
+                out += "<|end|>\n";
+            }
+            if (add_gen_prompt) {
+                out += "<|assistant|>\n";
+            }
+            break;
+        }
+
+        case PRT_CHAT_TEMPLATE_MISTRAL: {
+            std::string sys_prefix;
+            for (size_t i = 0; i < num_messages; ++i) {
+                const char* role = safe_role(messages[i].role);
+                const char* content = safe_str(messages[i].content);
+                if (std::strcmp(role, "system") == 0) {
+                    if (!sys_prefix.empty()) sys_prefix += "\n\n";
+                    sys_prefix += content;
+                    continue;
+                }
+                if (std::strcmp(role, "assistant") == 0) {
+                    out += ' ';
+                    out += content;
+                    out += "</s>";
+                } else {
+                    out += "[INST] ";
+                    if (!sys_prefix.empty()) {
+                        out += sys_prefix;
+                        if (content[0] != '\0') {
+                            out += "\n\n";
+                            out += content;
+                        }
+                        sys_prefix.clear();
+                    } else {
+                        out += content;
+                    }
+                    out += " [/INST]";
+                }
+            }
+            if (!sys_prefix.empty()) {
+                out += "[INST] ";
+                out += sys_prefix;
+                out += " [/INST]";
+            }
+            break;
+        }
+
+        case PRT_CHAT_TEMPLATE_DEEPSEEK_R1: {
+            static constexpr const char* kDsBos  = "<\xEF\xBD\x9C" "begin\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>";
+            static constexpr const char* kDsEos  = "<\xEF\xBD\x9C" "end\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>";
+            static constexpr const char* kDsUser = "<\xEF\xBD\x9C" "User\xEF\xBD\x9C>";
+            static constexpr const char* kDsAsst = "<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>";
+            if (!opt_eng || opt_eng->tokenizer().has_special_token(kDsBos)) {
+                out += kDsBos;
+            }
+            for (size_t i = 0; i < num_messages; ++i) {
+                const char* role = safe_role(messages[i].role);
+                const char* content = safe_str(messages[i].content);
+                if (std::strcmp(role, "system") == 0) {
+                    out += content;
+                } else if (std::strcmp(role, "assistant") == 0) {
+                    out += kDsAsst;
+                    out += content;
+                    out += kDsEos;
+                } else {
+                    out += kDsUser;
+                    out += content;
+                }
+            }
+            if (add_gen_prompt) {
+                out += kDsAsst;
+                out += enable_thinking ? "<think>\n" : "<think>\n\n</think>\n\n";
+            }
+            break;
+        }
+
+        case PRT_CHAT_TEMPLATE_SMOLVLM: {
+            out += "<|im_start|>";
+            for (size_t i = 0; i < num_messages; ++i) {
+                std::string cap = safe_role(messages[i].role);
+                if (!cap.empty() && cap[0] >= 'a' && cap[0] <= 'z') cap[0] = static_cast<char>(cap[0] - 32);
+                out += cap;
+                out += ": ";
+                out += safe_str(messages[i].content);
+                out += "<end_of_utterance>\n";
+            }
+            if (add_gen_prompt) {
+                out += "Assistant:";
+            }
+            break;
+        }
+
+        default:
+            return PRT_ERR_INVALID_ARGUMENT;
+    }
+    return PRT_OK;
+}
+
+} // namespace
+} // namespace pocketrt
+
 struct prt_engine_s {
     pocketrt::EngineImpl impl;
 };
@@ -161,6 +429,10 @@ prt_model_family_t prt_engine_model_family(const prt_engine_t* engine) {
     return engine ? engine->impl.hparams().family : PRT_FAMILY_UNKNOWN;
 }
 
+prt_chat_template_t prt_engine_chat_template(const prt_engine_t* engine) {
+    return engine ? engine->impl.detected_chat_template() : PRT_CHAT_TEMPLATE_CHATML;
+}
+
 prt_backend_type_t prt_engine_active_backend(const prt_engine_t* engine) {
     return engine ? engine->impl.backend().type() : PRT_BACKEND_CPU_REF;
 }
@@ -176,6 +448,7 @@ prt_status_t prt_engine_get_memory_stats(
     if (!engine || !out_stats) return PRT_ERR_INVALID_ARGUMENT;
     std::memset(out_stats, 0, sizeof(*out_stats));
     out_stats->mmap_clean_weight_bytes = engine->impl.total_mmap_weight_bytes();
+    out_stats->arena_capacity_bytes = engine->impl.last_arena_capacity_bytes();
     out_stats->kv_cache_allocated_bytes = engine->impl.last_kv_committed_bytes();
     out_stats->arena_peak_used_bytes = engine->impl.last_arena_peak_bytes();
     out_stats->os_phys_footprint_bytes = pocketrt::query_os_phys_footprint_bytes();
@@ -270,6 +543,71 @@ static prt_status_t copy_output_string(
         dst[n] = '\0';
     }
     return PRT_OK;
+}
+
+prt_status_t prt_format_chat_prompt(
+    const prt_engine_t* optional_engine,
+    prt_chat_template_t tmpl,
+    const prt_chat_message_t* messages,
+    size_t num_messages,
+    bool add_generation_prompt,
+    bool enable_thinking,
+    char* out_prompt_buf,
+    size_t out_prompt_buf_cap,
+    size_t* out_prompt_len
+) {
+    std::string formatted;
+    prt_status_t st = pocketrt::format_chat_messages_str(
+        optional_engine ? &optional_engine->impl : nullptr,
+        tmpl,
+        messages,
+        num_messages,
+        add_generation_prompt,
+        enable_thinking,
+        formatted
+    );
+    if (st != PRT_OK) return st;
+    return copy_output_string(formatted, out_prompt_buf, out_prompt_buf_cap, out_prompt_len);
+}
+
+prt_status_t prt_session_chat(
+    prt_session_t* session,
+    const prt_chat_message_t* messages,
+    size_t num_messages,
+    const prt_image_view_t* optional_image,
+    const prt_generation_options_t* options,
+    bool enable_thinking,
+    prt_token_callback_fn callback,
+    void* callback_user_data,
+    char* out_text_buf,
+    size_t out_text_buf_cap,
+    size_t* out_text_len,
+    prt_perf_metrics_t* out_metrics
+) {
+    if (!session || !session->impl || (!messages && num_messages > 0)) {
+        return PRT_ERR_INVALID_ARGUMENT;
+    }
+    std::string formatted;
+    prt_status_t fst = pocketrt::format_chat_messages_str(
+        &session->impl->engine(),
+        PRT_CHAT_TEMPLATE_AUTO,
+        messages,
+        num_messages,
+        /*add_gen_prompt=*/true,
+        enable_thinking,
+        formatted
+    );
+    if (fst != PRT_OK) return fst;
+
+    prt_generation_options_t opts = options ? *options : prt_default_generation_options();
+    prt_perf_metrics_t m {};
+    std::string result;
+    prt_status_t st = session->impl->generate(
+        formatted.c_str(), optional_image, opts, false, callback, callback_user_data, result, m
+    );
+    if (out_metrics) *out_metrics = m;
+    if (st != PRT_OK) return st;
+    return copy_output_string(result, out_text_buf, out_text_buf_cap, out_text_len);
 }
 
 prt_status_t prt_session_generate(

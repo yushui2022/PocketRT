@@ -435,7 +435,7 @@ prt_status_t SessionImpl::load_kv_snapshot(const char* snapshot_path) {
     draft_provider_.reset();
     engine_.backend().invalidate_llm_graph(&kv_cache_);
     kv_cache_.trim_unused_pages();
-    engine_.record_session_mem_telemetry(kv_cache_.committed_bytes(), arena_.peak_used());
+    engine_.record_session_mem_telemetry(kv_cache_.committed_bytes(), arena_.peak_used(), arena_.capacity());
     return PRT_OK;
 }
 
