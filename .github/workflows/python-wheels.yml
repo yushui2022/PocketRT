@@ -1,0 +1,83 @@
+name: Build Prebuilt Python Wheels
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - "sdk-python/**"
+      - "CMakeLists.txt"
+      - ".github/workflows/python-wheels.yml"
+
+jobs:
+  build-wheels:
+    name: Python Wheel (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: macos-arm64
+            os: macos-15
+            lib_name: libpocketrt.dylib
+            strip_cmd: strip -x
+          - label: linux-x86_64
+            os: ubuntu-24.04
+            lib_name: libpocketrt.so
+            strip_cmd: strip --strip-unneeded
+          - label: linux-aarch64
+            os: ubuntu-24.04-arm
+            lib_name: libpocketrt.so
+            strip_cmd: strip --strip-unneeded
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build Shared libpocketrt (${{ matrix.label }})
+        run: |
+          cmake -S . -B build-wheel \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DPOCKETRT_SLIM=ON \
+            -DPOCKETRT_BUILD_SHARED=ON \
+            -DPOCKETRT_BUILD_TESTS=OFF
+          cmake --build build-wheel -j
+          ${{ matrix.strip_cmd }} "build-wheel/${{ matrix.lib_name }}"
+          cp "build-wheel/${{ matrix.lib_name }}" "sdk-python/_pocketrt_lib/${{ matrix.lib_name }}"
+          ls -lh "sdk-python/_pocketrt_lib/${{ matrix.lib_name }}"
+
+      - name: Build Self-Contained Platform Wheel (py3-none-*)
+        run: |
+          python -m pip install --upgrade pip build wheel setuptools
+          python -m pip wheel ./sdk-python --no-deps -w dist
+          ls -lh dist/*.whl
+
+      - name: Smoke-Test Installed Wheel in Clean Directory
+        run: |
+          python -m pip install --force-reinstall dist/*.whl
+          WHEEL_TEST_DIR="$(mktemp -d)"
+          cd "$WHEEL_TEST_DIR"
+          python - <<'PY'
+          import pocketrt
+          ver = pocketrt.version()
+          caps = pocketrt.probe_capabilities()
+          print("Verified wheel:", ver, caps)
+          assert ver == "0.2.0", f"Unexpected version: {ver}"
+          assert caps["cpu_logical_cores"] >= 1
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pocketrt-wheel-${{ matrix.label }}
+          path: dist/*.whl
+
+      - name: Attach Wheel to GitHub Release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "${{ github.event.release.tag_name }}" dist/*.whl --clobber

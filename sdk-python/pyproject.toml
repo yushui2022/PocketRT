@@ -30,3 +30,8 @@ Repository = "https://github.com/yushui2022/PocketRT"
 
 [tool.setuptools]
 py-modules = ["pocketrt"]
+packages = ["_pocketrt_lib"]
+include-package-data = true
+
+[tool.setuptools.package-data]
+_pocketrt_lib = ["libpocketrt.dylib", "libpocketrt.so", "*.dylib", "*.so"]

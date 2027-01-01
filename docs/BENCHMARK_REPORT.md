@@ -103,15 +103,15 @@ Each entry ran in a fresh isolated macOS process (`n_ctx=2048`), with explicit `
 
 ## 1. Binary Size Audit (`./scripts/audit_binary_size.sh`, `./scripts/build_android_aar.sh` & `./scripts/run_showcase_ios.sh`)
 
-| Artifact Tier | Baseline (`llama.xcframework + onnxruntime.xcframework`) | **PocketRT (`POCKETRT_SLIM=ON`)** | Reduction |
+| Artifact Tier | Baseline (`llama.xcframework + onnxruntime.xcframework`) | **PocketRT v0.2.0 (`POCKETRT_SLIM=ON`)** | Reduction |
 | :--- | :--- | :--- | :--- |
-| **1. Universal Apple `.xcframework` Disk Size** | ~369.00 MB (`189 MB + 180 MB`) | **3.19 MB** (`ios-arm64` + `ios-sim` + `macos-arm64`) | **116× smaller** |
-| **2. Single-Slice `ios-arm64` Library** | Multi-ten MB unstripped static archive | **`1,058.0 KB`** (`.a`) / **`481.9 KB`** (`.dylib`, `.dSYM` separated) | **>98% smaller** |
-| **3. Linked iOS `arm64` Mach-O App Binary Delta** | Prohibitive for size-sensitive mobile apps | **`+416.3 KB` (`+0.407 MB`)** (`48.5 KB` blank → `464.8 KB` linked) | **14.7× under 6 MB budget** |
-| **4. Complete Installable iOS SwiftUI Showcase App (`PocketRTShowcase.app`)** | 50+ MB consumer mobile AI apps | **`842 KB` (`0.82 MB`)** total stripped Mach-O binary (Unified Metal Graph + Async ANE + Camera HUD + JSON OCR + Roofline + 32K KV) | **60× smaller** |
-| **5. Android `arm64-v8a` Stripped JNI `.so` (`c++_static`)** | Tens of MBs (`libllama.so + libonnxruntime.so`) | **`853.1 KB` (`0.833 MB`)** (24 `spirv-val` SPIR-V shaders + whole-model Vulkan graph + `8×8 BFMMLA` + 4-row `Q4_K`/`Q6_K` `SDOT`, 16KB aligned `0x4000`) | **>98% smaller** |
-| **6. Android Packaged `PocketRT-arm64-v8a.aar`** | Tens of MBs | **`358.8 KB` (`0.350 MB`)** compressed APK delta | **Android 15/16+ 16KB ready** |
-| **7. Complete Installable Android Showcase APK (`PocketRTShowcase.apk`)** | 50+ MB consumer mobile AI apps | **`924.7 KB` (`0.903 MB`)** total signed 16KB-aligned APK (Zero Gradle, Receipt JSON OCR + Local VLM/Chat + Live Silicon Roofline) | **55× smaller** |
+| **1. Universal Apple `.xcframework` Disk Size** | ~369.00 MB (`189 MB + 180 MB`) | **4.20 MB** (`ios-arm64` + `ios-sim` + `macos-arm64`, full 128K/MoE/MTP/4-VLM/RAG/Samplers) | **88× smaller** |
+| **2. Single-Slice `ios-arm64` Library** | Multi-ten MB unstripped static archive | **`1,388.3 KB`** (`.a`) / **`596.3 KB`** (`.dylib`, `.dSYM` separated) | **>98% smaller** |
+| **3. Linked iOS `arm64` Mach-O App Binary Delta** | `+11.72 MB` (`llama.cpp + mtmd`) | **`+513.2 KB` (`+0.501 MB`)** (`48.5 KB` blank → `561.7 KB` linked; `v0.1.0` core `+415.8 KB`) | **12.0× under 6 MB budget (`23.4×` smaller than `llama.cpp`)** |
+| **4. Complete Installable iOS SwiftUI Showcase IPA (`PocketRTShowcase`)** | 50+ MB consumer mobile AI apps | **`1,374.0 KB` (`1.342 MB`)** unsigned `.ipa` (`1,609 KB` stripped Mach-O: Chat + Multi-Page PDF JSON + Profiler + Local OpenAI API + Zero-Copy Link) | **37× smaller** |
+| **5. Android `arm64-v8a` Stripped JNI `.so` (`c++_static`)** | Tens of MBs (`libllama.so + libonnxruntime.so`) | **`1,221.9 KB` (`1.193 MB`)** (**38** `spirv-val` SPIR-V shaders + whole-model Vulkan graph + `dp4a` + `8×8 BFMMLA` + 4-row `SDOT` + QNN HTP bridge, 16KB aligned `0x4000`, **34/34** JNI symbols) | **5.0× under 6 MB budget** |
+| **6. Android Packaged `PocketRT-arm64-v8a.aar`** | Tens of MBs | **`1,042.4 KB` (`1.018 MB`)** full AAR (`jni/` + NDK CMake Prefab v2 + `org.pocketrt.PocketNative` `classes.jar`; **`~522 KB`** compressed APK delta) | **Android 15/16+ 16KB & Prefab v2 ready** |
+| **7. Complete Installable Android Showcase APK (`PocketRTShowcase.apk`)** | 50+ MB consumer mobile AI apps | **`1,392.9 KB` (`1.360 MB`)** total signed 16KB-aligned APK (Zero Gradle, Chat + Multi-Page PDF JSON + Profiler + Local OpenAI API + Zero-Copy Link) | **36× smaller** |
 
 ---
 
@@ -285,14 +285,14 @@ Cross-compiled and ELF-audited using **Android NDK `28.2.13676358`** (`-march=ar
 
 | Android `arm64-v8a` Artifact & Audit Gate | Verified Result | Details |
 | :--- | :--- | :--- |
-| **Stripped JNI Library (`libpocketrt_jni.so`)** | **`853.1 KB` (`0.833 MB`)** | `c++_static`, `-Oz` slim glue + `-O3` vectorized `8×8 BFMMLA` + 4-row `Q4_0`/`Q8_0`/`Q4_K`/`Q6_K` `SDOT` + 24 Vulkan shaders, hidden visibility, `--gc-sections` |
-| **Packaged AAR (`PocketRT-arm64-v8a.aar`)** | **`358.8 KB` (`0.350 MB`)** | Ready-to-drop Android AAR with `jni/arm64-v8a/libpocketrt_jni.so`, `AndroidManifest.xml`, `prefab`, `classes.jar` |
-| **Native Installable Android Showcase APK (`PocketRTShowcase.apk`)** | **`924.7 KB` (`0.903 MB`)** | Built via zero-Gradle SDK CLI (`aapt2` + `javac` + `d8` + `zipalign -P 16` + `apksigner`): Offline Receipt JSON OCR, Local VLM/Chat, Live Silicon Roofline |
-| **Standalone ADB Device Binaries** | **`1,051.7 KB`** (`pocketrt_android_bench`) + `test_oracle_and_runtime` + `bench_roofline` | Runs 9/9 Oracle, Roofline GEMV, Jump-Ahead FSM, Demand-Paged 32K KV, Speculative Decode, and real 4-VLM GGUF benchmarks over ADB |
+| **Stripped JNI Library (`libpocketrt_jni.so`)** | **`1,221.9 KB` (`1.193 MB`)** | `c++_static`, `-Oz` slim glue + `-O3` vectorized `8×8 BFMMLA` + 4-row `Q4_0`/`Q8_0`/`Q4_K`/`Q6_K` `SDOT` + **38** Vulkan shaders + QNN HTP bridge, hidden visibility, `--gc-sections` |
+| **Packaged AAR (`PocketRT-arm64-v8a.aar`)** | **`1,042.4 KB` (`1.018 MB`)** *(~`522 KB` APK delta)* | Ready-to-drop Android AAR with `jni/arm64-v8a/libpocketrt_jni.so`, Prefab v2 CMake metadata (`prefab.json`, `module.json`, `abi.json`), and compiled `org.pocketrt.PocketNative` `classes.jar` |
+| **Native Installable Android Showcase APK (`PocketRTShowcase.apk`)** | **`1,392.9 KB` (`1.360 MB`)** | Built via zero-Gradle SDK CLI (`aapt2` + `javac` + `d8` + `zipalign -P 16` + `apksigner`): Multi-Session Chat + Auto-Compaction, Multi-Page PDF JSON, Live Profiler, Local OpenAI API |
+| **Standalone ADB Device Binaries** | **`1,386.4 KB`** (`pocketrt_android_bench`) + `test_oracle_and_runtime` + `bench_roofline` | Runs **22/22** Oracle, Roofline GEMV, Jump-Ahead FSM, Demand-Paged 128K KV, Speculative Decode, Modern Samplers, and real 4-VLM GGUF benchmarks over ADB |
 | **Android 15/16+ 16 KB ELF Page Alignment (`llvm-readelf -l`)** | **PASS (`4/4` `PT_LOAD` segments strictly `Align = 0x4000`)** | Enforced locally & on GitHub Actions CI (`-Wl,-z,max-page-size=16384`, uncompressed `-0` `.so` in APK with `zipalign -P 16`) |
-| **Dynamic Link Dependencies (`llvm-readelf -d`)** | **Zero external/3rd-party `.so` dependencies (`0` `libvulkan.so`)** | Links ONLY NDK system libs (`libdl`, `liblog`, `libandroid`, `libjnigraphics`, `libm`, `libc`); `libvulkan.so` loaded dynamically via `dlopen` (`VK_NO_PROTOTYPES`) |
-| **JNI Symbol Exports (`llvm-readelf --dyn-syms`)** | **21/21 `Java_org_pocketrt_PocketNative_*` exported** | Full Session reuse, zero-copy CameraX `extractNv12`, `generate`, `extract`, `routeToolCall`, `activeBackend`, `runHardwareBenchJson`, `notifyForeground`, `onTrimMemory` |
-| **Embedded Vulkan 1.1+ SPIR-V Compute Shaders** | **24 `spirv-val`-verified GLSL 4.50 shaders** | `image_preprocess`, `patch_hash`, `q4_0`/`q4_0_sg`/`q4_0_fp16`, `q8_0`/`q8_0_fp16`, `q4_k`/`q4_k_fp16`, `q6_k`/`q6_k_fp16`, `f32_matmul`, `rmsnorm`/`rmsnorm_sg`, `layernorm`, `rope`, `imrope`, `elementwise`, `gqa_attention_q8kv`/`gqa_attention_sg`, `vec_add_bias`, `kv_write_q8`, `kv_write_q4`, `lfm2_shortconv` |
+| **Dynamic Link & Zero-Network Audit (`llvm-readelf -d` / `--dyn-syms`)** | **Zero external `.so` deps (`0` `libvulkan.so`) · `0` network symbols** | Links ONLY NDK system libs (`libdl`, `liblog`, `libandroid`, `libjnigraphics`, `libm`, `libc`); `libvulkan.so` loaded dynamically via `dlopen` (`VK_NO_PROTOTYPES`) |
+| **JNI Symbol Exports (`llvm-readelf --dyn-syms`)** | **34/34 `Java_org_pocketrt_PocketNative_*` exported** | Full Session reuse, `generateBitmapsEx` (`topK`/`topP`/`minP`/`repeatPenalty`), `compactContext`, `embedText`, `formatChatPrompt`, zero-copy CameraX `extractNv12`, `.kvsnap`, `onTrimMemory` |
+| **Embedded Vulkan 1.1+ SPIR-V Compute Shaders** | **38 `spirv-val`-verified GLSL 4.50 shaders (Wave32/64/128 portable)** | `q4_0`/`q8_0` (`matmul`, `sg`, `fp16`, `dp4a`, `gemm_sg`), `q4_k` (`matmul`, `sg`, `fp16`, `gemm_sg`), `q6_k` (`matmul`, `fp16`), `iq4_nl_matmul`, `f32_matmul`, `quantize_x_q8`, `rmsnorm`/`rmsnorm_sg`/`rmsnorm_q8_sg`, `add_rmsnorm_sg`/`add_rmsnorm_q8_sg`, `swiglu_q8`, `layernorm`, `rope` (partial + 128K Linear/YaRN), `imrope`, `rope_k_kv_write_q8`, `elementwise` (SwiGLU + GeGLU), `gqa_attention_q8kv`/`gqa_attention_sg`, `vec_add_bias`, `kv_write_q8`/`kv_write_q4`, `lfm2_shortconv`, `image_preprocess`, `patch_hash` |
 
 ---
 
@@ -316,8 +316,8 @@ Added native end-to-end support for **`Qwen4-35B-A3B` (`qwen4exp`)** (40 trunk l
 | :--- | :--- |
 | **Apple M5 Max Host (`./scripts/run_tests_and_bench.sh`)** | **`10/10 PASS (0 failures)`** (`Q4_1`/`Q5_0`/`Q5_K` `cos=1.000000` Metal, `qwen35moe` & `qwen4exp` `Ref == NEON == Metal` bit-exact, `0` decode allocs) + **2/2 Swift XCTests PASS** |
 | **Physical Xiaomi Redmi K70 (`SM8550`, Android 16, ADB)** | **`10/10 PASS (0 failures)`** (`Q4_1`/`Q5_0`/`Q5_K` `8×8 BFMMLA` `cos=1.000000 / 1.000000 / 0.999973`, `qwen35moe` & `qwen4exp` `Ref == NEON` bit-exact, `0` decode allocs, `20.5 MB` Dirty RAM) |
-| **Apple Universal `PocketRT.xcframework` / iOS `arm64` Delta (v0.2.0, zlib-packed MSL)** | **`3.64 MB`** universal (`101×` smaller than `~369 MB` llama+ORT) · **`+464.6 KB` (`+0.454 MB`, `<480 KB`)** linked iOS `arm64` Mach-O delta · **`453.8 KB`** unsigned Showcase IPA |
-| **Android `arm64-v8a` JNI `.so` / AAR / Showcase APK (v0.2.0)** | **`942.1 KB` (`0.920 MB`)** `.so` (16KB aligned) · **`411.4 KB`** AAR · **`1,016.7 KB` (`0.993 MB`, `<1.0 MB`)** signed 16KB Showcase APK (with SAF `.gguf` importer, `<think>` toggle, scorecard share) |
+| **Apple Universal `PocketRT.xcframework` / iOS `arm64` Delta (v0.2.0, zlib-packed MSL)** | **`4.20 MB`** universal (`88×` smaller than `~369 MB` llama+ORT) · **`+513.2 KB` (`+0.501 MB`)** linked iOS `arm64` Mach-O delta · **`1,374.0 KB` (`1.342 MB`)** unsigned Showcase IPA |
+| **Android `arm64-v8a` JNI `.so` / AAR / Showcase APK (v0.2.0)** | **`1,221.9 KB` (`1.193 MB`)** `.so` (16KB aligned, 38 SPIR-V shaders, 34 JNI symbols) · **`1,042.4 KB`** Prefab-v2 AAR (`~522 KB` APK delta) · **`1,392.9 KB` (`1.360 MB`)** signed 16KB Showcase APK |
 
 ---
 

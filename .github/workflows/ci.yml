@@ -36,6 +36,13 @@ jobs:
       - name: Run CTest Numerical Oracle Suite
         run: ctest --test-dir build --output-on-failure
 
+      - name: Verify Shared Library Zero-Network Audit & Python SDK Probe
+        run: |
+          cmake -B build-shared -DCMAKE_BUILD_TYPE=Release -DPOCKETRT_SLIM=ON -DPOCKETRT_BUILD_SHARED=ON -DPOCKETRT_BUILD_TESTS=OFF
+          cmake --build build-shared -j$(nproc)
+          ! nm -D build-shared/libpocketrt.so | grep -E " (socket|connect|getaddrinfo)(@|$)"
+          python3 -c 'import sys; sys.path.insert(0, "sdk-python"); import pocketrt; assert pocketrt.version("build-shared/libpocketrt.so") == "0.2.0"; caps = pocketrt.probe_capabilities("build-shared/libpocketrt.so"); print("Linux Python SDK probe OK:", caps)'
+
   android-ndk-arm64-size-gate:
     name: Android NDK arm64-v8a (Vulkan + dotprod + 16KB Align + <6MB Gate)
     runs-on: ubuntu-24.04
@@ -72,6 +79,8 @@ jobs:
           echo "Stripped libpocketrt_jni.so: ${SIZE} bytes"
           test "$SIZE" -lt 6291456
           ! "$READELF" -d build-android-arm64/libpocketrt_jni.stripped.so | grep -q "libvulkan.so"
+          ! "$READELF" --dyn-syms build-android-arm64/libpocketrt_jni.stripped.so | grep -E "\b(socket|connect|getaddrinfo)\b"
+          test "$("$READELF" --dyn-syms build-android-arm64/libpocketrt_jni.stripped.so | grep -c "Java_org_pocketrt_PocketNative_")" -eq 34
           "$READELF" -l build-android-arm64/libpocketrt_jni.stripped.so | grep -q "LOAD"
           ! "$READELF" -l build-android-arm64/libpocketrt_jni.stripped.so | grep "LOAD" | awk '{print $NF}' | grep -qv "0x4000"
 
