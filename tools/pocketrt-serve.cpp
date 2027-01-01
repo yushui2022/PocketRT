@@ -18,6 +18,10 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <CoreGraphics/CoreGraphics.h>
+#include <ImageIO/ImageIO.h>
+#endif
 
 #include <atomic>
 #include <chrono>
@@ -184,7 +188,7 @@ bool read_http_request(int fd, HttpRequest& req) {
         pos = next + 2;
     }
 
-    if (content_len > 8 * 1024 * 1024) return false;
+    if (content_len > 32 * 1024 * 1024) return false;
     req.body = raw.substr(hdr_end + 4);
     while (req.body.size() < content_len) {
         ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
@@ -234,7 +238,169 @@ bool sse_token_cb(const char* tok_utf8, uint32_t, bool, void* ud) {
     return true;
 }
 
-std::string format_messages_auto(const prt_engine_t* engine, const pocketrt::JsonNode& msgs, bool no_think) {
+struct DecodedRgbaImage {
+    uint32_t width = 0;
+    uint32_t height = 0;
+    std::vector<uint8_t> rgba;
+};
+
+bool base64_decode_bytes(const std::string& b64, std::vector<uint8_t>& out) {
+    static const int8_t kLut[256] = {
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-2,-1,-1,
+        -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+        -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
+    };
+    out.clear();
+    out.reserve((b64.size() * 3) / 4);
+    uint32_t val = 0;
+    int valb = -8;
+    for (unsigned char c : b64) {
+        if (c == ' ' || c == '\n' || c == '\r' || c == '\t') continue;
+        int8_t d = kLut[c];
+        if (d == -2) break;
+        if (d < 0) return false;
+        val = (val << 6) | static_cast<uint32_t>(d);
+        valb += 6;
+        if (valb >= 0) {
+            out.push_back(static_cast<uint8_t>((val >> valb) & 0xFFu));
+            valb -= 8;
+        }
+    }
+    return !out.empty();
+}
+
+bool decode_image_bytes_rgba(const std::vector<uint8_t>& bytes, DecodedRgbaImage& out) {
+    if (bytes.size() < 16) return false;
+#if defined(__APPLE__)
+    CFDataRef cf_data = CFDataCreate(kCFAllocatorDefault, bytes.data(), static_cast<CFIndex>(bytes.size()));
+    if (cf_data) {
+        CGImageSourceRef src = CGImageSourceCreateWithData(cf_data, nullptr);
+        CFRelease(cf_data);
+        if (src) {
+            CGImageRef cg = CGImageSourceCreateImageAtIndex(src, 0, nullptr);
+            CFRelease(src);
+            if (cg) {
+                const size_t w = CGImageGetWidth(cg);
+                const size_t h = CGImageGetHeight(cg);
+                if (w > 0 && h > 0 && w <= 8192 && h <= 8192) {
+                    out.width = static_cast<uint32_t>(w);
+                    out.height = static_cast<uint32_t>(h);
+                    out.rgba.assign(w * h * 4, 0);
+                    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+                    CGContextRef ctx = CGBitmapContextCreate(
+                        out.rgba.data(), w, h, 8, w * 4, cs,
+                        static_cast<uint32_t>(kCGImageAlphaPremultipliedLast) | static_cast<uint32_t>(kCGBitmapByteOrder32Big)
+                    );
+                    CGColorSpaceRelease(cs);
+                    if (ctx) {
+                        CGContextDrawImage(ctx, CGRectMake(0, 0, static_cast<CGFloat>(w), static_cast<CGFloat>(h)), cg);
+                        CGContextRelease(ctx);
+                        CGImageRelease(cg);
+                        return true;
+                    }
+                }
+                CGImageRelease(cg);
+            }
+        }
+    }
+#endif
+    // Zero-dependency uncompressed 24/32-bit BMP & binary P6 PPM fallback (Linux / portable)
+    if (bytes.size() >= 54 && bytes[0] == 'B' && bytes[1] == 'M') {
+        auto rd32 = [&](size_t o) -> uint32_t {
+            return static_cast<uint32_t>(bytes[o]) | (static_cast<uint32_t>(bytes[o + 1]) << 8) |
+                   (static_cast<uint32_t>(bytes[o + 2]) << 16) | (static_cast<uint32_t>(bytes[o + 3]) << 24);
+        };
+        const uint32_t off = rd32(10);
+        const int32_t w = static_cast<int32_t>(rd32(18));
+        const int32_t raw_h = static_cast<int32_t>(rd32(22));
+        const uint16_t bpp = static_cast<uint16_t>(bytes[28] | (bytes[29] << 8));
+        const uint32_t comp = rd32(30);
+        const bool top_down = raw_h < 0;
+        const int32_t h = top_down ? -raw_h : raw_h;
+        if (w > 0 && h > 0 && w <= 8192 && h <= 8192 && comp == 0 && (bpp == 24 || bpp == 32)) {
+            const size_t row_bytes = ((static_cast<size_t>(w) * (bpp / 8) + 3u) & ~size_t(3u));
+            if (off + row_bytes * static_cast<size_t>(h) <= bytes.size()) {
+                out.width = static_cast<uint32_t>(w);
+                out.height = static_cast<uint32_t>(h);
+                out.rgba.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
+                for (int32_t y = 0; y < h; ++y) {
+                    const int32_t sy = top_down ? y : (h - 1 - y);
+                    const uint8_t* srow = bytes.data() + off + static_cast<size_t>(sy) * row_bytes;
+                    uint8_t* drow = out.rgba.data() + static_cast<size_t>(y) * static_cast<size_t>(w) * 4u;
+                    for (int32_t x = 0; x < w; ++x) {
+                        const uint8_t* px = srow + static_cast<size_t>(x) * (bpp / 8);
+                        drow[x * 4 + 0] = px[2];
+                        drow[x * 4 + 1] = px[1];
+                        drow[x * 4 + 2] = px[0];
+                        drow[x * 4 + 3] = (bpp == 32) ? px[3] : 255u;
+                    }
+                }
+                return true;
+            }
+        }
+    }
+    if (bytes[0] == 'P' && bytes[1] == '6') {
+        size_t p = 2;
+        auto next_tok = [&]() -> int {
+            while (p < bytes.size()) {
+                if (bytes[p] == '#') { while (p < bytes.size() && bytes[p] != '\n') ++p; }
+                else if (bytes[p] <= ' ') { ++p; }
+                else break;
+            }
+            if (p >= bytes.size() || bytes[p] < '0' || bytes[p] > '9') return -1;
+            int v = 0;
+            while (p < bytes.size() && bytes[p] >= '0' && bytes[p] <= '9') {
+                v = v * 10 + (bytes[p++] - '0');
+            }
+            return v;
+        };
+        const int w = next_tok();
+        const int h = next_tok();
+        const int mv = next_tok();
+        if (w > 0 && h > 0 && w <= 8192 && h <= 8192 && mv == 255 && p < bytes.size() && bytes[p] <= ' ') {
+            ++p;
+            const size_t rgb_len = static_cast<size_t>(w) * static_cast<size_t>(h) * 3u;
+            if (p + rgb_len <= bytes.size()) {
+                out.width = static_cast<uint32_t>(w);
+                out.height = static_cast<uint32_t>(h);
+                out.rgba.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
+                const uint8_t* src = bytes.data() + p;
+                for (size_t i = 0, n = static_cast<size_t>(w) * static_cast<size_t>(h); i < n; ++i) {
+                    out.rgba[i * 4 + 0] = src[i * 3 + 0];
+                    out.rgba[i * 4 + 1] = src[i * 3 + 1];
+                    out.rgba[i * 4 + 2] = src[i * 3 + 2];
+                    out.rgba[i * 4 + 3] = 255u;
+                }
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool decode_data_url_image(const std::string& url, DecodedRgbaImage& out) {
+    if (url.size() < 20) return false;
+    std::string pfx = url.substr(0, 11);
+    for (char& c : pfx) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    if (pfx != "data:image/") return false;
+    const size_t comma = url.find(',');
+    if (comma == std::string::npos || comma + 1 >= url.size()) return false;
+    std::vector<uint8_t> raw;
+    if (!base64_decode_bytes(url.substr(comma + 1), raw)) return false;
+    return decode_image_bytes_rgba(raw, out);
+}
+
+std::string format_messages_auto(
+    const prt_engine_t* engine,
+    const pocketrt::JsonNode& msgs,
+    bool no_think,
+    std::vector<DecodedRgbaImage>& out_images
+) {
     std::vector<std::string> roles;
     std::vector<std::string> contents;
     roles.reserve(msgs.arr_items.size());
@@ -247,10 +413,26 @@ std::string format_messages_auto(const prt_engine_t* engine, const pocketrt::Jso
                 content = cn->str_val;
             } else if (cn->kind == pocketrt::JsonNode::Kind::ARRAY) {
                 for (const auto& part : cn->arr_items) {
-                    if (part.kind == pocketrt::JsonNode::Kind::OBJECT &&
-                        part.get_str("type") == "text") {
+                    if (part.kind != pocketrt::JsonNode::Kind::OBJECT) continue;
+                    const std::string ptype = part.get_str("type");
+                    if (ptype == "text") {
                         if (!content.empty()) content += "\n";
                         content += part.get_str("text");
+                    } else if (ptype == "image_url") {
+                        std::string url_str;
+                        if (const auto* iu = part.find("image_url")) {
+                            if (iu->kind == pocketrt::JsonNode::Kind::OBJECT) {
+                                url_str = iu->get_str("url");
+                            } else if (iu->kind == pocketrt::JsonNode::Kind::STRING) {
+                                url_str = iu->str_val;
+                            }
+                        }
+                        DecodedRgbaImage img;
+                        if (!url_str.empty() && decode_data_url_image(url_str, img)) {
+                            out_images.push_back(std::move(img));
+                            if (!content.empty()) content += "\n";
+                            content += "<image>";
+                        }
                     }
                 }
             }
@@ -367,12 +549,27 @@ void handle_client(int fd, ServerState& st) {
             }
         }
 
-        const std::string prompt = format_messages_auto(st.engine, *msgs, no_think);
+        std::vector<DecodedRgbaImage> decoded_images;
+        const std::string prompt = format_messages_auto(st.engine, *msgs, no_think, decoded_images);
+        std::vector<prt_image_view_t> img_views;
+        img_views.reserve(decoded_images.size());
+        for (const auto& im : decoded_images) {
+            prt_image_view_t v {};
+            v.format = PRT_PIXEL_RGBA8888;
+            v.width = im.width;
+            v.height = im.height;
+            v.stride_bytes = im.width * 4u;
+            v.plane0_data = im.rgba.data();
+            img_views.push_back(v);
+        }
         const std::string req_id = "chatcmpl-prt-" + std::to_string(st.req_seq.fetch_add(1));
         const int64_t created = static_cast<int64_t>(std::time(nullptr));
 
         std::lock_guard<std::mutex> lk(st.infer_mu);
-        // Do not force-reset KV cache here: SessionImpl automatically reuses the Longest Common Prefix (LCP)
+        if (!img_views.empty()) {
+            prt_session_reset(st.session, false);
+        }
+        // Do not force-reset KV cache on text turns: SessionImpl automatically reuses the Longest Common Prefix (LCP)
         // across multi-turn / shared-system-prompt OpenAI requests, and resets cleanly when prompts diverge.
         prt_session_clear_cancel(st.session);
 
@@ -420,10 +617,17 @@ void handle_client(int fd, ServerState& st) {
                  << "\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n";
             sctx.ok = send_all(fd, init.str());
 
-            (void)prt_session_generate(
-                st.session, prompt.c_str(), nullptr, &opts,
-                sse_token_cb, &sctx, out_buf.data(), out_buf.size(), &out_len, &pm
-            );
+            if (!img_views.empty()) {
+                (void)prt_session_generate_images(
+                    st.session, prompt.c_str(), img_views.data(), img_views.size(), &opts,
+                    sse_token_cb, &sctx, out_buf.data(), out_buf.size(), &out_len, &pm
+                );
+            } else {
+                (void)prt_session_generate(
+                    st.session, prompt.c_str(), nullptr, &opts,
+                    sse_token_cb, &sctx, out_buf.data(), out_buf.size(), &out_len, &pm
+                );
+            }
 
             if (sctx.ok) {
                 std::ostringstream fin;
@@ -438,10 +642,13 @@ void handle_client(int fd, ServerState& st) {
             return;
         }
 
-        const prt_status_t gst = prt_session_generate(
-            st.session, prompt.c_str(), nullptr, &opts,
-            nullptr, nullptr, out_buf.data(), out_buf.size(), &out_len, &pm
-        );
+        const prt_status_t gst = !img_views.empty()
+            ? prt_session_generate_images(
+                  st.session, prompt.c_str(), img_views.data(), img_views.size(), &opts,
+                  nullptr, nullptr, out_buf.data(), out_buf.size(), &out_len, &pm)
+            : prt_session_generate(
+                  st.session, prompt.c_str(), nullptr, &opts,
+                  nullptr, nullptr, out_buf.data(), out_buf.size(), &out_len, &pm);
         if (gst != PRT_OK) {
             send_http_json(fd, 500, "Internal Server Error",
                            std::string("{\"error\":{\"message\":\"") + prt_status_message(gst) + "\"}}");

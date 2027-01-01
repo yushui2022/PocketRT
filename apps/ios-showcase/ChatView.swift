@@ -38,6 +38,8 @@ struct ChatView: View {
     @State private var pendingImage: UIImage?
     @State private var maxReplyTokens: UInt32 = 256
     @State private var copiedMessageID: UUID?
+    @State private var compactedSummary: String = ""
+    @State private var compactedMessageCount: Int = 0
     @State private var showSessionsSheet = false
     @State private var showParamsSheet = false
     @State private var showApiSheet = false
@@ -101,9 +103,13 @@ struct ChatView: View {
             }
         }
         .onChange(of: store.activeSessionID) { _ in
+            compactedSummary = ""
+            compactedMessageCount = 0
             loadActiveSessionIntoUI()
         }
         .onChange(of: engine.selectedModel?.id) { _ in
+            compactedSummary = ""
+            compactedMessageCount = 0
             if !store.activeSession.messages.isEmpty &&
                 store.hasSnapshot(for: store.activeSessionID) {
                 engine.restoreKVSnapshot(from: store.snapshotURL(for: store.activeSessionID))
@@ -176,11 +182,24 @@ struct ChatView: View {
                     fg: kvColor,
                     bg: AppColors.surfaceHigh
                 )
-                AppTag(
-                    text: engine.activeTemplateLabel,
-                    fg: AppColors.onSurfaceVariant,
-                    bg: AppColors.surfaceHigh
-                )
+                if engine.currentContextTokens > 48 {
+                    Button {
+                        compactChatContext()
+                    } label: {
+                        AppTag(
+                            text: "Compact",
+                            fg: AppColors.primary,
+                            bg: AppColors.primaryContainer
+                        )
+                    }
+                    .disabled(engine.isRunning)
+                } else {
+                    AppTag(
+                        text: engine.activeTemplateLabel,
+                        fg: AppColors.onSurfaceVariant,
+                        bg: AppColors.surfaceHigh
+                    )
+                }
             }
 
             Spacer(minLength: AppSpacing.s4)
@@ -538,7 +557,22 @@ struct ChatView: View {
         _ = store.createNewSession(modelName: engine.selectedModel?.displayName ?? "")
         messages.removeAll()
         pendingImage = nil
+        compactedSummary = ""
+        compactedMessageCount = 0
         engine.resetSession()
+    }
+
+    private func compactChatContext() {
+        guard !engine.isRunning, engine.currentContextTokens > 48 else { return }
+        let msgSnapshotCount = messages.count
+        Task {
+            let res = await engine.compactActiveSession(maxSummaryTokens: 128)
+            if res.ok && !res.summary.isEmpty {
+                compactedSummary = res.summary
+                compactedMessageCount = msgSnapshotCount
+                engine.saveKVSnapshot(to: store.snapshotURL(for: store.activeSessionID))
+            }
+        }
     }
 
     private func sendMessage(_ raw: String) {
@@ -548,26 +582,7 @@ struct ChatView: View {
 
         let userText = trimmed.isEmpty ? "Describe this image." : trimmed
         let img = pendingImage
-        let nearCtxLimit = engine.maxContextTokens > 0 && engine.currentContextTokens + 192 >= engine.maxContextTokens
-        let reusePrefix = !messages.isEmpty && img == nil && engine.currentContextTokens > 0 && !nearCtxLimit
-        var turnHistory: [(role: String, content: String)] = []
-        let sys = engine.systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !sys.isEmpty {
-            turnHistory.append((role: "system", content: sys))
-        }
-        if img == nil {
-            for m in messages where !m.isStreaming {
-                if m.isUser {
-                    turnHistory.append((role: "user", content: m.text))
-                } else {
-                    let cleanAns = splitThinkAndAnswer(m.text).answer
-                    if !cleanAns.isEmpty && cleanAns != "(No output)" {
-                        turnHistory.append((role: "assistant", content: cleanAns))
-                    }
-                }
-            }
-        }
-        turnHistory.append((role: "user", content: userText))
+        let preSendMsgCount = messages.count
         draftText = ""
         pendingImage = nil
         composerFocused = false
@@ -593,6 +608,46 @@ struct ChatView: View {
 
         let tokenLimit = maxReplyTokens
         Task {
+            let nearCtxLimit = engine.maxContextTokens > 0 && engine.currentContextTokens + 192 >= engine.maxContextTokens
+            if nearCtxLimit && img == nil && engine.currentContextTokens > 48 {
+                let cRes = await engine.compactActiveSession(maxSummaryTokens: 128)
+                if cRes.ok && !cRes.summary.isEmpty {
+                    compactedSummary = cRes.summary
+                    compactedMessageCount = preSendMsgCount
+                }
+            }
+
+            let stillNearLimit = engine.maxContextTokens > 0 && engine.currentContextTokens + 192 >= engine.maxContextTokens
+            let reusePrefix = preSendMsgCount > 0 && img == nil && engine.currentContextTokens > 0 && !stillNearLimit
+            var turnHistory: [(role: String, content: String)] = []
+            let sys = engine.systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !sys.isEmpty {
+                turnHistory.append((role: "system", content: sys))
+            }
+            if img == nil {
+                let startIdx: Int
+                if !compactedSummary.isEmpty && compactedMessageCount <= preSendMsgCount {
+                    turnHistory.append((role: "user", content: "Memory:"))
+                    turnHistory.append((role: "assistant", content: compactedSummary))
+                    startIdx = compactedMessageCount
+                } else {
+                    startIdx = 0
+                }
+                if startIdx < preSendMsgCount {
+                    for m in messages[startIdx..<preSendMsgCount] where !m.isStreaming {
+                        if m.isUser {
+                            turnHistory.append((role: "user", content: m.text))
+                        } else {
+                            let cleanAns = splitThinkAndAnswer(m.text).answer
+                            if !cleanAns.isEmpty && cleanAns != "(No output)" {
+                                turnHistory.append((role: "assistant", content: cleanAns))
+                            }
+                        }
+                    }
+                }
+            }
+            turnHistory.append((role: "user", content: userText))
+
             let res = await engine.runInference(
                 image: img,
                 prompt: userText,

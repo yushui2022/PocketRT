@@ -15,7 +15,7 @@ if [[ ! -f "${BUILD_DIR}/libpocketrt.a" ]]; then
 fi
 
 if [[ "$(uname -s)" == "Darwin" ]]; then
-    LINK_FLAGS=(-Wl,-dead_strip -lz -framework Foundation -framework Metal -framework CoreVideo -framework CoreML -framework Accelerate)
+    LINK_FLAGS=(-Wl,-dead_strip -lz -framework Foundation -framework Metal -framework CoreVideo -framework CoreML -framework Accelerate -framework CoreGraphics -framework ImageIO)
 else
     LINK_FLAGS=(-Wl,--gc-sections -lpthread -ldl)
 fi
