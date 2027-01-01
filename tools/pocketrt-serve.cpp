@@ -17,6 +17,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 #if defined(__APPLE__)
 #include <CoreGraphics/CoreGraphics.h>
@@ -25,6 +26,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -40,9 +42,13 @@ namespace {
 
 std::atomic<bool> g_running{true};
 int g_listen_fd = -1;
+prt_session_t* g_active_session = nullptr;
 
 void on_signal(int) {
     g_running.store(false, std::memory_order_relaxed);
+    if (g_active_session) {
+        prt_session_cancel(g_active_session);
+    }
     if (g_listen_fd >= 0) {
         ::shutdown(g_listen_fd, SHUT_RDWR);
         ::close(g_listen_fd);
@@ -153,7 +159,13 @@ struct HttpRequest {
     std::string body;
 };
 
-bool read_http_request(int fd, HttpRequest& req) {
+enum class HttpReadStatus {
+    OK,
+    TOO_LARGE,
+    BAD_REQUEST
+};
+
+HttpReadStatus read_http_request(int fd, HttpRequest& req) {
     std::string raw;
     raw.reserve(4096);
     char buf[4096];
@@ -162,9 +174,9 @@ bool read_http_request(int fd, HttpRequest& req) {
 
     while (hdr_end == std::string::npos) {
         ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
-        if (n <= 0) return false;
+        if (n <= 0) return HttpReadStatus::BAD_REQUEST;
         raw.append(buf, static_cast<size_t>(n));
-        if (raw.size() > 64 * 1024) return false;
+        if (raw.size() > 64 * 1024) return HttpReadStatus::TOO_LARGE;
         hdr_end = raw.find("\r\n\r\n");
     }
 
@@ -172,9 +184,9 @@ bool read_http_request(int fd, HttpRequest& req) {
     const size_t line_end = hdrs.find("\r\n");
     const std::string req_line = hdrs.substr(0, line_end);
     std::istringstream rl(req_line);
-    if (!(rl >> req.method >> req.path)) return false;
+    if (!(rl >> req.method >> req.path)) return HttpReadStatus::BAD_REQUEST;
 
-    // Parse Content-Length (case-insensitive)
+    // Parse Content-Length (case-insensitive, rejecting negative/malformed values)
     size_t pos = (line_end == std::string::npos) ? hdrs.size() : (line_end + 2);
     while (pos < hdrs.size()) {
         size_t next = hdrs.find("\r\n", pos);
@@ -182,21 +194,28 @@ bool read_http_request(int fd, HttpRequest& req) {
         std::string low = line;
         for (char& c : low) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
         if (low.rfind("content-length:", 0) == 0) {
-            content_len = static_cast<size_t>(std::strtoull(line.c_str() + 15, nullptr, 10));
+            const char* p = line.c_str() + 15;
+            while (*p == ' ' || *p == '\t') ++p;
+            if (*p == '-' || *p < '0' || *p > '9') return HttpReadStatus::BAD_REQUEST;
+            char* endp = nullptr;
+            unsigned long long parsed = std::strtoull(p, &endp, 10);
+            if (endp == p) return HttpReadStatus::BAD_REQUEST;
+            if (parsed > 32ULL * 1024ULL * 1024ULL) return HttpReadStatus::TOO_LARGE;
+            content_len = static_cast<size_t>(parsed);
         }
         if (next == std::string::npos) break;
         pos = next + 2;
     }
 
-    if (content_len > 32 * 1024 * 1024) return false;
     req.body = raw.substr(hdr_end + 4);
+    req.body.reserve(content_len);
     while (req.body.size() < content_len) {
         ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
-        if (n <= 0) break;
+        if (n <= 0) return HttpReadStatus::BAD_REQUEST;
         req.body.append(buf, static_cast<size_t>(n));
     }
     if (req.body.size() > content_len) req.body.resize(content_len);
-    return true;
+    return HttpReadStatus::OK;
 }
 
 std::string basename_of(const std::string& p) {
@@ -208,10 +227,14 @@ struct ServerState {
     prt_engine_t* engine = nullptr;
     prt_session_t* session = nullptr;
     std::string model_id;
+    bool has_vision = false;
     bool default_no_think = false;
     bool enable_spec = true;
     std::mutex infer_mu;
     std::atomic<uint64_t> req_seq{1};
+    std::mutex clients_mu;
+    std::condition_variable clients_cv;
+    size_t active_clients = 0;
 };
 
 struct StreamCtx {
@@ -316,23 +339,24 @@ bool decode_image_bytes_rgba(const std::vector<uint8_t>& bytes, DecodedRgbaImage
                    (static_cast<uint32_t>(bytes[o + 2]) << 16) | (static_cast<uint32_t>(bytes[o + 3]) << 24);
         };
         const uint32_t off = rd32(10);
-        const int32_t w = static_cast<int32_t>(rd32(18));
-        const int32_t raw_h = static_cast<int32_t>(rd32(22));
+        const int64_t w = static_cast<int32_t>(rd32(18));
+        const int64_t raw_h = static_cast<int32_t>(rd32(22));
         const uint16_t bpp = static_cast<uint16_t>(bytes[28] | (bytes[29] << 8));
         const uint32_t comp = rd32(30);
         const bool top_down = raw_h < 0;
-        const int32_t h = top_down ? -raw_h : raw_h;
-        if (w > 0 && h > 0 && w <= 8192 && h <= 8192 && comp == 0 && (bpp == 24 || bpp == 32)) {
+        const int64_t h = top_down ? -raw_h : raw_h;
+        const bool comp_ok = (comp == 0u) || (comp == 3u && bpp == 32u);
+        if (w > 0 && h > 0 && w <= 8192 && h <= 8192 && comp_ok && (bpp == 24 || bpp == 32)) {
             const size_t row_bytes = ((static_cast<size_t>(w) * (bpp / 8) + 3u) & ~size_t(3u));
-            if (off + row_bytes * static_cast<size_t>(h) <= bytes.size()) {
+            if (off <= bytes.size() && row_bytes * static_cast<size_t>(h) <= bytes.size() - off) {
                 out.width = static_cast<uint32_t>(w);
                 out.height = static_cast<uint32_t>(h);
                 out.rgba.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
-                for (int32_t y = 0; y < h; ++y) {
-                    const int32_t sy = top_down ? y : (h - 1 - y);
+                for (int64_t y = 0; y < h; ++y) {
+                    const int64_t sy = top_down ? y : (h - 1 - y);
                     const uint8_t* srow = bytes.data() + off + static_cast<size_t>(sy) * row_bytes;
                     uint8_t* drow = out.rgba.data() + static_cast<size_t>(y) * static_cast<size_t>(w) * 4u;
-                    for (int32_t x = 0; x < w; ++x) {
+                    for (int64_t x = 0; x < w; ++x) {
                         const uint8_t* px = srow + static_cast<size_t>(x) * (bpp / 8);
                         drow[x * 4 + 0] = px[2];
                         drow[x * 4 + 1] = px[1];
@@ -356,6 +380,7 @@ bool decode_image_bytes_rgba(const std::vector<uint8_t>& bytes, DecodedRgbaImage
             int v = 0;
             while (p < bytes.size() && bytes[p] >= '0' && bytes[p] <= '9') {
                 v = v * 10 + (bytes[p++] - '0');
+                if (v > 65535) return -1;
             }
             return v;
         };
@@ -363,9 +388,10 @@ bool decode_image_bytes_rgba(const std::vector<uint8_t>& bytes, DecodedRgbaImage
         const int h = next_tok();
         const int mv = next_tok();
         if (w > 0 && h > 0 && w <= 8192 && h <= 8192 && mv == 255 && p < bytes.size() && bytes[p] <= ' ') {
-            ++p;
+            if (bytes[p] == '\r' && p + 1 < bytes.size() && bytes[p + 1] == '\n') p += 2;
+            else ++p;
             const size_t rgb_len = static_cast<size_t>(w) * static_cast<size_t>(h) * 3u;
-            if (p + rgb_len <= bytes.size()) {
+            if (p <= bytes.size() && rgb_len <= bytes.size() - p) {
                 out.width = static_cast<uint32_t>(w);
                 out.height = static_cast<uint32_t>(h);
                 out.rgba.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
@@ -399,8 +425,10 @@ std::string format_messages_auto(
     const prt_engine_t* engine,
     const pocketrt::JsonNode& msgs,
     bool no_think,
-    std::vector<DecodedRgbaImage>& out_images
+    std::vector<DecodedRgbaImage>& out_images,
+    std::string& out_error
 ) {
+    out_error.clear();
     std::vector<std::string> roles;
     std::vector<std::string> contents;
     roles.reserve(msgs.arr_items.size());
@@ -428,11 +456,13 @@ std::string format_messages_auto(
                             }
                         }
                         DecodedRgbaImage img;
-                        if (!url_str.empty() && decode_data_url_image(url_str, img)) {
-                            out_images.push_back(std::move(img));
-                            if (!content.empty()) content += "\n";
-                            content += "<image>";
+                        if (url_str.empty() || !decode_data_url_image(url_str, img)) {
+                            out_error = "Invalid or unsupported image_url (expected data:image/...;base64,...)";
+                            return std::string();
                         }
+                        out_images.push_back(std::move(img));
+                        if (!content.empty()) content += "\n";
+                        content += "<image>";
                     }
                 }
             }
@@ -464,8 +494,18 @@ std::string format_messages_auto(
 }
 
 void handle_client(int fd, ServerState& st) {
+    timeval tv {};
+    tv.tv_sec = 60;
+    tv.tv_usec = 0;
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
     HttpRequest req;
-    if (!read_http_request(fd, req)) {
+    const HttpReadStatus rstat = read_http_request(fd, req);
+    if (rstat != HttpReadStatus::OK) {
+        if (rstat == HttpReadStatus::TOO_LARGE) {
+            send_http_json(fd, 413, "Payload Too Large", "{\"error\":{\"message\":\"Payload too large (max 32 MB)\"}}");
+        }
         ::close(fd);
         return;
     }
@@ -477,9 +517,14 @@ void handle_client(int fd, ServerState& st) {
 
     if (req.method == "GET" && (req.path == "/health" || req.path == "/")) {
         prt_memory_stats_t ms {};
-        prt_engine_get_memory_stats(st.engine, &ms);
-        const uint32_t max_ctx = prt_session_max_context_tokens(st.session);
-        const prt_kv_quant_t kvq = prt_session_kv_quant(st.session);
+        uint32_t max_ctx = 0;
+        prt_kv_quant_t kvq = PRT_KV_QUANT_Q8_0;
+        {
+            std::lock_guard<std::mutex> lk(st.infer_mu);
+            prt_engine_get_memory_stats(st.engine, &ms);
+            max_ctx = prt_session_max_context_tokens(st.session);
+            kvq = prt_session_kv_quant(st.session);
+        }
         const char* kv_str = (kvq == PRT_KV_QUANT_K8V3)   ? "K8V3"
                            : (kvq == PRT_KV_QUANT_TURBO3) ? "Turbo3"
                            : (kvq == PRT_KV_QUANT_Q4_0)   ? "Q4_0" : "Q8_0";
@@ -550,7 +595,20 @@ void handle_client(int fd, ServerState& st) {
         }
 
         std::vector<DecodedRgbaImage> decoded_images;
-        const std::string prompt = format_messages_auto(st.engine, *msgs, no_think, decoded_images);
+        std::string img_err;
+        const std::string prompt = format_messages_auto(st.engine, *msgs, no_think, decoded_images, img_err);
+        if (!img_err.empty()) {
+            send_http_json(fd, 400, "Bad Request",
+                           std::string("{\"error\":{\"message\":\"") + json_escape(img_err) + "\"}}");
+            ::close(fd);
+            return;
+        }
+        if (!decoded_images.empty() && !st.has_vision) {
+            send_http_json(fd, 400, "Bad Request",
+                           "{\"error\":{\"message\":\"Model loaded without --mmproj cannot process image_url\"}}");
+            ::close(fd);
+            return;
+        }
         std::vector<prt_image_view_t> img_views;
         img_views.reserve(decoded_images.size());
         for (const auto& im : decoded_images) {
@@ -602,7 +660,7 @@ void handle_client(int fd, ServerState& st) {
             opts.enable_jump_ahead_fsm = true;
         }
 
-        std::vector<char> out_buf(65536, '\0');
+        std::vector<char> out_buf(std::max<size_t>(65536, static_cast<size_t>(max_toks) * 16u), '\0');
         size_t out_len = 0;
         prt_perf_metrics_t pm {};
 
@@ -845,6 +903,7 @@ int main(int argc, char** argv) {
     auto t0 = std::chrono::steady_clock::now();
     ServerState st;
     st.model_id = basename_of(model_path);
+    st.has_vision = !mmproj_path.empty();
     st.default_no_think = no_think;
     st.enable_spec = enable_spec;
 
@@ -859,6 +918,7 @@ int main(int argc, char** argv) {
         prt_engine_destroy(st.engine);
         return 1;
     }
+    g_active_session = st.session;
     const double load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     prt_memory_stats_t ms {};
     prt_engine_get_memory_stats(st.engine, &ms);
@@ -920,9 +980,25 @@ int main(int argc, char** argv) {
         socklen_t clen = sizeof(cli);
         int cfd = ::accept(lfd, reinterpret_cast<sockaddr*>(&cli), &clen);
         if (cfd < 0) continue;
-        std::thread([cfd, &st]() { handle_client(cfd, st); }).detach();
+        {
+            std::lock_guard<std::mutex> lk(st.clients_mu);
+            ++st.active_clients;
+        }
+        std::thread([cfd, &st]() {
+            handle_client(cfd, st);
+            std::lock_guard<std::mutex> lk(st.clients_mu);
+            if (--st.active_clients == 0) {
+                st.clients_cv.notify_all();
+            }
+        }).detach();
     }
 
+    prt_session_cancel(st.session);
+    {
+        std::unique_lock<std::mutex> lk(st.clients_mu);
+        st.clients_cv.wait(lk, [&]() { return st.active_clients == 0; });
+    }
+    g_active_session = nullptr;
     prt_session_destroy(st.session);
     prt_engine_destroy(st.engine);
     return 0;

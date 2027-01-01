@@ -21,6 +21,8 @@ import java.util.Enumeration;
 import java.util.List;
 import java.util.Locale;
 import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -66,6 +68,9 @@ public final class LocalApiServer {
     public interface Delegate {
         String getVersion();
         String getActiveModelName();
+        boolean hasActiveModel();
+        boolean activeModelHasVision();
+        boolean isBusy();
         List<String> getAvailableModelNames();
         boolean isSkipThinking();
         float getDefaultTemperature();
@@ -89,6 +94,7 @@ public final class LocalApiServer {
     private final AtomicInteger requestCount = new AtomicInteger(0);
     private ServerSocket serverSocket;
     private Thread acceptThread;
+    private ExecutorService clientPool;
     private int boundPort = 8080;
     private boolean allowLan = false;
     private String endpointUrl = "http://127.0.0.1:8080/v1";
@@ -136,15 +142,17 @@ public final class LocalApiServer {
         this.endpointUrl = "http://" + host + ":" + chosenPort + "/v1";
         this.lastStatus = "Listening on " + host + ":" + chosenPort;
         this.running.set(true);
+        this.clientPool = Executors.newFixedThreadPool(4);
         delegate.onServerStateChanged(true, endpointUrl, requestCount.get(), lastStatus);
 
         final ServerSocket activeSock = sock;
+        final ExecutorService pool = this.clientPool;
         acceptThread = new Thread(() -> {
             while (running.get()) {
                 try {
-                    Socket client = activeSock.accept();
+                    final Socket client = activeSock.accept();
                     client.setSoTimeout(60000);
-                    handleClient(client);
+                    pool.execute(() -> handleClient(client));
                 } catch (Throwable t) {
                     if (!running.get()) break;
                 }
@@ -159,6 +167,10 @@ public final class LocalApiServer {
         if (serverSocket != null) {
             try { serverSocket.close(); } catch (Throwable ignored) {}
             serverSocket = null;
+        }
+        if (clientPool != null) {
+            clientPool.shutdownNow();
+            clientPool = null;
         }
         lastStatus = "Stopped";
         delegate.onServerStateChanged(false, endpointUrl, requestCount.get(), lastStatus);
@@ -204,22 +216,36 @@ public final class LocalApiServer {
             }
 
             int contentLen = 0;
+            boolean badContentLen = false;
             for (int i = 1; i < lines.length; ++i) {
                 String low = lines[i].toLowerCase(Locale.US);
                 if (low.startsWith("content-length:")) {
-                    try { contentLen = Integer.parseInt(lines[i].substring(15).trim()); } catch (Throwable ignored) {}
+                    try {
+                        contentLen = Integer.parseInt(lines[i].substring(15).trim());
+                        if (contentLen < 0) badContentLen = true;
+                    } catch (Throwable t) {
+                        badContentLen = true;
+                    }
                 }
+            }
+            if (badContentLen) {
+                writeJson(out, "400 Bad Request", "{\"error\":\"Invalid Content-Length\"}");
+                return;
             }
             if (contentLen > 16_777_216) {
                 writeJson(out, "413 Payload Too Large", "{\"error\":\"Body too large\"}");
                 return;
             }
-            byte[] bodyBytes = new byte[Math.max(0, contentLen)];
+            byte[] bodyBytes = new byte[contentLen];
             int readTotal = 0;
             while (readTotal < contentLen) {
                 int r = in.read(bodyBytes, readTotal, contentLen - readTotal);
                 if (r <= 0) break;
                 readTotal += r;
+            }
+            if (readTotal < contentLen) {
+                writeJson(out, "400 Bad Request", "{\"error\":\"Incomplete request body\"}");
+                return;
             }
             String bodyStr = new String(bodyBytes, 0, readTotal, StandardCharsets.UTF_8);
             int cnt = requestCount.incrementAndGet();
@@ -253,10 +279,24 @@ public final class LocalApiServer {
             }
 
             if ("POST".equalsIgnoreCase(method) && path.startsWith("/v1/chat/completions")) {
-                JSONObject req = new JSONObject(bodyStr);
+                JSONObject req;
+                try {
+                    req = new JSONObject(bodyStr);
+                } catch (Throwable t) {
+                    writeJson(out, "400 Bad Request", "{\"error\":\"Invalid JSON body\"}");
+                    return;
+                }
                 JSONArray msgs = req.optJSONArray("messages");
                 if (msgs == null || msgs.length() == 0) {
                     writeJson(out, "400 Bad Request", "{\"error\":\"Missing messages array\"}");
+                    return;
+                }
+                if (!delegate.hasActiveModel()) {
+                    writeJson(out, "400 Bad Request", "{\"error\":\"No local GGUF model imported\"}");
+                    return;
+                }
+                if (delegate.isBusy()) {
+                    writeJson(out, "429 Too Many Requests", "{\"error\":\"Engine busy\"}");
                     return;
                 }
                 boolean stream = req.optBoolean("stream", false);
@@ -271,7 +311,15 @@ public final class LocalApiServer {
                 List<String> roleList = new ArrayList<>();
                 List<String> contentList = new ArrayList<>();
                 List<Bitmap> imageList = new ArrayList<>();
-                extractOpenAiMessages(msgs, roleList, contentList, imageList);
+                String imgErr = extractOpenAiMessages(msgs, roleList, contentList, imageList);
+                if (imgErr != null) {
+                    writeJson(out, "400 Bad Request", new JSONObject().put("error", imgErr).toString());
+                    return;
+                }
+                if (!imageList.isEmpty() && !delegate.activeModelHasVision()) {
+                    writeJson(out, "400 Bad Request", "{\"error\":\"Selected model has no multimodal mmproj loaded\"}");
+                    return;
+                }
                 String[] roles = roleList.toArray(new String[0]);
                 String[] contents = contentList.toArray(new String[0]);
                 Bitmap[] images = imageList.isEmpty() ? null : imageList.toArray(new Bitmap[0]);
@@ -416,7 +464,16 @@ public final class LocalApiServer {
         if (comma < 0 || comma + 1 >= s.length()) return null;
         try {
             byte[] decoded = Base64.decode(s.substring(comma + 1), Base64.DEFAULT);
+            BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            BitmapFactory.decodeByteArray(decoded, 0, decoded.length, bounds);
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null;
+            int sample = 1;
+            while (Math.max(bounds.outWidth / sample, bounds.outHeight / sample) > 4096) {
+                sample *= 2;
+            }
             BitmapFactory.Options opts = new BitmapFactory.Options();
+            opts.inSampleSize = sample;
             opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
             Bitmap bmp = BitmapFactory.decodeByteArray(decoded, 0, decoded.length, opts);
             if (bmp == null) return null;
@@ -426,7 +483,7 @@ public final class LocalApiServer {
         }
     }
 
-    private void extractOpenAiMessages(
+    private String extractOpenAiMessages(
             JSONArray msgs,
             List<String> outRoles,
             List<String> outContents,
@@ -459,11 +516,12 @@ public final class LocalApiServer {
                             urlStr = (String) iu;
                         }
                         Bitmap bmp = decodeDataUrlBitmap(urlStr);
-                        if (bmp != null) {
-                            outImages.add(bmp);
-                            if (sb.length() > 0) sb.append('\n');
-                            sb.append("<image>");
+                        if (bmp == null) {
+                            return "Invalid or unsupported image_url (expected data:image/...;base64,...)";
                         }
+                        outImages.add(bmp);
+                        if (sb.length() > 0) sb.append('\n');
+                        sb.append("<image>");
                     }
                 }
                 content = sb.toString();
@@ -471,6 +529,7 @@ public final class LocalApiServer {
             outRoles.add(role);
             outContents.add(content);
         }
+        return null;
     }
 
     private String getLanIpAddress() {

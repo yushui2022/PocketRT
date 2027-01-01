@@ -12,9 +12,14 @@ set -euo pipefail
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_ROOT="${ROOT_DIR}/build-android"
 
-NDK_DIR="${ANDROID_NDK_HOME:-}"
+NDK_DIR="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
 if [[ -z "${NDK_DIR}" ]]; then
-    NDK_DIR="$(ls -d "${HOME}/Library/Android/sdk/ndk/"* 2>/dev/null | sort -V | tail -n 1 || true)"
+    for sdk_cand in "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}" "${HOME}/Library/Android/sdk" "${HOME}/Android/Sdk"; do
+        if [[ -n "${sdk_cand}" && -d "${sdk_cand}/ndk" ]]; then
+            NDK_DIR="$(ls -d "${sdk_cand}/ndk/"* 2>/dev/null | sort -V | tail -n 1 || true)"
+            [[ -n "${NDK_DIR}" && -d "${NDK_DIR}" ]] && break
+        fi
+    done
 fi
 if [[ -z "${NDK_DIR}" || ! -d "${NDK_DIR}" ]]; then
     echo "Error: Android NDK not found. Set ANDROID_NDK_HOME or install NDK via Android Studio." >&2
@@ -38,7 +43,7 @@ STRIP="${TOOLCHAIN}/bin/llvm-strip"
 echo "==> Using Android NDK: ${NDK_DIR}"
 echo "==> Compiler         : ${CXX}"
 
-# Pre-verified 14 SPIR-V shaders live in core/shaders/vulkan/generated_spirv.hpp.
+# Pre-verified 38 SPIR-V shaders live in core/shaders/vulkan/generated_spirv.hpp.
 # Set POCKETRT_RECOMPILE_SHADERS=1 to regenerate them from core/shaders/vulkan/*.comp.
 if [[ "${POCKETRT_RECOMPILE_SHADERS:-0}" == "1" && -x "${ROOT_DIR}/scripts/compile_vulkan_shaders.sh" ]]; then
     "${ROOT_DIR}/scripts/compile_vulkan_shaders.sh"
@@ -138,15 +143,55 @@ ROOFLINE_BIN="${ABI_DIR}/bench_roofline"
     -o "${ROOFLINE_BIN}"
 "${STRIP}" --strip-unneeded "${ROOFLINE_BIN}"
 
-echo "==> [4/4] Packaging PocketRT-arm64-v8a.aar + Running Android Binary Size Audit..."
+echo "==> [4/4] Packaging PocketRT-arm64-v8a.aar (JNI classes.jar + Prefab v2) + Running Android Binary Size Audit..."
 AAR_STAGE="${OUT_ROOT}/aar-stage"
-mkdir -p "${AAR_STAGE}/jni/arm64-v8a" "${AAR_STAGE}/prefab/modules/pocketrt/include"
+AAR_CLASSES="${OUT_ROOT}/aar-classes"
+PREFAB_MOD="${AAR_STAGE}/prefab/modules/pocketrt"
+PREFAB_LIB="${PREFAB_MOD}/libs/android.arm64-v8a"
+mkdir -p "${AAR_STAGE}/jni/arm64-v8a" "${PREFAB_MOD}/include" "${PREFAB_LIB}" "${AAR_CLASSES}"
 cp "${ROOT_DIR}/sdk-android/src/main/AndroidManifest.xml" "${AAR_STAGE}/AndroidManifest.xml"
 cp "${JNI_SO}" "${AAR_STAGE}/jni/arm64-v8a/libpocketrt_jni.so"
-cp "${ROOT_DIR}/core/include/pocket_rt.h" "${AAR_STAGE}/prefab/modules/pocketrt/include/pocket_rt.h"
+cp "${JNI_SO}" "${PREFAB_LIB}/libpocketrt_jni.so"
+cp "${ROOT_DIR}/core/include/pocket_rt.h" "${PREFAB_MOD}/include/pocket_rt.h"
+cat > "${AAR_STAGE}/prefab/prefab.json" <<'EOF'
+{
+  "schema_version": 2,
+  "name": "PocketRT",
+  "version": "0.2.0",
+  "dependencies": []
+}
+EOF
+cat > "${PREFAB_MOD}/module.json" <<'EOF'
+{
+  "export_libraries": [],
+  "library_name": "libpocketrt_jni",
+  "android": {}
+}
+EOF
+cat > "${PREFAB_LIB}/abi.json" <<'EOF'
+{
+  "abi": "arm64-v8a",
+  "api": 26,
+  "ndk": 28,
+  "stl": "c++_static",
+  "static": false
+}
+EOF
 touch "${AAR_STAGE}/R.txt"
-# Package empty valid classes.jar (Kotlin wrapper compiled by consumer Gradle or Kotlin plugin)
-(cd "${AAR_STAGE}" && jar cf classes.jar -C "${AAR_STAGE}" R.txt && zip -qr "${OUT_ROOT}/PocketRT-arm64-v8a.aar" AndroidManifest.xml R.txt classes.jar jni prefab)
+
+ANDROID_SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+if [[ -z "${ANDROID_SDK_DIR}" ]]; then
+    ANDROID_SDK_DIR="$(cd "${NDK_DIR}/../.." 2>/dev/null && pwd || true)"
+fi
+PLATFORM_JAR="$(ls -d "${ANDROID_SDK_DIR}/platforms"/android-*/android.jar 2>/dev/null | sort -V | tail -n 1 || true)"
+if [[ -n "${PLATFORM_JAR}" && -f "${PLATFORM_JAR}" ]] && command -v javac >/dev/null 2>&1; then
+    javac -source 11 -target 11 -cp "${PLATFORM_JAR}" -d "${AAR_CLASSES}" \
+        "${ROOT_DIR}/apps/android-showcase/src/org/pocketrt/PocketNative.java"
+    (cd "${AAR_CLASSES}" && jar cf "${AAR_STAGE}/classes.jar" .)
+else
+    (cd "${AAR_STAGE}" && jar cf classes.jar -C "${AAR_STAGE}" R.txt)
+fi
+(cd "${AAR_STAGE}" && zip -qr "${OUT_ROOT}/PocketRT-arm64-v8a.aar" AndroidManifest.xml R.txt classes.jar jni prefab)
 
 SO_BYTES="$(stat -f%z "${JNI_SO}" 2>/dev/null || stat -c%s "${JNI_SO}")"
 AAR_BYTES="$(stat -f%z "${OUT_ROOT}/PocketRT-arm64-v8a.aar" 2>/dev/null || stat -c%s "${OUT_ROOT}/PocketRT-arm64-v8a.aar")"

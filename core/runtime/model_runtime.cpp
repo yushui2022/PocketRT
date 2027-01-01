@@ -637,9 +637,10 @@ size_t EngineImpl::recommended_session_arena_bytes(uint32_t max_batch_tokens) co
                           static_cast<size_t>(hp_.indexer_n_head + 1u) * hp_.indexer_head_size + 256;
     }
     size_t llm_bytes = static_cast<size_t>(max_batch_tokens) * per_tok_floats * sizeof(float)
-                       + static_cast<size_t>(hp_.vocab_size) * sizeof(float) * 6
+                       + static_cast<size_t>(hp_.vocab_size) * sizeof(float) * 8
                        + static_cast<size_t>(resolved_max_context_tokens_) * sizeof(float) * 2ULL
-                       + 6 * 1024 * 1024; // includes 4 MB AMX strip-dequant tile + M=4 verify logits + 128K attn score scratch
+                       + (hp_.is_qwen4 ? (12ULL * static_cast<size_t>(hp_.hc_mult) * h * sizeof(float)) : 0ULL)
+                       + 6 * 1024 * 1024; // includes 4 MB AMX strip-dequant tile + M=4 verify logits + SampleCand + 128K attn score scratch
     if (hp_.hybrid_lfm2) {
         // Reserve 4 per-step ShortConv snapshots (~320 KB) for zero-replay O(1) speculative rollback
         llm_bytes += 4ULL * static_cast<size_t>(hp_.n_rec_layers) *
@@ -768,6 +769,10 @@ prt_status_t EngineImpl::forward_llm_embeddings(
         if (ple_tmp) {
             std::memcpy(kv_cache.ple_prev_tokens(), saved_ple_prev, sizeof(saved_ple_prev));
         }
+    }
+    if (start_pos > 0 && backend_->has_active_llm_graph_session(&kv_cache)) {
+        backend_->invalidate_llm_graph(&kv_cache);
+        return PRT_ERR_BACKEND_UNAVAILABLE;
     }
 
     if (hp_.is_qwen4) {
@@ -1567,7 +1572,12 @@ void SessionImpl::reset(bool keep_pinned_prefix) noexcept {
         if (cached_tokens_.size() > kv_cache_.pinned_len()) {
             cached_tokens_.resize(kv_cache_.pinned_len());
         }
+        if (kv_cache_.pinned_len() == 0) {
+            gpu_only_kv_active_ = false;
+            engine_.backend().invalidate_llm_graph(&kv_cache_);
+        }
     } else {
+        gpu_only_kv_active_ = false;
         cached_tokens_.clear();
         engine_.backend().invalidate_llm_graph(&kv_cache_);
         draft_provider_.reset();
@@ -1622,10 +1632,12 @@ prt_status_t SessionImpl::pin_system_prefix(const char* system_prompt_utf8) {
 void SessionImpl::ensure_compaction_headroom(uint32_t needed_tokens) noexcept {
     const uint32_t max_seq = kv_cache_.max_seq_len();
     const uint32_t cur_len = kv_cache_.current_len();
-    if (max_seq == 0 || cur_len + needed_tokens <= max_seq) return;
+    const uint32_t eff_need = needed_tokens + (has_pending_unfed_token_ ? 1u : 0u);
+    if (max_seq == 0 || cur_len + eff_need <= max_seq) return;
+    if (engine_.backend().has_active_llm_graph_session(&kv_cache_) || kv_cache_.qsa_num_layers() > 0) return;
     const uint32_t keep_prefix = std::max(4u, kv_cache_.pinned_len());
     if (cur_len <= keep_prefix + 8u) return;
-    const uint32_t excess = (cur_len + needed_tokens) - max_seq;
+    const uint32_t excess = (cur_len + eff_need) - max_seq;
     const uint32_t max_drop = cur_len - keep_prefix - 8u;
     const uint32_t drop = std::min(excess, max_drop);
     if (drop > 0 && kv_cache_.evict_middle(keep_prefix, drop)) {
@@ -1701,9 +1713,11 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
     bool lcp_reused = false;
     std::vector<uint32_t> lcp_suffix_toks;
     if (!opts.continue_conversation) {
+        const bool is_hybrid_rec = (hp.hybrid_qwen35 || hp.hybrid_lfm2 || hp.has_ple);
         const bool can_try_lcp =
             (num_visual_tokens == 0) &&
-            (kv_cache_.pinned_len() == 0) &&
+            (kv_cache_.pinned_len() == 0 || !is_hybrid_rec) &&
+            (!gpu_only_kv_active_ || engine_.backend().has_active_llm_graph_session(&kv_cache_)) &&
             !cached_tokens_.empty() &&
             (cached_tokens_.size() == kv_cache_.current_len()) &&
             (kv_cache_.current_rope_pos() == kv_cache_.current_len()) &&
@@ -1716,11 +1730,9 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
             while (lcp < max_lcp && cached_tokens_[lcp] != kVisualTokenSentinel && cached_tokens_[lcp] == full_toks[lcp]) {
                 ++lcp;
             }
-            const bool is_hybrid_rec = (hp.hybrid_qwen35 || hp.hybrid_lfm2 || hp.has_ple);
-            if (!is_hybrid_rec && lcp > 0) {
+            if (!is_hybrid_rec && lcp > 0 && lcp >= kv_cache_.pinned_len()) {
                 if (lcp < kv_cache_.current_len()) {
                     kv_cache_.rewind_to(static_cast<uint32_t>(lcp), static_cast<uint32_t>(lcp));
-                    engine_.backend().invalidate_llm_graph(&kv_cache_);
                 }
                 cached_tokens_.resize(lcp);
                 has_pending_unfed_token_ = false;
@@ -1736,6 +1748,8 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
             kv_cache_.clear(true); // rewind to pinned prefix if present!
             if (kv_cache_.pinned_len() == 0) {
                 cached_tokens_.clear();
+                gpu_only_kv_active_ = false;
+                engine_.backend().invalidate_llm_graph(&kv_cache_);
             } else if (cached_tokens_.size() > kv_cache_.pinned_len()) {
                 cached_tokens_.resize(kv_cache_.pinned_len());
             }
@@ -1770,7 +1784,9 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
     if (is_mcpm47_vlm) {
         std::string pre_s, suf_s;
         if (split_media_placeholder(prompt_str, pre_s, suf_s)) {
-            if (pre_s.size() < 7 || pre_s.compare(pre_s.size() - 7, 7, "<image>") != 0) {
+            if (pre_s.size() >= 11 && pre_s.compare(pre_s.size() - 11, 11, "</image_id>") == 0) {
+                pre_s += "<image>";
+            } else if (pre_s.size() < 7 || pre_s.compare(pre_s.size() - 7, 7, "<image>") != 0) {
                 pre_s += "<image_id>0</image_id><image>";
             }
         } else {
@@ -1892,7 +1908,8 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
     if (!logits) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
 
     // 1. Prefill visual embeddings + text prompt embeddings (with chunked prefill & exact 4D IMRoPE)
-    const bool has_repeat_penalty = (!constrained && opts.repeat_penalty > 1.0001f && opts.penalty_last_n > 0u);
+    const bool has_repeat_penalty = (!constrained && std::isfinite(opts.repeat_penalty) &&
+                                     opts.repeat_penalty > 1.0001f && opts.penalty_last_n > 0u);
     const bool greedy_unconstrained = (!constrained && opts.temperature <= 1e-5f && !has_repeat_penalty);
     const bool use_qwen4_mtp = (!constrained && opts.enable_speculative_decode &&
                                 hp.is_qwen4 && hp.has_mtp &&
@@ -2189,9 +2206,14 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
     };
     if (pen_cap > 0u) {
         if (!cached_tokens_.empty()) {
-            const size_t start_i = (cached_tokens_.size() > pen_cap) ? (cached_tokens_.size() - pen_cap) : 0u;
-            for (size_t i = start_i; i < cached_tokens_.size(); ++i) {
-                record_penalty_tok(cached_tokens_[i]);
+            uint32_t tmp_hist[256];
+            uint32_t n_hist = 0u;
+            for (size_t idx = cached_tokens_.size(); idx > 0 && n_hist < pen_cap; --idx) {
+                const uint32_t tid = cached_tokens_[idx - 1u];
+                if (tid < hp.vocab_size) tmp_hist[n_hist++] = tid;
+            }
+            for (uint32_t k = n_hist; k > 0; --k) {
+                record_penalty_tok(tmp_hist[k - 1u]);
             }
         } else {
             for (uint32_t tid : prefix_toks) record_penalty_tok(tid);
@@ -2216,7 +2238,7 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
             uniq_ids[n_uniq] = tid;
             saved_vals[n_uniq] = mut_row[tid];
             const float lv = mut_row[tid];
-            mut_row[tid] = (lv <= 0.0f) ? (lv * opts.repeat_penalty) : (lv / opts.repeat_penalty);
+            mut_row[tid] = (lv < 0.0f) ? (lv * opts.repeat_penalty) : (lv / opts.repeat_penalty);
             ++n_uniq;
         };
         const uint32_t ring_skip = penalty_len - take_ring;
@@ -2253,17 +2275,18 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
         const uint32_t n_uniq = apply_repeat_penalty_scoped(mut_row, extra_recent, n_extra, uniq_ids, saved_vals);
 
         uint32_t best_id = 0u;
-        float max_l = mut_row[0];
-        for (uint32_t v = 1u; v < hp.vocab_size; ++v) {
-            if (mut_row[v] > max_l) {
-                max_l = mut_row[v];
+        float max_l = -INFINITY;
+        for (uint32_t v = 0u; v < hp.vocab_size; ++v) {
+            const float lv = mut_row[v];
+            if (std::isfinite(lv) && lv > max_l) {
+                max_l = lv;
                 best_id = v;
             }
         }
         out_best_id = best_id;
         out_n_cands = 0u;
 
-        if (opts.temperature <= 1e-5f || !sample_cands || opts.top_k == 1u) {
+        if (!std::isfinite(max_l) || opts.temperature <= 1e-5f || !sample_cands || opts.top_k == 1u) {
             restore_repeat_penalty_scoped(mut_row, uniq_ids, saved_vals, n_uniq);
             if (sample_cands) {
                 sample_cands[0] = {1.0f, best_id};
@@ -2280,7 +2303,7 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
         uint32_t n_cands = 0u;
         for (uint32_t v = 0u; v < hp.vocab_size; ++v) {
             const float lv = mut_row[v];
-            if (lv >= min_logit) {
+            if (std::isfinite(lv) && lv >= min_logit) {
                 sample_cands[n_cands++] = {lv, v};
             }
         }
@@ -2352,7 +2375,7 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
         uint32_t best_id = 0u;
         uint32_t n_cands = 0u;
         const float sum = build_filtered_dist(row, extra_recent, n_extra, best_id, n_cands);
-        if (opts.temperature <= 1e-5f || n_cands <= 1u || sum <= 0.0f) {
+        if (opts.temperature <= 1e-5f || n_cands <= 1u || !(sum > 0.0f) || !std::isfinite(sum)) {
             return (n_cands == 1u && sample_cands) ? sample_cands[0].id : best_id;
         }
         uint32_t x = (tok_step + static_cast<uint32_t>(opts.seed) + 1u) * 2654435761u;
@@ -2366,51 +2389,16 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
         return sample_cands[n_cands - 1u].id;
     };
 
-    // Lossless speculative rejection verify for deterministic draft q(d) = 1 under filtered target distribution:
-    // Greedy / top_k=1: accept iff penalized argmax(row) == draft_id.
-    // Stochastic: accept with filtered prob p(draft_id), else resample from residual (p - q)_+ -> exact target distribution!
+    // Lossless speculative verification for deterministic draft q(d) = 1:
+    // Sampling directly from filtered target distribution p at `tok_step` achieves optimal acceptance
+    // Pr(X = d) = p(d) = min(1, p(d)/1) & exact conditional residual Pr(X = v | X != d) = p(v)/(1 - p(d)),
+    // while keeping M=1 standard and M=4 / MTP speculative decode 100% bit-exact at ALL temperatures!
     auto verify_draft_token = [&](float* row, uint32_t draft_id, uint32_t tok_step,
                                   uint32_t& out_target,
                                   const uint32_t* extra_recent = nullptr,
                                   uint32_t n_extra = 0u) -> bool {
-        uint32_t best_id = 0u;
-        uint32_t n_cands = 0u;
-        const float sum = build_filtered_dist(row, extra_recent, n_extra, best_id, n_cands);
-        if (opts.temperature <= 1e-5f || n_cands <= 1u || sum <= 0.0f) {
-            out_target = (n_cands == 1u && sample_cands) ? sample_cands[0].id : best_id;
-            return out_target == draft_id;
-        }
-        float draft_mass = 0.0f;
-        for (uint32_t k = 0u; k < n_cands; ++k) {
-            if (sample_cands[k].id == draft_id) {
-                draft_mass = sample_cands[k].score;
-                break;
-            }
-        }
-        const float p_draft = draft_mass / sum;
-        uint32_t x = (tok_step + static_cast<uint32_t>(opts.seed) + 1u) * 2654435761u;
-        x ^= x << 13; x ^= x >> 17; x ^= x << 5;
-        const float u = static_cast<float>(x & 0xFFFFFFu) / static_cast<float>(0x1000000u);
-        if (u < p_draft) {
-            out_target = draft_id;
-            return true;
-        }
-        const float rem_sum = sum - draft_mass;
-        if (rem_sum <= 1e-7f) {
-            out_target = draft_id;
-            return true;
-        }
-        x = (x + 0x9e3779b9u) * 2246822519u;
-        x ^= x >> 15;
-        const float r = (static_cast<float>(x & 0xFFFFFFu) / static_cast<float>(0x1000000u)) * rem_sum;
-        float acc = 0.0f;
-        out_target = best_id;
-        for (uint32_t k = 0u; k < n_cands; ++k) {
-            if (sample_cands[k].id == draft_id) continue;
-            acc += sample_cands[k].score;
-            if (r <= acc) { out_target = sample_cands[k].id; break; }
-        }
-        return false;
+        out_target = sample_logits_row(row, tok_step, extra_recent, n_extra);
+        return out_target == draft_id;
     };
 
     bool has_pending_token = pre_argmax_ok;
@@ -2431,6 +2419,13 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
     if (q4_mtp_ready) {
         std::memcpy(mtp_h_cur, mtp_pending_h_.data(), size_t(q4_hc_dim) * sizeof(float));
     }
+    if (engine_.backend().type() == PRT_BACKEND_VULKAN &&
+        engine_.backend().has_active_llm_graph_session(&kv_cache_)) {
+        gpu_only_kv_active_ = true;
+    }
+    out_text.reserve(static_cast<size_t>(max_new) * 6u);
+    std::vector<uint32_t> step_batch;
+    step_batch.reserve(64);
 
     auto t_dec0 = Clock::now();
 
@@ -2633,12 +2628,12 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
                                     matched = verify_draft_token(row, draft_ids[i], base_gen + i, target_id, draft_ids, i);
                                 }
                                 if (matched) {
-                                    ++accepted;
                                     if (tok.is_eos(draft_ids[i])) {
                                         all_ok = false;
-                                        next_after_verify = tok.eos_id();
+                                        next_after_verify = draft_ids[i];
                                         break;
                                     }
+                                    ++accepted;
                                 } else {
                                     all_ok = false;
                                     next_after_verify = target_id;
@@ -2793,12 +2788,12 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
                                 float* row = verify_logits + static_cast<size_t>(i) * hp.vocab_size;
                                 uint32_t target_id = 0;
                                 if (verify_draft_token(row, draft_ids[i], base_gen + i, target_id, draft_ids, i)) {
-                                    ++accepted;
                                     if (tok.is_eos(draft_ids[i])) {
                                         all_ok = false;
-                                        next_after_verify = tok.eos_id();
+                                        next_after_verify = draft_ids[i];
                                         break;
                                     }
+                                    ++accepted;
                                 } else {
                                     all_ok = false;
                                     next_after_verify = target_id;
@@ -2868,7 +2863,7 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
 
         // If selecting `next_id` triggered a deterministic jump-ahead span (e.g. closing `"` -> `,"total":`),
         // fuse `next_id` + all jump-ahead tokens into ONE single batched micro-prefill pass!
-        std::vector<uint32_t> step_batch;
+        step_batch.clear();
         step_batch.push_back(next_id);
         if (constrained) {
             auto follow_fast = json_fsm_.pop_jump_ahead_tokens(opts.enable_jump_ahead_fsm);

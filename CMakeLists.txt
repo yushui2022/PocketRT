@@ -48,11 +48,20 @@ if(APPLE)
     )
 endif()
 
+add_library(pocketrt_objs OBJECT ${POCKETRT_CORE_SOURCES} ${POCKETRT_KERNEL_SOURCES})
+
 if(POCKETRT_BUILD_SHARED)
-    add_library(pocketrt SHARED ${POCKETRT_CORE_SOURCES} ${POCKETRT_KERNEL_SOURCES})
+    add_library(pocketrt SHARED $<TARGET_OBJECTS:pocketrt_objs>)
 else()
-    add_library(pocketrt STATIC ${POCKETRT_CORE_SOURCES} ${POCKETRT_KERNEL_SOURCES})
+    add_library(pocketrt STATIC $<TARGET_OBJECTS:pocketrt_objs>)
 endif()
+
+target_include_directories(pocketrt_objs
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/core/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/core
+        ${CMAKE_CURRENT_SOURCE_DIR}/core/internal
+)
 
 target_include_directories(pocketrt
     PUBLIC
@@ -64,7 +73,7 @@ target_include_directories(pocketrt
 )
 
 if(POCKETRT_SLIM)
-    target_compile_definitions(pocketrt PRIVATE POCKETRT_SLIM=1)
+    target_compile_definitions(pocketrt_objs PRIVATE POCKETRT_SLIM=1)
     set_source_files_properties(${POCKETRT_CORE_SOURCES} PROPERTIES
         COMPILE_OPTIONS "-Oz;-ffunction-sections;-fdata-sections;-fvisibility=hidden"
     )
@@ -104,6 +113,7 @@ if(APPLE)
         PROPERTIES COMPILE_OPTIONS "-O3;-fobjc-arc;-fvisibility=hidden"
     )
     target_link_libraries(pocketrt PUBLIC
+        z
         "-framework Foundation"
         "-framework Metal"
         "-framework CoreVideo"
@@ -130,12 +140,19 @@ if((POCKETRT_BUILD_TESTS AND NOT IOS AND NOT ANDROID) OR (ANDROID AND POCKETRT_B
     if(NOT ANDROID)
         enable_testing()
     endif()
-    add_executable(test_oracle_and_runtime tests/oracle/test_oracle_and_runtime.cpp)
+    set(_PRT_TEST_OBJS "")
+    set(_PRT_TEST_LIBS pocketrt)
+    if(POCKETRT_BUILD_SHARED)
+        set(_PRT_TEST_OBJS $<TARGET_OBJECTS:pocketrt_objs>)
+        get_target_property(_PRT_TEST_LIBS pocketrt INTERFACE_LINK_LIBRARIES)
+    endif()
+
+    add_executable(test_oracle_and_runtime tests/oracle/test_oracle_and_runtime.cpp ${_PRT_TEST_OBJS})
     target_include_directories(test_oracle_and_runtime PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/core
         ${CMAKE_CURRENT_SOURCE_DIR}/core/include
     )
-    target_link_libraries(test_oracle_and_runtime PRIVATE pocketrt)
+    target_link_libraries(test_oracle_and_runtime PRIVATE ${_PRT_TEST_LIBS})
     if(ANDROID)
         target_link_options(test_oracle_and_runtime PRIVATE "-Wl,-z,max-page-size=16384" "-Wl,--gc-sections")
     else()
@@ -143,12 +160,12 @@ if((POCKETRT_BUILD_TESTS AND NOT IOS AND NOT ANDROID) OR (ANDROID AND POCKETRT_B
         add_test(NAME PocketRTOracleAndRuntime COMMAND test_oracle_and_runtime)
     endif()
 
-    add_executable(bench_roofline tests/bench/bench_roofline.cpp)
+    add_executable(bench_roofline tests/bench/bench_roofline.cpp ${_PRT_TEST_OBJS})
     target_include_directories(bench_roofline PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/core
         ${CMAKE_CURRENT_SOURCE_DIR}/core/include
     )
-    target_link_libraries(bench_roofline PRIVATE pocketrt)
+    target_link_libraries(bench_roofline PRIVATE ${_PRT_TEST_LIBS})
     if(ANDROID)
         target_link_options(bench_roofline PRIVATE "-Wl,-z,max-page-size=16384" "-Wl,--gc-sections")
     endif()

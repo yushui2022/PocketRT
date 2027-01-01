@@ -99,12 +99,13 @@ struct ChatView: View {
             if !store.activeSession.messages.isEmpty &&
                 engine.currentContextTokens == 0 &&
                 store.hasSnapshot(for: store.activeSessionID) {
-                engine.restoreKVSnapshot(from: store.snapshotURL(for: store.activeSessionID))
+                engine.restoreKVSnapshot(
+                    from: store.snapshotURL(for: store.activeSessionID),
+                    ownerChatSessionID: store.activeSessionID
+                )
             }
         }
         .onChange(of: store.activeSessionID) { _ in
-            compactedSummary = ""
-            compactedMessageCount = 0
             loadActiveSessionIntoUI()
         }
         .onChange(of: engine.selectedModel?.id) { _ in
@@ -112,7 +113,10 @@ struct ChatView: View {
             compactedMessageCount = 0
             if !store.activeSession.messages.isEmpty &&
                 store.hasSnapshot(for: store.activeSessionID) {
-                engine.restoreKVSnapshot(from: store.snapshotURL(for: store.activeSessionID))
+                engine.restoreKVSnapshot(
+                    from: store.snapshotURL(for: store.activeSessionID),
+                    ownerChatSessionID: store.activeSessionID
+                )
             }
         }
         .onChange(of: selectedPhotoItem) { item in
@@ -130,7 +134,7 @@ struct ChatView: View {
                 onCreateNew: { startNewChat() },
                 onSelect: { id in
                     store.selectSession(id)
-                    engine.restoreKVSnapshot(from: store.snapshotURL(for: id))
+                    engine.restoreKVSnapshot(from: store.snapshotURL(for: id), ownerChatSessionID: id)
                 }
             )
         }
@@ -521,6 +525,8 @@ struct ChatView: View {
 
     private func loadActiveSessionIntoUI() {
         let sess = store.activeSession
+        compactedSummary = sess.compactedSummary ?? ""
+        compactedMessageCount = sess.compactedMessageCount ?? 0
         messages = sess.messages.map { pm in
             ChatMessageItem(
                 id: pm.id,
@@ -537,7 +543,7 @@ struct ChatView: View {
         }
     }
 
-    private func persistCurrentMessages(modelName: String) {
+    private func persistCurrentMessages(for sessionID: UUID, modelName: String) {
         let persisted = messages.map { m in
             PersistedChatMessage(
                 id: m.id,
@@ -550,27 +556,36 @@ struct ChatView: View {
                 wasCancelled: m.wasCancelled
             )
         }
-        store.updateActive(messages: persisted, modelName: modelName)
+        store.updateSession(
+            id: sessionID,
+            messages: persisted,
+            modelName: modelName,
+            compactedSummary: compactedSummary,
+            compactedMessageCount: compactedMessageCount
+        )
     }
 
     private func startNewChat() {
-        _ = store.createNewSession(modelName: engine.selectedModel?.displayName ?? "")
+        let fresh = store.createNewSession(modelName: engine.selectedModel?.displayName ?? "")
         messages.removeAll()
         pendingImage = nil
         compactedSummary = ""
         compactedMessageCount = 0
-        engine.resetSession()
+        engine.resetSession(ownerChatSessionID: fresh.id)
     }
 
     private func compactChatContext() {
         guard !engine.isRunning, engine.currentContextTokens > 48 else { return }
+        let targetSessionID = store.activeSessionID
         let msgSnapshotCount = messages.count
+        let modelName = engine.selectedModel?.displayName ?? ""
         Task {
-            let res = await engine.compactActiveSession(maxSummaryTokens: 128)
-            if res.ok && !res.summary.isEmpty {
+            let res = await engine.compactActiveSession(maxSummaryTokens: 128, ownerChatSessionID: targetSessionID)
+            if res.ok && !res.summary.isEmpty && store.activeSessionID == targetSessionID {
                 compactedSummary = res.summary
                 compactedMessageCount = msgSnapshotCount
-                engine.saveKVSnapshot(to: store.snapshotURL(for: store.activeSessionID))
+                persistCurrentMessages(for: targetSessionID, modelName: modelName)
+                engine.saveKVSnapshot(to: store.snapshotURL(for: targetSessionID))
             }
         }
     }
@@ -580,6 +595,7 @@ struct ChatView: View {
         guard !trimmed.isEmpty || pendingImage != nil else { return }
         guard let model = engine.selectedModel, !engine.isRunning else { return }
 
+        let targetSessionID = store.activeSessionID
         let userText = trimmed.isEmpty ? "Describe this image." : trimmed
         let img = pendingImage
         let preSendMsgCount = messages.count
@@ -608,9 +624,10 @@ struct ChatView: View {
 
         let tokenLimit = maxReplyTokens
         Task {
-            let nearCtxLimit = engine.maxContextTokens > 0 && engine.currentContextTokens + 192 >= engine.maxContextTokens
+            let kvMatchesChat = (engine.kvOwnedByChatSessionID == targetSessionID)
+            let nearCtxLimit = kvMatchesChat && engine.maxContextTokens > 0 && engine.currentContextTokens + 192 >= engine.maxContextTokens
             if nearCtxLimit && img == nil && engine.currentContextTokens > 48 {
-                let cRes = await engine.compactActiveSession(maxSummaryTokens: 128)
+                let cRes = await engine.compactActiveSession(maxSummaryTokens: 128, ownerChatSessionID: targetSessionID)
                 if cRes.ok && !cRes.summary.isEmpty {
                     compactedSummary = cRes.summary
                     compactedMessageCount = preSendMsgCount
@@ -618,7 +635,7 @@ struct ChatView: View {
             }
 
             let stillNearLimit = engine.maxContextTokens > 0 && engine.currentContextTokens + 192 >= engine.maxContextTokens
-            let reusePrefix = preSendMsgCount > 0 && img == nil && engine.currentContextTokens > 0 && !stillNearLimit
+            let reusePrefix = kvMatchesChat && preSendMsgCount > 0 && img == nil && engine.currentContextTokens > 0 && !stillNearLimit
             var turnHistory: [(role: String, content: String)] = []
             let sys = engine.systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
             if !sys.isEmpty {
@@ -656,9 +673,11 @@ struct ChatView: View {
                 maxTokens: tokenLimit,
                 streamToUI: true,
                 continueConversation: false,
-                allowPrefixReuse: reusePrefix
+                allowPrefixReuse: reusePrefix,
+                ownerChatSessionID: targetSessionID
             )
-            if let idx = messages.firstIndex(where: { $0.id == assistantID }) {
+            if store.activeSessionID == targetSessionID,
+               let idx = messages.firstIndex(where: { $0.id == assistantID }) {
                 let finalBody = res.text.trimmingCharacters(in: .whitespacesAndNewlines)
                 messages[idx].text = finalBody.isEmpty ? (engine.streamedText.isEmpty ? "(No output)" : engine.streamedText) : finalBody
                 messages[idx].tokPerSec = res.telemetry.effectiveTokPerSec
@@ -666,9 +685,9 @@ struct ChatView: View {
                 messages[idx].ttftMs = res.telemetry.ttftMs
                 messages[idx].isStreaming = false
                 messages[idx].wasCancelled = engine.statusLine.contains("Cancelled")
-                persistCurrentMessages(modelName: model.displayName)
+                persistCurrentMessages(for: targetSessionID, modelName: model.displayName)
                 if !messages[idx].wasCancelled {
-                    engine.saveKVSnapshot(to: store.snapshotURL(for: store.activeSessionID))
+                    engine.saveKVSnapshot(to: store.snapshotURL(for: targetSessionID))
                 }
             }
         }

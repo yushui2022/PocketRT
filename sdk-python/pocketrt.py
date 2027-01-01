@@ -19,6 +19,7 @@ Quickstart:
 from __future__ import annotations
 
 import ctypes
+import ctypes.util
 from ctypes import (
     CFUNCTYPE,
     POINTER,
@@ -277,16 +278,20 @@ def _find_library(explicit_path: Optional[Union[str, Path]] = None) -> Path:
             return p
         raise FileNotFoundError(f"PocketRT shared library not found at {p}")
 
-    env_p = os.environ.get("POCKETRT_LIB_PATH")
-    if env_p:
-        p = Path(env_p).expanduser().resolve()
-        if p.is_file():
-            return p
+    for env_key in ("POCKETRT_LIB_PATH", "POCKETRT_LIB"):
+        env_p = os.environ.get(env_key)
+        if env_p:
+            p = Path(env_p).expanduser().resolve()
+            if p.is_file():
+                return p
 
     ext = ".dylib" if sys.platform == "darwin" else ".so"
     lib_name = f"libpocketrt{ext}"
-    repo_root = Path(__file__).resolve().parent.parent
+    pkg_dir = Path(__file__).resolve().parent
+    repo_root = pkg_dir.parent
     candidates = [
+        pkg_dir / "_pocketrt_lib" / lib_name,
+        pkg_dir / lib_name,
         Path.cwd() / lib_name,
         Path.cwd() / "build-host" / lib_name,
         Path.cwd() / "build" / lib_name,
@@ -295,11 +300,20 @@ def _find_library(explicit_path: Optional[Union[str, Path]] = None) -> Path:
         repo_root / "build" / lib_name,
         repo_root / "build-rel" / lib_name,
         repo_root / "build-cmake" / lib_name,
-        Path(__file__).resolve().parent / lib_name,
+        Path(sys.prefix) / "lib" / lib_name,
+        Path("/opt/homebrew/lib") / lib_name,
+        Path("/usr/local/lib") / lib_name,
+        Path("/usr/lib") / lib_name,
     ]
     for cand in candidates:
         if cand.is_file():
             return cand
+
+    sys_found = ctypes.util.find_library("pocketrt")
+    if sys_found:
+        sys_p = Path(sys_found)
+        if sys_p.is_file():
+            return sys_p
 
     raise FileNotFoundError(
         f"Could not locate {lib_name}. Build with `cmake -B build -DCMAKE_BUILD_TYPE=Release && "
@@ -506,6 +520,36 @@ def _bind_cdll(lib_path: Optional[Union[str, Path]] = None) -> ctypes.CDLL:
     return lib
 
 
+def version(lib_path: Optional[Union[str, Path]] = None) -> str:
+    """Query the loaded native PocketRT shared library version without opening a GGUF model."""
+    lib = _bind_cdll(lib_path)
+    raw = lib.prt_version_string()
+    return raw.decode("utf-8") if raw else ""
+
+
+def probe_capabilities(lib_path: Optional[Union[str, Path]] = None) -> Dict[str, Any]:
+    """Probe silicon capabilities (RAM, NEON/DotProd/I8MM, Metal/ANE, Vulkan, QNN) without a GGUF model."""
+    lib = _bind_cdll(lib_path)
+    caps = _CCapabilities()
+    st = lib.prt_probe_capabilities(byref(caps))
+    if st != 0:
+        raw = lib.prt_status_message(st)
+        raise PocketRTError(st, raw.decode("utf-8", "replace") if raw else "probe failed")
+    return {
+        "device_name": caps.device_name.decode("utf-8", "replace"),
+        "total_physical_ram_bytes": int(caps.total_physical_ram_bytes),
+        "recommended_tier": PocketMemoryTier(caps.recommended_tier).name,
+        "cpu_logical_cores": int(caps.cpu_logical_cores),
+        "has_arm_neon": bool(caps.has_arm_neon),
+        "has_arm_dotprod": bool(caps.has_arm_dotprod),
+        "has_arm_i8mm": bool(caps.has_arm_i8mm),
+        "has_apple_metal": bool(caps.has_apple_metal),
+        "has_apple_coreml_ane": bool(caps.has_apple_coreml_ane),
+        "has_vulkan_compute": bool(caps.has_vulkan_compute),
+        "has_qualcomm_qnn_plugin": bool(caps.has_qualcomm_qnn_plugin),
+    }
+
+
 @dataclass
 class PocketImage:
     """Raw RGBA8888 / RGB888 image buffer for single- or multi-image VLM inference."""
@@ -604,8 +648,15 @@ class PocketEngine:
             "has_arm_dotprod": bool(caps.has_arm_dotprod),
             "has_arm_i8mm": bool(caps.has_arm_i8mm),
             "has_apple_metal": bool(caps.has_apple_metal),
+            "has_apple_coreml_ane": bool(caps.has_apple_coreml_ane),
             "has_vulkan_compute": bool(caps.has_vulkan_compute),
+            "has_qualcomm_qnn_plugin": bool(caps.has_qualcomm_qnn_plugin),
         }
+
+    def cancel(self) -> None:
+        """Thread-safe atomic cancellation for an in-flight generation call."""
+        if getattr(self, "_session", None) and self._session.value:
+            self._lib.prt_session_cancel(self._session)
 
     def memory_stats(self) -> PocketMemoryStats:
         st = _CMemoryStats()
@@ -874,14 +925,18 @@ class PocketEngine:
         self,
         instruction: str,
         json_schema: Union[str, Mapping[str, Any]],
+        *,
+        image: Optional[PocketImage] = None,
     ) -> Tuple[Dict[str, Any], PocketPerfMetrics]:
+        self._lib.prt_session_clear_cancel(self._session)
         raw_schema = json_schema if isinstance(json_schema, str) else json.dumps(json_schema)
+        c_imgs, _n_imgs, _img_keep = self._build_c_images([image] if image is not None else None)
         out_buf = ctypes.create_string_buffer(65536)
         out_len = c_size_t(0)
         metrics = _CPerfMetrics()
         st = self._lib.prt_extract_json(
             self._session,
-            None,
+            c_imgs,
             instruction.encode("utf-8"),
             raw_schema.encode("utf-8"),
             out_buf,
@@ -896,15 +951,19 @@ class PocketEngine:
         self,
         query: str,
         tools: Union[str, Sequence[Mapping[str, Any]]],
+        *,
+        image: Optional[PocketImage] = None,
     ) -> Tuple[Dict[str, Any], PocketPerfMetrics]:
+        self._lib.prt_session_clear_cancel(self._session)
         raw_tools = tools if isinstance(tools, str) else json.dumps(list(tools))
+        c_imgs, _n_imgs, _img_keep = self._build_c_images([image] if image is not None else None)
         out_buf = ctypes.create_string_buffer(65536)
         out_len = c_size_t(0)
         metrics = _CPerfMetrics()
         st = self._lib.prt_route_tool_call(
             self._session,
             query.encode("utf-8"),
-            None,
+            c_imgs,
             raw_tools.encode("utf-8"),
             out_buf,
             len(out_buf),

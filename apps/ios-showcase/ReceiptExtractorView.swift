@@ -444,7 +444,7 @@ struct ReceiptExtractorView: View {
                                  height: max(32.0, (box.height * scale).rounded()))
             let renderer = UIGraphicsImageRenderer(size: outSize, format: fmt)
             let img = renderer.image { ctx in
-                UIColor.white.setFill()
+                UIColor(AppColors.surface).setFill()
                 ctx.fill(CGRect(origin: .zero, size: outSize))
                 let cg = ctx.cgContext
                 cg.saveGState()

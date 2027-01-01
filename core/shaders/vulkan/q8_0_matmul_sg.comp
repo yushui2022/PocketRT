@@ -71,8 +71,9 @@ float dot_q8_block_x(uint widx, uint is_odd,
 }
 
 void main() {
-    uint num_sg = 64u / gl_SubgroupSize;
-    uint sg_idx = gl_WorkGroupID.x * num_sg + (gl_LocalInvocationID.x / gl_SubgroupSize);
+    uint eff_sg = min(gl_SubgroupSize, 64u);
+    uint num_sg = max(1u, 64u / eff_sg);
+    uint sg_idx = gl_WorkGroupID.x * num_sg + (gl_LocalInvocationID.x / eff_sg);
     uint row_base = sg_idx * 4u;
     uint m = gl_WorkGroupID.y;
     if (row_base >= pc.out_dim || m >= pc.batch_m) return;
@@ -87,8 +88,8 @@ void main() {
     bool has3 = (row_base + 3u) < pc.out_dim;
 
     float s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
-    uint lane = gl_SubgroupInvocationID;
-    uint sg_sz = gl_SubgroupSize;
+    uint lane = gl_LocalInvocationID.x % eff_sg;
+    uint sg_sz = eff_sg;
 
     for (uint b = lane; b < nb; b += sg_sz) {
         uint xb = x_v4_base + (b << 3);

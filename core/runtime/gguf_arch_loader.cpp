@@ -450,6 +450,9 @@ prt_status_t EngineImpl::bind_qwen4_moe_layers() {
     hp_.n_experts            = static_cast<uint32_t>(gguf_.get_u64(a + "expert_count", 0));
     hp_.n_experts_used       = static_cast<uint32_t>(gguf_.get_u64(a + "expert_used_count", 8));
     hp_.is_moe               = (hp_.n_experts > 0);
+    if (hp_.is_moe && (hp_.n_experts_used == 0 || hp_.n_experts_used > hp_.n_experts)) {
+        return PRT_ERR_CORRUPT_GGUF;
+    }
     hp_.expert_ffn_dim       = static_cast<uint32_t>(gguf_.get_u64(a + "expert_feed_forward_length", hp_.ffn_dim));
     hp_.shared_ffn_dim       = static_cast<uint32_t>(gguf_.get_u64(a + "expert_shared_feed_forward_length", hp_.expert_ffn_dim));
     hp_.expert_weights_scale = gguf_.get_f32(a + "expert_weights_scale", 1.0f);
