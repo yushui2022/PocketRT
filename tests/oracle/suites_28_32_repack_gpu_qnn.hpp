@@ -1130,7 +1130,7 @@ void test_metal_lastkv_unified_graph_and_vulkan_128k_turbo3_oracle() {
 
 // ── 32. Live `dlopen` of Zero-Header `libpocketrt_qnn` (`qti.aisw::MatMul` + `rpcmem` ION DMA LRU Slots) ──
 void test_qnn_htp_dynamic_plugin_rpcmem_and_graph_oracle() {
-    std::printf("\n[Suite 32/33] Live dlopen(libpocketrt_qnn) + rpcmem Segmented ION LRU Slots + qti.aisw::MatMul...\n");
+    std::printf("\n[Suite 32/34] Live dlopen(libpocketrt_qnn) + rpcmem Segmented ION LRU Slots + qti.aisw::MatMul...\n");
 #if defined(__APPLE__)
     const char* plugin_rel = "build-host/libpocketrt_qnn.dylib";
     const char* fake_rel   = "build-host/libfake_qnn_htp.dylib";
@@ -1384,7 +1384,7 @@ void test_qnn_htp_dynamic_plugin_rpcmem_and_graph_oracle() {
 
 // ── 33. Zero-Header `QnnInterface_getProviders` Vtable + Direct NEON Unpack & Unified-GPU `Qwen3.5` + `2Zone` Quest ──
 void test_qnn_vtable_direct_neon_and_hybrid_qwen35_2zone_gpu_oracle() {
-    std::printf("\n[Suite 33/33] QnnInterface_getProviders Vtable + NEON Direct Unpack & Unified-GPU Qwen3.5 + 2Zone Quest...\n");
+    std::printf("\n[Suite 33/34] QnnInterface_getProviders Vtable + NEON Direct Unpack & Unified-GPU Qwen3.5 + 2Zone Quest...\n");
 
     // 33A. Zero-Header `QnnInterface_getProviders` Vtable-Only Binding (`-fvisibility=hidden` Maven/OEM `libQnnHtp.so`)
     //      + Single-Pass Register-Resident Arm64 NEON `Q4_0`/`Q8_0` -> `W8A8` & `FP16` Direct Unpacking
@@ -1869,6 +1869,103 @@ void test_qnn_vtable_direct_neon_and_hybrid_qwen35_2zone_gpu_oracle() {
         ::unlink(snap35.c_str());
         ::unlink(p35.c_str());
     }
+}
+
+// ── 34. v0.3.0 C ABI `struct_size` Prefix Negotiation, `prt_abi_version()` & `PRT_BACKEND_ARM_NEON` Parity ──
+void test_abi_v030_struct_size_negotiation_and_sdk_parity_oracle() {
+    std::printf("\n[Suite 34/34] C ABI v0.3.0 struct_size Prefix Negotiation, prt_abi_version() & Quest C ABI Parity...\n");
+
+    CHECK(std::strcmp(prt_version_string(), "0.3.0") == 0, "Expected prt_version_string()==0.3.0, got %s", prt_version_string());
+    CHECK(prt_abi_version() == PRT_ABI_VERSION_PACK(0, 3, 0), "Expected prt_abi_version()==0x000300, got 0x%06X", prt_abi_version());
+    static_assert(static_cast<int>(PRT_BACKEND_ARM_NEON) == static_cast<int>(PRT_BACKEND_KLEIDIAI_CPU),
+                  "PRT_BACKEND_ARM_NEON must alias PRT_BACKEND_KLEIDIAI_CPU");
+
+    const std::string p = get_tmp_path("pocketrt_abi_v030_s34.gguf");
+    CHECK(build_test_multimodal_gguf(p, "qwen3", 128, 256, 2, 32, 1024), "s34 build GGUF");
+
+    // 1. Malformed `struct_size` values (too small or absurdly large) MUST fail safely with PRT_ERR_INVALID_ARGUMENT
+    {
+        prt_engine_config_t bad_cfg = prt_default_engine_config();
+        bad_cfg.struct_size = 3u;
+        prt_engine_t* bad_eng = nullptr;
+        CHECK(prt_engine_create(p.c_str(), &bad_cfg, &bad_eng) == PRT_ERR_INVALID_ARGUMENT && bad_eng == nullptr,
+              "Expected PRT_ERR_INVALID_ARGUMENT on tiny engine struct_size=3");
+        bad_cfg.struct_size = 65536u;
+        CHECK(prt_engine_create(p.c_str(), &bad_cfg, &bad_eng) == PRT_ERR_INVALID_ARGUMENT && bad_eng == nullptr,
+              "Expected PRT_ERR_INVALID_ARGUMENT on huge engine struct_size=65536");
+    }
+
+    // 2. Truncated older `struct_size` prefix negotiation (simulates older compiled binary calling newer dylib!)
+    {
+        prt_engine_config_t full_cfg = prt_default_engine_config();
+        full_cfg.backend = PRT_BACKEND_ARM_NEON;
+        full_cfg.max_context_tokens = 256;
+        // Fill trailing fields past `max_context_tokens` with garbage in a raw byte buffer,
+        // and pass `struct_size = offsetof(prt_engine_config_t, max_image_slices)`!
+        const size_t prefix_cfg_bytes = offsetof(prt_engine_config_t, max_image_slices);
+        alignas(prt_engine_config_t) uint8_t raw_cfg_buf[sizeof(prt_engine_config_t)];
+        std::memset(raw_cfg_buf, 0xCC, sizeof(raw_cfg_buf));
+        std::memcpy(raw_cfg_buf, &full_cfg, prefix_cfg_bytes);
+        auto* trunc_cfg = reinterpret_cast<prt_engine_config_t*>(raw_cfg_buf);
+        trunc_cfg->struct_size = prefix_cfg_bytes;
+
+        prt_engine_t* eng = nullptr;
+        CHECK(prt_engine_create(p.c_str(), trunc_cfg, &eng) == PRT_OK && eng != nullptr,
+              "Truncated struct_size=%zu engine_create MUST safely default trailing fields!", prefix_cfg_bytes);
+        CHECK(prt_engine_active_backend(eng) == PRT_BACKEND_ARM_NEON, "Expected PRT_BACKEND_ARM_NEON active");
+
+        prt_session_t* sess = nullptr;
+        CHECK(prt_session_create(eng, &sess) == PRT_OK && sess != nullptr, "s34 session create");
+        CHECK(prt_session_max_context_tokens(sess) == 256u, "Expected max_context_tokens=256 from prefix");
+
+        // Verify new Quest page budget C ABI getter/setter (default 256 pages = 4,096 Far-Zone tokens)
+        CHECK(prt_session_quest_page_budget(sess) == 256u, "Default quest_page_budget == 256");
+        CHECK(prt_session_set_quest_page_budget(sess, 6u) == PRT_OK && prt_session_quest_page_budget(sess) == 6u,
+              "Quest page budget C ABI round-trip");
+        CHECK(prt_session_set_quest_page_budget(sess, 0u) == PRT_OK && prt_session_quest_page_budget(sess) == 0u,
+              "Quest page budget disable (0 = full exact scan)");
+        CHECK(prt_session_set_quest_page_budget(nullptr, 6u) == PRT_ERR_INVALID_ARGUMENT, "Null session guard");
+
+        // Truncated `prt_generation_options_t` (simulates pre-modern-samplers struct missing top_k/top_p/min_p/repeat_penalty)
+        prt_generation_options_t full_opts = prt_default_generation_options();
+        full_opts.max_new_tokens = 6u;
+        full_opts.temperature = 0.0f;
+        const size_t prefix_opt_bytes = offsetof(prt_generation_options_t, top_k);
+        alignas(prt_generation_options_t) uint8_t raw_opt_buf[sizeof(prt_generation_options_t)];
+        std::memset(raw_opt_buf, 0xFF, sizeof(raw_opt_buf));
+        std::memcpy(raw_opt_buf, &full_opts, prefix_opt_bytes);
+        auto* trunc_opts = reinterpret_cast<prt_generation_options_t*>(raw_opt_buf);
+        trunc_opts->struct_size = prefix_opt_bytes;
+
+        char out_trunc[256] = {0};
+        char out_full[256]  = {0};
+        size_t len_t = 0, len_f = 0;
+        prt_perf_metrics_t pm {};
+        DecodeAllocationTracker::reset_violations();
+        CHECK(prt_session_generate(sess, "ABI prefix negotiation check", nullptr, trunc_opts, nullptr, nullptr,
+                                   out_trunc, sizeof(out_trunc), &len_t, &pm) == PRT_OK, "s34 trunc gen");
+        CHECK(DecodeAllocationTracker::violation_count() == 0, "s34 trunc decode allocs != 0");
+
+        prt_session_reset(sess, false);
+        CHECK(prt_session_generate(sess, "ABI prefix negotiation check", nullptr, &full_opts, nullptr, nullptr,
+                                   out_full, sizeof(out_full), &len_f, &pm) == PRT_OK, "s34 full gen");
+        CHECK(len_t > 0 && std::strcmp(out_trunc, out_full) == 0,
+              "Truncated options [%s] diverged from full options [%s]", out_trunc, out_full);
+
+        // Malformed generation options `struct_size` guard
+        prt_generation_options_t bad_opts = prt_default_generation_options();
+        bad_opts.struct_size = 2u;
+        CHECK(prt_session_generate(sess, "Hi", nullptr, &bad_opts, nullptr, nullptr,
+                                   out_full, sizeof(out_full), &len_f, &pm) == PRT_ERR_INVALID_ARGUMENT,
+              "Expected PRT_ERR_INVALID_ARGUMENT on tiny generation_options struct_size=2");
+
+        prt_session_destroy(sess);
+        prt_engine_destroy(eng);
+    }
+
+    std::printf("  PASS ABI-v0.3.0    | prt_abi_version=0x%06X | struct_size prefix negotiation & bounds guard | ARM_NEON + Quest C ABI | Allocs=0\n",
+                prt_abi_version());
+    ::unlink(p.c_str());
 }
 
 } // namespace

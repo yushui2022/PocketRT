@@ -29,6 +29,9 @@ public enum PocketBackend: UInt32, Sendable {
     case kleidiAICPU = 2
     case metal       = 3
     case vulkan      = 4
+
+    /// Unambiguous alias for PocketRT's clean-room Arm64 NEON/SDOT/BFMMLA + Accelerate SIMD backend.
+    public static let armNeon: PocketBackend = .kleidiAICPU
 }
 
 public enum PocketMemoryTier: UInt32, Sendable {
@@ -39,11 +42,12 @@ public enum PocketMemoryTier: UInt32, Sendable {
 }
 
 public enum PocketKVQuant: UInt32, Sendable {
-    case auto   = 0 // Auto: Turbo3 (hybrid) or K8V3 (dense) at >=64K/overflow, else Q8_0
-    case q8_0   = 1
-    case q4_0   = 2
-    case turbo3 = 3 // Hadamard-rotated 3.5-bit Lloyd-Max KV (-59% RAM vs Q8_0)
-    case k8v3   = 4 // Asymmetric K=Q8_0 + V=Turbo3 (6.00 bpe, zero Key outlier collapse)
+    case auto          = 0 // Auto: Turbo3 (hybrid) or K8V3 (dense) at >=64K/overflow, else Q8_0
+    case q8_0          = 1
+    case q4_0          = 2
+    case turbo3        = 3 // Hadamard-rotated 3.5-bit Lloyd-Max KV (-59% RAM vs Q8_0)
+    case k8v3          = 4 // Asymmetric K=Q8_0 + V=Turbo3 (6.00 bpe, zero Key outlier collapse)
+    case turbo3TwoZone = 5 // Lossless FP16 Hot-Ring + Pinned Spans + Turbo3 Far-Pool w/ MIT Quest page sparsity
 }
 
 public enum PocketChatTemplate: UInt32, Sendable {
@@ -152,6 +156,10 @@ public final class PocketEngine: @unchecked Sendable {
 
     public static var version: String {
         String(cString: prt_version_string())
+    }
+
+    public static var abiVersion: UInt32 {
+        prt_abi_version()
     }
 
     public init(
@@ -354,6 +362,69 @@ public final class PocketEngine: @unchecked Sendable {
                     cont.resume(throwing: error)
                 }
             }
+        }
+    }
+
+    /// Pin a non-contiguous token span `[startToken, endToken)` in lossless FP16 precision (protected from eviction).
+    public func pinSpan(startToken: UInt32, endToken: UInt32) async throws {
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            queue.async {
+                do {
+                    let sess = try self.ensureSharedSessionLocked()
+                    let st = prt_session_pin_span(sess, startToken, endToken)
+                    if st == PRT_OK {
+                        cont.resume(returning: ())
+                    } else {
+                        cont.resume(throwing: PocketRTError.status(st, String(cString: prt_status_message(st))))
+                    }
+                } catch {
+                    cont.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    /// Clear all non-contiguous pinned KV spans on the active session.
+    public func clearPinnedSpans() {
+        queue.sync {
+            if let s = sharedSession {
+                prt_session_clear_pinned_spans(s)
+            }
+        }
+    }
+
+    /// Number of active non-contiguous pinned KV spans on the reusable session.
+    public var pinnedSpanCount: UInt32 {
+        queue.sync {
+            guard let s = sharedSession else { return 0 }
+            return prt_session_pinned_span_count(s)
+        }
+    }
+
+    /// Configure MIT Quest 16-token page bounding-box Far-Zone budget (`0` = exact full scan, `>0` = top-B pages).
+    public func setQuestPageBudget(_ maxFarPages: UInt32) async throws {
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            queue.async {
+                do {
+                    let sess = try self.ensureSharedSessionLocked()
+                    let st = prt_session_set_quest_page_budget(sess, maxFarPages)
+                    if st == PRT_OK {
+                        cont.resume(returning: ())
+                    } else {
+                        cont.resume(throwing: PocketRTError.status(st, String(cString: prt_status_message(st))))
+                    }
+                } catch {
+                    cont.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    /// Current MIT Quest Far-Zone page pruning budget (`0` = disabled / exact scan).
+    public var questPageBudget: UInt32 {
+        queue.sync {
+            guard let s = try? ensureSharedSessionLocked() else { return 0 }
+            return prt_session_quest_page_budget(s)
         }
     }
 

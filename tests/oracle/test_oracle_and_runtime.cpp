@@ -42,9 +42,10 @@ int main() {
     test_metal_lastkv_unified_graph_and_vulkan_128k_turbo3_oracle();
     test_qnn_htp_dynamic_plugin_rpcmem_and_graph_oracle();
     test_qnn_vtable_direct_neon_and_hybrid_qwen35_2zone_gpu_oracle();
+    test_abi_v030_struct_size_negotiation_and_sdk_parity_oracle();
 
     if (g_failures == 0) {
-        std::printf("\nALL 33 POCKETRT ORACLE & RUNTIME SUITES PASSED (0 failures).\n");
+        std::printf("\nALL 34 POCKETRT OPERATOR & RUNTIME DIFFERENTIAL SUITES PASSED (0 failures).\n");
         return 0;
     }
     std::fprintf(stderr, "\nFAILED with %d error(s).\n", g_failures);

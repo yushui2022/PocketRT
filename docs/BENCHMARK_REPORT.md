@@ -1,6 +1,6 @@
-# PocketRT v0.2.0 Verified Binary Size & Hardware Benchmark Report
+# PocketRT v0.3.0 Verified Binary Size & Hardware Benchmark Report
 
-All measurements below are reproducible via `./scripts/run_tests_and_bench.sh`, `./scripts/bench_vs_llamacpp.sh`, `./scripts/build_xcframework.sh`, `./scripts/audit_binary_size.sh`, `./scripts/run_on_iphone.sh <UDID>`, `./scripts/build_android_aar.sh`, and `./scripts/run_on_android.sh`.
+All measurements below are reproducible via `./scripts/run_tests_and_bench.sh`, `python3 ./scripts/run_real_model_e2e_ci.py --auto-download`, `./scripts/bench_vs_llamacpp.sh`, `./scripts/build_xcframework.sh`, `./scripts/audit_binary_size.sh`, `./scripts/run_on_iphone.sh <UDID>`, `./scripts/build_android_aar.sh`, and `./scripts/run_on_android.sh`.
 
 - **Physical Mobile Test Hardware (3 Real Devices across iOS + Qualcomm Adreno + ARM Mali)**:
   1. **iPhone 13** (`iPhone14,5`, Apple A15 Bionic, 6 cores, 3.58 GB usable LPDDR4X RAM, 34.1 GB/s peak DRAM BW, iOS 27.2.1)
@@ -9,12 +9,13 @@ All measurements below are reproducible via `./scripts/run_tests_and_bench.sh`, 
 - **Host Workstation Hardware**: **Apple M5 Max** (18 logical cores, 64.0 GB Unified Memory)
 - **Toolchain**: Apple Clang / Xcode 27.3 (`arm64-apple-ios16.4` + isolated runtime `FEAT_DotProd` TU) · Android NDK `28.2.13676358` (`aarch64-linux-android26-clang++ -march=armv8-a` baseline + isolated `-march=armv8.2-a+dotprod` runtime `AT_HWCAP` TU + isolated `-march=armv8.6-a+bf16+fp16` runtime `AT_HWCAP2` `8×8 BFMMLA` TU, `glslc --target-env=vulkan1.1 -O`, `spirv-val`)
 
-### Memory Accounting Methodology (Important)
+### Memory & JSON Throughput Accounting Methodology (Important)
 
-Whenever this report or the README cites **Dirty RAM** (e.g., `31–98 MB`), it refers strictly to the OS kernel's **private dirty / wired memory counter** — NOT the total size of model weights on disk:
+Whenever this report or the README cites **Dirty RAM** (e.g., `31–153 MB`), it refers strictly to the OS kernel's **private dirty / wired memory counter** — NOT the total size of model weights on disk:
 - **Apple iOS / macOS**: `task_vm_info.phys_footprint` (the exact Mach counter iOS Jetsam uses to trigger OOM `SIGKILL`). Read-only `mmap(PROT_READ)` GGUF weight pages are clean file-backed pages that iOS can reclaim under pressure without killing the app, so they count toward **`resident_size` (Total RSS)** rather than `phys_footprint`.
 - **Android / Linux**: `/proc/self/smaps_rollup` `Private_Dirty + SwapPss` (excluding clean file-backed `RssFile`).
 - In the head-to-head tables below, **all three numbers** — **`phys_footprint` (Jetsam dirty)**, **`resident_size` (Total RSS)**, and **Clean `mmap` file size** — are reported side-by-side using the exact same Mach `task_vm_info` call in both PocketRT and `llama.cpp`.
+- **Structured JSON `eff tok/s` vs. `step tok/s` & End-to-End Wall-Clock Latency (`ms`)**: `eff tok/s` divides total emitted JSON tokens (including deterministic keys/punctuation skipped by Jump-Ahead FSM) by decode wall time, reflecting application-level schema extraction throughput rather than raw single-step GEMV speed (`step tok/s = model_forward_steps / decode_s`). `./scripts/bench_vs_llamacpp.sh` reports 5-trial P50/P95 end-to-end wall-clock milliseconds, actual forward step counts, and asserts JSON field semantic equivalence across both engines.
 
 ---
 

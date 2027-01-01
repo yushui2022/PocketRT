@@ -58,6 +58,10 @@ public final class PocketNative {
             boolean enableThinking);
     public static native void nativeTrimUnusedKv(long sessionHandle);
     public static native boolean nativePinSystemPrefix(long sessionHandle, String systemPrompt);
+    public static native boolean nativePinSpan(long sessionHandle, int startToken, int endToken);
+    public static native void nativeClearPinnedSpans(long sessionHandle);
+    public static native int nativePinnedSpanCount(long sessionHandle);
+    public static native boolean nativeSetQuestPageBudget(long sessionHandle, int maxFarPages);
     public static native String nativeCompactContext(
             long sessionHandle,
             String instruction,

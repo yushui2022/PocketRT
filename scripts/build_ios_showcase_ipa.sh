@@ -9,7 +9,7 @@ set -euo pipefail
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_ROOT="${ROOT_DIR}/build-apple"
 BUNDLE_ID="${POCKETRT_BUNDLE_ID:-org.pocketrt.showcase}"
-VERSION="${POCKETRT_VERSION:-0.2.0}"
+VERSION="${POCKETRT_VERSION:-0.3.0}"
 IPA_OUT="${OUT_ROOT}/PocketRTShowcase-v${VERSION}-ios-arm64-unsigned.ipa"
 
 if [[ ! -f "${OUT_ROOT}/ios-arm64/libpocketrt.a" ]]; then
@@ -126,7 +126,9 @@ EOF
 
 # Pure zero-demo runtime package (no bundled sample demo images in IPA)
 
-echo "==> [3/3] Packaging ${IPA_OUT}..."
-(cd "${STAGE_DIR}" && zip -qr -9 "${IPA_OUT}" Payload)
+echo "==> [3/3] Packaging ${IPA_OUT} (clean POSIX zip, 0 __MACOSX / .DS_Store metadata)..."
+find "${STAGE_DIR}" -name ".DS_Store" -delete
+(cd "${STAGE_DIR}" && COPYFILE_DISABLE=1 zip -qr -9 -X "${IPA_OUT}" Payload -x "*.DS_Store" -x "*__MACOSX*")
+! unzip -l "${IPA_OUT}" | grep -E "(__MACOSX|\.DS_Store)"
 IPA_KB=$(awk -v b="$(stat -f%z "${IPA_OUT}")" 'BEGIN { printf "%.1f KB (%.3f MB)", b/1024, b/1048576 }')
 echo "==> Built clean unsigned iOS IPA: ${IPA_OUT} (${IPA_KB})"

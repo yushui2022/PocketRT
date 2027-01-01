@@ -26,6 +26,8 @@ enum class PocketBackend(val code: Int) {
     VULKAN(4);
 
     companion object {
+        /** Unambiguous alias for PocketRT's clean-room Arm64 NEON/SDOT/BFMMLA CPU backend. */
+        val ARM_NEON: PocketBackend = KLEIDIAI_CPU
         fun fromCode(code: Int): PocketBackend = entries.firstOrNull { it.code == code } ?: AUTO
     }
 }
@@ -42,7 +44,8 @@ enum class PocketKVQuant(val code: Int) {
     Q8_0(1),
     Q4_0(2),
     TURBO3(3),
-    K8V3(4);
+    K8V3(4),
+    TURBO3_2ZONE(5);
 
     companion object {
         fun fromCode(code: Int): PocketKVQuant = entries.firstOrNull { it.code == code } ?: Q8_0
@@ -171,6 +174,10 @@ internal object PocketNative {
     ): String?
     @JvmStatic external fun nativeTrimUnusedKv(sessionHandle: Long)
     @JvmStatic external fun nativePinSystemPrefix(sessionHandle: Long, systemPrompt: String): Boolean
+    @JvmStatic external fun nativePinSpan(sessionHandle: Long, startToken: Int, endToken: Int): Boolean
+    @JvmStatic external fun nativeClearPinnedSpans(sessionHandle: Long)
+    @JvmStatic external fun nativePinnedSpanCount(sessionHandle: Long): Int
+    @JvmStatic external fun nativeSetQuestPageBudget(sessionHandle: Long, maxFarPages: Int): Boolean
     @JvmStatic external fun nativeCompactContext(
         sessionHandle: Long,
         instruction: String?,
@@ -426,6 +433,37 @@ class PocketEngine(
         callMutex.withLock {
             check(!closed.get() && sessionHandle != 0L) { "PocketEngine is closed" }
             PocketNative.nativePinSystemPrefix(sessionHandle, systemPrompt)
+        }
+    }
+
+    /** Pin a non-contiguous token span `[startToken, endToken)` in lossless FP16 precision (protected from eviction). */
+    suspend fun pinSpan(startToken: Int, endToken: Int): Boolean = withContext(Dispatchers.Default) {
+        callMutex.withLock {
+            check(!closed.get() && sessionHandle != 0L) { "PocketEngine is closed" }
+            PocketNative.nativePinSpan(sessionHandle, startToken, endToken)
+        }
+    }
+
+    suspend fun clearPinnedSpans() = withContext(Dispatchers.Default) {
+        callMutex.withLock {
+            if (!closed.get() && sessionHandle != 0L) {
+                PocketNative.nativeClearPinnedSpans(sessionHandle)
+            }
+        }
+    }
+
+    fun pinnedSpanCount(): Int = runBlocking {
+        callMutex.withLock {
+            val s = sessionHandle
+            if (!closed.get() && s != 0L) PocketNative.nativePinnedSpanCount(s) else 0
+        }
+    }
+
+    /** Configure MIT Quest 16-token page bounding-box Far-Zone budget (`0` = exact scan, `>0` = top-B pages). */
+    suspend fun setQuestPageBudget(maxFarPages: Int): Boolean = withContext(Dispatchers.Default) {
+        callMutex.withLock {
+            check(!closed.get() && sessionHandle != 0L) { "PocketEngine is closed" }
+            PocketNative.nativeSetQuestPageBudget(sessionHandle, maxFarPages)
         }
     }
 

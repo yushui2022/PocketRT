@@ -32,7 +32,7 @@ if _HAS_BUNDLED_NATIVE:
 
 setup(
     name="pocketrt",
-    version="0.2.0",
+    version="0.3.0",
     description="Zero-dependency Python ctypes SDK for PocketRT",
     license="MIT",
     python_requires=">=3.9",

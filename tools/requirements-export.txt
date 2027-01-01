@@ -1,0 +1,18 @@
+# Offline Model Conversion & Repacking Dependencies (Optional — NOT needed by PocketRT Runtime or SDKs!)
+# ======================================================================================================
+# PocketRT's core C++20 runtime (`libpocketrt`) and Python SDK (`sdk-python/pocketrt.py`) have ZERO
+# external Python package dependencies.
+#
+# Install this file ONLY on a developer workstation when running offline model export scripts under `tools/`:
+#   python3 -m pip install -r tools/requirements-export.txt
+#
+# Per-tool usage breakdown:
+#   - tools/repack_moe_gguf.py        : Python 3.9+ stdlib only (optional `numpy` accelerates tensor checks)
+#   - tools/convert_lastkv_to_gguf.py : requires `numpy`, `safetensors`
+#   - tools/export_coreml_ane.py      : requires `numpy`, `torch`, `coremltools` (macOS Apple Silicon)
+#   - tools/export_qnn_htp.py         : requires `numpy` (+ Qualcomm QAIRT SDK `qnn-context-binary-generator` for `.bin` AOT)
+
+numpy>=1.26.0
+safetensors>=0.4.3
+torch>=2.3.0
+coremltools>=8.0; sys_platform == "darwin"

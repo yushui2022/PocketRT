@@ -141,9 +141,10 @@ number ::= [0-9]+ ("." [0-9]{1,2})?
 ws     ::= [ ]?
 )";
 
-    auto run_once = [&](double& out_vis, double& out_pre, int& out_np, double& out_dec, int& out_ng, MemInfo& peak) {
+    auto run_once = [&](double& out_vis, double& out_pre, int& out_np, double& out_dec, int& out_ng, std::string& out_txt, MemInfo& peak) {
         llama_memory_clear(llama_get_memory(ctx), true);
         out_vis = 0; out_pre = 0; out_dec = 0; out_ng = 0;
+        out_txt.clear();
         llama_pos n_past = 0;
         if (mctx && img_path) {
             auto opt = mtmd_helper_init_opt_default();
@@ -196,6 +197,10 @@ ws     ::= [ ]?
         for (int i = 0; i < 48; ++i) {
             llama_token id = llama_sampler_sample(smpl, ctx, -1);
             if (llama_vocab_is_eog(vocab, id)) break;
+            char piece[256];
+            int plen = llama_token_to_piece(vocab, id, piece, sizeof(piece), 0, false);
+            if (plen > 0) out_txt.append(piece, (size_t)plen);
+            llama_sampler_accept(smpl, id);
             ++out_ng;
             llama_batch b = llama_batch_get_one(&id, 1);
             if (llama_decode(ctx, b) != 0) break;
@@ -208,12 +213,36 @@ ws     ::= [ ]?
         peak.rss_mb  = std::max(peak.rss_mb,  m2.rss_mb);
     };
 
-    double v1=0,p1=0,d1=0,v2=0,p2=0,d2=0; int np1=0,ng1=0,np2=0,ng2=0; MemInfo peak {};
-    run_once(v1,p1,np1,d1,ng1,peak);
-    run_once(v2,p2,np2,d2,ng2,peak);
-    double dec_tps = (d2 > 0 && ng2 > 0) ? (ng2 * 1000.0 / d2) : 0.0;
-    printf("llama.cpp | ngl=%2d kv=%d json=%d | mmap=%6.1fMB load=%6.1fms | vis=%6.1fms pre=%6.1fms | dec=%6.1fms (%2dt, %5.1ft/s) | phys_footprint=%6.1fMB rss=%6.1fMB\n",
-           ngl, kv_mode, use_json, mmap_mb, load_ms, v2, p2, d2, ng2, dec_tps, peak.phys_mb, peak.rss_mb);
+    const int n_trials = std::max(1, argc > 9 ? atoi(argv[9]) : 5);
+    const char* json_dump = argc > 10 ? argv[10] : nullptr;
+    double v_w = 0, p_w = 0, d_w = 0; int np_w = 0, ng_w = 0; std::string txt_last; MemInfo peak {};
+    run_once(v_w, p_w, np_w, d_w, ng_w, txt_last, peak); // warmup
+    std::vector<double> e2e_samples, pre_samples, dec_samples, vis_samples;
+    for (int t = 0; t < n_trials; ++t) {
+        double vt = 0, pt = 0, dt = 0; int npt = 0, ngt = 0;
+        run_once(vt, pt, npt, dt, ngt, txt_last, peak);
+        vis_samples.push_back(vt);
+        pre_samples.push_back(pt);
+        dec_samples.push_back(dt);
+        e2e_samples.push_back(vt + pt + dt);
+        ng_w = ngt;
+    }
+    auto pct = [](std::vector<double> v, double q) {
+        std::sort(v.begin(), v.end());
+        size_t idx = std::min(v.size() - 1, (size_t)(q * (double)(v.size() - 1) + 0.5));
+        return v[idx];
+    };
+    double v2 = pct(vis_samples, 0.50), p2 = pct(pre_samples, 0.50), d2 = pct(dec_samples, 0.50);
+    double e2e_p50 = pct(e2e_samples, 0.50), e2e_p95 = pct(e2e_samples, 0.95);
+    double dec_tps = (d2 > 0 && ng_w > 0) ? (ng_w * 1000.0 / d2) : 0.0;
+    if (use_json && json_dump && *json_dump) {
+        if (FILE* jf = fopen(json_dump, "wb")) {
+            fwrite(txt_last.data(), 1, txt_last.size(), jf);
+            fclose(jf);
+        }
+    }
+    printf("llama.cpp | ngl=%2d kv=%d json=%d | mmap=%6.1fMB load=%6.1fms | vis=%6.1fms pre=%6.1fms dec=%6.1fms | e2e_p50=%6.1fms p95=%6.1fms | steps=%2d (%2dt, %5.1ft/s) | dirty=%6.1fMB rss=%6.1fMB\n",
+           ngl, kv_mode, use_json, mmap_mb, load_ms, v2, p2, d2, e2e_p50, e2e_p95, ng_w, ng_w, dec_tps, peak.phys_mb, peak.rss_mb);
     if (mctx) mtmd_free(mctx);
     llama_free(ctx);
     llama_model_free(model);
@@ -340,14 +369,41 @@ int main(int argc, char** argv) {
         peak.phys_mb = std::max(peak.phys_mb, m.phys_mb);
         peak.rss_mb  = std::max(peak.rss_mb,  m.rss_mb);
     };
-    run_once();
-    run_once();
+    run_once(); // warmup
+    const int n_trials = std::max(1, argc > 8 ? atoi(argv[8]) : 5);
+    const char* json_dump = argc > 9 ? argv[9] : nullptr;
+    std::vector<double> e2e_samples, pre_samples, dec_samples, vis_samples;
+    for (int t = 0; t < n_trials; ++t) {
+        auto tw0 = Clock::now();
+        run_once();
+        double wall_ms = ms_since(tw0);
+        vis_samples.push_back(pm.vision_encode_ms);
+        pre_samples.push_back(pm.prefill_ms);
+        dec_samples.push_back(pm.decode_ms);
+        e2e_samples.push_back(wall_ms);
+    }
+    auto pct = [](std::vector<double> v, double q) {
+        std::sort(v.begin(), v.end());
+        size_t idx = std::min(v.size() - 1, (size_t)(q * (double)(v.size() - 1) + 0.5));
+        return v[idx];
+    };
+    double v_p50 = pct(vis_samples, 0.50), p_p50 = pct(pre_samples, 0.50), d_p50 = pct(dec_samples, 0.50);
+    double e2e_p50 = pct(e2e_samples, 0.50), e2e_p95 = pct(e2e_samples, 0.95);
+    double eff_tps  = (d_p50 > 0) ? (pm.generated_tokens_total * 1000.0 / d_p50) : pm.effective_tokens_per_sec;
+    double step_tps = (d_p50 > 0) ? (pm.model_forward_steps    * 1000.0 / d_p50) : pm.single_step_tokens_per_sec;
+    if (json_mode && json_dump && *json_dump) {
+        if (FILE* jf = fopen(json_dump, "wb")) {
+            fwrite(buf, 1, strlen(buf), jf);
+            fclose(jf);
+        }
+    }
 
     prt_memory_stats_t ms {};
     prt_engine_get_memory_stats(eng, &ms);
-    printf("PocketRT  | ane=%d kv=%u json=%d | mmap=%6.1fMB load=%6.1fms | vis=%6.1fms pre=%6.1fms | dec=%6.1fms (%2ut, %5.1ft/s) | phys_footprint=%6.1fMB rss=%6.1fMB allocs=%llu\n",
+    printf("PocketRT  | ane=%d kv=%u json=%d | mmap=%6.1fMB load=%6.1fms | vis=%6.1fms pre=%6.1fms dec=%6.1fms | e2e_p50=%6.1fms p95=%6.1fms | steps=%2u (%2ut, step=%5.1ft/s eff=%5.1ft/s) | dirty=%6.1fMB rss=%6.1fMB allocs=%llu\n",
            ane_path ? 1 : 0, kv_mode, json_mode, file_mb(model_path) + file_mb(mmproj_path), load_ms,
-           pm.vision_encode_ms, pm.prefill_ms, pm.decode_ms, pm.generated_tokens_total, pm.effective_tokens_per_sec,
+           v_p50, p_p50, d_p50, e2e_p50, e2e_p95, pm.model_forward_steps, pm.generated_tokens_total,
+           step_tps, eff_tps,
            peak.phys_mb, peak.rss_mb, (unsigned long long)ms.decode_heap_alloc_count);
     prt_session_destroy(sess);
     prt_engine_destroy(eng);
@@ -377,17 +433,30 @@ xcrun clang++ -std=c++20 -O3 -fobjc-arc -I"${ROOT_DIR}/core/include" \
     -framework Metal -framework CoreML -framework CoreVideo -framework Accelerate -lz \
     -o "${OUT_DIR}/h2h_pocketrt"
 
+TRIALS="${POCKETRT_BENCH_TRIALS:-5}"
+
 run_text() {
     local name="$1" model="$2" kv="$3"
     [[ -f "${MODELS_DIR}/${model}" ]] || return 0
     echo ""
-    echo "=== ${name} (Text Q&A + Strict JSON) ==="
-    "${OUT_DIR}/h2h_llama"    "${MODELS_DIR}/${model}" - - 99 "${THREADS}" "${CTX}" "${kv}" 0
-    "${OUT_DIR}/h2h_llama"    "${MODELS_DIR}/${model}" - - 0  "${THREADS}" "${CTX}" "${kv}" 0
-    "${OUT_DIR}/h2h_pocketrt" "${MODELS_DIR}/${model}" - - - 0 "${CTX}" "${kv}"
-    "${OUT_DIR}/h2h_llama"    "${MODELS_DIR}/${model}" - - 99 "${THREADS}" "${CTX}" "${kv}" 1
-    "${OUT_DIR}/h2h_llama"    "${MODELS_DIR}/${model}" - - 0  "${THREADS}" "${CTX}" "${kv}" 1
-    "${OUT_DIR}/h2h_pocketrt" "${MODELS_DIR}/${model}" - - - 1 "${CTX}" "${kv}"
+    echo "=== ${name} (Text Q&A + Strict JSON | ${TRIALS} warm trials P50/P95 + Semantic Equivalence Gate) ==="
+    "${OUT_DIR}/h2h_llama"    "${MODELS_DIR}/${model}" - - 99 "${THREADS}" "${CTX}" "${kv}" 0 "${TRIALS}"
+    "${OUT_DIR}/h2h_llama"    "${MODELS_DIR}/${model}" - - 0  "${THREADS}" "${CTX}" "${kv}" 0 "${TRIALS}"
+    "${OUT_DIR}/h2h_pocketrt" "${MODELS_DIR}/${model}" - - - 0 "${CTX}" "${kv}" "${TRIALS}"
+    "${OUT_DIR}/h2h_llama"    "${MODELS_DIR}/${model}" - - 99 "${THREADS}" "${CTX}" "${kv}" 1 "${TRIALS}" "${OUT_DIR}/llama_json.txt"
+    "${OUT_DIR}/h2h_llama"    "${MODELS_DIR}/${model}" - - 0  "${THREADS}" "${CTX}" "${kv}" 1 "${TRIALS}"
+    "${OUT_DIR}/h2h_pocketrt" "${MODELS_DIR}/${model}" - - - 1 "${CTX}" "${kv}" "${TRIALS}" "${OUT_DIR}/pocketrt_json.txt"
+    python3 - "${OUT_DIR}/llama_json.txt" "${OUT_DIR}/pocketrt_json.txt" <<'PY'
+import json, pathlib, sys
+lj = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+pj = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
+for tag, obj in (("llama.cpp", lj), ("PocketRT", pj)):
+    assert obj.get("currency") == "CNY", f"{tag} currency mismatch: {obj}"
+    assert abs(float(obj.get("total", 0.0)) - 85.5) < 1e-2, f"{tag} total mismatch: {obj}"
+    assert "starbucks" in str(obj.get("merchant", "")).lower(), f"{tag} merchant mismatch: {obj}"
+    assert "2026-12-29" in str(obj.get("date", "")), f"{tag} date mismatch: {obj}"
+print(f"  [JSON Semantic Equivalence PASS] llama.cpp={lj} == PocketRT={pj}")
+PY
 }
 
 run_vlm() {

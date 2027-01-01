@@ -3,7 +3,16 @@
 
 /*
  * PocketRT — Ultra-Lightweight Cross-Platform Heterogeneous Multimodal Runtime
- * Single-Header Stable C ABI (iOS / Android / macOS / Linux)
+ * Single-Header C ABI (iOS / Android / macOS / Linux)
+ *
+ * ABI Compatibility Policy:
+ *   - While PRT_ABI_VERSION_MAJOR == 0 (pre-1.0 preview series), source compatibility is
+ *     preserved across minor releases when callers initialize structs via
+ *     `prt_default_engine_config()` / `prt_default_generation_options()`.
+ *   - Public option structs carry `struct_size` as their first field so the runtime can
+ *     safely negotiate truncated older structs or reject malformed layouts. For dynamic
+ *     library linking on 0.x, verify `(prt_abi_version() >> 8) == (PRT_ABI_VERSION_CURRENT >> 8)`
+ *     or deploy matching header + library versions together until the 1.0.0 ABI freeze.
  *
  * License: MIT
  */
@@ -25,8 +34,13 @@ extern "C" {
 #endif
 
 #define PRT_ABI_VERSION_MAJOR 0
-#define PRT_ABI_VERSION_MINOR 2
+#define PRT_ABI_VERSION_MINOR 3
 #define PRT_ABI_VERSION_PATCH 0
+
+#define PRT_ABI_VERSION_PACK(maj, min, pat) \
+    ((((uint32_t)(maj)) << 16) | (((uint32_t)(min)) << 8) | ((uint32_t)(pat)))
+#define PRT_ABI_VERSION_CURRENT \
+    PRT_ABI_VERSION_PACK(PRT_ABI_VERSION_MAJOR, PRT_ABI_VERSION_MINOR, PRT_ABI_VERSION_PATCH)
 
 /* ── Status Codes ─────────────────────────────────────────────────────── */
 
@@ -47,11 +61,12 @@ typedef enum prt_status_e {
 /* ── Hardware Backends & Memory Tiers ─────────────────────────────────── */
 
 typedef enum prt_backend_type_e {
-    PRT_BACKEND_AUTO         = 0, /* Metal on Apple, Vulkan->KleidiAI on Android */
-    PRT_BACKEND_CPU_REF      = 1, /* Unoptimized FP32 scalar reference (Oracle)  */
-    PRT_BACKEND_KLEIDIAI_CPU = 2, /* Arm64 NEON dotprod/i8mm + Accelerate SIMD   */
-    PRT_BACKEND_METAL        = 3, /* Apple Metal GPU (A15-A20 / M-Series)        */
-    PRT_BACKEND_VULKAN       = 4  /* Android / Linux Khronos Vulkan 1.1+ Compute */
+    PRT_BACKEND_AUTO         = 0, /* Metal on Apple, Vulkan->Arm64 NEON on Android */
+    PRT_BACKEND_CPU_REF      = 1, /* Unoptimized FP32 scalar reference (Oracle)    */
+    PRT_BACKEND_KLEIDIAI_CPU = 2, /* Clean-room Arm64 NEON/SDOT/BFMMLA + Accelerate SIMD (no external Arm KleidiAI dep) */
+    PRT_BACKEND_ARM_NEON     = 2, /* Unambiguous alias for PRT_BACKEND_KLEIDIAI_CPU */
+    PRT_BACKEND_METAL        = 3, /* Apple Metal GPU (A15-A20 / M-Series)          */
+    PRT_BACKEND_VULKAN       = 4  /* Android / Linux Khronos Vulkan 1.1+ Compute   */
 } prt_backend_type_t;
 
 typedef enum prt_vision_accel_e {
@@ -168,6 +183,7 @@ typedef struct prt_perf_metrics_s {
 /* ── Configuration & Image Views ──────────────────────────────────────── */
 
 typedef struct prt_engine_config_s {
+    size_t struct_size;                 /* sizeof(prt_engine_config_t) (set by prt_default_engine_config) */
     prt_backend_type_t backend;
     prt_vision_accel_t vision_accel;
     prt_memory_tier_t memory_tier;
@@ -180,7 +196,7 @@ typedef struct prt_engine_config_s {
     bool enable_template_patch_cache;   /* Reuse shared screenshot header patches */
     bool enable_prefix_kv_pinning;      /* Lock system/schema KV prefix across runs*/
     const char* mmproj_gguf_path;       /* Optional external vision mmproj .gguf  */
-    prt_kv_quant_t kv_quant;            /* KV cache quantization (AUTO/Q8_0/Q4_0/TURBO3/K8V3) */
+    prt_kv_quant_t kv_quant;            /* KV cache quantization (AUTO/Q8_0/Q4_0/TURBO3/K8V3/TURBO3_2ZONE) */
     uint32_t sliding_window_sink_tokens;/* 0 = strict cap; >0 = Attention Sink + sliding eviction */
 } prt_engine_config_t;
 
@@ -196,6 +212,7 @@ typedef struct prt_image_view_s {
 } prt_image_view_t;
 
 typedef struct prt_generation_options_s {
+    size_t struct_size;                 /* sizeof(prt_generation_options_t) (set by prt_default_generation_options) */
     uint32_t max_new_tokens;            /* Default 256                            */
     float temperature;                  /* 0.0f = deterministic greedy            */
     int32_t seed;                       /* RNG seed when temperature > 0          */
@@ -226,6 +243,7 @@ typedef struct prt_session_s prt_session_t;
 /* ── Lifecycle & Probing API ──────────────────────────────────────────── */
 
 PRT_API const char* prt_version_string(void);
+PRT_API uint32_t prt_abi_version(void);
 PRT_API const char* prt_status_message(prt_status_t status);
 PRT_API prt_status_t prt_probe_capabilities(prt_capabilities_t* out_caps);
 PRT_API prt_engine_config_t prt_default_engine_config(void);
@@ -295,6 +313,17 @@ PRT_API prt_status_t prt_session_pin_span(
 );
 PRT_API void prt_session_clear_pinned_spans(prt_session_t* session);
 PRT_API uint32_t prt_session_pinned_span_count(const prt_session_t* session);
+
+/*
+ * Configure MIT Quest training-free 16-token page bounding-box pruning budget under
+ * `PRT_KV_QUANT_TURBO3_2ZONE` (default `256` pages = `4,096` Far-Zone tokens; `0` disables
+ * pruning for exact full scan; `> 0` evaluates only the top-`max_far_pages` pages per head).
+ */
+PRT_API prt_status_t prt_session_set_quest_page_budget(
+    prt_session_t* session,
+    uint32_t max_far_pages
+);
+PRT_API uint32_t prt_session_quest_page_budget(const prt_session_t* session);
 
 /*
  * Rolling Context Compaction for Long / Infinite On-Device Multi-Turn Sessions:

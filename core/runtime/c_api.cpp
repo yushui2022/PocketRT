@@ -298,7 +298,11 @@ struct prt_session_s {
 extern "C" {
 
 const char* prt_version_string(void) {
-    return "0.2.0";
+    return "0.3.0";
+}
+
+uint32_t prt_abi_version(void) {
+    return PRT_ABI_VERSION_CURRENT;
 }
 
 const char* prt_status_message(prt_status_t status) {
@@ -374,6 +378,7 @@ prt_status_t prt_probe_capabilities(prt_capabilities_t* out_caps) {
 
 prt_engine_config_t prt_default_engine_config(void) {
     prt_engine_config_t cfg {};
+    cfg.struct_size = sizeof(prt_engine_config_t);
     cfg.backend = PRT_BACKEND_AUTO;
     cfg.vision_accel = PRT_VISION_ACCEL_AUTO;
     cfg.memory_tier = PRT_MEM_TIER_AUTO;
@@ -393,6 +398,7 @@ prt_engine_config_t prt_default_engine_config(void) {
 
 prt_generation_options_t prt_default_generation_options(void) {
     prt_generation_options_t opts {};
+    opts.struct_size = sizeof(prt_generation_options_t);
     opts.max_new_tokens = 256;
     opts.temperature = 0.0f;
     opts.seed = 42;
@@ -409,6 +415,44 @@ prt_generation_options_t prt_default_generation_options(void) {
     return opts;
 }
 
+static prt_status_t normalize_engine_config_abi(
+    const prt_engine_config_t* src,
+    prt_engine_config_t& dst
+) noexcept {
+    dst = prt_default_engine_config();
+    if (!src) return PRT_OK;
+    if (src->struct_size == 0) {
+        dst = *src;
+        dst.struct_size = sizeof(prt_engine_config_t);
+        return PRT_OK;
+    }
+    if (src->struct_size < sizeof(size_t) + sizeof(prt_backend_type_t) || src->struct_size > 4096u) {
+        return PRT_ERR_INVALID_ARGUMENT;
+    }
+    std::memcpy(&dst, src, std::min(src->struct_size, sizeof(prt_engine_config_t)));
+    dst.struct_size = sizeof(prt_engine_config_t);
+    return PRT_OK;
+}
+
+static prt_status_t normalize_generation_options_abi(
+    const prt_generation_options_t* src,
+    prt_generation_options_t& dst
+) noexcept {
+    dst = prt_default_generation_options();
+    if (!src) return PRT_OK;
+    if (src->struct_size == 0) {
+        dst = *src;
+        dst.struct_size = sizeof(prt_generation_options_t);
+        return PRT_OK;
+    }
+    if (src->struct_size < sizeof(size_t) + sizeof(uint32_t) || src->struct_size > 4096u) {
+        return PRT_ERR_INVALID_ARGUMENT;
+    }
+    std::memcpy(&dst, src, std::min(src->struct_size, sizeof(prt_generation_options_t)));
+    dst.struct_size = sizeof(prt_generation_options_t);
+    return PRT_OK;
+}
+
 prt_status_t prt_engine_create(
     const char* gguf_model_path,
     const prt_engine_config_t* config,
@@ -417,7 +461,9 @@ prt_status_t prt_engine_create(
     if (!gguf_model_path || !out_engine) return PRT_ERR_INVALID_ARGUMENT;
     *out_engine = nullptr;
 
-    prt_engine_config_t cfg = config ? *config : prt_default_engine_config();
+    prt_engine_config_t cfg {};
+    prt_status_t cst = normalize_engine_config_abi(config, cfg);
+    if (cst != PRT_OK) return cst;
     auto holder = std::make_unique<prt_engine_s>();
     prt_status_t st = holder->impl.init(gguf_model_path, cfg);
     if (st != PRT_OK) return st;
@@ -538,6 +584,19 @@ void prt_session_clear_pinned_spans(prt_session_t* session) {
 
 uint32_t prt_session_pinned_span_count(const prt_session_t* session) {
     return (session && session->impl) ? session->impl->pinned_span_count() : 0u;
+}
+
+prt_status_t prt_session_set_quest_page_budget(
+    prt_session_t* session,
+    uint32_t max_far_pages
+) {
+    if (!session || !session->impl) return PRT_ERR_INVALID_ARGUMENT;
+    session->impl->set_quest_page_budget(max_far_pages);
+    return PRT_OK;
+}
+
+uint32_t prt_session_quest_page_budget(const prt_session_t* session) {
+    return (session && session->impl) ? session->impl->quest_page_budget() : 0u;
 }
 
 prt_status_t prt_session_save_kv_snapshot(
@@ -772,7 +831,9 @@ prt_status_t prt_session_chat(
     );
     if (fst != PRT_OK) return fst;
 
-    prt_generation_options_t opts = options ? *options : prt_default_generation_options();
+    prt_generation_options_t opts {};
+    prt_status_t ost = normalize_generation_options_abi(options, opts);
+    if (ost != PRT_OK) return ost;
     prt_perf_metrics_t m {};
     std::string result;
     prt_status_t st = session->impl->generate(
@@ -824,7 +885,9 @@ prt_status_t prt_session_generate_images(
     prt_perf_metrics_t* out_metrics
 ) {
     if (!session || !session->impl || (num_images > 0 && !images)) return PRT_ERR_INVALID_ARGUMENT;
-    prt_generation_options_t opts = options ? *options : prt_default_generation_options();
+    prt_generation_options_t opts {};
+    prt_status_t ost = normalize_generation_options_abi(options, opts);
+    if (ost != PRT_OK) return ost;
     prt_perf_metrics_t m {};
     std::string result;
     prt_status_t st = session->impl->generate_images(
@@ -879,6 +942,17 @@ prt_status_t prt_session_chat_images(
     );
 }
 
+static bool has_explicit_chat_template_markers(const char* s) noexcept {
+    if (!s) return false;
+    return std::strstr(s, "<|im_start|>") != nullptr ||
+           std::strstr(s, "<|start_header_id|>") != nullptr ||
+           std::strstr(s, "<start_of_turn>") != nullptr ||
+           std::strstr(s, "<|user|>") != nullptr ||
+           std::strstr(s, "[INST]") != nullptr ||
+           std::strstr(s, "<\xEF\xBD\x9C" "User\xEF\xBD\x9C>") != nullptr ||
+           std::strncmp(s, "User:", 5) == 0;
+}
+
 prt_status_t prt_extract_json(
     prt_session_t* session,
     const prt_image_view_t* image,
@@ -895,11 +969,30 @@ prt_status_t prt_extract_json(
     opts.enable_jump_ahead_fsm = true;
     opts.temperature = 0.0f;
 
+    const char* raw_inst = instruction_utf8 ? instruction_utf8 : "Extract structured JSON.";
+    std::string formatted_prompt;
+    const char* prompt_to_use = raw_inst;
+    if (!image &&
+        session->impl->kv_cache().pinned_len() == 0 &&
+        session->impl->engine().tokenizer().vocab_size() > 1024u &&
+        !has_explicit_chat_template_markers(raw_inst)) {
+        prt_chat_message_t msgs[2] = {
+            {"system", "Extract the requested fields accurately as strict JSON."},
+            {"user", raw_inst}
+        };
+        if (pocketrt::format_chat_messages_str(
+                &session->impl->engine(), PRT_CHAT_TEMPLATE_AUTO, msgs, 2,
+                /*add_gen_prompt=*/true, /*enable_thinking=*/false, formatted_prompt) == PRT_OK &&
+            session->impl->engine().tokenizer().encode(formatted_prompt, true).size() + 32u <
+                session->impl->kv_cache().max_seq_len()) {
+            prompt_to_use = formatted_prompt.c_str();
+        }
+    }
+
     prt_perf_metrics_t m {};
     std::string result;
     prt_status_t st = session->impl->generate(
-        instruction_utf8 ? instruction_utf8 : "Extract structured JSON.",
-        image, opts, false, nullptr, nullptr, result, m
+        prompt_to_use, image, opts, false, nullptr, nullptr, result, m
     );
     if (out_metrics) *out_metrics = m;
     if (st != PRT_OK) return st;
@@ -924,10 +1017,32 @@ prt_status_t prt_route_tool_call(
     opts.enable_jump_ahead_fsm = true;
     opts.temperature = 0.0f;
 
+    std::string formatted_prompt;
+    const char* prompt_to_use = user_query_utf8;
+    if (!optional_image &&
+        session->impl->kv_cache().pinned_len() == 0 &&
+        session->impl->engine().tokenizer().vocab_size() > 1024u &&
+        !has_explicit_chat_template_markers(user_query_utf8)) {
+        std::string sys_tools = "Available tools:\n<tools>";
+        sys_tools += tools_json_utf8;
+        sys_tools += "</tools>\nSelect the best matching tool for the user's request and output JSON {\"tool\":...,\"arguments\":...}.";
+        prt_chat_message_t msgs[2] = {
+            {"system", sys_tools.c_str()},
+            {"user", user_query_utf8}
+        };
+        if (pocketrt::format_chat_messages_str(
+                &session->impl->engine(), PRT_CHAT_TEMPLATE_AUTO, msgs, 2,
+                /*add_gen_prompt=*/true, /*enable_thinking=*/false, formatted_prompt) == PRT_OK &&
+            session->impl->engine().tokenizer().encode(formatted_prompt, true).size() + 32u <
+                session->impl->kv_cache().max_seq_len()) {
+            prompt_to_use = formatted_prompt.c_str();
+        }
+    }
+
     prt_perf_metrics_t m {};
     std::string result;
     prt_status_t st = session->impl->generate(
-        user_query_utf8, optional_image, opts, true, nullptr, nullptr, result, m
+        prompt_to_use, optional_image, opts, true, nullptr, nullptr, result, m
     );
     if (out_metrics) *out_metrics = m;
     if (st != PRT_OK) return st;
