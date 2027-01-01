@@ -1037,10 +1037,12 @@ prt_status_t EngineImpl::bind_lastkv_metadata_and_adapters(const std::string& a)
             return PRT_ERR_CORRUPT_GGUF;
         }
         if (dyn_r > 0) {
+            const uint64_t dq2_out = layer_xh ? (2ULL * nope_d) : nope_d;
+            const uint64_t do1_in  = layer_xh ? (2ULL * hd)     : hd;
             if (!valid_float_tv(lw.lkv_dynq_w1, nh * nope_d * dyn_r) ||
                 !valid_float_tv(lw.lkv_dynq_w3, nh * nope_d * dyn_r) ||
-                !valid_float_tv(lw.lkv_dynq_w2, nh * dyn_r * nope_d) ||
-                !valid_float_tv(lw.lkv_dyno_w1, nh * hd * dyn_r) ||
+                !valid_float_tv(lw.lkv_dynq_w2, nh * dyn_r * dq2_out) ||
+                !valid_float_tv(lw.lkv_dyno_w1, nh * do1_in * dyn_r) ||
                 !valid_float_tv(lw.lkv_dyno_wq, nh * q_in_d * dyn_r) ||
                 !valid_float_tv(lw.lkv_dyno_w2, nh * dyn_r * hd)) {
                 return PRT_ERR_CORRUPT_GGUF;

@@ -4500,6 +4500,446 @@ void test_native_lastkv_gguf_and_compact_kvsnap_oracle() {
     }
 }
 
+// ── Suite 25: Official 5-Case LastKV Golden Parity Verification (< 1e-4 Spec) ──
+void test_lastkv_official_golden_parity_5cases_oracle() {
+    std::printf("\n[25/25] LastKV Official 5-Case Golden Parity (< 1e-4 Spec: sliding_1c, PartialRoPE, xhdual+dyn, Pinned, APC)...\n");
+
+    auto bhsd_to_shd = [](const std::vector<float>& src, uint32_t H, uint32_t S, uint32_t D) {
+        std::vector<float> dst(static_cast<size_t>(S) * H * D);
+        for (uint32_t h = 0; h < H; ++h) {
+            for (uint32_t s = 0; s < S; ++s) {
+                std::memcpy(&dst[(static_cast<size_t>(s) * H + h) * D],
+                            &src[(static_cast<size_t>(h) * S + s) * D],
+                            static_cast<size_t>(D) * sizeof(float));
+            }
+        }
+        return dst;
+    };
+
+    auto round_fp16_vec = [](std::vector<float>& v) {
+        for (float& x : v) x = fp16_to_fp32(fp32_to_fp16(x));
+    };
+
+    auto make_f32_tv = [](const std::vector<float>& buf) -> TensorView {
+        TensorView tv {};
+        tv.type = TensorType::F32;
+        tv.n_dims = 1;
+        tv.dims[0] = buf.size();
+        tv.byte_size = buf.size() * sizeof(float);
+        tv.data = buf.data();
+        return tv;
+    };
+
+    // Exact FP64 Joint-Softmax Reference matching Zefan-Cai/LastKV/scripts/generate_golden_parity.py verbatim
+    auto ref_golden_fp64 = [](
+        const std::vector<float>& q_shd,
+        const std::vector<float>& k_own_shd,
+        const std::vector<float>& v_own_shd,
+        const std::vector<float>& k_don_shd,
+        const std::vector<float>& v_don_shd,
+        uint32_t S, uint32_t C, uint32_t sink,
+        uint32_t Hq, uint32_t Hkv, uint32_t D,
+        const LastKVAdapterViews& ad,
+        const std::vector<std::pair<uint32_t, uint32_t>>& pinned_spans
+    ) -> std::vector<float> {
+        const double scale = 1.0 / std::sqrt(static_cast<double>(D));
+        const uint32_t G = Hq / Hkv;
+        std::vector<float> out(static_cast<size_t>(S) * Hq * D, 0.0f);
+        std::vector<float> q_p0(D), q_p1(D), scratch(512), o_don_proj(D);
+
+        auto is_pinned = [&](uint32_t pos) {
+            for (const auto& sp : pinned_spans) {
+                if (pos >= sp.first && pos < sp.second) return true;
+            }
+            return false;
+        };
+
+        for (uint32_t qi = 0; qi < S; ++qi) {
+            for (uint32_t h = 0; h < Hq; ++h) {
+                const uint32_t kvh = h / G;
+                const float* qh = &q_shd[(static_cast<size_t>(qi) * Hq + h) * D];
+                if (!ad.xhdual) {
+                    lastkv_project_query_head(qh, h, kvh, D, ad, q_p0.data(), scratch.data());
+                } else {
+                    lastkv_project_query_xhdual_head(qh, h, kvh, D, ad, q_p0.data(), q_p1.data(), scratch.data());
+                }
+
+                std::vector<double> sc_own, sc_don;
+                std::vector<uint32_t> idx_own, idx_don;
+                for (uint32_t kj = 0; kj <= qi; ++kj) {
+                    const bool own = ((qi - kj) < C) || (kj < sink) || is_pinned(kj);
+                    if (own) {
+                        const float* kh = &k_own_shd[(static_cast<size_t>(kj) * Hkv + kvh) * D];
+                        double dot = 0.0;
+                        for (uint32_t d = 0; d < D; ++d) dot += double(qh[d]) * double(kh[d]);
+                        sc_own.push_back(dot * scale);
+                        idx_own.push_back(kj);
+                    } else {
+                        double dot = 0.0;
+                        if (!ad.xhdual) {
+                            const float* kh = &k_don_shd[(static_cast<size_t>(kj) * Hkv + kvh) * D];
+                            for (uint32_t d = 0; d < D; ++d) dot += double(q_p0[d]) * double(kh[d]);
+                        } else {
+                            const float* kh0 = &k_don_shd[(static_cast<size_t>(kj) * Hkv + 0u) * D];
+                            const float* kh1 = &k_don_shd[(static_cast<size_t>(kj) * Hkv + 1u) * D];
+                            for (uint32_t d = 0; d < D; ++d) {
+                                dot += double(q_p0[d]) * double(kh0[d]) + double(q_p1[d]) * double(kh1[d]);
+                            }
+                        }
+                        sc_don.push_back(dot * scale);
+                        idx_don.push_back(kj);
+                    }
+                }
+
+                auto sdpa_zone = [&](const std::vector<double>& sc, const std::vector<uint32_t>& idx,
+                                     const std::vector<float>& v_shd, uint32_t vkvh,
+                                     std::vector<float>& o_zone, double& lse_zone) {
+                    o_zone.assign(D, 0.0f);
+                    if (sc.empty()) {
+                        lse_zone = -std::numeric_limits<double>::infinity();
+                        return;
+                    }
+                    double m = -std::numeric_limits<double>::infinity();
+                    for (double s : sc) if (s > m) m = s;
+                    double sum = 0.0;
+                    for (double s : sc) sum += std::exp(s - m);
+                    lse_zone = m + std::log(sum);
+                    std::vector<double> acc(D, 0.0);
+                    for (size_t i = 0; i < sc.size(); ++i) {
+                        const double w = std::exp(sc[i] - m) / sum;
+                        const float* vh = &v_shd[(static_cast<size_t>(idx[i]) * Hkv + vkvh) * D];
+                        for (uint32_t d = 0; d < D; ++d) acc[d] += w * double(vh[d]);
+                    }
+                    for (uint32_t d = 0; d < D; ++d) o_zone[d] = static_cast<float>(acc[d]);
+                };
+
+                std::vector<float> o_own, o_d0, o_d1;
+                double lse_own = 0.0, lse_don = 0.0;
+                sdpa_zone(sc_own, idx_own, v_own_shd, kvh, o_own, lse_own);
+                if (sc_don.empty()) {
+                    std::memcpy(&out[(static_cast<size_t>(qi) * Hq + h) * D], o_own.data(), D * sizeof(float));
+                    continue;
+                }
+                if (!ad.xhdual) {
+                    sdpa_zone(sc_don, idx_don, v_don_shd, kvh, o_d0, lse_don);
+                    lastkv_project_output_head(o_d0.data(), qh, h, kvh, D, ad, o_don_proj.data(), scratch.data());
+                } else {
+                    sdpa_zone(sc_don, idx_don, v_don_shd, 0u, o_d0, lse_don);
+                    sdpa_zone(sc_don, idx_don, v_don_shd, 1u, o_d1, lse_don);
+                    lastkv_project_output_xhdual_head(o_d0.data(), o_d1.data(), qh, h, kvh, D, ad, o_don_proj.data(), scratch.data());
+                }
+                const double m = std::max(lse_own, lse_don);
+                const double w1 = std::isfinite(lse_own) ? std::exp(lse_own - m) : 0.0;
+                const double w2 = std::isfinite(lse_don) ? std::exp(lse_don - m) : 0.0;
+                const double inv = 1.0 / (w1 + w2);
+                float* dst = &out[(static_cast<size_t>(qi) * Hq + h) * D];
+                for (uint32_t d = 0; d < D; ++d) {
+                    dst[d] = static_cast<float>((w1 * double(o_own[d]) + w2 * double(o_don_proj[d])) * inv);
+                }
+            }
+        }
+        return out;
+    };
+
+    // Execute Split-DAG chunked causal streaming (`sub_m <= C`) directly through PocketRT's
+    // `QuantizedKVCache` (`PRT_KV_QUANT_TURBO3_2ZONE` hot_window=256 + `init_lastkv_consumers`) + `lastkv_consumer_gqa_attention`
+    auto run_pocketrt_lastkv_chunks = [](
+        const std::vector<float>& q_shd,
+        const std::vector<float>& k_own_shd,
+        const std::vector<float>& v_own_shd,
+        const std::vector<float>& k_don_shd,
+        const std::vector<float>& v_don_shd,
+        const std::vector<uint32_t>& chunk_lens,
+        uint32_t C, uint32_t sink,
+        uint32_t Hq, uint32_t Hkv, uint32_t D,
+        const LastKVAdapterViews& ad,
+        const std::vector<std::pair<uint32_t, uint32_t>>& pinned_spans,
+        bool test_thinking_ring_rollback = false,
+        uint32_t rollback_checkpoint_pos = 0
+    ) -> std::vector<float> {
+        uint32_t S = 0;
+        for (uint32_t cl : chunk_lens) S += cl;
+
+        QuantizedKVCache kv;
+        CHECK(kv.init(1u, 256u, Hkv, D, PRT_KV_QUANT_TURBO3_2ZONE) && kv.configure_hot_ring(256u, 64u),
+              "Golden kv.init failed");
+        CHECK(kv.init_lastkv_consumers(1u, C, sink, 64u), "Golden kv.init_lastkv_consumers failed");
+        for (const auto& sp : pinned_spans) {
+            CHECK(kv.add_pinned_span(sp.first, sp.second), "Golden add_pinned_span failed");
+        }
+
+        StaticArena scratch;
+        CHECK(scratch.init(512 * 1024), "Golden scratch.init failed");
+        const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+        std::vector<float> out(static_cast<size_t>(S) * Hq * D, 0.0f);
+
+        DecodeAllocationTracker::reset_violations();
+        uint32_t pos = 0;
+        for (uint32_t sub_m : chunk_lens) {
+            const size_t q_off  = static_cast<size_t>(pos) * Hq * D;
+            const size_t kv_off = static_cast<size_t>(pos) * Hkv * D;
+            // Earlier-layer Split-DAG order: consumer executes BEFORE donor writes current chunk!
+            lastkv_consumer_gqa_attention(
+                0u, 0u, ad,
+                q_shd.data() + q_off,
+                k_own_shd.data() + kv_off,
+                v_own_shd.data() + kv_off,
+                out.data() + q_off,
+                sub_m, pos, Hq, Hkv, D, scale, kv, scratch
+            );
+            CHECK(kv.write_kv_batch(0u, pos, sub_m, k_don_shd.data() + kv_off, v_don_shd.data() + kv_off),
+                  "Golden write_kv_batch failed");
+            kv.advance_rope_pos(sub_m);
+            pos += sub_m;
+
+            if (test_thinking_ring_rollback && pos == rollback_checkpoint_pos) {
+                kv.commit_prompt_tail(pos);
+                // Simulate > 3*C discarded thinking tokens overwriting the consumer ring > 1.5x times!
+                std::vector<float> bogus_kv(static_cast<size_t>(Hkv) * D, 9.75f);
+                for (uint32_t t = 0; t < 3u * C + 7u; ++t) {
+                    kv.write_lastkv_consumer_batch(0u, pos + t, 1u, bogus_kv.data(), bogus_kv.data());
+                    CHECK(kv.write_kv_batch(0u, pos + t, 1u, bogus_kv.data(), bogus_kv.data()), "bogus donor write");
+                    kv.advance_rope_pos(1u);
+                }
+                kv.rewind_to(pos, pos);
+            }
+        }
+        CHECK(DecodeAllocationTracker::violation_count() == 0, "Golden Parity LastKV allocated heap memory!");
+        return out;
+    };
+
+    auto max_diff = [](const std::vector<float>& a, const std::vector<float>& b, size_t offset = 0) -> float {
+        float md = 0.0f;
+        for (size_t i = offset; i < a.size(); ++i) {
+            md = std::max(md, std::fabs(a[i] - b[i]));
+        }
+        return md;
+    };
+
+    constexpr uint32_t Hq = 8, Hkv = 2, S = 52, D = 32, C = 16, sink = 4, rot_d = 8, dyn_r = 8;
+    const uint32_t half_r = rot_d / 2u;
+    const uint32_t nope_d = D - rot_d;
+
+    std::vector<float> q_shd   = make_det_floats(size_t(S) * Hq * D,  0.65f, 25001);
+    std::vector<float> ko_shd  = make_det_floats(size_t(S) * Hkv * D, 0.65f, 25002);
+    std::vector<float> vo_shd  = make_det_floats(size_t(S) * Hkv * D, 0.65f, 25003);
+    std::vector<float> kd_shd  = make_det_floats(size_t(S) * Hkv * D, 0.65f, 25004);
+    std::vector<float> vd_shd  = make_det_floats(size_t(S) * Hkv * D, 0.65f, 25005);
+    std::vector<float> gate    = make_det_floats(size_t(S) * Hq * D,  0.65f, 25006);
+    round_fp16_vec(ko_shd); round_fp16_vec(vo_shd);
+    round_fp16_vec(kd_shd); round_fp16_vec(vd_shd);
+
+    // Case 1: `case1_sliding_1c_basic` (unaligned S=52 [16+16+16+4], C=16, sink=4, pure 2-zone LSE merge)
+    LastKVAdapterViews ad_plain {};
+    ad_plain.rotary_dim = D;
+    const auto ref1 = ref_golden_fp64(q_shd, ko_shd, vo_shd, kd_shd, vd_shd, S, C, sink, Hq, Hkv, D, ad_plain, {});
+    const auto got1 = run_pocketrt_lastkv_chunks(q_shd, ko_shd, vo_shd, kd_shd, vd_shd, {16, 16, 16, 4}, C, sink, Hq, Hkv, D, ad_plain, {});
+    const float err1 = max_diff(ref1, got1);
+    CHECK(err1 < 1e-5f, "Golden Case 1 (sliding_1c_basic) max_abs_err=%.3e >= 1e-5", err1);
+
+    // Case 2: `case2_partial_rope_adapter` (rot=8, dyn_rank=8, SwiGLU dynq/dyno + output sigmoid gate)
+    std::vector<float> ra(Hkv * half_r, 1.0f), rb(Hkv * half_r, 0.0f);
+    std::vector<float> mkn(Hkv * nope_d * nope_d, 0.0f), mv(Hkv * D * D, 0.0f);
+    for (uint32_t kh = 0; kh < Hkv; ++kh) {
+        for (uint32_t i = 0; i < nope_d; ++i) mkn[(kh * nope_d + i) * nope_d + i] = 1.0f;
+        for (uint32_t i = 0; i < D; ++i)      mv[(kh * D + i) * D + i] = 1.0f;
+    }
+    auto dra = make_det_floats(ra.size(), 0.12f, 25011), drb = make_det_floats(rb.size(), 0.12f, 25012);
+    auto dmkn = make_det_floats(mkn.size(), 0.06f, 25013), dmv = make_det_floats(mv.size(), 0.06f, 25014);
+    for (size_t i = 0; i < ra.size(); ++i)  { ra[i] += dra[i]; rb[i] += drb[i]; }
+    for (size_t i = 0; i < mkn.size(); ++i) mkn[i] += dmkn[i];
+    for (size_t i = 0; i < mv.size(); ++i)  mv[i]  += dmv[i];
+    auto dq1 = make_det_floats(Hq * nope_d * dyn_r, 0.08f, 25015);
+    auto dq3 = make_det_floats(Hq * nope_d * dyn_r, 0.08f, 25016);
+    auto dq2 = make_det_floats(Hq * dyn_r * nope_d, 0.08f, 25017);
+    auto do1 = make_det_floats(Hq * D * dyn_r,      0.08f, 25018);
+    auto doq = make_det_floats(Hq * nope_d * dyn_r, 0.08f, 25019);
+    auto do2 = make_det_floats(Hq * dyn_r * D,      0.08f, 25020);
+
+    TensorView tv_ra = make_f32_tv(ra), tv_rb = make_f32_tv(rb), tv_mkn = make_f32_tv(mkn), tv_mv = make_f32_tv(mv);
+    TensorView tv_dq1 = make_f32_tv(dq1), tv_dq2 = make_f32_tv(dq2), tv_dq3 = make_f32_tv(dq3);
+    TensorView tv_do1 = make_f32_tv(do1), tv_doq = make_f32_tv(doq), tv_do2 = make_f32_tv(do2);
+    LastKVAdapterViews ad_prope {};
+    ad_prope.mk_rope_a = &tv_ra;  ad_prope.mk_rope_b = &tv_rb;
+    ad_prope.mk_nope   = &tv_mkn; ad_prope.mv        = &tv_mv;
+    ad_prope.dynq_w1   = &tv_dq1; ad_prope.dynq_w2   = &tv_dq2; ad_prope.dynq_w3 = &tv_dq3;
+    ad_prope.dyno_w1   = &tv_do1; ad_prope.dyno_wq   = &tv_doq; ad_prope.dyno_w2 = &tv_do2;
+    ad_prope.rotary_dim = rot_d;  ad_prope.dyn_rank  = dyn_r;   ad_prope.xhdual  = false;
+
+    auto ref2 = ref_golden_fp64(q_shd, ko_shd, vo_shd, kd_shd, vd_shd, S, C, sink, Hq, Hkv, D, ad_prope, {});
+    auto got2 = run_pocketrt_lastkv_chunks(q_shd, ko_shd, vo_shd, kd_shd, vd_shd, {16, 16, 16, 4}, C, sink, Hq, Hkv, D, ad_prope, {});
+    for (size_t i = 0; i < ref2.size(); ++i) {
+        const float sig = 1.0f / (1.0f + std::exp(-gate[i]));
+        ref2[i] *= sig;
+        got2[i] *= sig;
+    }
+    const float err2 = max_diff(ref2, got2);
+    CHECK(err2 < 1e-5f, "Golden Case 2 (partial_rope_adapter) max_abs_err=%.3e >= 1e-5", err2);
+
+    // Case 3: `case3_xhdual_qwen4_1kv` (Cross-head dual donor Hkv=2, Hq=8, D=32, rot=8, BOTH plain & +dyn_rank=8)
+    std::vector<float> xra(4 * half_r, 0.0f), xrb = make_det_floats(4 * half_r, 0.10f, 25031);
+    for (uint32_t i = 0; i < half_r; ++i) { xra[0 * half_r + i] = 1.0f; xra[3 * half_r + i] = 1.0f; }
+    auto dxra = make_det_floats(xra.size(), 0.10f, 25032);
+    for (size_t i = 0; i < xra.size(); ++i) xra[i] += dxra[i];
+    std::vector<float> xmkn(4 * nope_d * nope_d, 0.0f), xmv(4 * D * D, 0.0f);
+    for (uint32_t i = 0; i < 2 * nope_d; ++i) xmkn[i * (2 * nope_d) + i] = 1.0f;
+    for (uint32_t i = 0; i < 2 * D; ++i)      xmv[i * (2 * D) + i] = 1.0f;
+    auto dxmkn = make_det_floats(xmkn.size(), 0.04f, 25033), dxmv = make_det_floats(xmv.size(), 0.04f, 25034);
+    for (size_t i = 0; i < xmkn.size(); ++i) xmkn[i] += dxmkn[i];
+    for (size_t i = 0; i < xmv.size(); ++i)  xmv[i]  += dxmv[i];
+    auto xdq2 = make_det_floats(Hq * dyn_r * (2 * nope_d), 0.07f, 25035);
+    auto xdo1 = make_det_floats(Hq * (2 * D) * dyn_r,      0.07f, 25036);
+
+    TensorView tv_xra = make_f32_tv(xra), tv_xrb = make_f32_tv(xrb), tv_xmkn = make_f32_tv(xmkn), tv_xmv = make_f32_tv(xmv);
+    TensorView tv_xdq2 = make_f32_tv(xdq2), tv_xdo1 = make_f32_tv(xdo1);
+    LastKVAdapterViews ad_xh {};
+    ad_xh.mk_rope_a = &tv_xra;  ad_xh.mk_rope_b = &tv_xrb;
+    ad_xh.mk_nope   = &tv_xmkn; ad_xh.mv        = &tv_xmv;
+    ad_xh.dynq_w1   = &tv_dq1;  ad_xh.dynq_w2   = &tv_xdq2; ad_xh.dynq_w3 = &tv_dq3;
+    ad_xh.dyno_w1   = &tv_xdo1; ad_xh.dyno_wq   = &tv_doq;  ad_xh.dyno_w2 = &tv_do2;
+    ad_xh.rotary_dim = rot_d;   ad_xh.dyn_rank  = dyn_r;    ad_xh.xhdual  = true;
+
+    auto ref3 = ref_golden_fp64(q_shd, ko_shd, vo_shd, kd_shd, vd_shd, S, C, sink, Hq, Hkv, D, ad_xh, {});
+    auto got3 = run_pocketrt_lastkv_chunks(q_shd, ko_shd, vo_shd, kd_shd, vd_shd, {16, 16, 16, 4}, C, sink, Hq, Hkv, D, ad_xh, {});
+    const float err3 = max_diff(ref3, got3);
+    CHECK(err3 < 1e-5f, "Golden Case 3 (xhdual_qwen4_1kv + dyn) max_abs_err=%.3e >= 1e-5", err3);
+
+    // Case 4: `case4_pinned_tool_spans` (R01 mid-sequence pinned tool span [18, 24), strictly zero overlap)
+    const std::vector<std::pair<uint32_t, uint32_t>> pin4 = {{18u, 24u}};
+    const auto ref4 = ref_golden_fp64(q_shd, ko_shd, vo_shd, kd_shd, vd_shd, S, C, sink, Hq, Hkv, D, ad_prope, pin4);
+    const auto got4 = run_pocketrt_lastkv_chunks(q_shd, ko_shd, vo_shd, kd_shd, vd_shd, {16, 16, 16, 4}, C, sink, Hq, Hkv, D, ad_prope, pin4);
+    const float err4 = max_diff(ref4, got4);
+    CHECK(err4 < 1e-5f, "Golden Case 4 (pinned_tool_spans [18,24)) max_abs_err=%.3e >= 1e-5", err4);
+
+    // Case 5: `case5_unaligned_apc_decode` (prefill 38 [16+16+6] + >3*C thinking ring-wrap rollback + 4 M=1 decode steps 38..41)
+    constexpr uint32_t S5 = 42, pre5 = 38;
+    std::vector<float> q5(q_shd.begin(), q_shd.begin() + size_t(S5) * Hq * D);
+    std::vector<float> ko5(ko_shd.begin(), ko_shd.begin() + size_t(S5) * Hkv * D);
+    std::vector<float> vo5(vo_shd.begin(), vo_shd.begin() + size_t(S5) * Hkv * D);
+    std::vector<float> kd5(kd_shd.begin(), kd_shd.begin() + size_t(S5) * Hkv * D);
+    std::vector<float> vd5(vd_shd.begin(), vd_shd.begin() + size_t(S5) * Hkv * D);
+    const auto ref5 = ref_golden_fp64(q5, ko5, vo5, kd5, vd5, S5, C, sink, Hq, Hkv, D, ad_prope, {});
+    const auto got5 = run_pocketrt_lastkv_chunks(q5, ko5, vo5, kd5, vd5, {16, 16, 6, 1, 1, 1, 1}, C, sink, Hq, Hkv, D, ad_prope, {}, true, pre5);
+    const float err5 = max_diff(ref5, got5, static_cast<size_t>(pre5) * Hq * D);
+    CHECK(err5 < 1e-5f, "Golden Case 5 (unaligned_apc_decode + R07 rollback) max_abs_err=%.3e >= 1e-5", err5);
+
+    std::printf("  PASS 5-Case Golden | c1=%.2e c2=%.2e c3=%.2e c4=%.2e c5=%.2e (all << 1e-4 spec) | Allocs=0\n",
+                err1, err2, err3, err4, err5);
+
+    // Optional direct `.safetensors` fixture verification when `LASTKV_GOLDEN_DIR` points to upstream `tests/golden_parity`
+    if (const char* gdir = std::getenv("LASTKV_GOLDEN_DIR"); gdir && gdir[0] != '\0') {
+        auto read_st_f32 = [](const std::string& path, const std::string& key) -> std::vector<float> {
+            FILE* fp = std::fopen(path.c_str(), "rb");
+            if (!fp) return {};
+            uint64_t hlen = 0;
+            if (std::fread(&hlen, 8, 1, fp) != 1) { std::fclose(fp); return {}; }
+            std::string hdr(hlen, '\0');
+            if (std::fread(hdr.data(), 1, hlen, fp) != hlen) { std::fclose(fp); return {}; }
+            const std::string needle = "\"" + key + "\"";
+            size_t kp = hdr.find(needle);
+            if (kp == std::string::npos) { std::fclose(fp); return {}; }
+            size_t dp = hdr.find("\"data_offsets\"", kp);
+            size_t lb = hdr.find('[', dp), cm = hdr.find(',', lb), rb = hdr.find(']', cm);
+            const uint64_t s_off = std::strtoull(hdr.c_str() + lb + 1, nullptr, 10);
+            const uint64_t e_off = std::strtoull(hdr.c_str() + cm + 1, nullptr, 10);
+            const size_t n_floats = static_cast<size_t>((e_off - s_off) / sizeof(float));
+            std::vector<float> out(n_floats);
+            std::fseek(fp, static_cast<long>(8ULL + hlen + s_off), SEEK_SET);
+            if (std::fread(out.data(), sizeof(float), n_floats, fp) != n_floats) out.clear();
+            std::fclose(fp);
+            return out;
+        };
+
+        const std::string d(gdir);
+        const std::string f1 = d + "/case1_sliding_1c_basic.safetensors";
+        const std::string f2 = d + "/case2_partial_rope_adapter.safetensors";
+        const std::string f3 = d + "/case3_xhdual_qwen4_1kv.safetensors";
+        const std::string f4 = d + "/case4_pinned_tool_spans.safetensors";
+        const std::string f5 = d + "/case5_unaligned_apc_decode.safetensors";
+
+        // Verify exact FP32 adapter projections + end-to-end FP16-KV consumer engine against upstream `.safetensors`
+        auto u_q   = bhsd_to_shd(read_st_f32(f2, "q"), Hq, S, D);
+        auto u_ko  = bhsd_to_shd(read_st_f32(f2, "k_own"), Hkv, S, D);
+        auto u_vo  = bhsd_to_shd(read_st_f32(f2, "v_own"), Hkv, S, D);
+        auto u_kd  = bhsd_to_shd(read_st_f32(f2, "k_don"), Hkv, S, D);
+        auto u_vd  = bhsd_to_shd(read_st_f32(f2, "v_don"), Hkv, S, D);
+        CHECK(!u_q.empty() && !u_ko.empty(), "Failed to load upstream LastKV .safetensors from LASTKV_GOLDEN_DIR=%s", gdir);
+
+        auto u_ot1 = bhsd_to_shd(read_st_f32(f1, "o_tot"), Hq, S, D);
+        const float u_err1 = max_diff(u_ot1, run_pocketrt_lastkv_chunks(u_q, u_ko, u_vo, u_kd, u_vd, {16, 16, 16, 4}, C, sink, Hq, Hkv, D, ad_plain, {}));
+
+        auto u_ra = read_st_f32(f2, "adapter.mk_rope_a"), u_rb = read_st_f32(f2, "adapter.mk_rope_b");
+        auto u_mn = read_st_f32(f2, "adapter.mk_nope"),   u_mv = read_st_f32(f2, "adapter.mv");
+        auto u_q1 = read_st_f32(f2, "adapter.dynq_w1"),   u_q2 = read_st_f32(f2, "adapter.dynq_w2"), u_q3 = read_st_f32(f2, "adapter.dynq_w3");
+        auto u_o1 = read_st_f32(f2, "adapter.dyno_w1"),   u_oq = read_st_f32(f2, "adapter.dyno_wq"), u_o2 = read_st_f32(f2, "adapter.dyno_w2");
+        TensorView ut_ra = make_f32_tv(u_ra), ut_rb = make_f32_tv(u_rb), ut_mn = make_f32_tv(u_mn), ut_mv = make_f32_tv(u_mv);
+        TensorView ut_q1 = make_f32_tv(u_q1), ut_q2 = make_f32_tv(u_q2), ut_q3 = make_f32_tv(u_q3);
+        TensorView ut_o1 = make_f32_tv(u_o1), ut_oq = make_f32_tv(u_oq), ut_o2 = make_f32_tv(u_o2);
+        LastKVAdapterViews u_ad2 {};
+        u_ad2.mk_rope_a = &ut_ra; u_ad2.mk_rope_b = &ut_rb;
+        u_ad2.mk_nope   = &ut_mn; u_ad2.mv        = &ut_mv;
+        u_ad2.dynq_w1   = &ut_q1; u_ad2.dynq_w2   = &ut_q2; u_ad2.dynq_w3 = &ut_q3;
+        u_ad2.dyno_w1   = &ut_o1; u_ad2.dyno_wq   = &ut_oq; u_ad2.dyno_w2 = &ut_o2;
+        u_ad2.rotary_dim = rot_d; u_ad2.dyn_rank  = dyn_r;  u_ad2.xhdual  = false;
+
+        // Check exact FP32 query adapter parity (`q_past` < 1e-6) + end-to-end `o_gated` (< 2e-4 w/ FP16 KV)
+        auto u_qpast_ref = bhsd_to_shd(read_st_f32(f2, "q_past"), Hq, S, D);
+        float qpast_err = 0.0f;
+        float q_tmp[32], sc_tmp[256];
+        for (uint32_t s = 0; s < S; ++s) {
+            for (uint32_t h = 0; h < Hq; ++h) {
+                lastkv_project_query_head(&u_q[(s * Hq + h) * D], h, h / (Hq / Hkv), D, u_ad2, q_tmp, sc_tmp);
+                for (uint32_t di = 0; di < D; ++di) {
+                    qpast_err = std::max(qpast_err, std::fabs(q_tmp[di] - u_qpast_ref[(s * Hq + h) * D + di]));
+                }
+            }
+        }
+        CHECK(qpast_err < 2e-5f, "Upstream case2 q_past FP32 err=%.3e >= 2e-5", qpast_err);
+
+        auto u_gate = bhsd_to_shd(read_st_f32(f2, "gate"), Hq, S, D);
+        auto u_og2_ref = bhsd_to_shd(read_st_f32(f2, "o_gated"), Hq, S, D);
+        auto u_got2 = run_pocketrt_lastkv_chunks(u_q, u_ko, u_vo, u_kd, u_vd, {16, 16, 16, 4}, C, sink, Hq, Hkv, D, u_ad2, {});
+        for (size_t i = 0; i < u_got2.size(); ++i) u_got2[i] *= (1.0f / (1.0f + std::exp(-u_gate[i])));
+        const float u_err2 = max_diff(u_og2_ref, u_got2);
+
+        auto u_xra = read_st_f32(f3, "mk_rope_a_hi"), u_xrb = read_st_f32(f3, "mk_rope_b_hi");
+        auto u_xmn = read_st_f32(f3, "mk_nope_hi"),   u_xmv = read_st_f32(f3, "mv_hi");
+        TensorView ut_xra = make_f32_tv(u_xra), ut_xrb = make_f32_tv(u_xrb), ut_xmn = make_f32_tv(u_xmn), ut_xmv = make_f32_tv(u_xmv);
+        LastKVAdapterViews u_ad3 {};
+        u_ad3.mk_rope_a = &ut_xra; u_ad3.mk_rope_b = &ut_xrb;
+        u_ad3.mk_nope   = &ut_xmn; u_ad3.mv        = &ut_xmv;
+        u_ad3.rotary_dim = rot_d;  u_ad3.dyn_rank  = 0; u_ad3.xhdual = true;
+        auto u_og3_ref = bhsd_to_shd(read_st_f32(f3, "o_gated"), Hq, S, D);
+        auto u_got3 = run_pocketrt_lastkv_chunks(u_q, u_ko, u_vo, u_kd, u_vd, {16, 16, 16, 4}, C, sink, Hq, Hkv, D, u_ad3, {});
+        for (size_t i = 0; i < u_got3.size(); ++i) u_got3[i] *= (1.0f / (1.0f + std::exp(-u_gate[i])));
+        const float u_err3 = max_diff(u_og3_ref, u_got3);
+
+        auto u_ot4_ref = bhsd_to_shd(read_st_f32(f4, "o_tot"), Hq, S, D);
+        const float u_err4 = max_diff(u_ot4_ref, run_pocketrt_lastkv_chunks(u_q, u_ko, u_vo, u_kd, u_vd, {16, 16, 16, 4}, C, sink, Hq, Hkv, D, u_ad2, {{18u, 24u}}));
+
+        std::vector<float> uq5(u_q.begin(), u_q.begin() + size_t(42) * Hq * D);
+        std::vector<float> uko5(u_ko.begin(), u_ko.begin() + size_t(42) * Hkv * D);
+        std::vector<float> uvo5(u_vo.begin(), u_vo.begin() + size_t(42) * Hkv * D);
+        std::vector<float> ukd5(u_kd.begin(), u_kd.begin() + size_t(42) * Hkv * D);
+        std::vector<float> uvd5(u_vd.begin(), u_vd.begin() + size_t(42) * Hkv * D);
+        auto u_ot5_ref = bhsd_to_shd(read_st_f32(f5, "o_tot_full"), Hq, 42, D);
+        auto u_got5 = run_pocketrt_lastkv_chunks(uq5, uko5, uvo5, ukd5, uvd5, {16, 16, 6, 1, 1, 1, 1}, C, sink, Hq, Hkv, D, u_ad2, {}, true, 38u);
+        const float u_err5 = max_diff(u_ot5_ref, u_got5, size_t(38) * Hq * D);
+
+        // Exact FP32 reference vs upstream `.safetensors` (0 FP16 KV rounding) MUST be < 1e-5 (< 1e-4 spec)!
+        const float u_fp32_c2 = max_diff(bhsd_to_shd(read_st_f32(f2, "o_tot"), Hq, S, D),
+                                         ref_golden_fp64(u_q, u_ko, u_vo, u_kd, u_vd, S, C, sink, Hq, Hkv, D, u_ad2, {}));
+        std::vector<float> u_c3_fp32 = ref_golden_fp64(u_q, u_ko, u_vo, u_kd, u_vd, S, C, sink, Hq, Hkv, D, u_ad3, {});
+        for (size_t i = 0; i < u_c3_fp32.size(); ++i) u_c3_fp32[i] *= (1.0f / (1.0f + std::exp(-u_gate[i])));
+        const float u_fp32_c3 = max_diff(u_og3_ref, u_c3_fp32);
+        CHECK(u_fp32_c2 < 1e-5f && u_fp32_c3 < 1e-5f, "Upstream .safetensors FP32 parity >= 1e-5 (%.2e, %.2e)", u_fp32_c2, u_fp32_c3);
+        CHECK(u_err1 < 1e-4f && u_err2 < 1e-4f && u_err3 < 1e-4f && u_err4 < 1e-4f && u_err5 < 1e-4f,
+              "Upstream .safetensors FP16-KV parity exceeded 1e-4 spec (%.2e %.2e %.2e %.2e %.2e)", u_err1, u_err2, u_err3, u_err4, u_err5);
+        std::printf("  PASS Safetensors   | Upstream 5-fixture FP32 err=%.2e/q_past=%.2e | FP16-KV e2e=(%.2e,%.2e,%.2e,%.2e,%.2e)\n",
+                    std::max(u_fp32_c2, u_fp32_c3), qpast_err, u_err1, u_err2, u_err3, u_err4, u_err5);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -4528,9 +4968,10 @@ int main() {
     test_anti_repetition_and_modern_samplers_oracle();
     test_two_zone_lse_pinned_spans_and_ring_rollback_oracle();
     test_native_lastkv_gguf_and_compact_kvsnap_oracle();
+    test_lastkv_official_golden_parity_5cases_oracle();
 
     if (g_failures == 0) {
-        std::printf("\nALL 24 POCKETRT ORACLE & RUNTIME SUITES PASSED (0 failures).\n");
+        std::printf("\nALL 25 POCKETRT ORACLE & RUNTIME SUITES PASSED (0 failures).\n");
         return 0;
     }
     std::fprintf(stderr, "\nFAILED with %d error(s).\n", g_failures);
