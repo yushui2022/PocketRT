@@ -286,6 +286,7 @@ def _find_library(explicit_path: Optional[Union[str, Path]] = None) -> Path:
         Path.cwd() / "build-host" / lib_name,
         Path.cwd() / "build" / lib_name,
         repo_root / "build-host" / lib_name,
+        repo_root / "build-apple" / "macos-arm64" / lib_name,
         repo_root / "build" / lib_name,
         repo_root / "build-rel" / lib_name,
         repo_root / "build-cmake" / lib_name,
@@ -366,6 +367,17 @@ def _bind_cdll(lib_path: Optional[Union[str, Path]] = None) -> ctypes.CDLL:
 
     lib.prt_session_pin_system_prefix.argtypes = [c_void_p, c_char_p]
     lib.prt_session_pin_system_prefix.restype = c_int
+
+    lib.prt_session_compact_context.argtypes = [
+        c_void_p,
+        c_char_p,
+        c_uint32,
+        c_void_p,
+        c_size_t,
+        POINTER(c_size_t),
+        POINTER(_CPerfMetrics),
+    ]
+    lib.prt_session_compact_context.restype = c_int
 
     lib.prt_session_save_kv_snapshot.argtypes = [c_void_p, c_char_p]
     lib.prt_session_save_kv_snapshot.restype = c_int
@@ -610,6 +622,31 @@ class PocketEngine:
 
     def pin_system_prefix(self, system_prompt: str) -> None:
         self._check(self._lib.prt_session_pin_system_prefix(self._session, system_prompt.encode("utf-8")))
+
+    def compact_context(
+        self,
+        instruction: Optional[str] = None,
+        *,
+        max_summary_tokens: int = 128,
+    ) -> Tuple[str, PocketPerfMetrics]:
+        """Summarize active KV history, reset to pinned prefix + compacted memory, and madvise-reclaim unused KV pages."""
+        self._lib.prt_session_clear_cancel(self._session)
+        inst_bytes = instruction.encode("utf-8") if instruction else None
+        cap = max(16384, int(max_summary_tokens) * 16)
+        out_buf = ctypes.create_string_buffer(cap)
+        out_len = c_size_t(0)
+        metrics = _CPerfMetrics()
+        st = self._lib.prt_session_compact_context(
+            self._session,
+            inst_bytes,
+            int(max_summary_tokens),
+            out_buf,
+            len(out_buf),
+            byref(out_len),
+            byref(metrics),
+        )
+        self._check(st)
+        return out_buf.value.decode("utf-8", "replace"), PocketPerfMetrics._from_c(metrics)
 
     def save_kv_snapshot(self, path: Union[str, Path]) -> None:
         self._check(self._lib.prt_session_save_kv_snapshot(self._session, str(path).encode("utf-8")))

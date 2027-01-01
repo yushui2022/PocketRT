@@ -1,5 +1,6 @@
 plugins {
     id("com.android.library")
+    id("maven-publish")
     kotlin("android")
     kotlin("plugin.serialization") version "2.0.21"
 }
@@ -51,6 +52,36 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    publishing {
+        singleVariant("release") {
+            withSourcesJar()
+        }
+    }
+}
+
+afterEvaluate {
+    publishing {
+        publications {
+            create<MavenPublication>("release") {
+                groupId = providers.gradleProperty("GROUP").orElse("com.github.yushui2022").get()
+                artifactId = providers.gradleProperty("POM_ARTIFACT_ID").orElse("pocketrt-android").get()
+                version = providers.gradleProperty("VERSION_NAME").orElse("0.2.0").get()
+                from(components["release"])
+                pom {
+                    name.set("PocketRT Android SDK")
+                    description.set("Lightweight C++20 multimodal, RAG embedding & structured-JSON inference runtime for Android (Vulkan + Arm64 DotProd/BFMMLA + QNN HTP)")
+                    url.set("https://github.com/yushui2022/PocketRT")
+                    licenses {
+                        license {
+                            name.set("MIT License")
+                            url.set("https://opensource.org/licenses/MIT")
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

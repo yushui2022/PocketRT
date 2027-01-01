@@ -165,6 +165,12 @@ internal object PocketNative {
     ): String?
     @JvmStatic external fun nativeTrimUnusedKv(sessionHandle: Long)
     @JvmStatic external fun nativePinSystemPrefix(sessionHandle: Long, systemPrompt: String): Boolean
+    @JvmStatic external fun nativeCompactContext(
+        sessionHandle: Long,
+        instruction: String?,
+        maxSummaryTokens: Int,
+        outMetrics: DoubleArray
+    ): String?
     @JvmStatic external fun nativeSaveKvSnapshot(sessionHandle: Long, path: String): Boolean
     @JvmStatic external fun nativeLoadKvSnapshot(sessionHandle: Long, path: String): Boolean
     @JvmStatic external fun nativeGetMemoryStats(engineHandle: Long): LongArray
@@ -383,6 +389,26 @@ class PocketEngine(
             if (!closed.get() && sessionHandle != 0L) {
                 PocketNative.nativeResetSession(sessionHandle, keepPinnedPrefix)
             }
+        }
+    }
+
+    /**
+     * Rolling context compaction for long multi-turn sessions: summarizes the active resident KV
+     * context incrementally, rewinds while preserving any pinned system prefix, re-seeds the
+     * compacted memory block, and reclaims unused physical KV RAM pages via OS `madvise`.
+     */
+    suspend fun compactContext(
+        instruction: String? = null,
+        maxSummaryTokens: Int = 128
+    ): Pair<String, PocketPerfMetrics> = withContext(Dispatchers.Default) {
+        callMutex.withLock {
+            check(!closed.get() && sessionHandle != 0L) { "PocketEngine is closed" }
+            PocketNative.nativeClearCancelSession(sessionHandle)
+            val rawMetrics = DoubleArray(13)
+            val summary = PocketNative.nativeCompactContext(
+                sessionHandle, instruction, maxSummaryTokens, rawMetrics
+            ) ?: error("PocketRT nativeCompactContext failed")
+            summary to parseMetrics(rawMetrics)
         }
     }
 

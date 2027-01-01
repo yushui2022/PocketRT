@@ -549,6 +549,127 @@ static prt_status_t copy_output_string(
     return PRT_OK;
 }
 
+static void strip_leading_bos_markers(std::string& s) {
+    static constexpr const char* kMarkers[] = {
+        "<|begin_of_text|>",
+        "<\xEF\xBD\x9C" "begin\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>",
+    };
+    for (const char* mk : kMarkers) {
+        const size_t len = std::strlen(mk);
+        if (s.size() >= len && s.compare(0, len, mk) == 0) {
+            s.erase(0, len);
+        }
+    }
+}
+
+static std::string clean_summary_output(const std::string& raw) {
+    std::string s = raw;
+    const size_t think_open = s.find("<think>");
+    if (think_open != std::string::npos) {
+        const size_t think_close = s.find("</think>", think_open + 7);
+        if (think_close != std::string::npos) {
+            s.erase(think_open, (think_close + 8) - think_open);
+        }
+    }
+    size_t a = 0;
+    while (a < s.size() && (s[a] == ' ' || s[a] == '\n' || s[a] == '\r' || s[a] == '\t')) ++a;
+    size_t b = s.size();
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\n' || s[b - 1] == '\r' || s[b - 1] == '\t')) --b;
+    return s.substr(a, b - a);
+}
+
+prt_status_t prt_session_compact_context(
+    prt_session_t* session,
+    const char* summary_instruction_utf8,
+    uint32_t max_summary_tokens,
+    char* out_summary_buf,
+    size_t out_summary_cap,
+    size_t* out_summary_len,
+    prt_perf_metrics_t* out_metrics
+) {
+    if (!session || !session->impl) return PRT_ERR_INVALID_ARGUMENT;
+
+    prt_perf_metrics_t m {};
+    const uint32_t pre_toks = session->impl->kv_cache().current_len();
+    const uint32_t pinned_toks = session->impl->kv_cache().pinned_len();
+    if (pre_toks == 0 || pre_toks <= pinned_toks) {
+        if (out_metrics) *out_metrics = m;
+        return copy_output_string("", out_summary_buf, out_summary_cap, out_summary_len);
+    }
+
+    const uint32_t max_seq = session->impl->kv_cache().max_seq_len();
+    uint32_t max_sum = max_summary_tokens > 0 ? max_summary_tokens : 128u;
+    if (max_seq > 96u && max_sum > max_seq / 3u) {
+        max_sum = std::max(16u, max_seq / 3u);
+    }
+
+    const char* inst = (summary_instruction_utf8 && summary_instruction_utf8[0] != '\0')
+        ? summary_instruction_utf8
+        : "Summarize key facts, entities, numbers, and decisions from our conversation above concisely.";
+    prt_chat_message_t req_msg{"user", inst};
+    std::string turn_prompt;
+    prt_status_t fst = pocketrt::format_chat_messages_str(
+        &session->impl->engine(),
+        PRT_CHAT_TEMPLATE_AUTO,
+        &req_msg,
+        1,
+        /*add_gen_prompt=*/true,
+        /*enable_thinking=*/false,
+        turn_prompt
+    );
+    if (fst != PRT_OK) return fst;
+    strip_leading_bos_markers(turn_prompt);
+    turn_prompt.insert(0, "\n");
+
+    const uint32_t est_prompt_toks = static_cast<uint32_t>(
+        session->impl->engine().tokenizer().encode(turn_prompt, false).size()
+    );
+    session->impl->ensure_compaction_headroom(est_prompt_toks + max_sum + 8u);
+
+    prt_generation_options_t opts = prt_default_generation_options();
+    opts.max_new_tokens = max_sum;
+    opts.temperature = 0.0f;
+    opts.enable_speculative_decode = false;
+    opts.continue_conversation = true;
+
+    std::string raw_summary;
+    prt_status_t gst = session->impl->generate(
+        turn_prompt.c_str(), nullptr, opts, false, nullptr, nullptr, raw_summary, m
+    );
+    if (out_metrics) *out_metrics = m;
+    if (gst != PRT_OK) return gst;
+
+    std::string summary = clean_summary_output(raw_summary);
+    if (summary.empty()) summary = "(Compacted session)";
+
+    session->impl->reset(/*keep_pinned_prefix=*/true);
+
+    prt_chat_message_t mem_msgs[2] = {
+        {"user", "Memory:"},
+        {"assistant", summary.c_str()}
+    };
+    std::string seed_text;
+    prt_status_t sst = pocketrt::format_chat_messages_str(
+        &session->impl->engine(),
+        PRT_CHAT_TEMPLATE_AUTO,
+        mem_msgs,
+        2,
+        /*add_gen_prompt=*/false,
+        /*enable_thinking=*/false,
+        seed_text
+    );
+    if (sst != PRT_OK) return sst;
+    if (pinned_toks > 0) {
+        strip_leading_bos_markers(seed_text);
+    }
+
+    prt_status_t pst = session->impl->prefill_context_suffix(seed_text.c_str());
+    if (pst != PRT_OK) return pst;
+
+    session->impl->trim_unused_kv();
+    return copy_output_string(summary, out_summary_buf, out_summary_cap, out_summary_len);
+}
+
 prt_status_t prt_format_chat_prompt(
     const prt_engine_t* optional_engine,
     prt_chat_template_t tmpl,

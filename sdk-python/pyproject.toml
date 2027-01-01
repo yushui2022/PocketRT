@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=61", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pocketrt"
+version = "0.2.0"
+description = "Zero-dependency Python ctypes SDK for PocketRT (lightweight C++20 multimodal, RAG embedding & structured-JSON inference runtime)"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+authors = [
+    { name = "PocketRT Contributors" },
+]
+keywords = ["llm", "vlm", "gguf", "on-device", "multimodal", "edge-ai", "embeddings", "json-schema"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: C++",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/yushui2022/PocketRT"
+Repository = "https://github.com/yushui2022/PocketRT"
+
+[tool.setuptools]
+py-modules = ["pocketrt"]

@@ -1,0 +1,5 @@
+jdk:
+  - openjdk17
+
+install:
+  - ./scripts/build_android_aar.sh

@@ -3236,7 +3236,7 @@ extern "C" PRT_API void prt_qnn_plugin_shutdown(void) {
 namespace {
 
 void test_qnn_htp_bridge_and_hyperos_guard_oracle() {
-    std::printf("\n[Suite 20/20] Qualcomm QNN HTP Bridge, HyperOS NPU Budget Guard & DSP Circuit Breaker...\n");
+    std::printf("\n[Suite 20/21] Qualcomm QNN HTP Bridge, HyperOS NPU Budget Guard & DSP Circuit Breaker...\n");
 
     register_qnn_htp_inproc_callbacks_for_test(&prt_qnn_plugin_init, &prt_qnn_plugin_encode, &prt_qnn_plugin_shutdown);
 
@@ -3334,6 +3334,121 @@ void test_qnn_htp_bridge_and_hyperos_guard_oracle() {
     ::unlink(huge_bin.c_str());
 }
 
+void test_rolling_context_compaction_oracle() {
+    std::printf("\n[Suite 21/21] Rolling Context Compaction, Pinned Prefix Preservation & KV Reclamation...\n");
+
+    const std::string gguf_path = get_tmp_path("pocketrt_suite21_compact.gguf");
+    CHECK(build_test_multimodal_gguf(gguf_path, "qwen3", 128, 256, 2, 32), "Suite 21 GGUF build failed");
+
+    struct CompactOut {
+        uint32_t pinned = 0;
+        uint32_t pre_toks = 0;
+        uint32_t post_toks = 0;
+        std::string summary;
+        std::string followup;
+    };
+
+    auto run_compaction = [&](prt_backend_type_t bt) -> CompactOut {
+        DecodeAllocationTracker::reset_violations();
+        prt_engine_config_t cfg = prt_default_engine_config();
+        cfg.backend = bt;
+        cfg.max_context_tokens = 1024;
+        prt_engine_t* e = nullptr;
+        prt_session_t* s = nullptr;
+        CHECK(prt_engine_create(gguf_path.c_str(), &cfg, &e) == PRT_OK, "Suite 21 engine create failed");
+        CHECK(prt_session_create(e, &s) == PRT_OK, "Suite 21 session create failed");
+        CompactOut out;
+        if (!e || !s) {
+            prt_session_destroy(s);
+            prt_engine_destroy(e);
+            return out;
+        }
+
+        // 0. Empty session compaction is a clean no-op
+        char empty_buf[64] = {'x'};
+        size_t empty_len = 99;
+        CHECK(prt_session_compact_context(s, nullptr, 16, empty_buf, sizeof(empty_buf), &empty_len, nullptr) == PRT_OK,
+              "Empty compaction must succeed");
+        CHECK(empty_len == 0 && empty_buf[0] == '\0', "Empty compaction must emit 0-byte summary");
+
+        // 1. Pin a system prefix and run several long turns to expand active KV tokens
+        CHECK(prt_session_pin_system_prefix(s, "<|im_start|>system\nYou are an offline expense assistant.<|im_end|>\n") == PRT_OK,
+              "Suite 21 pin_system_prefix failed");
+        out.pinned = prt_session_current_context_tokens(s);
+        CHECK(out.pinned > 0, "Expected pinned system prefix > 0 tokens");
+
+        prt_generation_options_t opts = prt_default_generation_options();
+        opts.max_new_tokens = 16;
+        opts.temperature = 0.0f;
+        opts.enable_speculative_decode = false;
+        opts.continue_conversation = true;
+
+        const char* turns[] = {
+            "<|im_start|>user\nExpense 1: Flight ticket Shanghai to Shenzhen 1280 CNY on Monday morning.<|im_end|>\n<|im_start|>assistant\n",
+            "<|im_start|>user\nExpense 2: Hotel stay near Nanshan Science Park 640 CNY for two nights.<|im_end|>\n<|im_start|>assistant\n",
+            "<|im_start|>user\nExpense 3: Team dinner receipt 385 CNY paid by corporate card.<|im_end|>\n<|im_start|>assistant\n",
+            "<|im_start|>user\nExpense 4: High-speed rail return ticket 520 CNY with invoice PDF.<|im_end|>\n<|im_start|>assistant\n",
+        };
+        for (const char* t : turns) {
+            char rbuf[256] = {};
+            size_t rlen = 0;
+            CHECK(prt_session_generate(s, t, nullptr, &opts, nullptr, nullptr, rbuf, sizeof(rbuf), &rlen, nullptr) == PRT_OK,
+                  "Suite 21 turn generate failed");
+        }
+        out.pre_toks = prt_session_current_context_tokens(s);
+        CHECK(out.pre_toks > out.pinned + 80u, "Expected expanded pre-compaction KV tokens, got %u", out.pre_toks);
+
+        // 2. Compact context down to <= 12 summary tokens + wrapper while preserving pinned system prefix!
+        char sum_buf[512] = {};
+        size_t sum_len = 0;
+        prt_perf_metrics_t cm {};
+        CHECK(prt_session_compact_context(s, "Summarize all 4 expenses briefly.", 12,
+                                          sum_buf, sizeof(sum_buf), &sum_len, &cm) == PRT_OK,
+              "Suite 21 prt_session_compact_context failed");
+        out.summary.assign(sum_buf, sum_len);
+        out.post_toks = prt_session_current_context_tokens(s);
+        CHECK(!out.summary.empty(), "Compacted summary must be non-empty");
+        CHECK(out.post_toks > out.pinned && out.post_toks < out.pre_toks,
+              "Expected pinned (%u) < post_toks (%u) < pre_toks (%u)", out.pinned, out.post_toks, out.pre_toks);
+
+        // 3. Seamless continuation turn after compaction
+        char fbuf[256] = {};
+        size_t flen = 0;
+        CHECK(prt_session_generate(s, "\n<|im_start|>user\nWhat is the total?<|im_end|>\n<|im_start|>assistant\n",
+                                   nullptr, &opts, nullptr, nullptr, fbuf, sizeof(fbuf), &flen, nullptr) == PRT_OK,
+              "Suite 21 post-compaction continuation failed");
+        out.followup.assign(fbuf, flen);
+
+        prt_memory_stats_t ms {};
+        prt_engine_get_memory_stats(e, &ms);
+        CHECK(ms.decode_heap_alloc_count == 0, "Suite 21 decode allocs=%llu",
+              static_cast<unsigned long long>(ms.decode_heap_alloc_count));
+
+        prt_session_destroy(s);
+        prt_engine_destroy(e);
+        return out;
+    };
+
+    const CompactOut ref_out  = run_compaction(PRT_BACKEND_CPU_REF);
+    const CompactOut neon_out = run_compaction(PRT_BACKEND_KLEIDIAI_CPU);
+    CHECK(ref_out.post_toks == neon_out.post_toks, "Ref vs NEON post_toks mismatch (%u vs %u)",
+          ref_out.post_toks, neon_out.post_toks);
+    CHECK(ref_out.summary == neon_out.summary, "Ref vs NEON compacted summary mismatch");
+    CHECK(ref_out.followup == neon_out.followup, "Ref vs NEON post-compaction followup mismatch");
+#if defined(__APPLE__)
+    const CompactOut mtl_out = run_compaction(PRT_BACKEND_METAL);
+    CHECK(ref_out.post_toks == mtl_out.post_toks, "Ref vs Metal post_toks mismatch (%u vs %u)",
+          ref_out.post_toks, mtl_out.post_toks);
+    CHECK(ref_out.summary == mtl_out.summary, "Ref vs Metal compacted summary mismatch");
+    CHECK(ref_out.followup == mtl_out.followup, "Ref vs Metal post-compaction followup mismatch");
+#endif
+    std::printf("  PASS Context Compact: %u -> %u KV tok (-%.1f%%, pinned=%u) | Ref == NEON == Metal | Allocs=0\n",
+                ref_out.pre_toks, ref_out.post_toks,
+                100.0 * static_cast<double>(ref_out.pre_toks - ref_out.post_toks) / std::max(1u, ref_out.pre_toks),
+                ref_out.pinned);
+    ::unlink(gguf_path.c_str());
+}
+
 } // namespace
 
 int main() {
@@ -3358,9 +3473,10 @@ int main() {
     test_on_device_rag_embeddings_oracle();
     test_iq4_quants_and_multi_image_vlm_oracle();
     test_qnn_htp_bridge_and_hyperos_guard_oracle();
+    test_rolling_context_compaction_oracle();
 
     if (g_failures == 0) {
-        std::printf("\nALL 20 POCKETRT ORACLE & RUNTIME SUITES PASSED (0 failures).\n");
+        std::printf("\nALL 21 POCKETRT ORACLE & RUNTIME SUITES PASSED (0 failures).\n");
         return 0;
     }
     std::fprintf(stderr, "\nFAILED with %d error(s).\n", g_failures);
