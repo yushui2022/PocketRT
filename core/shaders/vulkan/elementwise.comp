@@ -4,6 +4,7 @@
 //   mode = 0: SwiGLU  -> out[i] = silu(in0[i]) * in1[i]
 //   mode = 1: GELU    -> out[i] = 0.5 * v * (1 + tanh(sqrt(2/pi) * (v + 0.044715 * v^3)))
 //   mode = 2: GELU_ERF-> out[i] = 0.5 * v * (1 + erf(v / sqrt(2))) (Abramowitz-Stegun 7.1.26)
+//   mode = 3: GeGLU   -> out[i] = gelu_tanh(in0[i]) * in1[i] (Gemma-2 / Gemma-3)
 
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
@@ -34,6 +35,9 @@ void main() {
     } else if (pc.mode == 1u) {
         float u = 0.7978845608 * (v + 0.044715 * v * v * v);
         out_data[i] = 0.5 * v * (1.0 + tanh(u));
+    } else if (pc.mode == 3u) {
+        float u = 0.7978845608 * (v + 0.044715 * v * v * v);
+        out_data[i] = (0.5 * v * (1.0 + tanh(u))) * in1[i];
     } else {
         out_data[i] = 0.5 * v * (1.0 + erf_approx(v * 0.7071067811865475));
     }

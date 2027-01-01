@@ -2816,6 +2816,12 @@ void test_universal_model_architectures_oracle() {
 #if defined(__APPLE__)
         const std::string mtl_out  = run_one(PRT_BACKEND_METAL);
         CHECK(mtl_out == ref_out, "%s Metal vs Ref diverged: [%s] vs [%s]", tag, mtl_out.c_str(), ref_out.c_str());
+#else
+        prt_capabilities_t vk_caps {};
+        if (prt_probe_capabilities(&vk_caps) == PRT_OK && vk_caps.has_vulkan_compute) {
+            const std::string vk_out = run_one(PRT_BACKEND_VULKAN);
+            CHECK(vk_out == ref_out, "%s Vulkan vs Ref diverged: [%s] vs [%s]", tag, vk_out.c_str(), ref_out.c_str());
+        }
 #endif
         std::printf("  PASS %-20s : Family=%d | Tmpl=%d | Temp=%.1f | Ref==NEON==Metal (%zu B) | Allocs=0\n",
                     tag, int(expect_fam), int(expect_tmpl), temp, ref_out.size());

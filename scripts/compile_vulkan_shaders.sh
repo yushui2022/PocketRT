@@ -35,6 +35,7 @@ SHADERS=(
   q4_k_gemm_sg:vulkan1.1
   q6_k_matmul:vulkan1.0
   q6_k_matmul_fp16:vulkan1.1
+  iq4_nl_matmul:vulkan1.0
   quantize_x_q8:vulkan1.0
   f32_matmul:vulkan1.0
   rmsnorm:vulkan1.0

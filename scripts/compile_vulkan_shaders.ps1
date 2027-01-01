@@ -41,6 +41,7 @@ $Shaders = @(
     @{ Name = 'q4_k_gemm_sg';       File = 'q4_k_gemm_sg.comp';       Target = 'vulkan1.1' },
     @{ Name = 'q6_k_matmul';        File = 'q6_k_matmul.comp';        Target = 'vulkan1.0' },
     @{ Name = 'q6_k_matmul_fp16';   File = 'q6_k_matmul_fp16.comp';   Target = 'vulkan1.1' },
+    @{ Name = 'iq4_nl_matmul';      File = 'iq4_nl_matmul.comp';      Target = 'vulkan1.0' },
     @{ Name = 'quantize_x_q8';      File = 'quantize_x_q8.comp';      Target = 'vulkan1.0' },
     @{ Name = 'f32_matmul';         File = 'f32_matmul.comp';         Target = 'vulkan1.0' },
     @{ Name = 'rmsnorm';            File = 'rmsnorm.comp';            Target = 'vulkan1.0' },
