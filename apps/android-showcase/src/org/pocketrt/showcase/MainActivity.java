@@ -8,11 +8,13 @@ import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
+import android.graphics.pdf.PdfRenderer;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.ParcelFileDescriptor;
 import android.os.PowerManager;
 import android.provider.OpenableColumns;
 import android.util.TypedValue;
@@ -69,6 +71,7 @@ public final class MainActivity extends Activity {
     private static final int REQ_PICK_IMAGE      = 1001;
     private static final int REQ_PICK_GGUF       = 1002;
     private static final int REQ_PICK_CHAT_IMAGE = 1003;
+    private static final int REQ_PICK_PDF        = 1004;
 
     private static final String[] SCHEMA_PRESET_NAMES = {"General", "Invoice", "Contact", "Custom"};
     private static final String[] SCHEMA_PRESETS = {
@@ -197,6 +200,8 @@ public final class MainActivity extends Activity {
     private int selectedModelIdx = 0;
     private int selectedBackendIdx = 0; // 0=Auto, 1=Vulkan, 2=NEON
     private Bitmap selectedBitmap = null;
+    private final List<Bitmap> selectedPdfPages = new ArrayList<>();
+    private String selectedPdfName = "";
 
     // Navigation & Profiler State
     private int activeTab = 0;   // 0=Chat, 1=Performance, 2=Extract
@@ -204,7 +209,7 @@ public final class MainActivity extends Activity {
     private int profPromptTier = 0; // 0=32t, 1=256t, 2=1024t
     private int profMaxTokensIdx = 1; // 0=32, 1=64, 2=128
     private int profPassesIdx = 0;    // 0=1x, 1=Soak 3x
-    private int profKvQuant = 0;      // 0=Auto, 1=Q8_0, 2=Q4_0, 3=Turbo3
+    private int profKvQuant = 0;      // 0=Auto, 1=Q8_0, 2=Q4_0, 3=Turbo3, 4=K8V3
     private int profMaxContextIdx = 0; // 0=Auto, 1=8K, 2=32K, 3=128K
     private boolean profSpecOn = true;
 
@@ -221,6 +226,28 @@ public final class MainActivity extends Activity {
             return String.format(Locale.US, "%.1fK", n / 1024.0);
         }
         return String.valueOf(n);
+    }
+
+    private static String chatTemplateLabel(int code) {
+        switch (code) {
+            case 2: return "Llama-3";
+            case 3: return "Gemma";
+            case 4: return "Phi-3";
+            case 5: return "Mistral";
+            case 6: return "DeepSeek-R1";
+            case 7: return "SmolVLM";
+            default: return "ChatML";
+        }
+    }
+
+    private String formatSingleUserPromptLocked(String userContent, boolean skipThink) {
+        String formatted = PocketNative.nativeFormatChatPrompt(
+                engineHandle, 0,
+                new String[]{"user"},
+                new String[]{userContent},
+                true, !skipThink);
+        if (formatted != null && !formatted.isEmpty()) return formatted;
+        return "<|im_start|>user\n" + userContent + "<|im_end|>\n<|im_start|>assistant\n";
     }
 
     private KernelRun lastKernelRun = null;
@@ -287,6 +314,7 @@ public final class MainActivity extends Activity {
     // Chat views
     private Button btnChatHistory;
     private TextView tvChatKvTag;
+    private TextView tvChatTemplateTag;
     private TextView tvChatApiTag;
     private Button btnNewChat;
     private ScrollView svChat;
@@ -311,6 +339,7 @@ public final class MainActivity extends Activity {
     private Button btnToggleSchemaEditor;
     private EditText etSchema;
     private Button btnPickImage;
+    private Button btnPickPdf;
     private Button btnClearImage;
     private Button btnExtract;
     private Button btnStopExtract;
@@ -705,7 +734,7 @@ public final class MainActivity extends Activity {
         cfgCard.addView(DesignSystem.divider(this));
         cfgCard.addView(DesignSystem.optionRow(this, "Passes", new String[]{"1×", "Soak 3×"}, profPassesIdx, i -> profPassesIdx = i));
         cfgCard.addView(DesignSystem.divider(this));
-        cfgCard.addView(DesignSystem.optionRow(this, "KV Quant", new String[]{"Auto", "Q8", "Q4", "T3"}, profKvQuant, i -> profKvQuant = i));
+        cfgCard.addView(DesignSystem.optionRow(this, "KV Quant", new String[]{"Auto", "Q8", "Q4", "T3", "K8V3"}, profKvQuant, i -> profKvQuant = i));
         cfgCard.addView(DesignSystem.divider(this));
         cfgCard.addView(DesignSystem.optionRow(this, "Context", new String[]{"Auto", "8K", "32K", "128K"}, profMaxContextIdx, i -> profMaxContextIdx = i));
         cfgCard.addView(DesignSystem.divider(this));
@@ -1442,8 +1471,7 @@ public final class MainActivity extends Activity {
                     ui.post(() -> btnRunBench.setText(String.format(Locale.US, "Sweep %d/%d (%s)...",
                             stepIdx, targets.size(), formatCtxLabel(tgt))));
 
-                    String prompt = "<|im_start|>user\n" + buildPromptForTokens(tgt)
-                            + "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+                    String prompt = formatSingleUserPromptLocked(buildPromptForTokens(tgt), true);
                     PocketNative.nativeResetSession(sessionHandle, false);
                     PocketNative.nativeClearCancelSession(sessionHandle);
                     String raw = PocketNative.nativeProfileModelJson(engineHandle, sessionHandle, prompt, 24, specOn);
@@ -1510,7 +1538,6 @@ public final class MainActivity extends Activity {
         final int maxToks = (profMaxTokensIdx == 0) ? 32 : ((profMaxTokensIdx == 1) ? 64 : 128);
         final int passes = (profPassesIdx == 1) ? 3 : 1;
         final boolean specOn = profSpecOn;
-        final String prompt = "<|im_start|>user\n" + buildPromptForTier(tier) + "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
 
         worker.execute(() -> {
             try {
@@ -1518,6 +1545,7 @@ public final class MainActivity extends Activity {
                     ui.post(() -> renderBenchError("Failed to load " + entry.label));
                     return;
                 }
+                final String prompt = formatSingleUserPromptLocked(buildPromptForTier(tier), true);
                 double firstPassTps = 0.0;
                 JSONObject lastJson = null;
                 List<Double> combinedSeries = new ArrayList<>();
@@ -1730,6 +1758,9 @@ public final class MainActivity extends Activity {
         tvChatKvTag = DesignSystem.tag(this, "KV 0", AppColors.ON_SURFACE_VARIANT, AppColors.SURFACE_HIGH);
         tvChatKvTag.setVisibility(View.GONE);
 
+        tvChatTemplateTag = DesignSystem.tag(this, "ChatML", AppColors.ON_SURFACE_VARIANT, AppColors.SURFACE_HIGH);
+        tvChatTemplateTag.setVisibility(View.GONE);
+
         tvChatApiTag = DesignSystem.tag(this, "Local API", AppColors.ON_SURFACE_VARIANT, AppColors.BG);
         tvChatApiTag.setOnClickListener(v -> openLocalApiDialog());
 
@@ -1740,6 +1771,9 @@ public final class MainActivity extends Activity {
         LinearLayout.LayoutParams lpKv = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lpKv.setMargins(dp(AppSpacing.S8), 0, 0, 0);
         strip.addView(tvChatKvTag, lpKv);
+        LinearLayout.LayoutParams lpTmpl = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lpTmpl.setMargins(dp(AppSpacing.S4), 0, 0, 0);
+        strip.addView(tvChatTemplateTag, lpTmpl);
         strip.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
         LinearLayout.LayoutParams lpApi = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lpApi.setMargins(0, 0, dp(AppSpacing.S4), 0);
@@ -2072,7 +2106,7 @@ public final class MainActivity extends Activity {
 
             @Override
             public LocalApiServer.CompletionResult runChatCompletion(
-                    String formattedPrompt, int maxTokens, float temperature, LocalApiServer.StreamSink streamSink
+                    String[] roles, String[] contents, int maxTokens, float temperature, LocalApiServer.StreamSink streamSink
             ) {
                 if (models.isEmpty()) {
                     return new LocalApiServer.CompletionResult("", 0, 0, 0, "No local GGUF model imported");
@@ -2091,6 +2125,11 @@ public final class MainActivity extends Activity {
                             if (!ensureEngineLoadedLocked(entry, be, kvQ)) {
                                 box[0] = new LocalApiServer.CompletionResult("", 0, 0, 0, "Failed to load model");
                             } else {
+                                String formattedPrompt = PocketNative.nativeFormatChatPrompt(
+                                        engineHandle, 0, roles, contents, true, !chatSkipThink);
+                                if (formattedPrompt == null || formattedPrompt.isEmpty()) {
+                                    formattedPrompt = contents.length > 0 ? contents[contents.length - 1] : "";
+                                }
                                 // Keep KV live so core automatic LCP prefix reuse skips shared System Prompt & history!
                                 PocketNative.nativeClearCancelSession(sessionHandle);
                                 double[] m = new double[13];
@@ -2115,6 +2154,56 @@ public final class MainActivity extends Activity {
                     return box[0];
                 } catch (Throwable t) {
                     return new LocalApiServer.CompletionResult("", 0, 0, 0, t.getMessage());
+                } finally {
+                    busy.set(false);
+                }
+            }
+
+            @Override
+            public LocalApiServer.EmbeddingsResult runEmbeddings(List<String> inputs, int poolingCode) {
+                if (models.isEmpty()) {
+                    return new LocalApiServer.EmbeddingsResult(new float[0][0], 0, "No local GGUF model imported");
+                }
+                if (!busy.compareAndSet(false, true)) {
+                    return new LocalApiServer.EmbeddingsResult(new float[0][0], 0, "Engine busy");
+                }
+                final ModelEntry entry = models.get(selectedModelIdx);
+                final int be = selectedBackendCode();
+                final int kvQ = profKvQuant;
+                try {
+                    final Object lock = new Object();
+                    final LocalApiServer.EmbeddingsResult[] box = new LocalApiServer.EmbeddingsResult[1];
+                    worker.execute(() -> {
+                        try {
+                            if (!ensureEngineLoadedLocked(entry, be, kvQ)) {
+                                box[0] = new LocalApiServer.EmbeddingsResult(new float[0][0], 0, "Failed to load model");
+                            } else {
+                                float[][] vecs = new float[inputs.size()][];
+                                int totalToks = 0;
+                                for (int i = 0; i < inputs.size(); ++i) {
+                                    float[] v = PocketNative.nativeEmbedText(
+                                            engineHandle, sessionHandle, inputs.get(i), poolingCode, true);
+                                    if (v == null) {
+                                        box[0] = new LocalApiServer.EmbeddingsResult(new float[0][0], totalToks, "Embedding failed");
+                                        return;
+                                    }
+                                    vecs[i] = v;
+                                    totalToks += Math.max(1, PocketNative.nativeCurrentContextTokens(sessionHandle));
+                                }
+                                box[0] = new LocalApiServer.EmbeddingsResult(vecs, totalToks, null);
+                            }
+                        } catch (Throwable t) {
+                            box[0] = new LocalApiServer.EmbeddingsResult(new float[0][0], 0, t.getMessage());
+                        } finally {
+                            synchronized (lock) { lock.notifyAll(); }
+                        }
+                    });
+                    synchronized (lock) {
+                        while (box[0] == null) lock.wait(100);
+                    }
+                    return box[0];
+                } catch (Throwable t) {
+                    return new LocalApiServer.EmbeddingsResult(new float[0][0], 0, t.getMessage());
                 } finally {
                     busy.set(false);
                 }
@@ -2192,6 +2281,7 @@ public final class MainActivity extends Activity {
         if (tvChatKvTag == null) return;
         if (max <= 0) {
             tvChatKvTag.setVisibility(View.GONE);
+            if (tvChatTemplateTag != null) tvChatTemplateTag.setVisibility(View.GONE);
             return;
         }
         tvChatKvTag.setVisibility(View.VISIBLE);
@@ -2200,6 +2290,10 @@ public final class MainActivity extends Activity {
         tvChatKvTag.setTextColor(warn ? AppColors.WARNING : AppColors.ON_SURFACE_VARIANT);
         tvChatKvTag.setBackground(DesignSystem.box(this,
                 warn ? AppColors.WARNING_CONTAINER : AppColors.SURFACE_HIGH, AppColors.OUTLINE, AppRadius.TAG));
+        if (tvChatTemplateTag != null && engineHandle != 0L) {
+            tvChatTemplateTag.setVisibility(View.VISIBLE);
+            tvChatTemplateTag.setText(chatTemplateLabel(PocketNative.nativeDetectedChatTemplate(engineHandle)));
+        }
     }
 
     private void startNewChat() {
@@ -2436,26 +2530,38 @@ public final class MainActivity extends Activity {
         lpImg.setMargins(0, 0, dp(AppSpacing.S12), 0);
         imgBox.addView(ivPreview, lpImg);
 
-        tvImageStatus = DesignSystem.text(this, "Optional image input for VLM", AppType.CAPTION, AppType.W_REGULAR, AppColors.ON_SURFACE_VARIANT, false);
+        tvImageStatus = DesignSystem.text(this, "Optional photo or PDF document", AppType.CAPTION, AppType.W_REGULAR, AppColors.ON_SURFACE_VARIANT, false);
         imgBox.addView(tvImageStatus, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         btnClearImage = DesignSystem.button(this, "Clear", ButtonVariant.TEXT);
         btnClearImage.setVisibility(View.GONE);
         btnClearImage.setOnClickListener(v -> {
             selectedBitmap = null;
+            selectedPdfPages.clear();
+            selectedPdfName = "";
             ivPreview.setImageDrawable(null);
             ivPreview.setVisibility(View.GONE);
             btnClearImage.setVisibility(View.GONE);
-            tvImageStatus.setText("Optional image input for VLM");
+            tvImageStatus.setText("Optional photo or PDF document");
         });
-        btnPickImage = DesignSystem.button(this, "Select Image", ButtonVariant.OUTLINED);
+        btnPickImage = DesignSystem.button(this, "Image", ButtonVariant.OUTLINED);
         btnPickImage.setOnClickListener(v -> {
             Intent intent = new Intent(Intent.ACTION_GET_CONTENT);
             intent.setType("image/*");
             startActivityForResult(Intent.createChooser(intent, "Select Image"), REQ_PICK_IMAGE);
         });
+        btnPickPdf = DesignSystem.button(this, "PDF", ButtonVariant.OUTLINED);
+        btnPickPdf.setOnClickListener(v -> {
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.setType("application/pdf");
+            startActivityForResult(intent, REQ_PICK_PDF);
+        });
         imgBox.addView(btnClearImage);
-        imgBox.addView(btnPickImage);
+        LinearLayout.LayoutParams lpPickImg = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40));
+        lpPickImg.setMargins(0, 0, dp(AppSpacing.S8), 0);
+        imgBox.addView(btnPickImage, lpPickImg);
+        imgBox.addView(btnPickPdf, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40)));
         LinearLayout.LayoutParams lpImgBox = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lpImgBox.setMargins(0, dp(AppSpacing.S8), 0, dp(AppSpacing.S12));
         inputCard.addView(imgBox, lpImgBox);
@@ -2603,15 +2709,40 @@ public final class MainActivity extends Activity {
         String prettyJson = lastExtractRaw;
         if (lastExtractValid && !lastExtractRaw.isEmpty()) {
             try {
-                JSONObject obj = new JSONObject(lastExtractRaw);
-                prettyJson = obj.toString(2);
-                List<String> keys = new ArrayList<>();
-                Iterator<String> it = obj.keys();
-                while (it.hasNext()) keys.add(it.next());
-                Collections.sort(keys);
-                for (String k : keys) {
-                    Object v = obj.opt(k);
-                    parsedPairs.add(new String[]{k, v == null ? "null" : String.valueOf(v)});
+                String trimmedRaw = lastExtractRaw.trim();
+                if (trimmedRaw.startsWith("[")) {
+                    JSONArray arr = new JSONArray(trimmedRaw);
+                    prettyJson = arr.toString(2);
+                    for (int p = 0; p < arr.length(); ++p) {
+                        JSONObject item = arr.optJSONObject(p);
+                        if (item == null) continue;
+                        int pageNum = item.optInt("page", p + 1);
+                        JSONObject sub = item.optJSONObject("data");
+                        if (sub != null) {
+                            List<String> keys = new ArrayList<>();
+                            Iterator<String> it = sub.keys();
+                            while (it.hasNext()) keys.add(it.next());
+                            Collections.sort(keys);
+                            for (String k : keys) {
+                                Object v = sub.opt(k);
+                                parsedPairs.add(new String[]{"Page " + pageNum + " · " + k, v == null ? "null" : String.valueOf(v)});
+                            }
+                        } else {
+                            Object v = item.opt("data");
+                            parsedPairs.add(new String[]{"Page " + pageNum, v == null ? "null" : String.valueOf(v)});
+                        }
+                    }
+                } else {
+                    JSONObject obj = new JSONObject(trimmedRaw);
+                    prettyJson = obj.toString(2);
+                    List<String> keys = new ArrayList<>();
+                    Iterator<String> it = obj.keys();
+                    while (it.hasNext()) keys.add(it.next());
+                    Collections.sort(keys);
+                    for (String k : keys) {
+                        Object v = obj.opt(k);
+                        parsedPairs.add(new String[]{k, v == null ? "null" : String.valueOf(v)});
+                    }
                 }
             } catch (Throwable ignored) {}
         }
@@ -2888,11 +3019,37 @@ public final class MainActivity extends Activity {
         final Bitmap bmp = (entry.hasVision && chatPendingBitmap != null) ? chatPendingBitmap : null;
         final Bitmap attachedThumb = chatPendingBitmap;
         final String userText = trimmed.isEmpty() ? "Describe this image." : trimmed;
-        final boolean continueTurn = !chatMessages.isEmpty() && bmp == null;
+        final boolean reuseTurnHistory = !chatMessages.isEmpty() && bmp == null;
         final boolean skipThink = chatSkipThink;
         final int maxToks = chatMaxTokens;
         final float temp = chatTemperature;
         final String sysPrompt = chatSystemPrompt != null ? chatSystemPrompt.trim() : "";
+
+        final List<String> histRoles = new ArrayList<>();
+        final List<String> histContents = new ArrayList<>();
+        if (!sysPrompt.isEmpty()) {
+            histRoles.add("system");
+            histContents.add(sysPrompt);
+        }
+        if (bmp == null) {
+            for (ChatMsg prev : chatMessages) {
+                if (prev.streaming) continue;
+                if (prev.isUser) {
+                    histRoles.add("user");
+                    histContents.add(prev.text);
+                } else {
+                    String cleanAns = splitThinkAndAnswer(prev.text)[1];
+                    if (!cleanAns.isEmpty() && !"(empty)".equals(cleanAns)) {
+                        histRoles.add("assistant");
+                        histContents.add(cleanAns);
+                    }
+                }
+            }
+        }
+        histRoles.add("user");
+        histContents.add(bmp != null ? ("<image>\n" + userText) : userText);
+        final String[] rolesArr = histRoles.toArray(new String[0]);
+        final String[] contentsArr = histContents.toArray(new String[0]);
 
         etPrompt.setText("");
         chatPendingBitmap = null;
@@ -2926,18 +3083,17 @@ public final class MainActivity extends Activity {
                 }
                 int curKv = PocketNative.nativeCurrentContextTokens(sessionHandle);
                 int maxKv = PocketNative.nativeMaxContextTokens(sessionHandle);
-                boolean safeContinue = continueTurn && curKv > 0 && (maxKv <= 0 || curKv + 192 < maxKv);
-                if (!safeContinue) {
+                boolean allowLcpReuse = reuseTurnHistory && curKv > 0 && (maxKv <= 0 || curKv + 192 < maxKv);
+                if (!allowLcpReuse) {
                     PocketNative.nativeResetSession(sessionHandle, false);
                 }
                 PocketNative.nativeClearCancelSession(sessionHandle);
                 double[] m = new double[13];
-                String thinkSuf = skipThink ? "<think>\n\n</think>\n\n" : "";
-                String sysPrefix = (!safeContinue && !sysPrompt.isEmpty())
-                        ? ("<|im_start|>system\n" + sysPrompt + "<|im_end|>\n") : "";
-                String formatted = (bmp != null)
-                        ? userText
-                        : sysPrefix + "<|im_start|>user\n" + userText + "<|im_end|>\n<|im_start|>assistant\n" + thinkSuf;
+                String formatted = PocketNative.nativeFormatChatPrompt(
+                        engineHandle, 0, rolesArr, contentsArr, true, !skipThink);
+                if (formatted == null || formatted.isEmpty()) {
+                    formatted = userText;
+                }
 
                 PocketNative.TokenCallback streamCb = piece -> {
                     long now = System.nanoTime();
@@ -2955,7 +3111,7 @@ public final class MainActivity extends Activity {
                 };
 
                 String reply = PocketNative.nativeGenerateStreamBitmap(
-                        engineHandle, sessionHandle, bmp, formatted, maxToks, temp, safeContinue, streamCb, m);
+                        engineHandle, sessionHandle, bmp, formatted, maxToks, temp, false, streamCb, m);
                 long[] ms = PocketNative.nativeGetMemoryStats(engineHandle);
                 double dirtyMb = ms[1] / 1048576.0;
                 int ctxUsed = PocketNative.nativeCurrentContextTokens(sessionHandle);
@@ -3001,11 +3157,11 @@ public final class MainActivity extends Activity {
         String inst = etExtractInput.getText().toString().trim();
         String schema = etSchema.getText().toString().trim();
         if (schema.isEmpty()) schema = DEFAULT_SCHEMA;
-        if (inst.isEmpty() && selectedBitmap == null) {
+        if (inst.isEmpty() && selectedBitmap == null && selectedPdfPages.isEmpty()) {
             lastExtractRaw = "";
             lastExtractValid = false;
             lastExtractJumpAhead = 0;
-            lastExtractTelemetry = "Provide source text or select an image first.";
+            lastExtractTelemetry = "Provide source text, an image, or a PDF first.";
             renderExtractOutput();
             return;
         }
@@ -3015,6 +3171,7 @@ public final class MainActivity extends Activity {
         ModelEntry entry = models.get(selectedModelIdx);
         int be = selectedBackendCode();
         int kvQ = profKvQuant;
+        final List<Bitmap> pdfList = entry.hasVision ? new ArrayList<>(selectedPdfPages) : Collections.emptyList();
         Bitmap bmp = entry.hasVision ? selectedBitmap : null;
         final String finalInst = inst;
         final String finalSchema = schema;
@@ -3024,16 +3181,74 @@ public final class MainActivity extends Activity {
         lastExtractRaw = "";
         lastExtractValid = false;
         lastExtractJumpAhead = 0;
-        lastExtractTelemetry = "Running schema-constrained Jump-Ahead extraction...";
+        lastExtractTelemetry = pdfList.size() > 1
+                ? ("Extracting " + pdfList.size() + " PDF pages via Jump-Ahead FSM...")
+                : "Running schema-constrained Jump-Ahead extraction...";
         renderExtractOutput();
 
         worker.execute(() -> {
             try {
                 if (!ensureEngineLoadedLocked(entry, be, kvQ)) return;
+                if (pdfList.size() > 1) {
+                    JSONArray pageArr = new JSONArray();
+                    boolean allOk = true;
+                    int totalJa = 0;
+                    int totalGenTok = 0;
+                    double totalVisionMs = 0.0;
+                    double totalPrefillMs = 0.0;
+                    double totalDecodeMs = 0.0;
+                    for (int p = 0; p < pdfList.size(); ++p) {
+                        PocketNative.nativeResetSession(sessionHandle, false);
+                        PocketNative.nativeClearCancelSession(sessionHandle);
+                        double[] m = new double[13];
+                        String pInst = finalInst + " (Page " + (p + 1) + " of " + pdfList.size() + ")";
+                        String raw = PocketNative.nativeExtractJsonBitmap(
+                                engineHandle, sessionHandle, pdfList.get(p), pInst, finalSchema, m);
+                        JSONObject pageEntry = new JSONObject();
+                        pageEntry.put("page", p + 1);
+                        if (raw != null) {
+                            try {
+                                pageEntry.put("data", new JSONObject(raw));
+                            } catch (Throwable ignored) {
+                                allOk = false;
+                                pageEntry.put("data", raw);
+                            }
+                        } else {
+                            allOk = false;
+                            pageEntry.put("data", JSONObject.NULL);
+                        }
+                        pageArr.put(pageEntry);
+                        totalVisionMs += m[1];
+                        totalPrefillMs += m[2];
+                        totalGenTok += (int) m[4];
+                        totalJa += (int) m[5];
+                        if (m[6] > 0) totalDecodeMs += (m[4] / m[6]) * 1000.0;
+                    }
+                    long[] ms = PocketNative.nativeGetMemoryStats(engineHandle);
+                    double dirtyMb = ms[1] / 1048576.0;
+                    double aggTps = totalDecodeMs > 0 ? (totalGenTok / (totalDecodeMs / 1000.0)) : 0.0;
+                    final boolean ok = allOk && pageArr.length() > 0;
+                    final String finalOut = pageArr.toString();
+                    final int ja = totalJa;
+                    final String mline = String.format(Locale.US,
+                            "%d PDF pages · %.1f tok/s · Vision %.0f ms · Prefill %.0f ms · Dirty %.1f MB · %d allocs",
+                            pageArr.length(), aggTps, totalVisionMs, totalPrefillMs, dirtyMb, ms[3]);
+                    ui.post(() -> {
+                        lastExtractRaw = finalOut;
+                        lastExtractValid = ok;
+                        lastExtractJumpAhead = ja;
+                        lastExtractTelemetry = mline;
+                        tvMemTag.setText(String.format(Locale.US, "%.1f MB", dirtyMb));
+                        renderExtractOutput();
+                        DesignSystem.animateReveal(this, llExtractOutCard);
+                    });
+                    return;
+                }
                 PocketNative.nativeResetSession(sessionHandle, false);
                 PocketNative.nativeClearCancelSession(sessionHandle);
                 double[] m = new double[13];
-                String raw = PocketNative.nativeExtractJsonBitmap(engineHandle, sessionHandle, bmp, finalInst, finalSchema, m);
+                Bitmap singleBmp = !pdfList.isEmpty() ? pdfList.get(0) : bmp;
+                String raw = PocketNative.nativeExtractJsonBitmap(engineHandle, sessionHandle, singleBmp, finalInst, finalSchema, m);
                 long[] ms = PocketNative.nativeGetMemoryStats(engineHandle);
                 double dirtyMb = ms[1] / 1048576.0;
                 boolean valid = false;
@@ -3059,6 +3274,12 @@ public final class MainActivity extends Activity {
                     tvMemTag.setText(String.format(Locale.US, "%.1f MB", dirtyMb));
                     renderExtractOutput();
                     DesignSystem.animateReveal(this, llExtractOutCard);
+                });
+            } catch (Throwable t) {
+                final String errMsg = t.getMessage();
+                ui.post(() -> {
+                    lastExtractTelemetry = "Extraction error" + (errMsg != null ? ": " + errMsg : "");
+                    renderExtractOutput();
                 });
             } finally {
                 busy.set(false);
@@ -3086,6 +3307,8 @@ public final class MainActivity extends Activity {
         btnNewChat.setEnabled(!running); btnNewChat.setAlpha(a);
         btnChatHistory.setEnabled(!running); btnChatHistory.setAlpha(a);
         btnExtract.setEnabled(!running); btnExtract.setAlpha(a);
+        if (btnPickImage != null) { btnPickImage.setEnabled(!running); btnPickImage.setAlpha(a); }
+        if (btnPickPdf != null) { btnPickPdf.setEnabled(!running); btnPickPdf.setAlpha(a); }
     }
 
     private String queryDisplayName(Uri uri) {
@@ -3158,6 +3381,8 @@ public final class MainActivity extends Activity {
                 opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
                 Bitmap bmp = BitmapFactory.decodeStream(is, null, opts);
                 if (bmp != null) {
+                    selectedPdfPages.clear();
+                    selectedPdfName = "";
                     selectedBitmap = bmp;
                     ivPreview.setImageBitmap(bmp);
                     ivPreview.setVisibility(View.VISIBLE);
@@ -3167,6 +3392,8 @@ public final class MainActivity extends Activity {
             } catch (Throwable t) {
                 tvImageStatus.setText("Failed to decode image");
             }
+        } else if (requestCode == REQ_PICK_PDF) {
+            rasterizePdfFromUriAsync(uri);
         } else if (requestCode == REQ_PICK_CHAT_IMAGE) {
             try (InputStream is = getContentResolver().openInputStream(uri)) {
                 BitmapFactory.Options opts = new BitmapFactory.Options();
@@ -3182,5 +3409,71 @@ public final class MainActivity extends Activity {
         } else if (requestCode == REQ_PICK_GGUF) {
             importGgufFromUriAsync(uri);
         }
+    }
+
+    private void rasterizePdfFromUriAsync(final Uri uri) {
+        if (!busy.compareAndSet(false, true)) return;
+        setButtonsRunning(true);
+        final String pdfName = queryDisplayName(uri);
+        tvImageStatus.setText("Rasterizing " + pdfName + "...");
+        worker.execute(() -> {
+            File tempPdf = null;
+            ParcelFileDescriptor pfd = null;
+            PdfRenderer renderer = null;
+            final List<Bitmap> rendered = new ArrayList<>();
+            try {
+                try {
+                    pfd = getContentResolver().openFileDescriptor(uri, "r");
+                } catch (Throwable ignored) {}
+                if (pfd == null) {
+                    tempPdf = new File(getCacheDir(), "extract_doc_tmp.pdf");
+                    try (InputStream is = getContentResolver().openInputStream(uri);
+                         FileOutputStream fos = new FileOutputStream(tempPdf)) {
+                        if (is != null) {
+                            byte[] buf = new byte[65536];
+                            int r;
+                            while ((r = is.read(buf)) > 0) fos.write(buf, 0, r);
+                        }
+                    }
+                    pfd = ParcelFileDescriptor.open(tempPdf, ParcelFileDescriptor.MODE_READ_ONLY);
+                }
+                renderer = new PdfRenderer(pfd);
+                int count = Math.min(renderer.getPageCount(), 8);
+                for (int i = 0; i < count; ++i) {
+                    try (PdfRenderer.Page page = renderer.openPage(i)) {
+                        int maxSide = Math.max(1, Math.max(page.getWidth(), page.getHeight()));
+                        double scale = Math.min(2.5, Math.max(1.0, 1280.0 / maxSide));
+                        int outW = Math.max(32, (int) Math.round(page.getWidth() * scale));
+                        int outH = Math.max(32, (int) Math.round(page.getHeight() * scale));
+                        Bitmap pageBmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888);
+                        pageBmp.eraseColor(0xFFFFFFFF);
+                        page.render(pageBmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY);
+                        rendered.add(pageBmp);
+                    }
+                }
+            } catch (Throwable t) {
+                final String err = t.getMessage();
+                ui.post(() -> tvImageStatus.setText("Failed to render PDF" + (err != null ? ": " + err : "")));
+            } finally {
+                if (renderer != null) { try { renderer.close(); } catch (Throwable ignored) {} }
+                if (pfd != null) { try { pfd.close(); } catch (Throwable ignored) {} }
+                if (tempPdf != null) { try { tempPdf.delete(); } catch (Throwable ignored) {} }
+                busy.set(false);
+                ui.post(() -> {
+                    setButtonsRunning(false);
+                    if (!rendered.isEmpty()) {
+                        selectedPdfPages.clear();
+                        selectedPdfPages.addAll(rendered);
+                        selectedPdfName = pdfName;
+                        selectedBitmap = rendered.get(0);
+                        ivPreview.setImageBitmap(rendered.get(0));
+                        ivPreview.setVisibility(View.VISIBLE);
+                        btnClearImage.setVisibility(View.VISIBLE);
+                        tvImageStatus.setText(String.format(Locale.US, "%s (%d page%s)",
+                                pdfName, rendered.size(), rendered.size() == 1 ? "" : "s"));
+                    }
+                });
+            }
+        });
     }
 }

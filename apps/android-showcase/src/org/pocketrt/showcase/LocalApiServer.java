@@ -12,6 +12,7 @@ import java.net.NetworkInterface;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Enumeration;
 import java.util.List;
 import java.util.Locale;
@@ -46,13 +47,26 @@ public final class LocalApiServer {
         }
     }
 
+    public static final class EmbeddingsResult {
+        public final float[][] vectors;
+        public final int promptTokens;
+        public final String error;
+
+        public EmbeddingsResult(float[][] vectors, int promptTokens, String error) {
+            this.vectors = vectors;
+            this.promptTokens = promptTokens;
+            this.error = error;
+        }
+    }
+
     public interface Delegate {
         String getVersion();
         String getActiveModelName();
         List<String> getAvailableModelNames();
         boolean isSkipThinking();
         float getDefaultTemperature();
-        CompletionResult runChatCompletion(String formattedPrompt, int maxTokens, float temperature, StreamSink streamSink);
+        CompletionResult runChatCompletion(String[] roles, String[] contents, int maxTokens, float temperature, StreamSink streamSink);
+        EmbeddingsResult runEmbeddings(List<String> inputs, int poolingCode);
         void onServerStateChanged(boolean running, String endpointUrl, int requestCount, String statusLine);
     }
 
@@ -234,7 +248,11 @@ public final class LocalApiServer {
                 boolean stream = req.optBoolean("stream", false);
                 int maxTok = Math.max(16, Math.min(2048, req.optInt("max_tokens", 256)));
                 float temp = (float) req.optDouble("temperature", delegate.getDefaultTemperature());
-                String prompt = buildChatMl(msgs, delegate.isSkipThinking());
+                List<String> roleList = new ArrayList<>();
+                List<String> contentList = new ArrayList<>();
+                extractOpenAiMessages(msgs, roleList, contentList);
+                String[] roles = roleList.toArray(new String[0]);
+                String[] contents = contentList.toArray(new String[0]);
                 String reqId = "chatcmpl-" + UUID.randomUUID().toString().substring(0, 8);
                 long created = System.currentTimeMillis() / 1000L;
                 String modelName = delegate.getActiveModelName();
@@ -244,7 +262,7 @@ public final class LocalApiServer {
                             + "Access-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
                     out.write(sseHdr.getBytes(StandardCharsets.UTF_8));
                     out.flush();
-                    CompletionResult res = delegate.runChatCompletion(prompt, maxTok, temp, piece -> {
+                    CompletionResult res = delegate.runChatCompletion(roles, contents, maxTok, temp, piece -> {
                         try {
                             JSONObject delta = new JSONObject().put("content", piece);
                             JSONObject ch = new JSONObject().put("index", 0).put("delta", delta).put("finish_reason", JSONObject.NULL);
@@ -268,7 +286,7 @@ public final class LocalApiServer {
                     lastStatus = (res.error != null) ? res.error : String.format(Locale.US, "200 SSE · %.1f tok/s", res.tokPerSec);
                     delegate.onServerStateChanged(true, endpointUrl, cnt, lastStatus);
                 } else {
-                    CompletionResult res = delegate.runChatCompletion(prompt, maxTok, temp, null);
+                    CompletionResult res = delegate.runChatCompletion(roles, contents, maxTok, temp, null);
                     if (res.error != null) {
                         writeJson(out, "503 Service Unavailable", new JSONObject().put("error", res.error).toString());
                         lastStatus = res.error;
@@ -293,6 +311,66 @@ public final class LocalApiServer {
                 return;
             }
 
+            if ("POST".equalsIgnoreCase(method) && path.startsWith("/v1/embeddings")) {
+                JSONObject req = new JSONObject(bodyStr);
+                List<String> inputs = new ArrayList<>();
+                Object rawInput = req.opt("input");
+                if (rawInput instanceof String) {
+                    String sVal = (String) rawInput;
+                    if (!sVal.isEmpty()) inputs.add(sVal);
+                } else if (rawInput instanceof JSONArray) {
+                    JSONArray arr = (JSONArray) rawInput;
+                    for (int i = 0; i < arr.length(); ++i) {
+                        Object item = arr.opt(i);
+                        if (!(item instanceof String)) {
+                            writeJson(out, "400 Bad Request", "{\"error\":\"input array items must be strings\"}");
+                            return;
+                        }
+                        inputs.add((String) item);
+                    }
+                }
+                if (inputs.isEmpty()) {
+                    writeJson(out, "400 Bad Request", "{\"error\":\"Missing or empty input\"}");
+                    return;
+                }
+                String poolStr = req.optString("pooling", "auto").toLowerCase(Locale.US);
+                int poolingCode = 0;
+                if ("mean".equals(poolStr)) poolingCode = 1;
+                else if ("cls".equals(poolStr)) poolingCode = 2;
+                else if ("last".equals(poolStr)) poolingCode = 3;
+
+                EmbeddingsResult embRes = delegate.runEmbeddings(inputs, poolingCode);
+                if (embRes.error != null) {
+                    writeJson(out, "503 Service Unavailable", new JSONObject().put("error", embRes.error).toString());
+                    lastStatus = embRes.error;
+                    delegate.onServerStateChanged(true, endpointUrl, cnt, lastStatus);
+                    return;
+                }
+                JSONArray dataArr = new JSONArray();
+                for (int i = 0; i < embRes.vectors.length; ++i) {
+                    JSONArray vecJson = new JSONArray();
+                    float[] vec = embRes.vectors[i];
+                    for (float f : vec) vecJson.put(f);
+                    JSONObject entry = new JSONObject()
+                            .put("object", "embedding")
+                            .put("index", i)
+                            .put("embedding", vecJson);
+                    dataArr.put(entry);
+                }
+                JSONObject usage = new JSONObject()
+                        .put("prompt_tokens", embRes.promptTokens)
+                        .put("total_tokens", embRes.promptTokens);
+                JSONObject resp = new JSONObject()
+                        .put("object", "list")
+                        .put("data", dataArr)
+                        .put("model", delegate.getActiveModelName())
+                        .put("usage", usage);
+                writeJson(out, "200 OK", resp.toString());
+                lastStatus = String.format(Locale.US, "200 Embeddings · %d vec", embRes.vectors.length);
+                delegate.onServerStateChanged(true, endpointUrl, cnt, lastStatus);
+                return;
+            }
+
             writeJson(out, "404 Not Found", "{\"error\":\"Route not found\"}");
         } catch (Throwable ignored) {}
     }
@@ -306,18 +384,30 @@ public final class LocalApiServer {
         out.flush();
     }
 
-    private String buildChatMl(JSONArray msgs, boolean skipThink) {
-        StringBuilder sb = new StringBuilder();
+    private void extractOpenAiMessages(JSONArray msgs, List<String> outRoles, List<String> outContents) {
         for (int i = 0; i < msgs.length(); ++i) {
             JSONObject m = msgs.optJSONObject(i);
             if (m == null) continue;
             String role = m.optString("role", "user");
-            String content = m.optString("content", "");
-            sb.append("<|im_start|>").append(role).append('\n').append(content).append("<|im_end|>\n");
+            Object rawContent = m.opt("content");
+            String content = "";
+            if (rawContent instanceof String) {
+                content = (String) rawContent;
+            } else if (rawContent instanceof JSONArray) {
+                JSONArray parts = (JSONArray) rawContent;
+                StringBuilder sb = new StringBuilder();
+                for (int k = 0; k < parts.length(); ++k) {
+                    JSONObject part = parts.optJSONObject(k);
+                    if (part != null && "text".equals(part.optString("type"))) {
+                        if (sb.length() > 0) sb.append('\n');
+                        sb.append(part.optString("text", ""));
+                    }
+                }
+                content = sb.toString();
+            }
+            outRoles.add(role);
+            outContents.add(content);
         }
-        sb.append("<|im_start|>assistant\n");
-        if (skipThink) sb.append("<think>\n\n</think>\n\n");
-        return sb.toString();
     }
 
     private String getLanIpAddress() {
