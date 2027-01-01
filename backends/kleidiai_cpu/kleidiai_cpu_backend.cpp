@@ -2881,6 +2881,75 @@ public:
                 return;
             }
         }
+        // Generic single-weight-sweep NEON Q8_0 GEMM for all remaining quantized types
+        // (Q2_K, Q3_K, Q4_1, Q5_0, Q5_K, IQ4_NL, IQ4_XS — critical for MoE Grouped GEMM B_e=2..15 & MTP verify!):
+        // Quantizes M activations once, then sweeps each expert weight row ONCE in L1 across all M tokens!
+        if (is_q8_dot_supported(w_type, in_dim)) {
+            StaticArena::Scope scope(scratch);
+            const uint32_t nb = in_dim / QK8_0;
+            const bool need_ds = (w_type == TensorType::Q4_K || w_type == TensorType::Q5_K || w_type == TensorType::Q4_1);
+            BlockQ8_0* x_q8_all = scratch.alloc_array<BlockQ8_0>(static_cast<size_t>(batch_m) * nb);
+            float* x_d_all      = scratch.alloc_array<float>(static_cast<size_t>(batch_m) * nb);
+            float* x_ds_all     = need_ds ? scratch.alloc_array<float>(static_cast<size_t>(batch_m) * nb) : nullptr;
+            if (x_q8_all && x_d_all && (!need_ds || x_ds_all)) {
+                for (uint32_t m = 0; m < batch_m; ++m) {
+                    quantize_row_q8_0_neon(
+                        x + static_cast<size_t>(m) * in_dim,
+                        x_q8_all + static_cast<size_t>(m) * nb,
+                        x_d_all + static_cast<size_t>(m) * nb,
+                        in_dim,
+                        x_ds_all ? (x_ds_all + static_cast<size_t>(m) * nb) : nullptr
+                    );
+                }
+                struct GenQ8MatmulCtx {
+                    TensorType w_type;
+                    const uint8_t* base;
+                    size_t row_bytes;
+                    const BlockQ8_0* x_q8_all;
+                    const float* x_d_all;
+                    const float* x_ds_all;
+                    float* y;
+                    uint32_t batch_m, out_dim, nb;
+                    bool use_dp;
+                } gctx {w_type, static_cast<const uint8_t*>(w_data), tensor_row_bytes(w_type, in_dim),
+                        x_q8_all, x_d_all, x_ds_all, y, batch_m, out_dim, nb, use_dotprod_};
+                auto gfn = +[](void* raw, uint32_t r0, uint32_t r1) {
+                    const auto& c = *static_cast<const GenQ8MatmulCtx*>(raw);
+                    uint32_t r = r0;
+                    for (; r + 1 < r1; r += 2) {
+                        const uint8_t* w0 = c.base + static_cast<size_t>(r) * c.row_bytes;
+                        const uint8_t* w1 = c.base + static_cast<size_t>(r + 1) * c.row_bytes;
+                        for (uint32_t m = 0; m < c.batch_m; ++m) {
+                            float o0, o1;
+                            dot_any_q8_row_2r(
+                                c.w_type, w0, w1,
+                                c.x_q8_all + static_cast<size_t>(m) * c.nb,
+                                c.x_d_all  + static_cast<size_t>(m) * c.nb,
+                                c.x_ds_all ? (c.x_ds_all + static_cast<size_t>(m) * c.nb) : nullptr,
+                                c.nb, c.use_dp, o0, o1
+                            );
+                            c.y[static_cast<size_t>(m) * c.out_dim + r]     = o0;
+                            c.y[static_cast<size_t>(m) * c.out_dim + r + 1] = o1;
+                        }
+                    }
+                    if (r < r1) {
+                        const uint8_t* wr = c.base + static_cast<size_t>(r) * c.row_bytes;
+                        for (uint32_t m = 0; m < c.batch_m; ++m) {
+                            c.y[static_cast<size_t>(m) * c.out_dim + r] = dot_any_q8_row_1r(
+                                c.w_type, wr,
+                                c.x_q8_all + static_cast<size_t>(m) * c.nb,
+                                c.x_d_all  + static_cast<size_t>(m) * c.nb,
+                                c.x_ds_all ? (c.x_ds_all + static_cast<size_t>(m) * c.nb) : nullptr,
+                                c.nb, c.use_dp
+                            );
+                        }
+                    }
+                };
+                if (num_threads_ <= 1 || out_dim * batch_m < 256) gfn(&gctx, 0, out_dim);
+                else pool_.parallel_for(out_dim, 64, gfn, &gctx);
+                return;
+            }
+        }
         // 4-M weight-reusing NEON F32 GEMM (prevents Jump-Ahead from re-reading F32 output weights M times!)
         if (w_type == TensorType::F32 && in_dim > 0) {
             struct F32MatmulCtx {
