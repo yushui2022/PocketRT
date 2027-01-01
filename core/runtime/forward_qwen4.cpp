@@ -502,7 +502,8 @@ prt_status_t EngineImpl::forward_qwen4_moe(
     const uint32_t* batch_token_ids,
     float* out_h_nextn,
     float* rec_step0_snap_buf,
-    float* ple_step0_snap_buf
+    float* ple_step0_snap_buf,
+    float* out_normed_hidden
 ) {
     if (M == 0) return PRT_ERR_INVALID_ARGUMENT;
     if (start_pos + M > kv.max_seq_len()) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
@@ -899,6 +900,9 @@ prt_status_t EngineImpl::forward_qwen4_moe(
 
     if (out_h_nextn) {
         std::memcpy(out_h_nextn, res_hc, size_t(M) * hc_dim * sizeof(float));
+    }
+    if (out_normed_hidden) {
+        run_hc_mix(res_hc, M, hc_head_norm_, hc_head_down_, hc_head_up_, nullptr, nullptr, out_normed_hidden, nullptr);
     }
 
     // Final Hyper-Connection Head Mixer -> LM Head (no separate output_norm!)

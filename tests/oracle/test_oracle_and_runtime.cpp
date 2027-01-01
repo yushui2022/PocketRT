@@ -2903,6 +2903,77 @@ void test_universal_model_architectures_oracle() {
     }
 }
 
+// ── 18. On-Device RAG & Semantic Search Embeddings Oracle (MEAN/CLS/LAST) ───
+void test_on_device_rag_embeddings_oracle() {
+    std::printf("\n[Suite 18/18] On-Device RAG Embeddings API (MEAN / CLS / LAST + Unit L2 + Ref==NEON==Metal)...\n");
+
+    const std::string gguf_path = get_tmp_path("pocketrt_embed_test.gguf");
+    CHECK(build_test_multimodal_gguf(gguf_path, "qwen3", 128, 256, 2, 32), "Failed to build embedding test GGUF");
+
+    auto run_embed = [&](prt_backend_type_t be, prt_pooling_type_t pool, bool norm, const char* txt) -> std::vector<float> {
+        prt_engine_config_t cfg = prt_default_engine_config();
+        cfg.backend = be;
+        cfg.memory_tier = PRT_MEM_TIER_4GB_STRICT;
+        cfg.max_context_tokens = 256;
+        prt_engine_t* eng = nullptr;
+        prt_session_t* sess = nullptr;
+        CHECK(prt_engine_create(gguf_path.c_str(), &cfg, &eng) == PRT_OK, "embed engine create failed");
+        const uint32_t dim = prt_engine_embedding_dim(eng);
+        CHECK(dim == 128u, "Expected embedding_dim=128, got %u", dim);
+        CHECK(prt_session_create(eng, &sess) == PRT_OK, "embed session create failed");
+
+        std::vector<float> vec(dim, 0.0f);
+        uint32_t ptoks = 0;
+        DecodeAllocationTracker::reset_violations();
+        CHECK(prt_session_embed_text(sess, txt, pool, norm, vec.data(), vec.size(), &ptoks) == PRT_OK,
+              "prt_session_embed_text failed (be=%d, pool=%d)", int(be), int(pool));
+        const uint64_t allocs = DecodeAllocationTracker::violation_count();
+        CHECK(allocs == 0, "embed_text had %llu heap allocs inside forward scope", static_cast<unsigned long long>(allocs));
+        CHECK(ptoks > 0, "Expected prompt_tokens > 0");
+        CHECK(prt_session_current_context_tokens(sess) == 0u, "embed_text must leave session KV clean (0 tokens)");
+
+        if (norm) {
+            double ss = 0.0;
+            for (float v : vec) ss += static_cast<double>(v) * v;
+            CHECK(std::fabs(std::sqrt(ss) - 1.0) < 1e-4, "Expected unit L2 norm, got %.6f", std::sqrt(ss));
+        }
+
+        prt_session_destroy(sess);
+        prt_engine_destroy(eng);
+        return vec;
+    };
+
+    const char* doc_a = "Receipt FamilyMart 38.50 CNY dining expense";
+    const char* doc_b = "Starbucks 42.00 USD transit invoice";
+
+    for (prt_pooling_type_t pool : {PRT_POOLING_MEAN, PRT_POOLING_CLS, PRT_POOLING_LAST}) {
+        const char* plbl = (pool == PRT_POOLING_MEAN) ? "MEAN" : (pool == PRT_POOLING_CLS ? "CLS " : "LAST");
+        const auto v_ref  = run_embed(PRT_BACKEND_CPU_REF,      pool, true, doc_a);
+        const auto v_neon = run_embed(PRT_BACKEND_KLEIDIAI_CPU, pool, true, doc_a);
+        const float cos_rn = prt_cosine_similarity(v_ref.data(), v_neon.data(), v_ref.size());
+        CHECK(cos_rn >= 0.9999f, "%s Ref vs NEON cosine=%.6f < 0.9999", plbl, cos_rn);
+#if defined(__APPLE__)
+        const auto v_mtl  = run_embed(PRT_BACKEND_METAL,        pool, true, doc_a);
+        const float cos_rm = prt_cosine_similarity(v_ref.data(), v_mtl.data(), v_ref.size());
+        CHECK(cos_rm >= 0.9999f, "%s Ref vs Metal cosine=%.6f < 0.9999", plbl, cos_rm);
+        std::printf("  PASS Pooling=%s     : dim=%zu | ||e||_2=1.0000 | Ref==NEON cos=%.6f | Ref==Metal cos=%.6f | Allocs=0\n",
+                    plbl, v_ref.size(), cos_rn, cos_rm);
+#else
+        std::printf("  PASS Pooling=%s     : dim=%zu | ||e||_2=1.0000 | Ref==NEON cos=%.6f | Allocs=0\n",
+                    plbl, v_ref.size(), cos_rn);
+#endif
+    }
+
+    // Distinct texts must yield non-identical embeddings (cos < 0.999) while identical text is 1.000000
+    const auto va1 = run_embed(PRT_BACKEND_KLEIDIAI_CPU, PRT_POOLING_MEAN, true, doc_a);
+    const auto va2 = run_embed(PRT_BACKEND_KLEIDIAI_CPU, PRT_POOLING_AUTO, true, doc_a);
+    const auto vb  = run_embed(PRT_BACKEND_KLEIDIAI_CPU, PRT_POOLING_MEAN, true, doc_b);
+    CHECK(prt_cosine_similarity(va1.data(), va2.data(), va1.size()) > 0.99999f, "AUTO vs MEAN mismatch");
+    CHECK(prt_cosine_similarity(va1.data(), vb.data(), va1.size()) < 0.999f, "Distinct docs collapsed to identical embedding");
+
+    ::unlink(gguf_path.c_str());
+}
+
 } // namespace
 
 int main() {
@@ -2924,9 +2995,10 @@ int main() {
     test_128k_context_and_yarn_rope();
     test_universal_chat_templates_and_multiturn_chat();
     test_universal_model_architectures_oracle();
+    test_on_device_rag_embeddings_oracle();
 
     if (g_failures == 0) {
-        std::printf("\nALL 17 POCKETRT ORACLE & RUNTIME SUITES PASSED (0 failures).\n");
+        std::printf("\nALL 18 POCKETRT ORACLE & RUNTIME SUITES PASSED (0 failures).\n");
         return 0;
     }
     std::fprintf(stderr, "\nFAILED with %d error(s).\n", g_failures);

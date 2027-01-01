@@ -220,6 +220,47 @@ Java_org_pocketrt_PocketNative_nativeDetectedChatTemplate(JNIEnv*, jclass, jlong
     return engine ? static_cast<jint>(prt_engine_chat_template(engine)) : 1;
 }
 
+JNIEXPORT jint JNICALL
+Java_org_pocketrt_PocketNative_nativeEmbeddingDim(JNIEnv*, jclass, jlong engineHandle) {
+    auto* engine = reinterpret_cast<const prt_engine_t*>(engineHandle);
+    return engine ? static_cast<jint>(prt_engine_embedding_dim(engine)) : 0;
+}
+
+JNIEXPORT jfloatArray JNICALL
+Java_org_pocketrt_PocketNative_nativeEmbedText(
+    JNIEnv* env,
+    jclass,
+    jlong engineHandle,
+    jlong sessionHandle,
+    jstring jText,
+    jint poolingCode,
+    jboolean l2Normalize
+) {
+    auto* engine = reinterpret_cast<prt_engine_t*>(engineHandle);
+    auto* session = reinterpret_cast<prt_session_t*>(sessionHandle);
+    if (!engine || !session || !jText) return nullptr;
+
+    const uint32_t dim = prt_engine_embedding_dim(engine);
+    if (dim == 0) return nullptr;
+
+    const char* text_cstr = env->GetStringUTFChars(jText, nullptr);
+    if (!text_cstr) return nullptr;
+
+    std::vector<float> vec(dim, 0.0f);
+    uint32_t ptoks = 0;
+    const auto pool = static_cast<prt_pooling_type_t>(poolingCode >= 0 && poolingCode <= 3 ? poolingCode : 0);
+    prt_status_t st = prt_session_embed_text(
+        session, text_cstr, pool, l2Normalize == JNI_TRUE, vec.data(), vec.size(), &ptoks
+    );
+    env->ReleaseStringUTFChars(jText, text_cstr);
+    if (st != PRT_OK) return nullptr;
+
+    jfloatArray out = env->NewFloatArray(static_cast<jsize>(dim));
+    if (!out) return nullptr;
+    env->SetFloatArrayRegion(out, 0, static_cast<jsize>(dim), vec.data());
+    return out;
+}
+
 JNIEXPORT jstring JNICALL
 Java_org_pocketrt_PocketNative_nativeFormatChatPrompt(
     JNIEnv* env,

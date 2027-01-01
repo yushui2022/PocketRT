@@ -42,6 +42,13 @@ public final class PocketNative {
     public static native int nativeCurrentContextTokens(long sessionHandle);
     public static native int nativeSessionKvQuant(long sessionHandle);
     public static native int nativeDetectedChatTemplate(long engineHandle);
+    public static native int nativeEmbeddingDim(long engineHandle);
+    public static native float[] nativeEmbedText(
+            long engineHandle,
+            long sessionHandle,
+            String text,
+            int poolingCode,
+            boolean l2Normalize);
     public static native String nativeFormatChatPrompt(
             long engineHandle,
             int templateCode,

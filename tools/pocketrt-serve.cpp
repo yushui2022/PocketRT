@@ -455,6 +455,80 @@ void handle_client(int fd, ServerState& st) {
         return;
     }
 
+    if (req.method == "POST" && req.path == "/v1/embeddings") {
+        pocketrt::JsonNode body_json;
+        if (!pocketrt::parse_json_strict(req.body, body_json) ||
+            body_json.kind != pocketrt::JsonNode::Kind::OBJECT) {
+            send_http_json(fd, 400, "Bad Request", "{\"error\":{\"message\":\"Invalid JSON body\"}}");
+            ::close(fd);
+            return;
+        }
+        const auto* inp = body_json.find("input");
+        std::vector<std::string> texts;
+        if (inp && inp->kind == pocketrt::JsonNode::Kind::STRING) {
+            texts.push_back(inp->str_val);
+        } else if (inp && inp->kind == pocketrt::JsonNode::Kind::ARRAY) {
+            for (const auto& item : inp->arr_items) {
+                if (item.kind != pocketrt::JsonNode::Kind::STRING) {
+                    send_http_json(fd, 400, "Bad Request", "{\"error\":{\"message\":\"input array items must be strings\"}}");
+                    ::close(fd);
+                    return;
+                }
+                texts.push_back(item.str_val);
+            }
+        }
+        if (texts.empty()) {
+            send_http_json(fd, 400, "Bad Request", "{\"error\":{\"message\":\"Missing or empty input\"}}");
+            ::close(fd);
+            return;
+        }
+
+        prt_pooling_type_t pool = PRT_POOLING_AUTO;
+        const std::string pool_str = body_json.get_str("pooling", "auto");
+        if (pool_str == "mean") pool = PRT_POOLING_MEAN;
+        else if (pool_str == "cls") pool = PRT_POOLING_CLS;
+        else if (pool_str == "last") pool = PRT_POOLING_LAST;
+
+        const uint32_t dim = prt_engine_embedding_dim(st.engine);
+        std::vector<float> emb(dim, 0.0f);
+        uint32_t total_toks = 0;
+
+        std::lock_guard<std::mutex> lk(st.infer_mu);
+        prt_session_clear_cancel(st.session);
+
+        std::ostringstream resp;
+        resp << "{\"object\":\"list\",\"data\":[";
+        for (size_t idx = 0; idx < texts.size(); ++idx) {
+            uint32_t ptoks = 0;
+            const prt_status_t est = prt_session_embed_text(
+                st.session, texts[idx].c_str(), pool, /*l2_normalize=*/true,
+                emb.data(), emb.size(), &ptoks
+            );
+            if (est != PRT_OK) {
+                send_http_json(fd, 500, "Internal Server Error",
+                               std::string("{\"error\":{\"message\":\"") + prt_status_message(est) + "\"}}");
+                ::close(fd);
+                return;
+            }
+            total_toks += ptoks;
+            if (idx > 0) resp << ',';
+            resp << "{\"object\":\"embedding\",\"index\":" << idx << ",\"embedding\":[";
+            char num_buf[32];
+            for (uint32_t d = 0; d < dim; ++d) {
+                if (d > 0) resp << ',';
+                std::snprintf(num_buf, sizeof(num_buf), "%.7g", emb[d]);
+                resp << num_buf;
+            }
+            resp << "]}";
+        }
+        resp << "],\"model\":\"" << json_escape(st.model_id)
+             << "\",\"usage\":{\"prompt_tokens\":" << total_toks
+             << ",\"total_tokens\":" << total_toks << "}}";
+        send_http_json(fd, 200, "OK", resp.str());
+        ::close(fd);
+        return;
+    }
+
     send_http_json(fd, 404, "Not Found", "{\"error\":{\"message\":\"Endpoint not found\"}}");
     ::close(fd);
 }

@@ -433,6 +433,10 @@ prt_chat_template_t prt_engine_chat_template(const prt_engine_t* engine) {
     return engine ? engine->impl.detected_chat_template() : PRT_CHAT_TEMPLATE_CHATML;
 }
 
+uint32_t prt_engine_embedding_dim(const prt_engine_t* engine) {
+    return engine ? engine->impl.hparams().hidden_dim : 0u;
+}
+
 prt_backend_type_t prt_engine_active_backend(const prt_engine_t* engine) {
     return engine ? engine->impl.backend().type() : PRT_BACKEND_CPU_REF;
 }
@@ -836,6 +840,59 @@ prt_status_t prt_extract_json_batch_pipelined(
 
     if (out_aggregate_metrics) *out_aggregate_metrics = agg;
     return first_err;
+}
+
+prt_status_t prt_session_embed_text(
+    prt_session_t* session,
+    const char* text_utf8,
+    prt_pooling_type_t pooling,
+    bool l2_normalize,
+    float* out_embedding,
+    size_t out_embedding_cap,
+    uint32_t* out_prompt_tokens
+) {
+    if (!session || !session->impl) return PRT_ERR_INVALID_ARGUMENT;
+    return session->impl->embed_text(
+        text_utf8, pooling, l2_normalize, out_embedding, out_embedding_cap, out_prompt_tokens
+    );
+}
+
+float prt_cosine_similarity(
+    const float* vec_a,
+    const float* vec_b,
+    size_t dim
+) {
+    if (!vec_a || !vec_b || dim == 0) return 0.0f;
+    double dot = 0.0, na = 0.0, nb = 0.0;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    float32x4_t vdot = vdupq_n_f32(0.0f);
+    float32x4_t vna  = vdupq_n_f32(0.0f);
+    float32x4_t vnb  = vdupq_n_f32(0.0f);
+    size_t i = 0;
+    for (; i + 3 < dim; i += 4) {
+        const float32x4_t a = vld1q_f32(vec_a + i);
+        const float32x4_t b = vld1q_f32(vec_b + i);
+        vdot = vfmaq_f32(vdot, a, b);
+        vna  = vfmaq_f32(vna, a, a);
+        vnb  = vfmaq_f32(vnb, b, b);
+    }
+    dot = static_cast<double>(vaddvq_f32(vdot));
+    na  = static_cast<double>(vaddvq_f32(vna));
+    nb  = static_cast<double>(vaddvq_f32(vnb));
+    for (; i < dim; ++i) {
+        dot += static_cast<double>(vec_a[i]) * vec_b[i];
+        na  += static_cast<double>(vec_a[i]) * vec_a[i];
+        nb  += static_cast<double>(vec_b[i]) * vec_b[i];
+    }
+#else
+    for (size_t i = 0; i < dim; ++i) {
+        dot += static_cast<double>(vec_a[i]) * vec_b[i];
+        na  += static_cast<double>(vec_a[i]) * vec_a[i];
+        nb  += static_cast<double>(vec_b[i]) * vec_b[i];
+    }
+#endif
+    if (na <= 0.0 || nb <= 0.0) return 0.0f;
+    return static_cast<float>(dot / std::sqrt(na * nb));
 }
 
 } // extern "C"

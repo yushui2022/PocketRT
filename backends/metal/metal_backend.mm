@@ -1664,10 +1664,23 @@ public:
                 }
             }
 
+            if (rp.out_normed_hidden) {
+                if (need_logits) barrier();
+                if (gd.is_qwen4) {
+                    enc_hc_mix(L.res_hc, M, gd.hc_head_norm, gd.hc_head_down, gd.hc_head_up, {}, {}, L.xn, 0);
+                } else {
+                    enc_rmsnorm(L.x, gd.output_norm, L.xn, M, h);
+                }
+            }
+
             [enc endEncoding];
             [cmd commit];
             [cmd waitUntilCompleted];
             if (cmd.status != MTLCommandBufferStatusCompleted) return false;
+
+            if (rp.out_normed_hidden) {
+                std::memcpy(rp.out_normed_hidden, sb_bytes + L.xn, size_t(M) * h * sizeof(float));
+            }
 
             if (rp.out_h_nextn && gd.is_qwen4) {
                 std::memcpy(rp.out_h_nextn, sb_bytes + L.res_hc, size_t(M) * hc_dim * sizeof(float));

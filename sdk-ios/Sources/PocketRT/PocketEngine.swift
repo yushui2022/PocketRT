@@ -57,6 +57,13 @@ public enum PocketChatTemplate: UInt32, Sendable {
     case smolVLM    = 7
 }
 
+public enum PocketPoolingType: UInt32, Sendable {
+    case auto = 0
+    case mean = 1
+    case cls  = 2
+    case last = 3
+}
+
 public struct PocketChatMessage: Codable, Sendable, Equatable {
     public let role: String
     public let content: String
@@ -210,6 +217,55 @@ public final class PocketEngine: @unchecked Sendable {
     public var chatTemplate: PocketChatTemplate {
         let raw = prt_engine_chat_template(handle).rawValue
         return PocketChatTemplate(rawValue: raw) ?? .chatML
+    }
+
+    /// Dense semantic embedding dimension (`hidden_dim`) of the loaded model.
+    public var embeddingDimension: Int {
+        Int(prt_engine_embedding_dim(handle))
+    }
+
+    /// Compute a dense semantic embedding vector for on-device RAG, semantic search, and deduplication.
+    public func embed(
+        _ text: String,
+        pooling: PocketPoolingType = .auto,
+        normalize: Bool = true
+    ) async throws -> [Float] {
+        try await withCheckedThrowingContinuation { cont in
+            queue.async {
+                do {
+                    let sess = try self.ensureSharedSessionLocked()
+                    prt_session_clear_cancel(sess)
+                    let dim = Int(prt_engine_embedding_dim(self.handle))
+                    guard dim > 0 else {
+                        throw PocketRTError.status(PRT_ERR_INVALID_ARGUMENT, "Invalid embedding dimension")
+                    }
+                    var vec = [Float](repeating: 0.0, count: dim)
+                    var promptToks: UInt32 = 0
+                    let cPool = prt_pooling_type_t(rawValue: pooling.rawValue)
+                    let code = text.withCString { tCStr in
+                        prt_session_embed_text(sess, tCStr, cPool, normalize, &vec, vec.count, &promptToks)
+                    }
+                    if code == PRT_OK {
+                        cont.resume(returning: vec)
+                    } else {
+                        cont.resume(throwing: PocketRTError.status(code, String(cString: prt_status_message(code))))
+                    }
+                } catch {
+                    cont.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    /// SIMD-accelerated cosine similarity between two equal-length embedding vectors.
+    public static func cosineSimilarity(_ a: [Float], _ b: [Float]) -> Float {
+        let n = min(a.count, b.count)
+        guard n > 0 else { return 0.0 }
+        return a.withUnsafeBufferPointer { ap in
+            b.withUnsafeBufferPointer { bp in
+                prt_cosine_similarity(ap.baseAddress, bp.baseAddress, n)
+            }
+        }
     }
 
     /// Resolved maximum context capacity (tokens) of the active reusable session.

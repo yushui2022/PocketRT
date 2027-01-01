@@ -186,6 +186,7 @@ struct LlmGraphRunParams {
     float* out_rec_step_snapshots = nullptr;
     // Optional Qwen4 MTP outputs & O(1) zero-replay step-0 DeltaNet/PLE snapshots
     float* out_h_nextn = nullptr;          // [batch_m, hc * hidden_dim] pre-head-mixer res_hc
+    float* out_normed_hidden = nullptr;    // [batch_m, hidden_dim] pre-LM-head normalized hidden states
     float* rec_step0_snap_buf = nullptr;   // [kv.recurrent_floats()] step-0 DeltaNet snapshot
     float* ple_step0_snap_buf = nullptr;   // [kv.ple_conv_floats()]  step-0 PLE conv snapshot
 };

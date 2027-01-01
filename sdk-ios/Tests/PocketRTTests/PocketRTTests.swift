@@ -144,6 +144,18 @@ final class PocketRTTests: XCTestCase {
         XCTAssertGreaterThan(mem.arenaCapacityBytes, 0)
         XCTAssertGreaterThan(mem.kvCacheAllocatedBytes, 0)
         XCTAssertEqual(mem.decodeHeapAllocCount, 0)
+
+        // Scenario 3: On-Device RAG Embeddings
+        XCTAssertEqual(engine.embeddingDimension, 64)
+        let e1 = try await engine.embed("Offline mobile invoice OCR", pooling: .mean)
+        let e2 = try await engine.embed("Offline mobile invoice OCR", pooling: .mean)
+        let e3 = try await engine.embed("Quantum chromodynamics lattice gauge", pooling: .last)
+        XCTAssertEqual(e1.count, 64)
+        XCTAssertEqual(e3.count, 64)
+        XCTAssertGreaterThan(PocketEngine.cosineSimilarity(e1, e2), 0.9999)
+        let normSq = e1.reduce(Float(0)) { $0 + $1 * $1 }
+        XCTAssertEqual(normSq, 1.0, accuracy: 1e-4)
+        XCTAssertEqual(try engine.memoryStats().decodeHeapAllocCount, 0)
     }
 
     // MARK: - Minimal Pure-Swift GGUF v3 Fixture Writer (Zero External Dependencies)
