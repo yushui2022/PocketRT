@@ -172,7 +172,50 @@ inline void axpy_fp16_to_fp32(float* __restrict dst, const uint16_t* __restrict 
 #endif
 }
 
-// ── Two-Zone Disjoint GQA: Zone 1 (Lossless FP16 Hot-Ring + Pinned Spans) + Zone 2 (Turbo3 Far-Pool) ──
+// ── MIT Quest Training-Free Page [k_min, k_max] Exact Upper-Bound Score ─────
+// Computes sum_{d=0}^{dim-1} max(q_rot[d] * k_min[d], q_rot[d] * k_max[d]),
+// which strictly upper-bounds <q_rot, k_rot[t]> for ALL tokens t on the 16-token page!
+inline float quest_score_page_upper_bound(
+    const float* __restrict q_rot,
+    const uint16_t* __restrict k_min_f16,
+    const uint16_t* __restrict k_max_f16,
+    uint32_t dim
+) noexcept {
+#if (defined(__aarch64__) || defined(_M_ARM64)) && defined(__ARM_FP16_FORMAT_IEEE)
+    float32x4_t acc0 = vdupq_n_f32(0.0f);
+    float32x4_t acc1 = vdupq_n_f32(0.0f);
+    uint32_t i = 0;
+    for (; i + 7u < dim; i += 8u) {
+        const float16x8_t hmin = vreinterpretq_f16_u16(vld1q_u16(k_min_f16 + i));
+        const float16x8_t hmax = vreinterpretq_f16_u16(vld1q_u16(k_max_f16 + i));
+        const float32x4_t q0   = vld1q_f32(q_rot + i);
+        const float32x4_t q1   = vld1q_f32(q_rot + i + 4u);
+        const float32x4_t p0a  = vmulq_f32(q0, vcvt_f32_f16(vget_low_f16(hmin)));
+        const float32x4_t p0b  = vmulq_f32(q0, vcvt_f32_f16(vget_low_f16(hmax)));
+        const float32x4_t p1a  = vmulq_f32(q1, vcvt_f32_f16(vget_high_f16(hmin)));
+        const float32x4_t p1b  = vmulq_f32(q1, vcvt_f32_f16(vget_high_f16(hmax)));
+        acc0 = vaddq_f32(acc0, vmaxq_f32(p0a, p0b));
+        acc1 = vaddq_f32(acc1, vmaxq_f32(p1a, p1b));
+    }
+    float sum = vaddvq_f32(vaddq_f32(acc0, acc1));
+    for (; i < dim; ++i) {
+        const float a = q_rot[i] * fp16_to_fp32(k_min_f16[i]);
+        const float b = q_rot[i] * fp16_to_fp32(k_max_f16[i]);
+        sum += (a > b) ? a : b;
+    }
+    return sum;
+#else
+    float sum = 0.0f;
+    for (uint32_t i = 0; i < dim; ++i) {
+        const float a = q_rot[i] * fp16_to_fp32(k_min_f16[i]);
+        const float b = q_rot[i] * fp16_to_fp32(k_max_f16[i]);
+        sum += (a > b) ? a : b;
+    }
+    return sum;
+#endif
+}
+
+// ── Two-Zone Disjoint GQA: Zone 1 (Lossless FP16 Hot-Ring + Pinned Spans) + Zone 2 (Turbo3 Far-Pool + Quest) ──
 // Mathematically exact online-softmax LSE merge with zero double-counting and 0 decode heap allocations.
 inline void gqa_attention_2zone_hot_fp16_turbo3(
     uint32_t layer_idx,
@@ -199,6 +242,13 @@ inline void gqa_attention_2zone_hot_fp16_turbo3(
 
     uint32_t* z1_pos = scratch.alloc_array<uint32_t>(max_seq);
     uint32_t* z2_pos = scratch.alloc_array<uint32_t>(max_seq);
+    uint32_t* z2_sel = scratch.alloc_array<uint32_t>(max_seq);
+    const uint32_t max_qpages = (max_seq + QuantizedKVCache::kQuestPageSize - 1u) / QuantizedKVCache::kQuestPageSize + 1u;
+    uint32_t* fp_id  = scratch.alloc_array<uint32_t>(max_qpages);
+    uint32_t* fp_off = scratch.alloc_array<uint32_t>(max_qpages);
+    uint32_t* fp_cnt = scratch.alloc_array<uint32_t>(max_qpages);
+    uint32_t* fp_ord = scratch.alloc_array<uint32_t>(max_qpages);
+    float*    fp_ub  = scratch.alloc_array<float>(max_qpages);
     float* scores    = scratch.alloc_array<float>(max_seq);
     float* o_z1      = scratch.alloc_array<float>(head_dim);
     float* o_z2      = scratch.alloc_array<float>(head_dim);
@@ -207,9 +257,11 @@ inline void gqa_attention_2zone_hot_fp16_turbo3(
     BlockQ8_0* q_q8  = use_arm_dotprod ? scratch.alloc_array<BlockQ8_0>(nb) : nullptr;
     float* q_d       = use_arm_dotprod ? scratch.alloc_array<float>(nb) : nullptr;
 #endif
-    if (!z1_pos || !z2_pos || !scores || !o_z1 || !o_z2 || !q_rot) return;
+    if (!z1_pos || !z2_pos || !z2_sel || !fp_id || !fp_off || !fp_cnt || !fp_ord || !fp_ub ||
+        !scores || !o_z1 || !o_z2 || !q_rot) return;
 
     const float neg_inf = -std::numeric_limits<float>::infinity();
+    const uint32_t quest_budget = kv_cache.has_quest_bounds() ? kv_cache.quest_far_page_budget() : 0u;
 
     for (uint32_t m = 0; m < batch_m; ++m) {
         const uint32_t q_pos = start_pos + m;
@@ -225,6 +277,23 @@ inline void gqa_attention_2zone_hot_fp16_turbo3(
                 z2_pos[n_z2++] = t;
             }
         }
+
+        // Group sorted Far-Zone tokens into 16-token Quest pages when Far-Zone exceeds `quest_budget` pages.
+        uint32_t n_far_pages = 0;
+        if (quest_budget > 0 && n_z2 > quest_budget * QuantizedKVCache::kQuestPageSize) {
+            for (uint32_t i = 0; i < n_z2; ++i) {
+                const uint32_t pid = z2_pos[i] / QuantizedKVCache::kQuestPageSize;
+                if (n_far_pages == 0 || fp_id[n_far_pages - 1u] != pid) {
+                    fp_id[n_far_pages]  = pid;
+                    fp_off[n_far_pages] = i;
+                    fp_cnt[n_far_pages] = 1u;
+                    ++n_far_pages;
+                } else {
+                    ++fp_cnt[n_far_pages - 1u];
+                }
+            }
+        }
+        const bool do_quest_prune = (quest_budget > 0 && n_far_pages > quest_budget);
 
         for (uint32_t h = 0; h < n_heads; ++h) {
             const uint32_t kvh = h / group_ratio;
@@ -267,9 +336,39 @@ inline void gqa_attention_2zone_hot_fp16_turbo3(
                 continue;
             }
 
-            // Zone 2: Far-History 3.5-bit Hadamard Turbo3 Pool
+            // Zone 2: Far-History 3.5-bit Hadamard Turbo3 Pool (+ optional Quest 1/16th Bounding-Box Page Pruning!)
             std::memcpy(q_rot, qh, static_cast<size_t>(head_dim) * sizeof(float));
             turbo3_rht_forward_inplace(q_rot, head_dim);
+
+            const uint32_t* active_z2 = z2_pos;
+            uint32_t active_n_z2 = n_z2;
+            if (do_quest_prune) {
+                for (uint32_t fi = 0; fi < n_far_pages; ++fi) {
+                    const uint32_t pid = fp_id[fi];
+                    fp_ub[fi] = quest_score_page_upper_bound(
+                        q_rot,
+                        kv_cache.quest_page_kmin_f16(layer_idx, pid, kvh),
+                        kv_cache.quest_page_kmax_f16(layer_idx, pid, kvh),
+                        head_dim
+                    );
+                    fp_ord[fi] = fi;
+                }
+                auto qcmp = [&](uint32_t a, uint32_t b) {
+                    if (fp_ub[a] != fp_ub[b]) return fp_ub[a] > fp_ub[b];
+                    return a < b;
+                };
+                std::nth_element(fp_ord, fp_ord + quest_budget, fp_ord + n_far_pages, qcmp);
+                std::sort(fp_ord, fp_ord + quest_budget);
+                uint32_t n_sel = 0;
+                for (uint32_t bi = 0; bi < quest_budget; ++bi) {
+                    const uint32_t fi  = fp_ord[bi];
+                    const uint32_t off = fp_off[fi];
+                    const uint32_t cnt = fp_cnt[fi];
+                    for (uint32_t j = 0; j < cnt; ++j) z2_sel[n_sel++] = z2_pos[off + j];
+                }
+                active_z2   = z2_sel;
+                active_n_z2 = n_sel;
+            }
 
             float max2 = neg_inf;
 #if defined(__aarch64__) || defined(_M_ARM64)
@@ -287,8 +386,8 @@ inline void gqa_attention_2zone_hot_fp16_turbo3(
                         q_q8[b].qs[j] = static_cast<int8_t>(std::clamp(static_cast<int>(std::lround(src[j] * id)), -127, 127));
                     }
                 }
-                for (uint32_t i = 0; i < n_z2; ++i) {
-                    const float dot = dot_turbo3_q8_0_1r_dp(kv_cache.k_blocks_turbo3(layer_idx, z2_pos[i], kvh), q_q8, q_d, nb);
+                for (uint32_t i = 0; i < active_n_z2; ++i) {
+                    const float dot = dot_turbo3_q8_0_1r_dp(kv_cache.k_blocks_turbo3(layer_idx, active_z2[i], kvh), q_q8, q_d, nb);
                     const float sc = dot * scale;
                     scores[i] = sc;
                     if (sc > max2) max2 = sc;
@@ -296,8 +395,8 @@ inline void gqa_attention_2zone_hot_fp16_turbo3(
             } else
 #endif
             {
-                for (uint32_t i = 0; i < n_z2; ++i) {
-                    const float dot = dot_fp32_turbo3(q_rot, kv_cache.k_blocks_turbo3(layer_idx, z2_pos[i], kvh), nb);
+                for (uint32_t i = 0; i < active_n_z2; ++i) {
+                    const float dot = dot_fp32_turbo3(q_rot, kv_cache.k_blocks_turbo3(layer_idx, active_z2[i], kvh), nb);
                     const float sc = dot * scale;
                     scores[i] = sc;
                     if (sc > max2) max2 = sc;
@@ -305,7 +404,7 @@ inline void gqa_attention_2zone_hot_fp16_turbo3(
             }
 
             float sum2 = 0.0f;
-            for (uint32_t i = 0; i < n_z2; ++i) {
+            for (uint32_t i = 0; i < active_n_z2; ++i) {
                 scores[i] = std::exp(scores[i] - max2);
                 sum2 += scores[i];
             }
@@ -314,8 +413,8 @@ inline void gqa_attention_2zone_hot_fp16_turbo3(
             if (sum2 > 0.0f && std::isfinite(max2)) {
                 lse2 = max2 + std::log(std::max(sum2, 1e-30f));
                 const float inv2 = 1.0f / std::max(sum2, 1e-30f);
-                for (uint32_t i = 0; i < n_z2; ++i) {
-                    axpy_turbo3_fp32(o_z2, kv_cache.v_blocks_turbo3(layer_idx, z2_pos[i], kvh), scores[i] * inv2, nb);
+                for (uint32_t i = 0; i < active_n_z2; ++i) {
+                    axpy_turbo3_fp32(o_z2, kv_cache.v_blocks_turbo3(layer_idx, active_z2[i], kvh), scores[i] * inv2, nb);
                 }
                 turbo3_rht_inverse_inplace(o_z2, head_dim);
             }

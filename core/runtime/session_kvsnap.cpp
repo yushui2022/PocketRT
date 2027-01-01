@@ -162,7 +162,7 @@ prt_status_t SessionImpl::save_kv_snapshot(const char* snapshot_path) const {
     hdr.qsa_num_layers = kv_cache_.qsa_num_layers();
     hdr.qsa_idx_dim    = kv_cache_.qsa_idx_dim();
     hdr.qsa_kpool      = kv_cache_.qsa_kpool();
-    hdr.qsa_raw_tokens = (hdr.qsa_num_layers > 0) ? hdr.cur_len : 0u;
+    hdr.qsa_raw_tokens = (hdr.qsa_num_layers > 0) ? std::min<uint32_t>(hdr.cur_len, kv_cache_.qsa_raw_ring_cap()) : 0u;
     hdr.qsa_pool_count = (hdr.qsa_num_layers > 0 && hdr.qsa_kpool > 0) ? (hdr.cur_len / hdr.qsa_kpool) : 0u;
     hdr.num_pinned_spans    = kv_cache_.pinned_span_count();
     hdr.hot_window          = kv_cache_.hot_window_tokens();
@@ -202,7 +202,7 @@ prt_status_t SessionImpl::save_kv_snapshot(const char* snapshot_path) const {
     const size_t active_k_row   = static_cast<size_t>(hdr.cur_len) * kv_cache_.raw_kv_token_row_bytes();
     const size_t active_v_row   = static_cast<size_t>(hdr.cur_len) * kv_cache_.raw_v_token_row_bytes();
     const size_t qsa_raw_bytes  = static_cast<size_t>(hdr.qsa_raw_tokens) * hdr.qsa_idx_dim * sizeof(float);
-    const size_t qsa_pl_bytes   = static_cast<size_t>(hdr.qsa_pool_count) * hdr.qsa_idx_dim * sizeof(float);
+    const size_t qsa_pl_bytes   = static_cast<size_t>(hdr.qsa_pool_count) * hdr.qsa_idx_dim * sizeof(uint16_t);
 
     uint64_t fnv = 14695981039346656037ULL;
     uint64_t total_payload = 0;
@@ -400,7 +400,7 @@ prt_status_t SessionImpl::load_kv_snapshot(const char* snapshot_path) {
         hdr.qsa_num_layers == kv_cache_.qsa_num_layers() &&
         hdr.qsa_idx_dim == kv_cache_.qsa_idx_dim() &&
         hdr.qsa_kpool == kv_cache_.qsa_kpool() &&
-        hdr.qsa_raw_tokens == ((hdr.qsa_num_layers > 0) ? hdr.cur_len : 0u) &&
+        hdr.qsa_raw_tokens == ((hdr.qsa_num_layers > 0) ? std::min<uint32_t>(hdr.cur_len, kv_cache_.qsa_raw_ring_cap()) : 0u) &&
         hdr.qsa_pool_count == ((hdr.qsa_num_layers > 0 && hdr.qsa_kpool > 0) ? (hdr.cur_len / hdr.qsa_kpool) : 0u) &&
         hdr.mtp_pending_h_floats <= static_cast<uint32_t>(std::max<uint32_t>(1u, engine_.hparams().hc_mult) * engine_.hparams().hidden_dim) &&
         (hdr.cached_tokens_count == 0u || hdr.cached_tokens_count == hdr.cur_len) &&
@@ -443,7 +443,7 @@ prt_status_t SessionImpl::load_kv_snapshot(const char* snapshot_path) {
         return PRT_ERR_CORRUPT_GGUF;
     }
     const uint64_t qsa_raw_bytes = static_cast<uint64_t>(hdr.qsa_raw_tokens) * hdr.qsa_idx_dim * sizeof(float);
-    const uint64_t qsa_pl_bytes  = static_cast<uint64_t>(hdr.qsa_pool_count) * hdr.qsa_idx_dim * sizeof(float);
+    const uint64_t qsa_pl_bytes  = static_cast<uint64_t>(hdr.qsa_pool_count) * hdr.qsa_idx_dim * sizeof(uint16_t);
     if (!safe_add_u64(qsa_raw_bytes, qsa_pl_bytes, tmp1) ||
         !safe_mul_u64(tmp1, hdr.qsa_num_layers, tmp2) ||
         !safe_add_u64(expected_payload, tmp2, expected_payload) ||
@@ -637,6 +637,9 @@ prt_status_t SessionImpl::load_kv_snapshot(const char* snapshot_path) {
         hdr.cur_len, hdr.pinned_len, hdr.rope_pos,
         hdr.pinned_rope_pos, hdr.mtp_kv_len, hdr.total_evicted_tokens
     );
+    if (kv_cache_.has_quest_bounds()) {
+        kv_cache_.rebuild_quest_all_pages();
+    }
     has_pending_unfed_token_ = (hdr.has_pending_unfed_token != 0u);
     pending_unfed_token_     = hdr.pending_unfed_token;
     mtp_kv_synced_           = (hdr.mtp_kv_synced != 0u);

@@ -641,33 +641,41 @@ static void run_qsa_gqa_cpu(
     }
     if (M == 1) backend.matvec(lw.index_k_proj->type, lw.index_k_proj->data, cur_in, k_raw, idx_d, h, arena);
     else        backend.matmul(lw.index_k_proj->type, lw.index_k_proj->data, cur_in, k_raw, M, idx_d, h, arena);
-    for (uint32_t m = 0; m < M; ++m) {
-        std::memcpy(kv.qsa_k_raw(slot, start_pos + m), k_raw + size_t(m) * idx_d, size_t(idx_d) * sizeof(float));
-    }
 
     const uint32_t p_first = start_pos / kpool;
     const uint32_t p_end   = (start_pos + M) / kpool;
     const float inv_kp     = 1.0f / static_cast<float>(kpool);
     const auto* knw        = static_cast<const float*>(lw.index_k_norm->data);
+    float kp_f32[256];
     for (uint32_t pid = p_first; pid < p_end; ++pid) {
-        float* kp = kv.qsa_k_pool(slot, pid);
-        std::memset(kp, 0, size_t(idx_d) * sizeof(float));
+        std::memset(kp_f32, 0, size_t(idx_d) * sizeof(float));
         for (uint32_t k = 0; k < kpool; ++k) {
-            const float* kr = kv.qsa_k_raw(slot, pid * kpool + k);
-            for (uint32_t i = 0; i < idx_d; ++i) kp[i] += kr[i];
+            const uint32_t t_pos = pid * kpool + k;
+            const float* kr = (t_pos >= start_pos)
+                ? (k_raw + size_t(t_pos - start_pos) * idx_d)
+                : kv.qsa_k_raw(slot, t_pos);
+            for (uint32_t i = 0; i < idx_d; ++i) kp_f32[i] += kr[i];
         }
         float ss = 0.0f;
-        for (uint32_t i = 0; i < idx_d; ++i) { kp[i] *= inv_kp; ss += kp[i] * kp[i]; }
+        for (uint32_t i = 0; i < idx_d; ++i) { kp_f32[i] *= inv_kp; ss += kp_f32[i] * kp_f32[i]; }
         const float inv = 1.0f / std::sqrt(ss / static_cast<float>(idx_d) + hp.rms_eps);
-        for (uint32_t i = 0; i < idx_d; ++i) kp[i] *= inv * knw[i];
+        for (uint32_t i = 0; i < idx_d; ++i) kp_f32[i] *= inv * knw[i];
         const float pos = static_cast<float>(static_cast<int32_t>(pid * kpool) + rope_delta);
         for (uint32_t i = 0; i < half_rot; ++i) {
             const float ang = pos * inv_freq[i];
             const float c = std::cos(ang), sn = std::sin(ang);
-            const float x0 = kp[i], x1 = kp[i + half_rot];
-            kp[i]            = x0 * c - x1 * sn;
-            kp[i + half_rot] = x0 * sn + x1 * c;
+            const float x0 = kp_f32[i], x1 = kp_f32[i + half_rot];
+            kp_f32[i]            = x0 * c - x1 * sn;
+            kp_f32[i + half_rot] = x0 * sn + x1 * c;
         }
+        uint16_t* kp_dst = kv.qsa_k_pool_f16(slot, pid);
+        for (uint32_t i = 0; i < idx_d; ++i) kp_dst[i] = fp32_to_fp16(kp_f32[i]);
+    }
+    // Persist latest <=512 raw indexer keys into the compact modular ring for future uncompleted pools & MTP rollback.
+    const uint32_t ring_cap = kv.qsa_raw_ring_cap();
+    const uint32_t m_save0  = (M > ring_cap) ? (M - ring_cap) : 0u;
+    for (uint32_t m = m_save0; m < M; ++m) {
+        std::memcpy(kv.qsa_k_raw(slot, start_pos + m), k_raw + size_t(m) * idx_d, size_t(idx_d) * sizeof(float));
     }
 
     // 2. Fast-path dense GQA whenever every token in this batch has n_complete_pools <= n_top_pool!
@@ -729,12 +737,11 @@ static void run_qsa_gqa_cpu(
         if (sparse_m) {
             const float* qm = q_idx + size_t(m) * idx_h * idx_d;
             for (uint32_t pid = 0; pid < n_pool; ++pid) {
-                const float* kp = kv.qsa_k_pool(slot, pid);
+                const uint16_t* kp = kv.qsa_k_pool_f16(slot, pid);
                 float sc = 0.0f;
                 for (uint32_t ih = 0; ih < idx_h; ++ih) {
                     const float* qh = qm + size_t(ih) * idx_d;
-                    float dp = 0.0f;
-                    for (uint32_t i = 0; i < idx_d; ++i) dp += qh[i] * kp[i];
+                    const float dp = dot_fp32_fp16_row(qh, kp, idx_d);
                     if (dp > 0.0f) sc += dp;
                 }
                 scores[pid] = sc * inv_sqrt_idx;
@@ -1315,12 +1322,11 @@ prt_status_t EngineImpl::forward_qwen4_moe(
                         }
                         const float inv_sqrt_idx = 1.0f / std::sqrt(static_cast<float>(idx_d));
                         for (uint32_t pid = 0; pid < n_pool; ++pid) {
-                            const float* kp = kv.qsa_k_pool(hp_.lastkv_donor_slot, pid);
+                            const uint16_t* kp = kv.qsa_k_pool_f16(hp_.lastkv_donor_slot, pid);
                             float sc = 0.0f;
                             for (uint32_t ih = 0; ih < idx_h; ++ih) {
                                 const float* qh = q_idx + size_t(ih) * idx_d;
-                                float dp = 0.0f;
-                                for (uint32_t i = 0; i < idx_d; ++i) dp += qh[i] * kp[i];
+                                const float dp = dot_fp32_fp16_row(qh, kp, idx_d);
                                 if (dp > 0.0f) sc += dp;
                             }
                             scores[pid] = sc * inv_sqrt_idx;

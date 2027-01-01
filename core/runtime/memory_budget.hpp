@@ -178,15 +178,38 @@ public:
     bool init_recurrent(uint32_t num_rec_layers, uint32_t conv_len, uint32_t conv_channels, size_t ssm_elems);
     // Optional Qwen4 PLE (Per-Layer N-gram Engram) dilated causal conv history + predecessor token IDs.
     bool init_ple(uint32_t ple_hist_len, uint32_t ple_hc_dim, uint32_t ple_ngram_size);
-    // Optional Qwen4 QSA Sparse Attention demand-paged indexer cache (raw K + pooled K in one mmap).
+    // Optional Qwen4 QSA Sparse Attention demand-paged indexer cache (512-slot raw K ring + FP16 pooled K in one mmap).
+    static constexpr uint32_t kQsaRawRingCap = 512u; // power of 2: cuts 128K raw buffer by 99.6% (671 MB -> 2.5 MB)!
+    static constexpr uint32_t kQuestPageSize = 16u;  // MIT Quest 16-token KV page [k_min, k_max] envelope
+
     bool init_qsa_indexer(uint32_t num_qsa_layers, uint32_t max_seq_len, uint32_t idx_dim, uint32_t kpool);
     float* qsa_k_raw(uint32_t qsa_slot, uint32_t pos) noexcept {
         return reinterpret_cast<float*>(qsa_mmap_ + static_cast<size_t>(qsa_slot) * qsa_raw_layer_stride_) +
-               static_cast<size_t>(pos) * qsa_idx_dim_;
+               static_cast<size_t>(pos & (kQsaRawRingCap - 1u)) * qsa_idx_dim_;
     }
-    float* qsa_k_pool(uint32_t qsa_slot, uint32_t pool_idx) noexcept {
-        return reinterpret_cast<float*>(qsa_mmap_ + qsa_pool_base_off_ + static_cast<size_t>(qsa_slot) * qsa_pool_layer_stride_) +
+    uint16_t* qsa_k_pool_f16(uint32_t qsa_slot, uint32_t pool_idx) noexcept {
+        return reinterpret_cast<uint16_t*>(qsa_mmap_ + qsa_pool_base_off_ + static_cast<size_t>(qsa_slot) * qsa_pool_layer_stride_) +
                static_cast<size_t>(pool_idx) * qsa_idx_dim_;
+    }
+    const uint16_t* qsa_k_pool_f16(uint32_t qsa_slot, uint32_t pool_idx) const noexcept {
+        return reinterpret_cast<const uint16_t*>(qsa_mmap_ + qsa_pool_base_off_ + static_cast<size_t>(qsa_slot) * qsa_pool_layer_stride_) +
+               static_cast<size_t>(pool_idx) * qsa_idx_dim_;
+    }
+    uint32_t qsa_raw_ring_cap() const noexcept { return kQsaRawRingCap; }
+
+    // Quest Training-Free Page [k_min, k_max] Bounding-Box Sparse Far-Zone Index (active under PRT_KV_QUANT_TURBO3_2ZONE)
+    bool has_quest_bounds() const noexcept { return quest_mmap_ != nullptr && quest_max_pages_ > 0; }
+    uint32_t quest_max_pages() const noexcept { return quest_max_pages_; }
+    uint32_t quest_far_page_budget() const noexcept { return quest_far_page_budget_; }
+    void set_quest_far_page_budget(uint32_t max_far_pages) noexcept { quest_far_page_budget_ = max_far_pages; }
+    void rebuild_quest_all_pages() noexcept;
+    const uint16_t* quest_page_kmin_f16(uint32_t layer_idx, uint32_t page_id, uint32_t kv_head) const noexcept {
+        const uint8_t* base = quest_mmap_ + static_cast<size_t>(layer_idx) * quest_layer_stride_;
+        return reinterpret_cast<const uint16_t*>(base) +
+               ((static_cast<size_t>(page_id) * num_kv_heads_ + kv_head) * 2ULL) * head_dim_;
+    }
+    const uint16_t* quest_page_kmax_f16(uint32_t layer_idx, uint32_t page_id, uint32_t kv_head) const noexcept {
+        return quest_page_kmin_f16(layer_idx, page_id, kv_head) + head_dim_;
     }
     uint8_t* raw_qsa_mmap_base() noexcept { return qsa_mmap_; }
     const uint8_t* raw_qsa_mmap_base() const noexcept { return qsa_mmap_; }
@@ -502,6 +525,9 @@ private:
     void release_qsa_mmap() noexcept;
     void release_hot_mmap() noexcept;
     void release_cons_mmap() noexcept;
+    void release_quest_mmap() noexcept;
+    bool init_quest_mmap() noexcept;
+    void update_quest_token_from_turbo3(uint32_t layer_idx, uint32_t pos, uint32_t kv_head, bool reset_slot) noexcept;
     void promote_range_to_pinned_fp16(uint32_t start, uint32_t end) noexcept;
     void promote_range_to_consumer_pinned_fp16(uint32_t start, uint32_t end) noexcept;
 
@@ -601,6 +627,12 @@ private:
     uint16_t* cons_k_pin_ = nullptr;
     uint16_t* cons_v_pin_ = nullptr;
     int16_t* cons_pos_to_pin_ = nullptr;
+
+    uint32_t quest_max_pages_ = 0;
+    uint32_t quest_far_page_budget_ = 256u; // 256 * 16 = 4096 Far-Zone tokens default (0 pruning < 4.5K, fast 16K-128K!)
+    size_t quest_layer_stride_ = 0;
+    size_t quest_mmap_bytes_ = 0;
+    uint8_t* quest_mmap_ = nullptr;
 };
 
 } // namespace pocketrt

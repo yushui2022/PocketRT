@@ -5212,6 +5212,298 @@ void test_moe_grouped_prefill_and_async_les_oracle() {
     ::unlink(p.c_str());
 }
 
+// ── 27. MFlashKV Compact QSA Indexer (-90% RAM, >512 Ring Wrap) & Quest Page Bounding-Box Sparsity ──
+void test_mflashkv_compact_qsa_and_quest_oracle() {
+    std::printf("\n[Suite 27/27] MFlashKV Compact QSA (512-Ring + FP16 Pool, -90%% RAM) & Quest Page Bounding-Box Sparsity...\n");
+
+    // 27A-1. Verify 128K Qwen4 QSA virtual/physical footprint collapse: 839 MB -> ~86.5 MB (and ~8.65 MB under LastKV!)
+    {
+        QuantizedKVCache kv10, kv1;
+        CHECK(kv10.init(10, 131072, 2, 128, PRT_KV_QUANT_TURBO3), "kv10 init");
+        CHECK(kv10.init_qsa_indexer(10, 131072, 128, 4), "kv10 qsa init");
+        CHECK(kv1.init(1, 131072, 2, 128, PRT_KV_QUANT_TURBO3), "kv1 init");
+        CHECK(kv1.init_qsa_indexer(1, 131072, 128, 4), "kv1 qsa init");
+
+        const size_t legacy_10l_bytes = 10ULL * (131072ULL * 128ULL * 4ULL + 32768ULL * 128ULL * 4ULL); // 838,860,800 B (~800 MiB)
+        const size_t new_10l_bytes    = kv10.raw_qsa_total_bytes();
+        const size_t new_1l_bytes     = kv1.raw_qsa_total_bytes();
+        const double savings_10l_pct  = 100.0 * (1.0 - double(new_10l_bytes) / double(legacy_10l_bytes));
+        const double savings_lkv_pct  = 100.0 * (1.0 - double(new_1l_bytes)  / double(legacy_10l_bytes));
+        CHECK(savings_10l_pct > 89.0, "Expected >=89%% 128K QSA RAM reduction, got %.2f%% (%zu B)", savings_10l_pct, new_10l_bytes);
+        CHECK(savings_lkv_pct > 98.8, "Expected >=98.8%% 128K LastKV+QSA RAM reduction, got %.2f%% (%zu B)", savings_lkv_pct, new_1l_bytes);
+        std::printf("  PASS QSA-128K-RAM  | Legacy=800.0 MiB -> Compact=%.2f MiB (-%.1f%%) | +LastKV=%.2f MiB (-%.1f%%)\n",
+                    new_10l_bytes / 1048576.0, savings_10l_pct, new_1l_bytes / 1048576.0, savings_lkv_pct);
+    }
+
+    // 27A-2. End-to-End `qwen4exp` QSA across >512-token ring wraparound (unaligned `cur_len % 4 != 0`) + `.kvsnap` + Ref==NEON==Metal!
+    {
+        const std::string p = get_tmp_path("pocketrt_qwen4_qsa_ring_s27.gguf");
+        const std::string snap_p = get_tmp_path("pocketrt_qwen4_qsa_ring_s27.kvsnap");
+        std::vector<std::string> vocab = {"<pad>", "<bos>", "<eos>"};
+        for (int c = 32; c < 127; ++c) vocab.emplace_back(1, static_cast<char>(c));
+        while (vocab.size() < 128) vocab.push_back("q" + std::to_string(vocab.size()));
+
+        const uint32_t h = 64, hc = 4, hc_dim = hc * h, hc_lr = 32;
+        const uint32_t hd = 64, nh = 2, nkv = 1, Sk = 32, Sv = 32, Hk = 2, Hv = 4, Kc = 4;
+        const uint32_t conv_ch = 2u * Hk * Sk + Hv * Sv, v_dim = Hv * Sv;
+        const uint32_t n_exp = 8, top_k = 2, e_ffn = 64, s_ffn = 64;
+
+        auto add_f32_vec = [](GGUFBuilder& b, const std::string& name, std::vector<uint64_t> dims, float val) {
+            size_t n = 1;
+            for (uint64_t d : dims) n *= size_t(d);
+            std::vector<float> v(n, val);
+            b.add_tensor(name, TensorType::F32, dims, v.data(), v.size() * sizeof(float));
+        };
+        auto add_f32_det = [](GGUFBuilder& b, const std::string& name, std::vector<uint64_t> dims, float sc, int seed) {
+            size_t n = 1;
+            for (uint64_t d : dims) n *= size_t(d);
+            auto v = make_det_floats(n, sc, seed);
+            b.add_tensor(name, TensorType::F32, dims, v.data(), v.size() * sizeof(float));
+        };
+        auto add_q4_0_2d = [](GGUFBuilder& b, const std::string& name, uint32_t out_d, uint32_t in_d, float sc, int seed) {
+            auto f = make_det_floats(size_t(out_d) * in_d, sc, seed);
+            std::vector<BlockQ4_0> q(size_t(out_d) * (in_d / QK4_0));
+            for (uint32_t r = 0; r < out_d; ++r)
+                quantize_row_q4_0(f.data() + size_t(r) * in_d, q.data() + size_t(r) * (in_d / QK4_0), in_d);
+            b.add_tensor(name, TensorType::Q4_0, {in_d, out_d}, q.data(), q.size() * sizeof(BlockQ4_0));
+        };
+
+        GGUFBuilder b;
+        b.add_string("general.architecture", "qwen4exp");
+        b.add_string("tokenizer.ggml.model", "spm");
+        b.add_string("tokenizer.ggml.pre", "qwen4");
+        b.add_string_array("tokenizer.ggml.tokens", vocab);
+        b.add_u32("qwen4exp.context_length", 2048);
+        b.add_u32("qwen4exp.embedding_length", h);
+        b.add_u32("qwen4exp.block_count", 2);
+        b.add_u32("qwen4exp.attention.head_count", nh);
+        b.add_u32("qwen4exp.attention.head_count_kv", nkv);
+        b.add_u32("qwen4exp.attention.key_length", hd);
+        b.add_u32("qwen4exp.rope.dimension_count", 32);
+        b.add_u32("qwen4exp.attention.indexer.head_count", 2);
+        b.add_u32("qwen4exp.attention.indexer.key_length", 32);
+        b.add_u32("qwen4exp.attention.indexer.top_k", 16);
+        b.add_u32("qwen4exp.attention.indexer.kpool", 4);
+        b.add_f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f);
+        b.add_f32("qwen4exp.rope.freq_base", 1000000.0f);
+        b.add_bool_array("qwen4exp.attention.recurrent_layers", {false, true});
+        b.add_u32("qwen4exp.ssm.conv_kernel", Kc);
+        b.add_u32("qwen4exp.ssm.state_size", Sk);
+        b.add_u32("qwen4exp.ssm.group_count", Hk);
+        b.add_u32("qwen4exp.ssm.time_step_rank", Hv);
+        b.add_u32("qwen4exp.ssm.inner_size", v_dim);
+        b.add_u32("qwen4exp.hyper_connection.count", hc);
+        b.add_u32("qwen4exp.hyper_connection.low_rank", hc_lr);
+        b.add_u32("qwen4exp.expert_count", n_exp);
+        b.add_u32("qwen4exp.expert_used_count", top_k);
+        b.add_u32("qwen4exp.expert_feed_forward_length", e_ffn);
+        b.add_u32("qwen4exp.expert_shared_feed_forward_length", s_ffn);
+
+        add_q4_0_2d(b, "token_embd.weight", uint32_t(vocab.size()), h, 0.11f, 3701);
+        add_f32_vec(b, "output_hc_norm.weight", {h, hc}, 1.0f);
+        add_q4_0_2d(b, "output_hc_down.weight", hc_lr, hc_dim, 0.05f, 3702);
+        add_q4_0_2d(b, "output_hc_up.weight",   hc_dim, hc_lr, 0.05f, 3703);
+        add_q4_0_2d(b, "output.weight", uint32_t(vocab.size()), h, 0.25f, 3704);
+
+        for (uint32_t l = 0; l < 2; ++l) {
+            const std::string pre = "blk." + std::to_string(l) + ".";
+            add_f32_vec(b, pre + "hc_attn_norm.weight", {h, hc}, 1.0f);
+            add_q4_0_2d(b, pre + "hc_attn_down_inject.weight", hc_lr + hc, hc_dim, 0.05f, 3710 + int(l) * 20);
+            add_q4_0_2d(b, pre + "hc_attn_up.weight",          hc_dim, hc_lr, 0.05f, 3711 + int(l) * 20);
+            add_f32_vec(b, pre + "hc_ffn_norm.weight", {h, hc}, 1.0f);
+            add_q4_0_2d(b, pre + "hc_ffn_down_inject.weight", hc_lr + hc, hc_dim, 0.05f, 3712 + int(l) * 20);
+            add_q4_0_2d(b, pre + "hc_ffn_up.weight",          hc_dim, hc_lr, 0.05f, 3713 + int(l) * 20);
+
+            if (l == 0) {
+                add_q4_0_2d(b, pre + "attn_q.weight", 2u * nh * hd, h, 0.06f, 3714);
+                add_q4_0_2d(b, pre + "attn_k.weight", nkv * hd, h, 0.06f, 3715);
+                add_q4_0_2d(b, pre + "attn_v.weight", nkv * hd, h, 0.06f, 3716);
+                add_f32_vec(b, pre + "attn_q_norm.weight", {hd}, 1.0f);
+                add_f32_vec(b, pre + "attn_k_norm.weight", {hd}, 1.0f);
+                add_q4_0_2d(b, pre + "attn_output.weight", h, nh * hd, 0.06f, 3717);
+                add_f32_det(b, pre + "indexer.q_proj.weight", {h, 2u * 32u}, 0.08f, 3718);
+                add_f32_det(b, pre + "indexer.k_proj.weight", {h, 32u},      0.08f, 3719);
+                add_f32_vec(b, pre + "indexer.q_norm.weight", {32}, 1.0f);
+                add_f32_vec(b, pre + "indexer.k_norm.weight", {32}, 1.0f);
+            } else {
+                add_q4_0_2d(b, pre + "attn_qkv_gate.weight", conv_ch + v_dim, h, 0.05f, 3730);
+                add_f32_det(b, pre + "ssm_beta_alpha.weight", {h, 2u * Hv}, 0.05f, 3731);
+                add_f32_vec(b, pre + "ssm_a", {Hv}, -0.30f);
+                add_f32_vec(b, pre + "ssm_dt.bias", {Hv}, 0.1f);
+                add_f32_det(b, pre + "ssm_conv1d.weight", {Kc, conv_ch}, 0.2f, 3732);
+                add_f32_vec(b, pre + "ssm_norm.weight", {Sv}, 1.0f);
+                add_q4_0_2d(b, pre + "ssm_out.weight", h, v_dim, 0.05f, 3733);
+            }
+            add_f32_det(b, pre + "ffn_gate_inp.weight", {h, n_exp}, 0.2f, 3740 + int(l) * 10);
+            auto fgu = make_det_floats(size_t(n_exp) * 2u * e_ffn * h, 0.06f, 3741 + int(l) * 10);
+            auto fd  = make_det_floats(size_t(n_exp) * h * e_ffn,      0.06f, 3742 + int(l) * 10);
+            std::vector<BlockQ4_0> qgu(size_t(n_exp) * 2u * e_ffn * (h / QK4_0)), qd(size_t(n_exp) * h * (e_ffn / QK4_0));
+            for (size_t r = 0; r < size_t(n_exp) * 2u * e_ffn; ++r)
+                quantize_row_q4_0(fgu.data() + r * h, qgu.data() + r * (h / QK4_0), h);
+            for (size_t r = 0; r < size_t(n_exp) * h; ++r)
+                quantize_row_q4_0(fd.data() + r * e_ffn, qd.data() + r * (e_ffn / QK4_0), e_ffn);
+            b.add_tensor(pre + "ffn_gate_up_exps.weight", TensorType::Q4_0, {h, 2u * e_ffn, n_exp}, qgu.data(), qgu.size() * sizeof(BlockQ4_0));
+            b.add_tensor(pre + "ffn_down_exps.weight",    TensorType::Q4_0, {e_ffn, h, n_exp},     qd.data(),  qd.size() * sizeof(BlockQ4_0));
+            add_f32_det(b, pre + "ffn_gate_inp_shexp.weight", {h}, 0.1f, 3743 + int(l) * 10);
+            add_q4_0_2d(b, pre + "ffn_gate_shexp.weight", s_ffn, h, 0.05f, 3744 + int(l) * 10);
+            add_q4_0_2d(b, pre + "ffn_up_shexp.weight",   s_ffn, h, 0.05f, 3745 + int(l) * 10);
+            add_q4_0_2d(b, pre + "ffn_down_shexp.weight", h, s_ffn, 0.05f, 3746 + int(l) * 10);
+        }
+        CHECK(b.write_to_file(p, 16384), "Failed to write Suite 27 QSA GGUF");
+
+        // Build a 555-character prompt -> >555 tokens (crosses 512 ring wraparound AND `555 % 4 = 3` unpooled tail!)
+        std::string long_p;
+        while (long_p.size() < 555) long_p += "MFlashKV-512Ring-Wraparound-Check-0123456789-ABCDEF! ";
+        long_p.resize(555);
+        const char* follow_up = " Continue checking QSA 512-ring wraparound!";
+
+        auto run_ring_qsa = [&](prt_backend_type_t bt, bool via_kvsnap) -> std::string {
+            prt_engine_config_t cfg = prt_default_engine_config();
+            cfg.backend = bt;
+            cfg.memory_tier = PRT_MEM_TIER_4GB_STRICT;
+            cfg.kv_quant = PRT_KV_QUANT_TURBO3;
+            cfg.max_context_tokens = 1024;
+            prt_engine_t* e = nullptr;
+            prt_session_t* s = nullptr;
+            CHECK(prt_engine_create(p.c_str(), &cfg, &e) == PRT_OK, "s27 eng");
+            CHECK(prt_session_create(e, &s) == PRT_OK, "s27 sess");
+
+            prt_generation_options_t o = prt_default_generation_options();
+            o.max_new_tokens = 6;
+            o.temperature = 0.0f;
+            o.enable_speculative_decode = false;
+            char out1[256] = {0}, out2[256] = {0};
+            CHECK(prt_session_generate(s, long_p.c_str(), nullptr, &o, nullptr, nullptr, out1, sizeof(out1), nullptr, nullptr) == PRT_OK, "s27 g1");
+
+            if (via_kvsnap) {
+                CHECK(prt_session_save_kv_snapshot(s, snap_p.c_str()) == PRT_OK, "s27 save snap");
+                prt_session_destroy(s);
+                s = nullptr;
+                CHECK(prt_session_create(e, &s) == PRT_OK, "s27 sess2");
+                CHECK(prt_session_load_kv_snapshot(s, snap_p.c_str()) == PRT_OK, "s27 load snap");
+            }
+            DecodeAllocationTracker::reset_violations();
+            CHECK(prt_session_generate(s, follow_up, nullptr, &o, nullptr, nullptr, out2, sizeof(out2), nullptr, nullptr) == PRT_OK, "s27 g2");
+            CHECK(DecodeAllocationTracker::violation_count() == 0, "s27 decode allocs");
+            prt_session_destroy(s);
+            prt_engine_destroy(e);
+            return std::string(out1) + "|" + std::string(out2);
+        };
+
+        const std::string r_ref  = run_ring_qsa(PRT_BACKEND_CPU_REF, false);
+        const std::string r_neon = run_ring_qsa(PRT_BACKEND_KLEIDIAI_CPU, false);
+        const std::string r_snap = run_ring_qsa(PRT_BACKEND_KLEIDIAI_CPU, true);
+        CHECK(r_ref == r_neon && !r_ref.empty(), "Compact QSA >512 wrap Ref vs NEON diverged: [%s] vs [%s]", r_ref.c_str(), r_neon.c_str());
+        CHECK(r_snap == r_neon, "Compact QSA >512 wrap .kvsnap restore diverged: [%s] vs [%s]", r_snap.c_str(), r_neon.c_str());
+#if defined(__APPLE__)
+        const std::string r_mtl  = run_ring_qsa(PRT_BACKEND_METAL, false);
+        CHECK(r_ref == r_mtl, "Compact QSA >512 wrap Ref vs Metal diverged: [%s] vs [%s]", r_ref.c_str(), r_mtl.c_str());
+        std::printf("  PASS QSA-512-Wrap  | >555 tok wrap + .kvsnap restore: Ref == NEON == Metal bit-exact | Allocs=0\n");
+#else
+        std::printf("  PASS QSA-512-Wrap  | >555 tok wrap + .kvsnap restore: Ref == NEON bit-exact | Allocs=0\n");
+#endif
+        ::unlink(snap_p.c_str());
+        ::unlink(p.c_str());
+    }
+
+    // 27B. MIT Quest 16-Token Page [k_min, k_max] Exact Outer-Bound Theorem & Sparse Far-Zone Needle Retrieval!
+    {
+        constexpr uint32_t S = 512, Hq = 4, Hkv = 2, D = 64, W_hot = 32;
+        QuantizedKVCache kv;
+        CHECK(kv.init(1, 1024, Hkv, D, PRT_KV_QUANT_TURBO3_2ZONE), "quest kv init");
+        CHECK(kv.configure_hot_ring(W_hot, 64u), "quest hot ring init");
+        CHECK(kv.has_quest_bounds(), "expected quest_mmap_ active on PRT_KV_QUANT_TURBO3_2ZONE");
+        CHECK(kv.add_pinned_span(0u, 8u) && kv.add_pinned_span(64u, 70u), "quest pin spans");
+
+        auto k_all = make_det_floats(size_t(S) * Hkv * D, 0.28f, 9701);
+        auto v_all = make_det_floats(size_t(S) * Hkv * D, 0.45f, 9702);
+        auto q_vec = make_det_floats(size_t(Hq) * D, 0.90f, 9703);
+
+        // Plant high-salience needles in Far-Zone at pos=149 (page 9) & pos=341 (page 21) aligned with Q heads!
+        for (uint32_t h = 0; h < Hkv; ++h) {
+            for (uint32_t d = 0; d < D; ++d) {
+                k_all[(size_t(149) * Hkv + h) * D + d] = 2.6f * q_vec[(size_t(h * 2u) * D) + d];
+                v_all[(size_t(149) * Hkv + h) * D + d] = 3.2f * ((d & 1u) ? 1.0f : -0.75f);
+                k_all[(size_t(341) * Hkv + h) * D + d] = 2.3f * q_vec[(size_t(h * 2u + 1u) * D) + d];
+                v_all[(size_t(341) * Hkv + h) * D + d] = -2.8f * ((d & 2u) ? 0.9f : -1.1f);
+            }
+        }
+        CHECK(kv.write_kv_batch(0, 0, S, k_all.data(), v_all.data()), "quest write_kv_batch");
+        kv.advance_seq_len(S);
+
+        // 1) Mathematical Theorem Check: U(q_rot, page_p) >= exact_turbo3_dot(q_rot, pos) for 100% of tokens!
+        const uint32_t bph = kv.blocks_per_head();
+        uint32_t ub_violations = 0;
+        for (uint32_t h = 0; h < Hq; ++h) {
+            const uint32_t kvh = h / (Hq / Hkv);
+            float q_rot[D];
+            std::memcpy(q_rot, q_vec.data() + size_t(h) * D, D * sizeof(float));
+            turbo3_rht_forward_inplace(q_rot, D);
+            for (uint32_t pos = 0; pos < S; ++pos) {
+                const uint32_t pid = pos / QuantizedKVCache::kQuestPageSize;
+                const float ub = quest_score_page_upper_bound(
+                    q_rot, kv.quest_page_kmin_f16(0, pid, kvh), kv.quest_page_kmax_f16(0, pid, kvh), D
+                );
+                const float exact = dot_fp32_turbo3(q_rot, kv.k_blocks_turbo3(0, pos, kvh), bph);
+                if (ub + 1e-4f < exact) ++ub_violations;
+            }
+        }
+        CHECK(ub_violations == 0, "Quest mathematical upper-bound violated %u times!", ub_violations);
+
+        // 2) Sparse Far-Zone Attention Accuracy: budget=4 far pages (64/466 far tokens = 7.3x pruning!) vs full unpruned!
+        StaticArena ar;
+        CHECK(ar.init(2ULL * 1024ULL * 1024ULL), "quest arena");
+        auto k_tail = make_det_floats(size_t(Hkv) * D, 0.25f, 9704);
+        auto v_tail = make_det_floats(size_t(Hkv) * D, 0.25f, 9705);
+        std::vector<float> out_full(size_t(Hq) * D, 0.0f), out_quest(size_t(Hq) * D, 0.0f);
+        const float sc = 1.0f / std::sqrt(float(D));
+
+        kv.set_quest_far_page_budget(256u); // unpruned reference
+        gqa_attention_2zone_hot_fp16_turbo3(0, q_vec.data(), k_tail.data(), v_tail.data(), out_full.data(),
+                                            1u, S, Hq, Hkv, D, sc, kv, ar, false);
+        kv.rewind_to(S, S);
+
+        kv.set_quest_far_page_budget(4u);   // prune ~29 far pages -> top 4 pages!
+        DecodeAllocationTracker::reset_violations();
+        {
+            DecodeNoMallocGuard guard;
+            gqa_attention_2zone_hot_fp16_turbo3(0, q_vec.data(), k_tail.data(), v_tail.data(), out_quest.data(),
+                                                1u, S, Hq, Hkv, D, sc, kv, ar, false);
+        }
+        CHECK(DecodeAllocationTracker::violation_count() == 0, "Quest sparse 2-Zone had decode allocs!");
+
+        double dot = 0.0, na = 0.0, nb_n = 0.0, diff_sq = 0.0;
+        for (size_t i = 0; i < out_full.size(); ++i) {
+            const double df = double(out_full[i]) - double(out_quest[i]);
+            diff_sq += df * df;
+            dot     += double(out_full[i])  * double(out_quest[i]);
+            na      += double(out_full[i])  * double(out_full[i]);
+            nb_n    += double(out_quest[i]) * double(out_quest[i]);
+        }
+        const double cos_q  = (na > 0.0 && nb_n > 0.0) ? (dot / (std::sqrt(na) * std::sqrt(nb_n))) : 0.0;
+        const double rel_l2 = (na > 0.0) ? std::sqrt(diff_sq / na) : 1.0;
+        CHECK(cos_q > 0.9995 && rel_l2 < 0.05,
+              "Quest 7.3x far-pruned needle retrieval diverged (cos=%.6f rel_l2=%.4f)", cos_q, rel_l2);
+
+        // 3) Verify upper-bound invariant STILL holds 100% after `evict_middle` rebuild!
+        kv.advance_seq_len(S + 1u);
+        CHECK(kv.evict_middle(16u, 45u), "quest evict_middle"); // unaligned 45-token drop across page boundaries!
+        for (uint32_t pos = 0; pos < kv.current_len(); ++pos) {
+            float q_rot[D];
+            std::memcpy(q_rot, q_vec.data(), D * sizeof(float));
+            turbo3_rht_forward_inplace(q_rot, D);
+            const uint32_t pid = pos / QuantizedKVCache::kQuestPageSize;
+            const float ub = quest_score_page_upper_bound(q_rot, kv.quest_page_kmin_f16(0, pid, 0), kv.quest_page_kmax_f16(0, pid, 0), D);
+            const float ex = dot_fp32_turbo3(q_rot, kv.k_blocks_turbo3(0, pos, 0), bph);
+            if (ub + 1e-4f < ex) ++ub_violations;
+        }
+        CHECK(ub_violations == 0, "Quest upper-bound violated after evict_middle rebuild (%u)!", ub_violations);
+
+        std::printf("  PASS Quest-2Zone   | 2048/2048 exact UB (0 violations + post-evict) | 7.3x Far-Prune cos=%.6f (rel_l2=%.4f) | Allocs=0\n",
+                    cos_q, rel_l2);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -5242,9 +5534,10 @@ int main() {
     test_native_lastkv_gguf_and_compact_kvsnap_oracle();
     test_lastkv_official_golden_parity_5cases_oracle();
     test_moe_grouped_prefill_and_async_les_oracle();
+    test_mflashkv_compact_qsa_and_quest_oracle();
 
     if (g_failures == 0) {
-        std::printf("\nALL 26 POCKETRT ORACLE & RUNTIME SUITES PASSED (0 failures).\n");
+        std::printf("\nALL 27 POCKETRT ORACLE & RUNTIME SUITES PASSED (0 failures).\n");
         return 0;
     }
     std::fprintf(stderr, "\nFAILED with %d error(s).\n", g_failures);
