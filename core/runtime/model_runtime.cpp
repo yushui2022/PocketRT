@@ -710,7 +710,8 @@ prt_status_t EngineImpl::forward_llm_embeddings(
     float* out_h_nextn,
     bool out_argmax_all_m,
     float* rec_step0_snap_buf,
-    float* ple_step0_snap_buf
+    float* ple_step0_snap_buf,
+    float* out_normed_hidden
 ) {
     if (out_argmax_computed) *out_argmax_computed = false;
     if (batch_m == 0) return PRT_ERR_INVALID_ARGUMENT;
@@ -756,6 +757,7 @@ prt_status_t EngineImpl::forward_llm_embeddings(
         grp.out_argmax_all_m       = out_argmax_all_m;
         grp.out_rec_step_snapshots = out_rec_step_snapshots;
         grp.out_h_nextn            = out_h_nextn;
+        grp.out_normed_hidden      = out_normed_hidden;
         grp.rec_step0_snap_buf     = rec_step0_snap_buf;
         grp.ple_step0_snap_buf     = ple_step0_snap_buf;
         if (backend_->forward_llm_unified_graph(grp)) {
@@ -772,19 +774,22 @@ prt_status_t EngineImpl::forward_llm_embeddings(
         return forward_qwen4_moe(
             input_embeds, batch_m, start_pos, kv_cache, arena, out_last_logits,
             pos_4d, active_logit_rows, num_active_logit_rows, compute_all_logits,
-            batch_token_ids, out_h_nextn, rec_step0_snap_buf, ple_step0_snap_buf
+            batch_token_ids, out_h_nextn, rec_step0_snap_buf, ple_step0_snap_buf,
+            out_normed_hidden
         );
     }
     if (hp_.hybrid_qwen35) {
         return forward_qwen35_hybrid(
             input_embeds, batch_m, start_pos, kv_cache, arena, out_last_logits,
-            pos_4d, active_logit_rows, num_active_logit_rows, compute_all_logits
+            pos_4d, active_logit_rows, num_active_logit_rows, compute_all_logits,
+            out_normed_hidden
         );
     }
     if (hp_.hybrid_lfm2) {
         return forward_lfm2_hybrid(
             input_embeds, batch_m, start_pos, kv_cache, arena, out_last_logits,
-            active_logit_rows, num_active_logit_rows, compute_all_logits, out_rec_step_snapshots
+            active_logit_rows, num_active_logit_rows, compute_all_logits, out_rec_step_snapshots,
+            out_normed_hidden
         );
     }
 
@@ -821,7 +826,7 @@ prt_status_t EngineImpl::forward_llm_embeddings(
     const bool use_sparse_head = (out_last_logits && active_logit_rows && num_active_logit_rows > 0 &&
                                   num_active_logit_rows * 8u < hp_.vocab_size &&
                                   tokenizer_.vocab_size() <= hp_.vocab_size);
-    const bool graph_eligible = (!pos_4d && !deepstack && !compute_all_logits);
+    const bool graph_eligible = (!pos_4d && !deepstack && !compute_all_logits && !out_normed_hidden);
     if (graph_eligible) {
         bool graph_ok = false;
         if (use_sparse_head) {
@@ -958,6 +963,10 @@ prt_status_t EngineImpl::forward_llm_embeddings(
     kv_cache.advance_seq_len(start_pos + batch_m);
     if (!pos_4d) kv_cache.advance_rope_pos(batch_m);
 
+    if (out_normed_hidden) {
+        backend_->rmsnorm(x, static_cast<const float*>(output_norm_->data), out_normed_hidden, batch_m, h, hp_.rms_eps);
+    }
+
     if (out_last_logits) {
         const float softcap = hp_.final_logit_softcap;
         const float inv_softcap = (softcap > 0.0f) ? (1.0f / softcap) : 0.0f;
@@ -1026,7 +1035,8 @@ prt_status_t EngineImpl::forward_qwen35_hybrid(
     const int32_t* pos_4d,
     const uint32_t* active_logit_rows,
     uint32_t num_active_logit_rows,
-    bool compute_all_logits
+    bool compute_all_logits,
+    float* out_normed_hidden
 ) {
     if (M == 0) return PRT_ERR_INVALID_ARGUMENT;
     if (start_pos + M > kv.max_seq_len()) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
@@ -1264,6 +1274,10 @@ prt_status_t EngineImpl::forward_qwen35_hybrid(
     kv.advance_seq_len(start_pos + M);
     if (!pos_4d) kv.advance_rope_pos(M);
 
+    if (out_normed_hidden) {
+        backend_->rmsnorm(x, static_cast<const float*>(output_norm_->data), out_normed_hidden, M, h, eps);
+    }
+
     if (out_last_logits) {
         if (compute_all_logits && M > 1u) {
             backend_->rmsnorm(x, static_cast<const float*>(output_norm_->data), xn, M, h, eps);
@@ -1294,7 +1308,8 @@ prt_status_t EngineImpl::forward_lfm2_hybrid(
     const uint32_t* active_logit_rows,
     uint32_t num_active_logit_rows,
     bool compute_all_logits,
-    float* out_rec_step_snapshots
+    float* out_rec_step_snapshots,
+    float* out_normed_hidden
 ) {
     if (M == 0) return PRT_ERR_INVALID_ARGUMENT;
     if (start_pos + M > kv.max_seq_len()) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
@@ -1396,6 +1411,10 @@ prt_status_t EngineImpl::forward_lfm2_hybrid(
 
     kv.advance_seq_len(start_pos + M);
     kv.advance_rope_pos(M);
+
+    if (out_normed_hidden) {
+        backend_->rmsnorm(x, static_cast<const float*>(output_norm_->data), out_normed_hidden, M, h, eps);
+    }
 
     if (out_last_logits) {
         if (compute_all_logits && M > 1u) {
@@ -2711,6 +2730,109 @@ prt_status_t SessionImpl::generate(
     );
     engine_.record_session_mem_telemetry(kv_cache_.committed_bytes(), arena_.peak_used(), arena_.capacity());
     return st;
+}
+
+prt_status_t SessionImpl::embed_text(
+    const char* text_utf8,
+    prt_pooling_type_t pooling,
+    bool l2_normalize,
+    float* out_embedding,
+    size_t out_embedding_cap,
+    uint32_t* out_prompt_tokens
+) {
+    if (out_prompt_tokens) *out_prompt_tokens = 0;
+    const auto& hp = engine_.hparams();
+    const uint32_t h = hp.hidden_dim;
+    if (!text_utf8 || !out_embedding || h == 0 || out_embedding_cap < h) {
+        return PRT_ERR_INVALID_ARGUMENT;
+    }
+    if (is_cancelled()) return PRT_ERR_CANCELLED;
+
+    prt_pooling_type_t eff_pool = pooling;
+    if (eff_pool == PRT_POOLING_AUTO) {
+        if (hp.default_pooling_type == 2u) eff_pool = PRT_POOLING_CLS;
+        else if (hp.default_pooling_type == 3u) eff_pool = PRT_POOLING_LAST;
+        else eff_pool = PRT_POOLING_MEAN;
+    }
+    if (eff_pool < PRT_POOLING_MEAN || eff_pool > PRT_POOLING_LAST) {
+        return PRT_ERR_INVALID_ARGUMENT;
+    }
+
+    const auto& tok = engine_.tokenizer();
+    std::vector<uint32_t> toks = tok.encode(std::string(text_utf8), tok.should_add_bos());
+    if (toks.empty()) {
+        toks.push_back(tok.bos_id() < tok.vocab_size() ? tok.bos_id() : 0u);
+    }
+    if (toks.size() > kv_cache_.max_seq_len()) {
+        toks.resize(kv_cache_.max_seq_len());
+    }
+    const uint32_t n_toks = static_cast<uint32_t>(toks.size());
+    if (out_prompt_tokens) *out_prompt_tokens = n_toks;
+
+    // Isolate embedding forward pass from multi-turn chat state so embeddings are strictly context-independent.
+    reset(false);
+    std::memset(out_embedding, 0, static_cast<size_t>(h) * sizeof(float));
+
+    const uint32_t chunk_lim = std::max(1u, prefill_chunk_limit_);
+    const float inv_n = 1.0f / static_cast<float>(n_toks);
+
+    for (uint32_t off = 0; off < n_toks; off += chunk_lim) {
+        if (is_cancelled()) {
+            reset(false);
+            return PRT_ERR_CANCELLED;
+        }
+        const uint32_t cnt = std::min(chunk_lim, n_toks - off);
+        StaticArena::Scope chunk_scope(arena_);
+        DecodeNoMallocGuard nomalloc;
+        float* chunk_embeds = arena_.alloc_array<float>(static_cast<size_t>(cnt) * h);
+        float* chunk_normed = arena_.alloc_array<float>(static_cast<size_t>(cnt) * h);
+        if (!chunk_embeds || !chunk_normed) {
+            reset(false);
+            return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+        }
+        engine_.embed_tokens(toks.data() + off, cnt, chunk_embeds);
+        prt_status_t st = engine_.forward_llm_embeddings(
+            chunk_embeds, cnt, off, kv_cache_, arena_, /*out_last_logits=*/nullptr,
+            nullptr, nullptr, 0u, nullptr, false, nullptr, nullptr, nullptr,
+            toks.data() + off, nullptr, false, nullptr, nullptr,
+            /*out_normed_hidden=*/chunk_normed
+        );
+        if (st != PRT_OK) {
+            reset(false);
+            return st;
+        }
+
+        if (eff_pool == PRT_POOLING_CLS) {
+            if (off == 0) {
+                std::memcpy(out_embedding, chunk_normed, static_cast<size_t>(h) * sizeof(float));
+                break; // Causal token-0 hidden state does not depend on future tokens!
+            }
+        } else if (eff_pool == PRT_POOLING_LAST) {
+            if (off + cnt == n_toks) {
+                std::memcpy(out_embedding, chunk_normed + static_cast<size_t>(cnt - 1u) * h,
+                            static_cast<size_t>(h) * sizeof(float));
+            }
+        } else {
+            for (uint32_t t = 0; t < cnt; ++t) {
+                vec_add_scaled_inplace(out_embedding, chunk_normed + static_cast<size_t>(t) * h, inv_n, h);
+            }
+        }
+    }
+
+    engine_.record_session_mem_telemetry(kv_cache_.committed_bytes(), arena_.peak_used(), arena_.capacity());
+    reset(false);
+
+    if (l2_normalize) {
+        double ss = 0.0;
+        for (uint32_t d = 0; d < h; ++d) {
+            ss += static_cast<double>(out_embedding[d]) * out_embedding[d];
+        }
+        if (ss > 0.0) {
+            const float inv_norm = static_cast<float>(1.0 / std::sqrt(ss));
+            for (uint32_t d = 0; d < h; ++d) out_embedding[d] *= inv_norm;
+        }
+    }
+    return PRT_OK;
 }
 
 } // namespace pocketrt

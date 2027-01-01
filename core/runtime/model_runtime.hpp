@@ -82,6 +82,7 @@ struct ModelHyperparams {
     float final_logit_softcap = 0.0f;// Gemma-2 final logit tanh softcap (`cap * tanh(x / cap)`)
     bool is_gemma = false;           // Google Gemma / Gemma-2 / Gemma-3
     bool ffn_gelu = false;           // GeGLU (`gelu_tanh(gate) * up`) vs SwiGLU (`silu(gate) * up`)
+    uint32_t default_pooling_type = 0; // GGUF `<arch>.pooling_type` (0=unset->MEAN, 1=MEAN, 2=CLS, 3=LAST)
     uint32_t rope_dims = 0;          // partial rotary dims (0 = full head_dim)
     int32_t mrope_sections[4] = {11, 11, 10, 0}; // IMRoPE / MRoPE dimension sections
     bool rope_section_order_zyxt = false;        // MiniCPM-V 4.7 sets "zyxt" (time last)
@@ -373,7 +374,8 @@ public:
         float* out_h_nextn = nullptr,
         bool out_argmax_all_m = false,
         float* rec_step0_snap_buf = nullptr,
-        float* ple_step0_snap_buf = nullptr
+        float* ple_step0_snap_buf = nullptr,
+        float* out_normed_hidden = nullptr
     );
 
     // Run Qwen4 native blk.40 MTP (Multi-Token Prediction) 1-layer draft / KV catch-up pass.
@@ -401,7 +403,8 @@ private:
         const int32_t* pos_4d = nullptr,
         const uint32_t* active_logit_rows = nullptr,
         uint32_t num_active_logit_rows = 0,
-        bool compute_all_logits = false
+        bool compute_all_logits = false,
+        float* out_normed_hidden = nullptr
     );
     prt_status_t forward_qwen4_moe(
         const float* input_embeds,
@@ -417,7 +420,8 @@ private:
         const uint32_t* batch_token_ids = nullptr,
         float* out_h_nextn = nullptr,
         float* rec_step0_snap_buf = nullptr,
-        float* ple_step0_snap_buf = nullptr
+        float* ple_step0_snap_buf = nullptr,
+        float* out_normed_hidden = nullptr
     );
     void run_moe_ffn(
         const LLMLayerWeights& lw,
@@ -442,7 +446,8 @@ private:
         const uint32_t* active_logit_rows = nullptr,
         uint32_t num_active_logit_rows = 0,
         bool compute_all_logits = false,
-        float* out_rec_step_snapshots = nullptr
+        float* out_rec_step_snapshots = nullptr,
+        float* out_normed_hidden = nullptr
     );
     prt_status_t bind_qwen35_hybrid_layers(const std::string& arch_prefix, bool is_moe);
     prt_status_t bind_qwen4_moe_layers();
@@ -593,6 +598,14 @@ public:
     prt_status_t pin_system_prefix(const char* system_prompt_utf8);
     prt_status_t save_kv_snapshot(const char* snapshot_path) const;
     prt_status_t load_kv_snapshot(const char* snapshot_path);
+    prt_status_t embed_text(
+        const char* text_utf8,
+        prt_pooling_type_t pooling,
+        bool l2_normalize,
+        float* out_embedding,
+        size_t out_embedding_cap,
+        uint32_t* out_prompt_tokens
+    );
 
     prt_status_t generate_with_preencoded_vision(
         const char* prompt_utf8,

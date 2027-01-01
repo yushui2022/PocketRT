@@ -107,6 +107,13 @@ typedef enum prt_chat_template_e {
     PRT_CHAT_TEMPLATE_SMOLVLM     = 7  /* SmolVLM / SmolVLM2 / Idefics3 (<end_of_utterance>)   */
 } prt_chat_template_t;
 
+typedef enum prt_pooling_type_e {
+    PRT_POOLING_AUTO = 0, /* Auto from GGUF `<arch>.pooling_type` (MEAN fallback if unset) */
+    PRT_POOLING_MEAN = 1, /* Mean pooling across all encoded input tokens                  */
+    PRT_POOLING_CLS  = 2, /* First token (index 0 / [CLS] / <bos>) hidden state            */
+    PRT_POOLING_LAST = 3  /* Final token (index M-1 / EOS) hidden state (Qwen3-Embedding)  */
+} prt_pooling_type_t;
+
 typedef struct prt_chat_message_s {
     const char* role;     /* "system", "user", "assistant", or "tool" */
     const char* content;  /* NUL-terminated UTF-8 message content     */
@@ -229,6 +236,7 @@ PRT_API void prt_engine_destroy(prt_engine_t* engine);
 
 PRT_API prt_model_family_t prt_engine_model_family(const prt_engine_t* engine);
 PRT_API prt_chat_template_t prt_engine_chat_template(const prt_engine_t* engine);
+PRT_API uint32_t prt_engine_embedding_dim(const prt_engine_t* engine);
 PRT_API prt_backend_type_t prt_engine_active_backend(const prt_engine_t* engine);
 PRT_API uint64_t prt_engine_weight_bytes(const prt_engine_t* engine);
 PRT_API prt_status_t prt_engine_get_memory_stats(
@@ -391,6 +399,28 @@ PRT_API prt_status_t prt_extract_json_batch_pipelined(
     prt_batch_item_callback_fn item_callback,
     void* user_data,
     prt_perf_metrics_t* out_aggregate_metrics
+);
+
+/*
+ * Scenario 3: On-Device RAG, Semantic Search & Deduplication Embeddings.
+ * Extracts pre-LM-head normalized hidden states (skipping the vocab_size LM head!),
+ * pools across tokens (AUTO / MEAN / CLS / LAST), and optionally L2-normalizes to unit length.
+ */
+PRT_API prt_status_t prt_session_embed_text(
+    prt_session_t* session,
+    const char* text_utf8,
+    prt_pooling_type_t pooling,
+    bool l2_normalize,
+    float* out_embedding,
+    size_t out_embedding_cap,
+    uint32_t* out_prompt_tokens
+);
+
+/* SIMD-accelerated cosine similarity between two float vectors of length dim. */
+PRT_API float prt_cosine_similarity(
+    const float* vec_a,
+    const float* vec_b,
+    size_t dim
 );
 
 #ifdef __cplusplus

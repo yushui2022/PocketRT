@@ -119,6 +119,7 @@ prt_status_t EngineImpl::parse_hyperparams_and_bind_weights() {
     }
     hp_.attn_scale_override = gguf_.get_f32(key("attention.scale"), 0.0f);
     hp_.final_logit_softcap = gguf_.get_f32(key("final_logit_softcapping"), 0.0f);
+    hp_.default_pooling_type = static_cast<uint32_t>(gguf_.get_u64(key("pooling_type"), 0));
     if (gguf_.get_string(key("Activation"), "") == "gelu" ||
         gguf_.get_bool(key("use_gelu"), false)) {
         hp_.ffn_gelu = true;

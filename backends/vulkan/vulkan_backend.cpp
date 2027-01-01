@@ -1373,6 +1373,7 @@ public:
     bool forward_llm_unified_graph(const LlmGraphRunParams& grp) override {
         if (!graph_ready_ || !gpu_usable() || !grp.kv_cache || !grp.input_embeds ||
             grp.batch_m == 0 || grp.compute_all_logits || grp.out_rec_step_snapshots != nullptr ||
+            grp.out_normed_hidden != nullptr ||
             grp.kv_cache->kv_quant() != gd_.kv_quant ||
             grp.start_pos + grp.batch_m > graph_max_seq_) {
             return false;

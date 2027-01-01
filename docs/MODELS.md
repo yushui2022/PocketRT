@@ -38,6 +38,21 @@ All four VLM families below are verified end-to-end on a physical **4GB iPhone 1
 
 ---
 
+## 2C. Supported Mainstream Open-Source GGUF Families & On-Device RAG Embeddings
+
+Out of the box, PocketRT auto-detects GGUF architecture tensors, RoPE layouts, and multi-turn chat templates (`prt_session_chat`) across standard HuggingFace GGUF exports — plus dense L2-normalized FP32 embeddings (`prt_session_embed_text` / `POST /v1/embeddings`):
+
+| Family (`general.architecture`) | Representative HuggingFace GGUFs | Native Architecture & Template Support |
+| :--- | :--- | :--- |
+| **Meta Llama 3.1 / 3.2** (`llama`) | `bartowski/Llama-3.2-1B-Instruct-GGUF`, `Llama-3.2-3B-Instruct-GGUF` | GQA + RoPE (`theta=500K`), `<\|start_header_id\|>` `Llama-3` template & `<\|eot_id\|>` stop |
+| **Google Gemma 2 & Gemma 3** (`gemma2`, `gemma3`) | `ggml-org/gemma-3-1b-it-GGUF`, `gemma-3-4b-it-GGUF`, `gemma-2-2b-it-GGUF` | `sqrt(d)` embed scale, GeGLU (`gelu_tanh`), 4-RMSNorm residual fusion, QK-Norm, dual local (`10K`) / global (`1M`) RoPE, logit softcapping, `<start_of_turn>` template |
+| **Microsoft Phi-3.5 / Phi-4-mini** (`phi3`) | `bartowski/microsoft_Phi-4-mini-instruct-GGUF`, `Phi-3.5-mini-instruct-GGUF` | Zero-copy row-slicing of fused `attn_qkv.weight` & `ffn_up.weight`, partial rotary dims, `<\|user\|>...<\|end\|>` template |
+| **Mistral / Ministral** (`llama` / `mistral`) | `bartowski/Ministral-8B-Instruct-2410-GGUF`, `Mistral-7B-Instruct-v0.3-GGUF` | Sliding-Window Attention (`sliding_window`) + `[INST] ... [/INST]` template |
+| **DeepSeek-R1-Distill** (`qwen2` / `llama`) | `bartowski/DeepSeek-R1-Distill-Qwen-1.5B-GGUF` | `<｜User｜>...<｜Assistant｜><think>` template with `enable_thinking` toggle |
+| **On-Device RAG Embeddings** (Any GGUF) | `Qwen/Qwen3-Embedding-0.6B-GGUF`, `Qwen3-0.6B-Q8_0.gguf`, `Llama-3.2-1B` | `prt_session_embed_text` (`AUTO` -> `LAST`-token EOS pooling on causal decoders, `MEAN`/`CLS` pooling, unit L2 norm) + `POST /v1/embeddings` |
+
+---
+
 ## 3. One-Line Download Commands (Global HuggingFace & China Mirror)
 
 Set `HF_ENDPOINT=https://hf-mirror.com` before running `huggingface-cli` if downloading from mainland China:

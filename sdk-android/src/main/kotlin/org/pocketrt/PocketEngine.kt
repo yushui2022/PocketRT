@@ -60,6 +60,13 @@ enum class PocketChatTemplate(val code: Int) {
     }
 }
 
+enum class PocketPoolingType(val code: Int) {
+    AUTO(0),
+    MEAN(1),
+    CLS(2),
+    LAST(3)
+}
+
 @Serializable
 data class PocketChatMessage(
     val role: String,
@@ -140,6 +147,14 @@ internal object PocketNative {
     @JvmStatic external fun nativeCurrentContextTokens(sessionHandle: Long): Int
     @JvmStatic external fun nativeSessionKvQuant(sessionHandle: Long): Int
     @JvmStatic external fun nativeDetectedChatTemplate(engineHandle: Long): Int
+    @JvmStatic external fun nativeEmbeddingDim(engineHandle: Long): Int
+    @JvmStatic external fun nativeEmbedText(
+        engineHandle: Long,
+        sessionHandle: Long,
+        text: String,
+        poolingCode: Int,
+        l2Normalize: Boolean
+    ): FloatArray?
     @JvmStatic external fun nativeFormatChatPrompt(
         engineHandle: Long,
         templateCode: Int,
@@ -287,6 +302,26 @@ class PocketEngine(
     fun chatTemplate(): PocketChatTemplate {
         val e = handle
         return if (!closed.get() && e != 0L) PocketChatTemplate.fromCode(PocketNative.nativeDetectedChatTemplate(e)) else PocketChatTemplate.CHATML
+    }
+
+    /** Query the dense semantic embedding vector dimension (`hidden_dim`) of the loaded model. */
+    fun embeddingDim(): Int {
+        val e = handle
+        return if (!closed.get() && e != 0L) PocketNative.nativeEmbeddingDim(e) else 0
+    }
+
+    /** Compute a dense semantic embedding vector for on-device RAG, semantic search, and deduplication. */
+    suspend fun embed(
+        text: String,
+        pooling: PocketPoolingType = PocketPoolingType.AUTO,
+        normalize: Boolean = true
+    ): FloatArray = withContext(Dispatchers.Default) {
+        callMutex.withLock {
+            check(!closed.get() && handle != 0L && sessionHandle != 0L) { "PocketEngine is closed" }
+            PocketNative.nativeClearCancelSession(sessionHandle)
+            PocketNative.nativeEmbedText(handle, sessionHandle, text, pooling.code, normalize)
+                ?: error("PocketRT nativeEmbedText failed")
+        }
     }
 
     /** Format OpenAI-style chat messages into the model's exact prompt string. */
@@ -582,5 +617,21 @@ class PocketEngine(
     companion object {
         val version: String get() = PocketNative.nativeVersion()
         val capabilitiesJson: String get() = PocketNative.nativeProbeCapabilitiesJson()
+
+        fun cosineSimilarity(a: FloatArray, b: FloatArray): Float {
+            val n = minOf(a.size, b.size)
+            if (n == 0) return 0f
+            var dot = 0.0
+            var na = 0.0
+            var nb = 0.0
+            for (i in 0 until n) {
+                val va = a[i].toDouble()
+                val vb = b[i].toDouble()
+                dot += va * vb
+                na += va * va
+                nb += vb * vb
+            }
+            return if (na > 0.0 && nb > 0.0) (dot / kotlin.math.sqrt(na * nb)).toFloat() else 0f
+        }
     }
 }

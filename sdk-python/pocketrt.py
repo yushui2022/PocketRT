@@ -86,6 +86,13 @@ class PocketChatTemplate(IntEnum):
     SMOLVLM = 7
 
 
+class PocketPoolingType(IntEnum):
+    AUTO = 0
+    MEAN = 1
+    CLS = 2
+    LAST = 3
+
+
 # ── C ABI Struct Mirrors (pocket_rt.h) ──────────────────────────────────────
 
 
@@ -314,6 +321,9 @@ def _bind_cdll(lib_path: Optional[Union[str, Path]] = None) -> ctypes.CDLL:
     lib.prt_engine_chat_template.argtypes = [c_void_p]
     lib.prt_engine_chat_template.restype = c_int
 
+    lib.prt_engine_embedding_dim.argtypes = [c_void_p]
+    lib.prt_engine_embedding_dim.restype = c_uint32
+
     lib.prt_engine_active_backend.argtypes = [c_void_p]
     lib.prt_engine_active_backend.restype = c_int
 
@@ -423,6 +433,20 @@ def _bind_cdll(lib_path: Optional[Union[str, Path]] = None) -> ctypes.CDLL:
     ]
     lib.prt_route_tool_call.restype = c_int
 
+    lib.prt_session_embed_text.argtypes = [
+        c_void_p,
+        c_char_p,
+        c_int,
+        c_bool,
+        POINTER(c_float),
+        c_size_t,
+        POINTER(c_uint32),
+    ]
+    lib.prt_session_embed_text.restype = c_int
+
+    lib.prt_cosine_similarity.argtypes = [POINTER(c_float), POINTER(c_float), c_size_t]
+    lib.prt_cosine_similarity.restype = c_float
+
     return lib
 
 
@@ -485,6 +509,10 @@ class PocketEngine:
     @property
     def chat_template(self) -> PocketChatTemplate:
         return PocketChatTemplate(self._lib.prt_engine_chat_template(self._engine))
+
+    @property
+    def embedding_dim(self) -> int:
+        return int(self._lib.prt_engine_embedding_dim(self._engine))
 
     @property
     def max_context_tokens(self) -> int:
@@ -746,6 +774,49 @@ class PocketEngine:
         )
         self._check(st)
         return json.loads(out_buf.value.decode("utf-8")), PocketPerfMetrics._from_c(metrics)
+
+    def embed(
+        self,
+        text_or_texts: Union[str, Sequence[str]],
+        *,
+        pooling: PocketPoolingType = PocketPoolingType.AUTO,
+        normalize: bool = True,
+    ) -> Union[List[float], List[List[float]]]:
+        dim = self.embedding_dim
+        if dim <= 0:
+            raise PocketRTError(-1, "Model reported embedding_dim == 0")
+
+        def _embed_one(s: str) -> List[float]:
+            self._lib.prt_session_clear_cancel(self._session)
+            arr = (c_float * dim)()
+            ptoks = c_uint32(0)
+            st = self._lib.prt_session_embed_text(
+                self._session,
+                s.encode("utf-8"),
+                int(pooling),
+                bool(normalize),
+                arr,
+                dim,
+                byref(ptoks),
+            )
+            self._check(st)
+            return [float(arr[i]) for i in range(dim)]
+
+        if isinstance(text_or_texts, str):
+            return _embed_one(text_or_texts)
+        return [_embed_one(s) for s in text_or_texts]
+
+    @staticmethod
+    def cosine_similarity(vec_a: Sequence[float], vec_b: Sequence[float]) -> float:
+        n = min(len(vec_a), len(vec_b))
+        if n == 0:
+            return 0.0
+        dot = sum(float(vec_a[i]) * float(vec_b[i]) for i in range(n))
+        na = sum(float(vec_a[i]) * float(vec_a[i]) for i in range(n))
+        nb = sum(float(vec_b[i]) * float(vec_b[i]) for i in range(n))
+        if na <= 0.0 or nb <= 0.0:
+            return 0.0
+        return float(dot / ((na * nb) ** 0.5))
 
     def close(self) -> None:
         if getattr(self, "_session", None) and self._session.value:
