@@ -1,0 +1,159 @@
+#version 450
+
+// Two-Zone KV Cache (`PRT_KV_QUANT_TURBO3_2ZONE`) Lossless FP16 Hot-Ring / Pinned-Pool Writer
+// & MIT Quest 16-Token Page Outward-Rounded FP16 `[k_min, k_max]` Bounding-Box Updater (Vulkan 1.0).
+//
+// Per-layer `Zone1QuestBuf` (`z1_words[]`) packed 32-bit layout (`half_hd = head_dim >> 1`, `row_w = n_kv_heads * half_hd`):
+//   [0 .. hot_ring_cap * row_w)                                                     : hot_k_ring (FP16x2)
+//   [hot_ring_cap * row_w .. 2 * hot_ring_cap * row_w)                              : hot_v_ring (FP16x2)
+//   [2 * hot_ring_cap * row_w .. (2 * hot_ring_cap + pinned_fp16_cap) * row_w)      : pin_k_fp16 (FP16x2)
+//   [(2 * hot_ring_cap + pinned_fp16_cap) * row_w .. 2 * (hot + pin) * row_w)       : pin_v_fp16 (FP16x2)
+//   [2 * (hot + pin) * row_w .. )                                                   : quest [k_min, k_max] (FP16x2)
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly  buffer Buf0          { uint  b0_words[];      };
+layout(std430, binding = 1) readonly  buffer Buf1          { float src_v[];         };
+layout(std430, binding = 2) readonly  buffer PinMapBuf     { uint  pin_map_words[]; };
+layout(std430, binding = 3) writeonly buffer Zone1QuestBuf { uint  z1_words[];      };
+
+layout(push_constant) uniform TwoZoneWritePush {
+    uint mode;            // 0 = store lossless post-RoPE FP16 K/V; 1 = update Quest 16-tok page bounds
+    uint batch_m;
+    uint start_pos;
+    uint n_kv_heads;
+    uint head_dim;
+    uint hot_ring_cap;
+    uint pinned_fp16_cap;
+    uint first_page;
+    uint num_pages;
+    uint pad0;
+} pc;
+
+const float kTurbo3Centroids[8] = float[8](
+    -2.1519927, -1.3439093, -0.7560052, -0.2450942,
+     0.2450942,  0.7560052,  1.3439093,  2.1519927
+);
+
+int read_pin_slot(uint pos) {
+    uint w = pin_map_words[pos >> 1];
+    uint raw16 = ((pos & 1u) == 0u) ? (w & 0xFFFFu) : (w >> 16);
+    return ((raw16 & 0x8000u) != 0u) ? (int(raw16) - 65536) : int(raw16);
+}
+
+uint read_u16_b0(uint byte_off) {
+    uint sh = (byte_off & 3u) * 8u;
+    uint w0 = b0_words[byte_off >> 2];
+    if (sh == 0u)  return w0 & 0xFFFFu;
+    if (sh == 16u) return w0 >> 16;
+    uint w1 = b0_words[(byte_off >> 2) + 1u];
+    return ((w0 >> sh) | (w1 << (32u - sh))) & 0xFFFFu;
+}
+
+uint read_u8_b0(uint byte_off) {
+    return (b0_words[byte_off >> 2] >> ((byte_off & 3u) * 8u)) & 0xFFu;
+}
+
+float dequant_t3_k(uint row_byte, uint d) {
+    uint boff = row_byte + (d >> 5) * 14u;
+    float sc  = unpackHalf2x16(read_u16_b0(boff)).x;
+    uint elem = d & 31u;
+    uint b    = boff + 2u + (elem >> 3) * 3u;
+    uint u24  = read_u8_b0(b) | (read_u8_b0(b + 1u) << 8) | (read_u8_b0(b + 2u) << 16);
+    return sc * kTurbo3Centroids[(u24 >> ((elem & 7u) * 3u)) & 7u];
+}
+
+uint fp32_to_fp16_floor_glsl(float v) {
+    uint u  = packHalf2x16(vec2(v, 0.0)) & 0xFFFFu;
+    float f = unpackHalf2x16(u).x;
+    if (f > v) {
+        if ((u & 0x7FFFu) == 0u)       u = 0x8001u;
+        else if ((u & 0x8000u) != 0u)  u += 1u;
+        else                           u -= 1u;
+    }
+    return u & 0xFFFFu;
+}
+
+uint fp32_to_fp16_ceil_glsl(float v) {
+    uint u  = packHalf2x16(vec2(v, 0.0)) & 0xFFFFu;
+    float f = unpackHalf2x16(u).x;
+    if (f < v) {
+        if ((u & 0x7FFFu) == 0u)       u = 0x0001u;
+        else if ((u & 0x8000u) != 0u)  u -= 1u;
+        else                           u += 1u;
+    }
+    return u & 0xFFFFu;
+}
+
+void main() {
+    uint tid     = gl_LocalInvocationID.x;
+    uint half_hd = pc.head_dim >> 1;
+    uint row_w   = pc.n_kv_heads * half_hd;
+
+    if (pc.mode == 0u) {
+        uint kh = gl_WorkGroupID.x;
+        uint m  = gl_WorkGroupID.y;
+        if (kh >= pc.n_kv_heads || m >= pc.batch_m) return;
+
+        uint pos      = pc.start_pos + m;
+        uint end_pos  = pc.start_pos + pc.batch_m;
+        uint src_base = (m * pc.n_kv_heads + kh) * pc.head_dim;
+
+        // Only trailing `hot_ring_cap` positions write into the modulo ring (race-free when M > 2*W!)
+        if (pc.hot_ring_cap > 0u && (pos + pc.hot_ring_cap) >= end_pos) {
+            uint rslot     = pos % pc.hot_ring_cap;
+            uint hot_k_off = rslot * row_w + kh * half_hd;
+            uint hot_v_off = pc.hot_ring_cap * row_w + hot_k_off;
+            for (uint p = tid; p < half_hd; p += 32u) {
+                float k0 = uintBitsToFloat(b0_words[src_base + 2u * p]);
+                float k1 = uintBitsToFloat(b0_words[src_base + 2u * p + 1u]);
+                float v0 = src_v[src_base + 2u * p];
+                float v1 = src_v[src_base + 2u * p + 1u];
+                z1_words[hot_k_off + p] = packHalf2x16(vec2(k0, k1));
+                z1_words[hot_v_off + p] = packHalf2x16(vec2(v0, v1));
+            }
+        }
+
+        int pslot = read_pin_slot(pos);
+        if (pslot >= 0 && uint(pslot) < pc.pinned_fp16_cap) {
+            uint pin_base  = 2u * pc.hot_ring_cap * row_w;
+            uint pin_k_off = pin_base + uint(pslot) * row_w + kh * half_hd;
+            uint pin_v_off = pin_base + pc.pinned_fp16_cap * row_w + uint(pslot) * row_w + kh * half_hd;
+            for (uint p = tid; p < half_hd; p += 32u) {
+                float k0 = uintBitsToFloat(b0_words[src_base + 2u * p]);
+                float k1 = uintBitsToFloat(b0_words[src_base + 2u * p + 1u]);
+                float v0 = src_v[src_base + 2u * p];
+                float v1 = src_v[src_base + 2u * p + 1u];
+                z1_words[pin_k_off + p] = packHalf2x16(vec2(k0, k1));
+                z1_words[pin_v_off + p] = packHalf2x16(vec2(v0, v1));
+            }
+        }
+    } else {
+        if (gl_WorkGroupID.x >= pc.num_pages || gl_WorkGroupID.y >= pc.n_kv_heads) return;
+        uint page_id = pc.first_page + gl_WorkGroupID.x;
+        uint kv_h    = gl_WorkGroupID.y;
+        uint t_begin = page_id << 4;
+        uint t_end   = min(t_begin + 16u, pc.start_pos + pc.batch_m);
+        if (t_begin >= t_end) return;
+
+        uint bph          = pc.head_dim >> 5;
+        uint k_head_bytes = bph * 14u;
+        uint k_pos_stride = pc.n_kv_heads * k_head_bytes;
+        uint quest_base   = 2u * (pc.hot_ring_cap + pc.pinned_fp16_cap) * row_w;
+        uint q_off        = quest_base + ((page_id * pc.n_kv_heads + kv_h) * 2u) * half_hd;
+
+        for (uint p = tid; p < half_hd; p += 32u) {
+            float mn0 =  3.402823466e+38, mx0 = -3.402823466e+38;
+            float mn1 =  3.402823466e+38, mx1 = -3.402823466e+38;
+            for (uint t = t_begin; t < t_end; ++t) {
+                uint rbyte = t * k_pos_stride + kv_h * k_head_bytes;
+                float v0 = dequant_t3_k(rbyte, 2u * p);
+                float v1 = dequant_t3_k(rbyte, 2u * p + 1u);
+                mn0 = min(mn0, v0); mx0 = max(mx0, v0);
+                mn1 = min(mn1, v1); mx1 = max(mx1, v1);
+            }
+            z1_words[q_off + p]           = fp32_to_fp16_floor_glsl(mn0) | (fp32_to_fp16_floor_glsl(mn1) << 16);
+            z1_words[q_off + half_hd + p] = fp32_to_fp16_ceil_glsl(mx0)  | (fp32_to_fp16_ceil_glsl(mx1)  << 16);
+        }
+    }
+}

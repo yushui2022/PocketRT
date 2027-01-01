@@ -117,6 +117,9 @@ struct ImRopePushHost {
     int32_t sec1;
     int32_t sec2;
     int32_t sec3;
+    uint32_t scaling_type;
+    float scaling_factor;
+    uint32_t orig_ctx;
 };
 
 struct ShortConvPushHost {
@@ -212,6 +215,78 @@ struct SwigluQ8PushHost {
     uint32_t pad0;
 };
 
+struct TwoZoneWritePushHost {
+    uint32_t mode;
+    uint32_t batch_m;
+    uint32_t start_pos;
+    uint32_t n_kv_heads;
+    uint32_t head_dim;
+    uint32_t hot_ring_cap;
+    uint32_t pinned_fp16_cap;
+    uint32_t first_page;
+    uint32_t num_pages;
+    uint32_t pad0;
+};
+
+struct Gqa2ZonePushHost {
+    uint32_t batch_m;
+    uint32_t start_pos;
+    uint32_t n_heads;
+    uint32_t n_kv_heads;
+    uint32_t head_dim;
+    uint32_t hot_window;
+    uint32_t hot_ring_cap;
+    uint32_t pinned_fp16_cap;
+    uint32_t hot_valid_floor;
+    uint32_t hot_max_written_end;
+    uint32_t quest_far_page_budget;
+    uint32_t out_float_off;
+    uint32_t pin_map_word_off;
+    float    scale;
+};
+
+struct Q35ConvL2PushHost {
+    uint32_t batch_m;
+    uint32_t conv_ch;
+    uint32_t Kc;
+    uint32_t Hk;
+    uint32_t Hv;
+    uint32_t Sk;
+    uint32_t Sv;
+    uint32_t src_stride;
+    float    eps;
+};
+
+struct Q35DeltaPushHost {
+    uint32_t batch_m;
+    uint32_t conv_ch;
+    uint32_t Hk;
+    uint32_t Hv;
+    uint32_t Sk;
+    uint32_t Sv;
+    uint32_t ab_stride;
+    uint32_t alpha_word_off;
+    uint32_t core_word_off;
+    float    out_scale;
+};
+
+struct Q35GatedNormPushHost {
+    uint32_t batch_m;
+    uint32_t Hv;
+    uint32_t Sv;
+    uint32_t z_stride;
+    uint32_t z_col_off;
+    uint32_t use_sigmoid;
+    float    eps;
+};
+
+struct MulSigInterleavedPushHost {
+    uint32_t batch_m;
+    uint32_t nh;
+    uint32_t hd;
+    uint32_t mode;
+};
+
 struct SlabSlice {
     uint32_t slab_idx = UINT32_MAX;
     VkDeviceSize offset = 0;
@@ -234,13 +309,20 @@ struct GraphLayerState {
     float rope_theta = 0.0f;
     SlabSlice attn_norm, wq, wk, wv, bq, bk, bv, q_norm, k_norm, wo, post_attn_norm;
     SlabSlice sc_in_proj, sc_conv, sc_out_proj;
+    SlabSlice ssm_qkv, ssm_z, ssm_qkv_gate, ssm_beta, ssm_alpha, ssm_beta_alpha, ssm_dt_a, ssm_conv1d, ssm_norm, ssm_out;
     SlabSlice ffn_norm, w_gate, w_up, w_down, post_ffn_norm;
     VkDeviceSize kv_layer_off = 0;
     VkDeviceSize kv_layer_range = 0;
     VkDeviceSize kv_v_layer_off = 0;
     VkDeviceSize kv_v_layer_range = 0;
+    VkDeviceSize zone2_layer_off = 0;
+    VkDeviceSize zone2_layer_range = 0;
     VkDeviceSize sc_state_off = 0;
     VkDeviceSize sc_state_range = 0;
+    VkDeviceSize ssm_state_off = 0;
+    VkDeviceSize ssm_state_range = 0;
+    bool q35_merged_qkvz = false;
+    bool q35_merged_ba = false;
 
     VkDescriptorSet ds_attn_norm = VK_NULL_HANDLE;
     VkDescriptorSet ds_wq = VK_NULL_HANDLE;
@@ -256,11 +338,24 @@ struct GraphLayerState {
     VkDescriptorSet ds_kv_write = VK_NULL_HANDLE;
     VkDescriptorSet ds_rope_k_kv_w = VK_NULL_HANDLE;
     VkDescriptorSet ds_gqa = VK_NULL_HANDLE;
+    VkDescriptorSet ds_2zone_store = VK_NULL_HANDLE;
+    VkDescriptorSet ds_quest_upd = VK_NULL_HANDLE;
+    VkDescriptorSet ds_gqa_2zone = VK_NULL_HANDLE;
     VkDescriptorSet ds_wo = VK_NULL_HANDLE;
     VkDescriptorSet ds_post_attn_norm = VK_NULL_HANDLE;
     VkDescriptorSet ds_sc_in = VK_NULL_HANDLE;
     VkDescriptorSet ds_sc_conv = VK_NULL_HANDLE;
     VkDescriptorSet ds_sc_out = VK_NULL_HANDLE;
+    VkDescriptorSet ds_q35_qkv = VK_NULL_HANDLE;
+    VkDescriptorSet ds_q35_z = VK_NULL_HANDLE;
+    VkDescriptorSet ds_q35_beta = VK_NULL_HANDLE;
+    VkDescriptorSet ds_q35_alpha = VK_NULL_HANDLE;
+    VkDescriptorSet ds_q35_convl2 = VK_NULL_HANDLE;
+    VkDescriptorSet ds_q35_dmulti = VK_NULL_HANDLE;
+    VkDescriptorSet ds_q35_gnorm = VK_NULL_HANDLE;
+    VkDescriptorSet ds_q35_out = VK_NULL_HANDLE;
+    VkDescriptorSet ds_q35_deint_q = VK_NULL_HANDLE;
+    VkDescriptorSet ds_q35_mul_sig = VK_NULL_HANDLE;
     VkDescriptorSet ds_res1 = VK_NULL_HANDLE;
     VkDescriptorSet ds_ffn_norm = VK_NULL_HANDLE;
     VkDescriptorSet ds_res1_rms2 = VK_NULL_HANDLE;

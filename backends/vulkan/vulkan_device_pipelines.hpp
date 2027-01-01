@@ -391,10 +391,16 @@
         BUILD_PIPE(pipe_elem_,          k_elementwise)
         BUILD_PIPE(pipe_gqa_,           k_gqa_attention_q8kv)
         BUILD_PIPE(pipe_add_,           k_vec_add_bias)
-        BUILD_PIPE(pipe_kv_write_,      k_kv_write_q8)
-        BUILD_PIPE(pipe_kv_write_q4_,   k_kv_write_q4)
-        BUILD_PIPE(pipe_kv_write_t3_,   k_kv_write_turbo3)
-        BUILD_PIPE(pipe_lfm2_shortconv_,k_lfm2_shortconv)
+        BUILD_PIPE(pipe_kv_write_,        k_kv_write_q8)
+        BUILD_PIPE(pipe_kv_write_q4_,     k_kv_write_q4)
+        BUILD_PIPE(pipe_kv_write_t3_,     k_kv_write_turbo3)
+        BUILD_PIPE(pipe_kv_2zone_quest_,  k_kv_2zone_quest_write)
+        BUILD_PIPE(pipe_gqa_2zone_,       k_gqa_2zone_quest)
+        BUILD_PIPE(pipe_lfm2_shortconv_,  k_lfm2_shortconv)
+        BUILD_PIPE(pipe_q35_convl2_,      k_q35_conv_silu_l2norm)
+        BUILD_PIPE(pipe_q35_dmulti_,      k_q35_delta_net_multi)
+        BUILD_PIPE(pipe_q35_gnorm_,       k_q35_gated_rmsnorm_silu)
+        BUILD_PIPE(pipe_mul_sig_ig_,      k_mul_sigmoid_interleaved)
         #undef BUILD_PIPE
 
         if (!pipe_rope_k_kv_w_) {
@@ -1074,6 +1080,7 @@
             }
             destroy_buffer(graph_ds_buf_);
             destroy_buffer(graph_sc_state_buf_);
+            destroy_buffer(graph_2zone_buf_);
             destroy_buffer(graph_kv_v_buf_);
             destroy_buffer(graph_kv_k_buf_);
             destroy_buffer(graph_act_buf_);
@@ -1135,8 +1142,14 @@
             kill_pipe(pipe_kv_write_);
             kill_pipe(pipe_kv_write_q4_);
             kill_pipe(pipe_kv_write_t3_);
+            kill_pipe(pipe_kv_2zone_quest_);
+            kill_pipe(pipe_gqa_2zone_);
             kill_pipe(pipe_rope_k_kv_w_);
             kill_pipe(pipe_lfm2_shortconv_);
+            kill_pipe(pipe_q35_convl2_);
+            kill_pipe(pipe_q35_dmulti_);
+            kill_pipe(pipe_q35_gnorm_);
+            kill_pipe(pipe_mul_sig_ig_);
             if (pipe_layout_) fn_.destroy_pipe_layout(device_, pipe_layout_, nullptr);
             if (desc_pool_) fn_.destroy_desc_pool(device_, desc_pool_, nullptr);
             if (ds_layout_) fn_.destroy_ds_layout(device_, ds_layout_, nullptr);

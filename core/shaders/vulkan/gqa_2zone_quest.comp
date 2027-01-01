@@ -1,0 +1,425 @@
+#version 450
+
+// Two-Zone Lossless FP16 Hot-Ring + Non-Contiguous Pinned Spans + MIT Quest Bounding-Box
+// Sparse Far-Zone Turbo3 Grouped-Query Attention with Exact Disjoint Online-Softmax LSE Merge (Vulkan 1.0).
+// Subgroup-agnostic (`local_size_x = 128`, <= 12.6 KB shared SRAM) -> runs on ALL Adreno, Mali, & desktop GPUs!
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer KCacheBuf     { uint k_words[];   };
+layout(std430, binding = 1) readonly buffer VCacheBuf     { uint v_words[];   };
+layout(std430, binding = 2) readonly buffer Zone1QuestBuf { uint z1_words[];  };
+layout(std430, binding = 3) buffer          ActQOutPinBuf { uint act_words[]; };
+
+layout(push_constant) uniform Gqa2ZonePush {
+    uint  batch_m;
+    uint  start_pos;
+    uint  n_heads;
+    uint  n_kv_heads;
+    uint  head_dim;
+    uint  hot_window;
+    uint  hot_ring_cap;
+    uint  pinned_fp16_cap;
+    uint  hot_valid_floor;
+    uint  hot_max_written_end;
+    uint  quest_far_page_budget;
+    uint  out_float_off;
+    uint  pin_map_word_off;
+    float scale;
+} pc;
+
+shared float s_red[128];
+shared float s_rht[512];
+shared uint  pg_valid_bits[256]; // 1 KB bitset covering up to 8,192 pages (128K context!)
+shared uint  pg_cache[2048];     // 8 KB SRAM page-score cache for 4-pass radix Top-B select
+shared uint  hist[256];          // 1 KB radix histogram
+shared float s_score;
+shared uint  s_n_far_pages;
+shared uint  s_match;
+shared uint  s_mask;
+shared uint  s_rem;
+shared uint  s_eq_taken;
+
+const float kTurbo3Centroids[8] = float[8](
+    -2.1519927, -1.3439093, -0.7560052, -0.2450942,
+     0.2450942,  0.7560052,  1.3439093,  2.1519927
+);
+
+float turbo3_rht_sign(uint i) {
+    uint h = (i + 0x9E3779B9u) * 0x85EBCA6Bu;
+    h ^= h >> 13;
+    h *= 0xC2B2AE35u;
+    h ^= h >> 16;
+    return ((h & 1u) != 0u) ? -1.0 : 1.0;
+}
+
+void rht_sram_128(uint tid, uint hd, bool inverse) {
+    if (!inverse) {
+        for (uint d = tid; d < hd; d += 128u) s_rht[d] *= turbo3_rht_sign(d);
+    }
+    memoryBarrierShared();
+    barrier();
+    bool pow2  = ((hd & (hd - 1u)) == 0u);
+    uint lim   = pow2 ? hd : 32u;
+    uint pairs = hd >> 1;
+    for (uint st = 1u; st < lim; st <<= 1) {
+        for (uint p = tid; p < pairs; p += 128u) {
+            uint blk = p / st;
+            uint j   = p % st;
+            uint i0  = blk * (st << 1) + j;
+            uint i1  = i0 + st;
+            float a  = s_rht[i0];
+            float b  = s_rht[i1];
+            s_rht[i0] = a + b;
+            s_rht[i1] = a - b;
+        }
+        memoryBarrierShared();
+        barrier();
+    }
+    float inv_s = inversesqrt(float(lim));
+    for (uint d = tid; d < hd; d += 128u) {
+        s_rht[d] *= inverse ? (inv_s * turbo3_rht_sign(d)) : inv_s;
+    }
+    memoryBarrierShared();
+    barrier();
+}
+
+int read_pin_slot(uint pos) {
+    uint w = act_words[pc.pin_map_word_off + (pos >> 1)];
+    uint raw16 = ((pos & 1u) == 0u) ? (w & 0xFFFFu) : (w >> 16);
+    return ((raw16 & 0x8000u) != 0u) ? (int(raw16) - 65536) : int(raw16);
+}
+
+float read_z1_f16(uint base_word, uint d) {
+    vec2 pair = unpackHalf2x16(z1_words[base_word + (d >> 1)]);
+    return ((d & 1u) == 0u) ? pair.x : pair.y;
+}
+
+uint read_u16_k(uint byte_off) {
+    uint sh = (byte_off & 3u) * 8u;
+    uint w0 = k_words[byte_off >> 2];
+    if (sh == 0u)  return w0 & 0xFFFFu;
+    if (sh == 16u) return w0 >> 16;
+    uint w1 = k_words[(byte_off >> 2) + 1u];
+    return ((w0 >> sh) | (w1 << (32u - sh))) & 0xFFFFu;
+}
+uint read_u8_k(uint byte_off) {
+    return (k_words[byte_off >> 2] >> ((byte_off & 3u) * 8u)) & 0xFFu;
+}
+uint read_u16_v(uint byte_off) {
+    uint sh = (byte_off & 3u) * 8u;
+    uint w0 = v_words[byte_off >> 2];
+    if (sh == 0u)  return w0 & 0xFFFFu;
+    if (sh == 16u) return w0 >> 16;
+    uint w1 = v_words[(byte_off >> 2) + 1u];
+    return ((w0 >> sh) | (w1 << (32u - sh))) & 0xFFFFu;
+}
+uint read_u8_v(uint byte_off) {
+    return (v_words[byte_off >> 2] >> ((byte_off & 3u) * 8u)) & 0xFFu;
+}
+
+float dequant_t3_k(uint row_byte, uint d) {
+    uint boff = row_byte + (d >> 5) * 14u;
+    float sc  = unpackHalf2x16(read_u16_k(boff)).x;
+    uint elem = d & 31u;
+    uint b    = boff + 2u + (elem >> 3) * 3u;
+    uint u24  = read_u8_k(b) | (read_u8_k(b + 1u) << 8) | (read_u8_k(b + 2u) << 16);
+    return sc * kTurbo3Centroids[(u24 >> ((elem & 7u) * 3u)) & 7u];
+}
+
+float dequant_t3_v(uint row_byte, uint d) {
+    uint boff = row_byte + (d >> 5) * 14u;
+    float sc  = unpackHalf2x16(read_u16_v(boff)).x;
+    uint elem = d & 31u;
+    uint b    = boff + 2u + (elem >> 3) * 3u;
+    uint u24  = read_u8_v(b) | (read_u8_v(b + 1u) << 8) | (read_u8_v(b + 2u) << 16);
+    return sc * kTurbo3Centroids[(u24 >> ((elem & 7u) * 3u)) & 7u];
+}
+
+uint eval_quest_page_key(uint pid, uint kv_h, uint half_hd, uint quest_base) {
+    uint q_off = quest_base + ((pid * pc.n_kv_heads + kv_h) * 2u) * half_hd;
+    float ub = 0.0;
+    for (uint p = 0u; p < half_hd; ++p) {
+        vec2 kmn = unpackHalf2x16(z1_words[q_off + p]);
+        vec2 kmx = unpackHalf2x16(z1_words[q_off + half_hd + p]);
+        float q0 = s_rht[2u * p];
+        float q1 = s_rht[2u * p + 1u];
+        ub += max(q0 * kmn.x, q0 * kmx.x) + max(q1 * kmn.y, q1 * kmx.y);
+    }
+    uint u = floatBitsToUint(ub);
+    return ((u & 0x80000000u) != 0u) ? (~u) : (u | 0x80000000u);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint h   = gl_WorkGroupID.x;
+    uint m   = gl_WorkGroupID.y;
+    if (h >= pc.n_heads || m >= pc.batch_m) return;
+
+    uint hd         = pc.head_dim;
+    uint half_hd    = hd >> 1;
+    uint bph        = hd >> 5;
+    uint row_w      = pc.n_kv_heads * half_hd;
+    uint kv_h       = h / (pc.n_heads / pc.n_kv_heads);
+    uint q_pos      = pc.start_pos + m;
+    uint causal_len = q_pos + 1u;
+    uint q_base     = (m * pc.n_heads + h) * hd;
+
+    float q_raw[4];
+    float q_rot[4];
+    float acc_raw[4];
+    float acc_rot[4];
+    for (int k = 0; k < 4; ++k) {
+        uint d = tid + uint(k) * 128u;
+        float qv = (d < hd) ? (uintBitsToFloat(act_words[q_base + d]) * pc.scale) : 0.0;
+        q_raw[k]   = qv;
+        acc_raw[k] = 0.0;
+        acc_rot[k] = 0.0;
+        if (d < hd) s_rht[d] = qv;
+    }
+    // `s_rht[0 .. hd-1]` holds forward-Hadamard-rotated `q_rot` (also used directly by `eval_quest_page_key`!)
+    rht_sram_128(tid, hd, false);
+    for (int k = 0; k < 4; ++k) {
+        uint d = tid + uint(k) * 128u;
+        q_rot[k] = (d < hd) ? s_rht[d] : 0.0;
+    }
+
+    uint win_start    = (causal_len > pc.hot_window) ? (causal_len - pc.hot_window) : 0u;
+    uint hot_start    = max(win_start, pc.hot_valid_floor);
+    uint far_limit    = (pc.hot_max_written_end >= causal_len) ? min(causal_len, hot_start) : causal_len;
+    uint n_cand_pages = min(8192u, (far_limit + 15u) >> 4);
+
+    uint hot_v_base = pc.hot_ring_cap * row_w;
+    uint pin_k_base = 2u * pc.hot_ring_cap * row_w;
+    uint pin_v_base = pin_k_base + pc.pinned_fp16_cap * row_w;
+    uint quest_base = 2u * (pc.hot_ring_cap + pc.pinned_fp16_cap) * row_w;
+
+    bool use_quest_mask = false;
+    if (pc.quest_far_page_budget > 0u && n_cand_pages > pc.quest_far_page_budget) {
+        uint n_words = (n_cand_pages + 31u) >> 5;
+        uint local_cnt = 0u;
+        for (uint w = tid; w < 256u; w += 128u) {
+            uint mask_w = 0u;
+            if (w < n_words) {
+                uint p0 = w << 5;
+                for (uint bit = 0u; bit < 32u; ++bit) {
+                    uint pid = p0 + bit;
+                    if (pid >= n_cand_pages) break;
+                    uint tb = pid << 4;
+                    uint te = min(tb + 16u, far_limit);
+                    bool has_z2 = false;
+                    for (uint t = tb; t < te; ++t) {
+                        if (read_pin_slot(t) < 0 && !(t >= hot_start && t < pc.hot_max_written_end)) {
+                            has_z2 = true;
+                            break;
+                        }
+                    }
+                    if (has_z2) mask_w |= (1u << bit);
+                }
+                local_cnt += uint(bitCount(mask_w));
+            }
+            pg_valid_bits[w] = mask_w;
+        }
+        s_red[tid] = float(local_cnt);
+        memoryBarrierShared();
+        barrier();
+        for (uint s = 64u; s > 0u; s >>= 1) {
+            if (tid < s) s_red[tid] += s_red[tid + s];
+            barrier();
+        }
+        if (tid == 0u) {
+            s_n_far_pages = uint(s_red[0] + 0.5);
+            s_match       = 0u;
+            s_mask        = 0u;
+            s_rem         = pc.quest_far_page_budget;
+        }
+        memoryBarrierShared();
+        barrier();
+
+        if (s_n_far_pages > pc.quest_far_page_budget) {
+            uint cached_lim = min(n_cand_pages, 2048u);
+            for (uint pid = tid; pid < cached_lim; pid += 128u) {
+                if (((pg_valid_bits[pid >> 5] >> (pid & 31u)) & 1u) != 0u) {
+                    pg_cache[pid] = eval_quest_page_key(pid, kv_h, half_hd, quest_base);
+                }
+            }
+            memoryBarrierShared();
+            barrier();
+
+            for (int shift = 24; shift >= 0; shift -= 8) {
+                for (uint b = tid; b < 256u; b += 128u) hist[b] = 0u;
+                memoryBarrierShared();
+                barrier();
+                uint cmask = s_mask, cmatch = s_match;
+                for (uint pid = tid; pid < cached_lim; pid += 128u) {
+                    if (((pg_valid_bits[pid >> 5] >> (pid & 31u)) & 1u) != 0u) {
+                        uint bv = pg_cache[pid];
+                        if ((bv & cmask) == cmatch) {
+                            atomicAdd(hist[(bv >> uint(shift)) & 0xFFu], 1u);
+                        }
+                    }
+                }
+                for (uint pid = 2048u + tid; pid < n_cand_pages; pid += 128u) {
+                    if (((pg_valid_bits[pid >> 5] >> (pid & 31u)) & 1u) != 0u) {
+                        uint bv = eval_quest_page_key(pid, kv_h, half_hd, quest_base);
+                        if ((bv & cmask) == cmatch) {
+                            atomicAdd(hist[(bv >> uint(shift)) & 0xFFu], 1u);
+                        }
+                    }
+                }
+                memoryBarrierShared();
+                barrier();
+                if (tid == 0u) {
+                    uint acc = 0u, b_cut = 0u;
+                    for (int b = 255; b >= 0; --b) {
+                        uint c = hist[b];
+                        if (acc + c >= s_rem) { b_cut = uint(b); break; }
+                        acc += c;
+                    }
+                    s_rem   -= acc;
+                    s_match |= (b_cut << uint(shift));
+                    s_mask  |= (0xFFu << uint(shift));
+                }
+                memoryBarrierShared();
+                barrier();
+            }
+
+            uint threshold = s_match;
+            if (tid == 0u) s_eq_taken = 0u;
+            memoryBarrierShared();
+            barrier();
+
+            for (uint base_p = 0u; base_p < n_cand_pages; base_p += 2048u) {
+                uint end_p = min(base_p + 2048u, n_cand_pages);
+                if (base_p >= 2048u) {
+                    for (uint pid = base_p + tid; pid < end_p; pid += 128u) {
+                        if (((pg_valid_bits[pid >> 5] >> (pid & 31u)) & 1u) != 0u) {
+                            pg_cache[pid - base_p] = eval_quest_page_key(pid, kv_h, half_hd, quest_base);
+                        }
+                    }
+                    memoryBarrierShared();
+                    barrier();
+                }
+                if (tid == 0u) {
+                    uint eq_t  = s_eq_taken;
+                    uint eq_b  = s_rem;
+                    uint w_beg = base_p >> 5;
+                    uint w_end = (end_p + 31u) >> 5;
+                    for (uint w = w_beg; w < w_end; ++w) {
+                        uint old_m = pg_valid_bits[w];
+                        if (old_m == 0u) continue;
+                        uint new_m = 0u;
+                        for (uint bit = 0u; bit < 32u; ++bit) {
+                            if (((old_m >> bit) & 1u) == 0u) continue;
+                            uint pid = (w << 5) + bit;
+                            if (pid < base_p || pid >= end_p) continue;
+                            uint bv = pg_cache[pid - base_p];
+                            if (bv > threshold || (bv == threshold && eq_t < eq_b)) {
+                                if (bv == threshold) ++eq_t;
+                                new_m |= (1u << bit);
+                            }
+                        }
+                        pg_valid_bits[w] = new_m;
+                    }
+                    s_eq_taken = eq_t;
+                }
+                memoryBarrierShared();
+                barrier();
+            }
+            use_quest_mask = true;
+        }
+    }
+
+    uint k_head_bytes = bph * 14u;
+    uint k_pos_stride = pc.n_kv_heads * k_head_bytes;
+    float m_i = -1e30;
+    float l_i = 0.0;
+
+    for (uint pos = 0u; pos < causal_len; ++pos) {
+        int  pslot = read_pin_slot(pos);
+        bool in_z1 = (pslot >= 0) || (pos >= hot_start && pos < pc.hot_max_written_end);
+        if (!in_z1 && use_quest_mask && ((pg_valid_bits[pos >> 9] & (1u << ((pos >> 4) & 31u))) == 0u)) {
+            continue;
+        }
+
+        if (in_z1) {
+            uint k_w0 = (pslot >= 0)
+                ? (pin_k_base + uint(pslot) * row_w + kv_h * half_hd)
+                : ((pos % pc.hot_ring_cap) * row_w + kv_h * half_hd);
+            uint v_w0 = (pslot >= 0)
+                ? (pin_v_base + uint(pslot) * row_w + kv_h * half_hd)
+                : (hot_v_base + (pos % pc.hot_ring_cap) * row_w + kv_h * half_hd);
+            float dot_p = 0.0;
+            for (int k = 0; k < 4; ++k) {
+                uint d = tid + uint(k) * 128u;
+                if (d < hd) dot_p = fma(q_raw[k], read_z1_f16(k_w0, d), dot_p);
+            }
+            s_red[tid] = dot_p;
+            barrier();
+            for (uint s = 64u; s > 0u; s >>= 1) {
+                if (tid < s) s_red[tid] += s_red[tid + s];
+                barrier();
+            }
+            if (tid == 0u) s_score = s_red[0];
+            barrier();
+
+            float score = s_score;
+            float m_new = max(m_i, score);
+            float alpha = exp(m_i - m_new);
+            float w     = exp(score - m_new);
+            l_i = l_i * alpha + w;
+            m_i = m_new;
+            for (int k = 0; k < 4; ++k) {
+                uint d = tid + uint(k) * 128u;
+                if (d < hd) {
+                    acc_raw[k] = acc_raw[k] * alpha + w * read_z1_f16(v_w0, d);
+                    acc_rot[k] *= alpha;
+                }
+            }
+        } else {
+            uint rbyte = pos * k_pos_stride + kv_h * k_head_bytes;
+            float dot_p = 0.0;
+            for (int k = 0; k < 4; ++k) {
+                uint d = tid + uint(k) * 128u;
+                if (d < hd) dot_p = fma(q_rot[k], dequant_t3_k(rbyte, d), dot_p);
+            }
+            s_red[tid] = dot_p;
+            barrier();
+            for (uint s = 64u; s > 0u; s >>= 1) {
+                if (tid < s) s_red[tid] += s_red[tid + s];
+                barrier();
+            }
+            if (tid == 0u) s_score = s_red[0];
+            barrier();
+
+            float score = s_score;
+            float m_new = max(m_i, score);
+            float alpha = exp(m_i - m_new);
+            float w     = exp(score - m_new);
+            l_i = l_i * alpha + w;
+            m_i = m_new;
+            for (int k = 0; k < 4; ++k) {
+                uint d = tid + uint(k) * 128u;
+                if (d < hd) {
+                    acc_raw[k] *= alpha;
+                    acc_rot[k] = acc_rot[k] * alpha + w * dequant_t3_v(rbyte, d);
+                }
+            }
+        }
+    }
+
+    float inv_l = (l_i > 0.0) ? (1.0 / l_i) : 0.0;
+    for (int k = 0; k < 4; ++k) {
+        uint d = tid + uint(k) * 128u;
+        if (d < hd) s_rht[d] = acc_rot[k] * inv_l;
+    }
+    rht_sram_128(tid, hd, true);
+
+    for (int k = 0; k < 4; ++k) {
+        uint d = tid + uint(k) * 128u;
+        if (d < hd) {
+            float out_v = fma(acc_raw[k], inv_l, s_rht[d]);
+            act_words[pc.out_float_off + q_base + d] = floatBitsToUint(out_v);
+        }
+    }
+}

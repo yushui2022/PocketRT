@@ -1,3 +1,4 @@
+#include "../../core/shaders/vulkan/generated_spirv.hpp"
 #include "oracle_common.hpp"
 #include "suites_01_09_core_and_vlm.hpp"
 #include "suites_10_16_moe_turbo3_128k.hpp"
@@ -40,9 +41,10 @@ int main() {
     test_qnn_htp_llm_moe_v2_bridge_oracle();
     test_metal_lastkv_unified_graph_and_vulkan_128k_turbo3_oracle();
     test_qnn_htp_dynamic_plugin_rpcmem_and_graph_oracle();
+    test_qnn_vtable_direct_neon_and_hybrid_qwen35_2zone_gpu_oracle();
 
     if (g_failures == 0) {
-        std::printf("\nALL 32 POCKETRT ORACLE & RUNTIME SUITES PASSED (0 failures).\n");
+        std::printf("\nALL 33 POCKETRT ORACLE & RUNTIME SUITES PASSED (0 failures).\n");
         return 0;
     }
     std::fprintf(stderr, "\nFAILED with %d error(s).\n", g_failures);

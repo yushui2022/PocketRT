@@ -57,10 +57,17 @@ $Shaders = @(
     @{ Name = 'gqa_attention_q8kv'; File = 'gqa_attention_q8kv.comp'; Target = 'vulkan1.0' },
     @{ Name = 'gqa_attention_sg';   File = 'gqa_attention_sg.comp';   Target = 'vulkan1.1' },
     @{ Name = 'vec_add_bias';       File = 'vec_add_bias.comp';       Target = 'vulkan1.0' },
-    @{ Name = 'kv_write_q8';        File = 'kv_write_q8.comp';        Target = 'vulkan1.0' },
-    @{ Name = 'kv_write_q4';        File = 'kv_write_q4.comp';        Target = 'vulkan1.0' },
-    @{ Name = 'rope_k_kv_write_q8'; File = 'rope_k_kv_write_q8.comp'; Target = 'vulkan1.0' },
-    @{ Name = 'lfm2_shortconv';     File = 'lfm2_shortconv.comp';     Target = 'vulkan1.0' }
+    @{ Name = 'kv_write_q8';          File = 'kv_write_q8.comp';          Target = 'vulkan1.0' },
+    @{ Name = 'kv_write_q4';          File = 'kv_write_q4.comp';          Target = 'vulkan1.0' },
+    @{ Name = 'kv_write_turbo3';      File = 'kv_write_turbo3.comp';      Target = 'vulkan1.0' },
+    @{ Name = 'kv_2zone_quest_write';    File = 'kv_2zone_quest_write.comp';    Target = 'vulkan1.0' },
+    @{ Name = 'gqa_2zone_quest';         File = 'gqa_2zone_quest.comp';         Target = 'vulkan1.0' },
+    @{ Name = 'rope_k_kv_write_q8';      File = 'rope_k_kv_write_q8.comp';      Target = 'vulkan1.0' },
+    @{ Name = 'lfm2_shortconv';          File = 'lfm2_shortconv.comp';          Target = 'vulkan1.0' },
+    @{ Name = 'q35_conv_silu_l2norm';    File = 'q35_conv_silu_l2norm.comp';    Target = 'vulkan1.0' },
+    @{ Name = 'q35_delta_net_multi';     File = 'q35_delta_net_multi.comp';     Target = 'vulkan1.0' },
+    @{ Name = 'q35_gated_rmsnorm_silu';  File = 'q35_gated_rmsnorm_silu.comp';  Target = 'vulkan1.0' },
+    @{ Name = 'mul_sigmoid_interleaved'; File = 'mul_sigmoid_interleaved.comp'; Target = 'vulkan1.0' }
 )
 
 $TmpDir = Join-Path $env:TEMP 'pocketrt_spv'

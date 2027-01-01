@@ -125,8 +125,14 @@ private:
     VkPipeline pipe_kv_write_ = VK_NULL_HANDLE;
     VkPipeline pipe_kv_write_q4_ = VK_NULL_HANDLE;
     VkPipeline pipe_kv_write_t3_ = VK_NULL_HANDLE;
+    VkPipeline pipe_kv_2zone_quest_ = VK_NULL_HANDLE;
+    VkPipeline pipe_gqa_2zone_ = VK_NULL_HANDLE;
     VkPipeline pipe_rope_k_kv_w_ = VK_NULL_HANDLE;
     VkPipeline pipe_lfm2_shortconv_ = VK_NULL_HANDLE;
+    VkPipeline pipe_q35_convl2_ = VK_NULL_HANDLE;
+    VkPipeline pipe_q35_dmulti_ = VK_NULL_HANDLE;
+    VkPipeline pipe_q35_gnorm_ = VK_NULL_HANDLE;
+    VkPipeline pipe_mul_sig_ig_ = VK_NULL_HANDLE;
 
     GpuBuffer in_buf_ {};
     GpuBuffer in2_buf_ {};
@@ -160,11 +166,24 @@ private:
     GpuBuffer graph_act_buf_ {};
     GpuBuffer graph_kv_k_buf_ {};
     GpuBuffer graph_kv_v_buf_ {};
+    GpuBuffer graph_2zone_buf_ {};
     GpuBuffer graph_sc_state_buf_ {};
     GpuBuffer graph_ds_buf_ {};
     VkDeviceSize g_x_off_ = 0, g_x_norm_off_ = 0, g_q_off_ = 0, g_q_pre_off_ = 0, g_k_off_ = 0, g_k_pre_off_ = 0, g_v_off_ = 0;
-    VkDeviceSize g_attn_out_off_ = 0, g_proj_out_off_ = 0, g_post_norm_off_ = 0, g_gate_off_ = 0, g_up_off_ = 0, g_act_off_ = 0;
+    VkDeviceSize g_attn_out_off_ = 0, g_pin_map_off_ = 0, g_proj_out_off_ = 0, g_post_norm_off_ = 0, g_gate_off_ = 0, g_up_off_ = 0, g_act_off_ = 0;
     VkDeviceSize g_pos_off_ = 0, g_logits_off_ = 0, g_bcx_off_ = 0, g_conv_y_off_ = 0;
+    VkDeviceSize g_q35_qgate_off_ = 0, g_q35_z_off_ = 0, g_beta_off_ = 0, g_alpha_off_ = 0, g_q35_core_off_ = 0;
+    uint32_t graph_n_attn_layers_ = 0;
+    uint32_t graph_n_rec_layers_ = 0;
+    VkDeviceSize graph_q35_conv_bytes_ = 0;
+    VkDeviceSize graph_q35_ssm_bytes_ = 0;
+    uint32_t graph_hot_ring_cap_ = 0;
+    uint32_t graph_pin_fp16_cap_ = 0;
+    uint32_t graph_quest_pages_ = 0;
+    VkDeviceSize graph_kv_k_layer_bytes_ = 0;
+    VkDeviceSize graph_kv_v_layer_bytes_ = 0;
+    VkDeviceSize graph_zone2_layer_bytes_ = 0;
+    bool graph_host_kv_dirty_ = false;
     std::vector<float> sparse_norm_buf_;
     StaticArena sparse_arena_;
 

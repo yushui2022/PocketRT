@@ -220,7 +220,9 @@ prt_status_t SessionImpl::pin_system_prefix(const char* system_prompt_utf8) {
         nullptr, nullptr, 0, nullptr, false, nullptr, nullptr, nullptr, toks.data()
     );
     if (st == PRT_OK) {
+        engine_.backend().sync_llm_graph_to_host_kv(&kv_cache_);
         kv_cache_.pin_current_as_prefix();
+        engine_.backend().notify_host_kv_mutated(&kv_cache_);
         cached_tokens_ = toks;
     }
     return st;

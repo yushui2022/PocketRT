@@ -54,8 +54,14 @@ SHADERS=(
   kv_write_q8:vulkan1.0
   kv_write_q4:vulkan1.0
   kv_write_turbo3:vulkan1.0
+  kv_2zone_quest_write:vulkan1.0
+  gqa_2zone_quest:vulkan1.0
   rope_k_kv_write_q8:vulkan1.0
   lfm2_shortconv:vulkan1.0
+  q35_conv_silu_l2norm:vulkan1.0
+  q35_delta_net_multi:vulkan1.0
+  q35_gated_rmsnorm_silu:vulkan1.0
+  mul_sigmoid_interleaved:vulkan1.0
 )
 
 {
