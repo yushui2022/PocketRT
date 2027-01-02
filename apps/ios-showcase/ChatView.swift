@@ -140,7 +140,7 @@ struct ChatView: View {
                     guard let lastIdx = messages.indices.last, messages[lastIdx].isStreaming else { return }
                     if !live.isEmpty {
                         messages[lastIdx].text = live
-                        if live.contains("</think>") && messages[lastIdx].thinkDurationSec == 0 {
+                        if MSThinkParser.containsCloseTag(live) && messages[lastIdx].thinkDurationSec == 0 {
                             messages[lastIdx].thinkDurationSec = max(0.1, Date().timeIntervalSince(messages[lastIdx].streamStartedAt))
                         }
                         voice.feedStreamingText(
@@ -1401,7 +1401,7 @@ struct ChatView: View {
         messages[idx].contextMaxTokens = tel.contextMaxTokens > 0 ? tel.contextMaxTokens : engine.maxContextTokens
         messages[idx].generatedTokens = max(1, tel.generatedTokens)
         messages[idx].ttftMs = tel.ttftMs
-        if resolvedText.contains("<think>") && messages[idx].thinkDurationSec == 0 {
+        if !MSThinkParser.split(resolvedText).thought.isEmpty && messages[idx].thinkDurationSec == 0 {
             messages[idx].thinkDurationSec = min(wallSec, max(0.2, wallSec * 0.45))
         }
         messages[idx].isStreaming = false
@@ -1422,19 +1422,7 @@ struct ChatView: View {
     }
 
     private func splitThinkAndAnswer(_ raw: String) -> (thought: String, answer: String) {
-        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let openRange = s.range(of: "<think>") else {
-            return ("", s)
-        }
-        let afterOpen = s[openRange.upperBound...]
-        if let closeRange = afterOpen.range(of: "</think>") {
-            let thought = String(afterOpen[..<closeRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-            let answer = String(afterOpen[closeRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-            return (thought, answer)
-        } else {
-            let thought = String(afterOpen).trimmingCharacters(in: .whitespacesAndNewlines)
-            return (thought, "")
-        }
+        MSThinkParser.split(raw)
     }
 }
 

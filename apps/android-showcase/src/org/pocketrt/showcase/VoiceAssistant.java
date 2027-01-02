@@ -144,12 +144,28 @@ public final class VoiceAssistant {
     }
 
     public static String stripThinkTag(String raw) {
-        if (raw == null) return "";
-        int open = raw.indexOf("<think>");
-        if (open < 0) return raw;
-        String after = raw.substring(open + 7);
-        int close = after.indexOf("</think>");
-        return (close >= 0) ? after.substring(close + 8) : "";
+        if (raw == null || raw.isEmpty()) return "";
+        String[][] pairs = new String[][]{
+            {"<think>", "</think>"},
+            {"<|thought|>", "<thought|>"},
+            {"<|thought|>", "<|/thought|>"},
+            {"<thought>", "</thought>"}
+        };
+        for (String[] p : pairs) {
+            int open = raw.indexOf(p[0]);
+            if (open >= 0) {
+                String after = raw.substring(open + p[0].length());
+                int close = after.indexOf(p[1]);
+                return (close >= 0) ? after.substring(close + p[1].length()) : "";
+            }
+        }
+        for (String[] p : pairs) {
+            int close = raw.indexOf(p[1]);
+            if (close >= 0) {
+                return raw.substring(close + p[1].length());
+            }
+        }
+        return raw;
     }
 
     public static String cleanSpeechText(String raw, boolean stripRoleplayActions) {

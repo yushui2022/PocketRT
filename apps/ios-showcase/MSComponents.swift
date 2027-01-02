@@ -1391,7 +1391,71 @@ struct MSMemoryBreakdownBar: View {
     }
 }
 
-// MARK: - 9. Chat Bubble, Reasoning Disclosure, Structured Action Card & Markdown
+// MARK: - 9. Reasoning Tag Parser, Chat Bubble, Reasoning Disclosure, Structured Action Card & Markdown
+
+/// Shared reasoning-tag splitter reused by ChatView, ModelCatalog, and VoiceAssistant.
+/// Handles:
+/// 1. Standard paired tags: `<think>...</think>`, `<|thought|>...<thought|>`, `<|thought|>...<|/thought|>`, `<thought>...</thought>`
+/// 2. Prompt-prefilled thinking (Qwen3 / Qwen3.5 / Qwen4 / DeepSeek-R1 where chat template appends `<think>\n`
+///    into the prompt so model completion starts mid-thought and only emits the closing `</think>` tag).
+enum MSThinkParser {
+    private static let tagPairs: [(open: String, close: String)] = [
+        ("<think>", "</think>"),
+        ("<|thought|>", "<thought|>"),
+        ("<|thought|>", "<|/thought|>"),
+        ("<thought>", "</thought>")
+    ]
+
+    nonisolated static func promptStartsInsideThink(_ prompt: String) -> Bool {
+        let trimmedEnd = prompt.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
+        for pair in tagPairs {
+            if trimmedEnd.hasSuffix(pair.open) {
+                return true
+            }
+        }
+        return false
+    }
+
+    nonisolated static func containsCloseTag(_ raw: String) -> Bool {
+        for pair in tagPairs {
+            if raw.contains(pair.close) { return true }
+        }
+        return false
+    }
+
+    nonisolated static func split(_ raw: String) -> (thought: String, answer: String) {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return ("", "") }
+
+        // 1. Paired open tag present
+        for pair in tagPairs {
+            if let openRange = s.range(of: pair.open) {
+                let prefix = String(s[..<openRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let afterOpen = s[openRange.upperBound...]
+                if let closeRange = afterOpen.range(of: pair.close) {
+                    let thought = String(afterOpen[..<closeRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let tail = String(afterOpen[closeRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let combinedAnswer = [prefix, tail].filter { !$0.isEmpty }.joined(separator: "\n")
+                    return (thought, combinedAnswer)
+                } else {
+                    let thought = String(afterOpen).trimmingCharacters(in: .whitespacesAndNewlines)
+                    return (thought, prefix)
+                }
+            }
+        }
+
+        // 2. Prompt-prefilled think block (no opening tag in completion, only closing tag)
+        for pair in tagPairs {
+            if let closeRange = s.range(of: pair.close) {
+                let thought = String(s[..<closeRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let answer = String(s[closeRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                return (thought, answer)
+            }
+        }
+
+        return ("", s)
+    }
+}
 
 struct AppChatBubbleShape: Shape {
     let isUser: Bool

@@ -1046,6 +1046,11 @@ final class EngineManager: ObservableObject {
                     prt_session_reset(sess, false)
                 }
 
+                let promptPreOpenedThink = (jsonSchema == nil) && MSThinkParser.promptStartsInsideThink(effectivePrompt)
+                if promptPreOpenedThink {
+                    box.acc = "<think>\n"
+                }
+
                 var opts = prt_default_generation_options()
                 opts.max_new_tokens = maxTokens
                 opts.temperature = temp
@@ -1145,7 +1150,15 @@ final class EngineManager: ObservableObject {
                 var memSt = prt_memory_stats_t()
                 prt_engine_get_memory_stats(eng, &memSt)
 
-                let finalTxt = String(cString: outBuf)
+                let rawOut = String(cString: outBuf)
+                let finalTxt: String
+                if promptPreOpenedThink && !rawOut.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+                    !rawOut.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("<think>") &&
+                    !rawOut.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("<|thought|>") {
+                    finalTxt = "<think>\n" + rawOut
+                } else {
+                    finalTxt = rawOut
+                }
                 var validJSON = false
                 if jsonSchema != nil, let d = finalTxt.data(using: .utf8) {
                     validJSON = (try? JSONSerialization.jsonObject(with: d)) != nil

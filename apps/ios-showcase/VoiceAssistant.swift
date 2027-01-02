@@ -211,12 +211,7 @@ final class VoiceAssistant: NSObject, ObservableObject, AVSpeechSynthesizerDeleg
     // MARK: - Text Sanitization for Natural TTS
 
     nonisolated static func stripThinkTag(_ raw: String) -> String {
-        guard let openRange = raw.range(of: "<think>") else { return raw }
-        let after = raw[openRange.upperBound...]
-        if let closeRange = after.range(of: "</think>") {
-            return String(after[closeRange.upperBound...])
-        }
-        return ""
+        MSThinkParser.split(raw).answer
     }
 
     nonisolated static func cleanSpeechText(_ raw: String, stripRoleplayActions: Bool) -> String {

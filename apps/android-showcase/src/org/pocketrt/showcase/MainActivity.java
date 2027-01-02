@@ -2927,14 +2927,36 @@ public final class MainActivity extends Activity {
 
     private String[] splitThinkAndAnswer(String raw) {
         String s = raw == null ? "" : raw.trim();
-        int open = s.indexOf("<think>");
-        if (open < 0) return new String[]{"", s};
-        String after = s.substring(open + 7);
-        int close = after.indexOf("</think>");
-        if (close >= 0) {
-            return new String[]{after.substring(0, close).trim(), after.substring(close + 8).trim()};
+        if (s.isEmpty()) return new String[]{"", ""};
+        String[][] pairs = new String[][]{
+            {"<think>", "</think>"},
+            {"<|thought|>", "<thought|>"},
+            {"<|thought|>", "<|/thought|>"},
+            {"<thought>", "</thought>"}
+        };
+        for (String[] p : pairs) {
+            int open = s.indexOf(p[0]);
+            if (open >= 0) {
+                String prefix = s.substring(0, open).trim();
+                String after = s.substring(open + p[0].length());
+                int close = after.indexOf(p[1]);
+                if (close >= 0) {
+                    String thought = after.substring(0, close).trim();
+                    String tail = after.substring(close + p[1].length()).trim();
+                    String ans = prefix.isEmpty() ? tail : (tail.isEmpty() ? prefix : (prefix + "\n" + tail));
+                    return new String[]{thought, ans};
+                }
+                return new String[]{after.trim(), prefix};
+            }
         }
-        return new String[]{after.trim(), ""};
+        // Prompt-prefilled think block (no opening tag in completion, only closing tag)
+        for (String[] p : pairs) {
+            int close = s.indexOf(p[1]);
+            if (close >= 0) {
+                return new String[]{s.substring(0, close).trim(), s.substring(close + p[1].length()).trim()};
+            }
+        }
+        return new String[]{"", s};
     }
 
     private void renderChatMessages() {
@@ -4114,6 +4136,11 @@ public final class MainActivity extends Activity {
                         histContents.toArray(new String[0]),
                         true, !skipThink);
                 if (formatted == null || formatted.isEmpty()) formatted = finalUserTurn;
+                final String trimmedFmt = formatted.trim();
+                final boolean promptPreOpenedThink = trimmedFmt.endsWith("<think>") || trimmedFmt.endsWith("<|thought|>") || trimmedFmt.endsWith("<thought>");
+                if (promptPreOpenedThink) {
+                    liveAcc.append("<think>\n");
+                }
 
                 final boolean stripActions = (rpCard != null);
                 PocketNative.TokenCallback streamCb = piece -> {
@@ -4159,16 +4186,23 @@ public final class MainActivity extends Activity {
                     PocketNative.nativeSaveKvSnapshot(sessionHandle, snap.getAbsolutePath());
                 }
 
-                final String finalOut = (reply != null && !reply.trim().isEmpty())
+                String rawFinal = (reply != null && !reply.trim().isEmpty())
                         ? reply.trim()
                         : (liveAcc.length() > 0 ? liveAcc.toString().trim() : "(empty)");
+                if (promptPreOpenedThink && !rawFinal.isEmpty() && !rawFinal.equals("(empty)")
+                        && !rawFinal.startsWith("<think>") && !rawFinal.startsWith("<|thought|>")) {
+                    rawFinal = "<think>\n" + rawFinal;
+                }
+                final String finalOut = rawFinal;
                 final double ttft = ttftHolder[0] > 0 ? ttftHolder[0] : m[2];
                 double measuredSec = (m[0] + m[1] + m[2] + m[3]) / 1000.0;
                 double wallSec = Math.max(0.05, (System.nanoTime() - tStart) / 1e9);
                 final double totalSec = measuredSec > 0.01 ? measuredSec : wallSec;
+                final boolean hasThought = finalOut.contains("<think>") || finalOut.contains("</think>")
+                        || finalOut.contains("<|thought|>") || finalOut.contains("<thought|>");
                 final double finalThinkSec = (thinkSecHolder[0] > 0)
                         ? thinkSecHolder[0]
-                        : (finalOut.contains("<think>") ? Math.max(0.2, totalSec * 0.45) : 0.0);
+                        : (hasThought ? Math.max(0.2, totalSec * 0.45) : 0.0);
                 chatCompactedSummary = finalCompactedSum;
                 chatCompactedMsgCount = finalCompactedCnt;
                 ui.post(() -> finalizeChatTurnUi(
