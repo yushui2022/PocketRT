@@ -1405,11 +1405,14 @@ public:
 
         const size_t row_w_dma = static_cast<size_t>(in_dim) * w_elem_bytes;
         const size_t row_x_dma = static_cast<size_t>(in_dim) * x_elem_bytes;
-        const uint32_t max_slot_rows = (row_w_dma <= slot_bytes_ && row_w_dma > 0)
+        uint32_t max_slot_rows = (row_w_dma <= slot_bytes_ && row_w_dma > 0)
             ? static_cast<uint32_t>(std::min<size_t>(max_rows_per_slot_, slot_bytes_ / row_w_dma))
             : 0u;
+        if (max_slot_rows > 64u) max_slot_rows &= ~31u;
+        const bool symmetric_chunkable = (out_a == out_b) && (max_slot_rows > 0u);
+        const bool asymmetric_fits     = (out_a != out_b) && (out_a <= max_slot_rows) && (out_b <= max_slot_rows);
         if (num_slots_ < 2u || act_out_b_dma_.ptr == nullptr || w_a == w_b ||
-            out_a > max_slot_rows || out_b > max_slot_rows || row_x_dma > act_in_dma_.bytes) {
+            (!symmetric_chunkable && !asymmetric_fits) || row_x_dma > act_in_dma_.bytes) {
             int r0 = matmul(ggml_type, w_a, x, y_a, batch_m, out_a, in_dim);
             if (r0 != 0) return r0;
             return matmul(ggml_type, w_b, x, y_b, batch_m, out_b, in_dim);
@@ -1420,36 +1423,21 @@ public:
         const Qnn_DataType_t out_dt = QNN_DATATYPE_FLOAT_16;
         const size_t out_elem_bytes = sizeof(uint16_t);
 
+        const uint32_t n_step_a = symmetric_chunkable ? std::min<uint32_t>(out_a, max_slot_rows) : out_a;
+        const uint32_t n_step_b = symmetric_chunkable ? n_step_a : out_b;
         const uint32_t max_m_in   = static_cast<uint32_t>(act_in_dma_.bytes / row_x_dma);
-        const uint32_t max_m_outa = static_cast<uint32_t>(act_out_dma_.bytes / (static_cast<size_t>(out_a) * out_elem_bytes));
-        const uint32_t max_m_outb = static_cast<uint32_t>(act_out_b_dma_.bytes / (static_cast<size_t>(out_b) * out_elem_bytes));
+        const uint32_t max_m_outa = static_cast<uint32_t>(act_out_dma_.bytes / (static_cast<size_t>(n_step_a) * out_elem_bytes));
+        const uint32_t max_m_outb = static_cast<uint32_t>(act_out_b_dma_.bytes / (static_cast<size_t>(n_step_b) * out_elem_bytes));
         const uint32_t max_m_cap  = std::min<uint32_t>({64u, max_m_in, max_m_outa, max_m_outb});
         if (max_m_cap == 0u) {
             int r0 = matmul(ggml_type, w_a, x, y_a, batch_m, out_a, in_dim);
             return (r0 != 0) ? r0 : matmul(ggml_type, w_b, x, y_b, batch_m, out_b, in_dim);
         }
 
-        WeightLruSlot* slot_a = acquire_weight_slot(ggml_type, w_a, out_a, in_dim, w_row_src_bytes, w_fp16);
-        if (!slot_a) return -6;
-        slot_a->last_touch = ~0ULL;
-        WeightLruSlot* slot_b = acquire_weight_slot(ggml_type, w_b, out_b, in_dim, w_row_src_bytes, w_fp16);
-        slot_a->last_touch = ++touch_clock_;
-        if (!slot_b || slot_b == slot_a) return -6;
-
-        ensure_dma_mem_registered(slot_a->dma, out_a, in_dim, w_dt);
-        ensure_dma_mem_registered(slot_b->dma, out_b, in_dim, w_dt);
-
         for (uint32_t m_off = 0; m_off < batch_m; ) {
             const uint32_t m_rem = std::min<uint32_t>(batch_m - m_off, max_m_cap);
             const uint32_t m_bkt = select_m_bucket(m_rem, max_m_cap);
             const uint32_t m_run = std::min<uint32_t>(m_rem, m_bkt);
-
-            CachedPairMatMulGraph* cg = get_or_compile_pair_matmul_graph(m_bkt, out_a, out_b, in_dim, mode);
-            if (!cg) {
-                if (mode == HtpExecMode::W8A16) w8a16_mode_ = false;
-                int r0 = matmul(ggml_type, w_a, x, y_a, batch_m, out_a, in_dim);
-                return (r0 != 0) ? r0 : matmul(ggml_type, w_b, x, y_b, batch_m, out_b, in_dim);
-            }
 
             if (x_fp16) {
                 auto* dst16 = static_cast<uint16_t*>(act_in_dma_.ptr);
@@ -1472,31 +1460,55 @@ public:
                                 static_cast<size_t>(m_bkt - m_run) * in_dim * sizeof(int8_t));
                 }
             }
+            ensure_dma_mem_registered(act_in_dma_, m_bkt, in_dim, x_dt);
 
-            ensure_dma_mem_registered(act_in_dma_,    m_bkt, in_dim, x_dt);
-            ensure_dma_mem_registered(act_out_dma_,   m_bkt, out_a,  out_dt);
-            ensure_dma_mem_registered(act_out_b_dma_, m_bkt, out_b,  out_dt);
+            for (uint32_t n_off = 0; n_off < out_a; n_off += n_step_a) {
+                const uint32_t tile_a = symmetric_chunkable ? std::min<uint32_t>(n_step_a, out_a - n_off) : out_a;
+                const uint32_t tile_b = symmetric_chunkable ? tile_a : out_b;
+                const void* wa_tile = static_cast<const uint8_t*>(w_a) + static_cast<size_t>(n_off) * w_row_src_bytes;
+                const void* wb_tile = static_cast<const uint8_t*>(w_b) + static_cast<size_t>(n_off) * w_row_src_bytes;
 
-            Qnn_Tensor_t ins[3]  = { cg->t_x, cg->t_wa, cg->t_wb };
-            Qnn_Tensor_t outs[2] = { cg->t_ya, cg->t_yb };
-            bind_tensor_dma(ins[0],  act_in_dma_,    static_cast<size_t>(m_bkt) * in_dim * x_elem_bytes);
-            bind_tensor_dma(ins[1],  slot_a->dma,    static_cast<size_t>(out_a) * in_dim * w_elem_bytes);
-            bind_tensor_dma(ins[2],  slot_b->dma,    static_cast<size_t>(out_b) * in_dim * w_elem_bytes);
-            bind_tensor_dma(outs[0], act_out_dma_,   static_cast<size_t>(m_bkt) * out_a  * out_elem_bytes);
-            bind_tensor_dma(outs[1], act_out_b_dma_, static_cast<size_t>(m_bkt) * out_b  * out_elem_bytes);
+                CachedPairMatMulGraph* cg = get_or_compile_pair_matmul_graph(m_bkt, tile_a, tile_b, in_dim, mode);
+                if (!cg) {
+                    if (mode == HtpExecMode::W8A16) w8a16_mode_ = false;
+                    int r0 = matmul(ggml_type, w_a, x, y_a, batch_m, out_a, in_dim);
+                    return (r0 != 0) ? r0 : matmul(ggml_type, w_b, x, y_b, batch_m, out_b, in_dim);
+                }
 
-            if (api_.graphExecute(cg->graph, ins, 3u, outs, 2u, nullptr, nullptr) != QNN_SUCCESS) {
-                return -8;
+                WeightLruSlot* slot_a = acquire_weight_slot(ggml_type, wa_tile, tile_a, in_dim, w_row_src_bytes, w_fp16);
+                if (!slot_a) return -6;
+                slot_a->last_touch = ~0ULL;
+                WeightLruSlot* slot_b = acquire_weight_slot(ggml_type, wb_tile, tile_b, in_dim, w_row_src_bytes, w_fp16);
+                slot_a->last_touch = ++touch_clock_;
+                if (!slot_b || slot_b == slot_a) return -6;
+
+                ensure_dma_mem_registered(slot_a->dma,    tile_a, in_dim, w_dt);
+                ensure_dma_mem_registered(slot_b->dma,    tile_b, in_dim, w_dt);
+                ensure_dma_mem_registered(act_out_dma_,   m_bkt,  tile_a, out_dt);
+                ensure_dma_mem_registered(act_out_b_dma_, m_bkt,  tile_b, out_dt);
+
+                Qnn_Tensor_t ins[3]  = { cg->t_x, cg->t_wa, cg->t_wb };
+                Qnn_Tensor_t outs[2] = { cg->t_ya, cg->t_yb };
+                bind_tensor_dma(ins[0],  act_in_dma_,    static_cast<size_t>(m_bkt) * in_dim * x_elem_bytes);
+                bind_tensor_dma(ins[1],  slot_a->dma,    static_cast<size_t>(tile_a) * in_dim * w_elem_bytes);
+                bind_tensor_dma(ins[2],  slot_b->dma,    static_cast<size_t>(tile_b) * in_dim * w_elem_bytes);
+                bind_tensor_dma(outs[0], act_out_dma_,   static_cast<size_t>(m_bkt) * tile_a * out_elem_bytes);
+                bind_tensor_dma(outs[1], act_out_b_dma_, static_cast<size_t>(m_bkt) * tile_b * out_elem_bytes);
+
+                if (api_.graphExecute(cg->graph, ins, 3u, outs, 2u, nullptr, nullptr) != QNN_SUCCESS) {
+                    return -8;
+                }
+                ++stats_.graph_executes;
+                ++stats_.fused_pair_executes;
+
+                unpack_htp_out_rows(static_cast<const uint16_t*>(act_out_dma_.ptr),
+                                    y_a, m_off, m_run, out_a, n_off, tile_a,
+                                    mode, act_amax_, slot_a->row_amax);
+                unpack_htp_out_rows(static_cast<const uint16_t*>(act_out_b_dma_.ptr),
+                                    y_b, m_off, m_run, out_b, n_off, tile_b,
+                                    mode, act_amax_, slot_b->row_amax);
+                if (!symmetric_chunkable) break;
             }
-            ++stats_.graph_executes;
-            ++stats_.fused_pair_executes;
-
-            unpack_htp_out_rows(static_cast<const uint16_t*>(act_out_dma_.ptr),
-                                y_a, m_off, m_run, out_a, 0u, out_a,
-                                mode, act_amax_, slot_a->row_amax);
-            unpack_htp_out_rows(static_cast<const uint16_t*>(act_out_b_dma_.ptr),
-                                y_b, m_off, m_run, out_b, 0u, out_b,
-                                mode, act_amax_, slot_b->row_amax);
             m_off += m_run;
         }
         return 0;

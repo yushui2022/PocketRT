@@ -908,8 +908,12 @@ prt_status_t EngineImpl::forward_llm_embeddings(
     };
     auto linear_pair_op = [&](const TensorView* wa, const TensorView* wb, const float* in,
                               float* oa, float* ob, uint32_t da, uint32_t db, uint32_t in_d) {
-        if (batch_m == 1 && wa->type == wb->type) {
-            backend_->matvec_pair(wa->type, wa->data, wb->data, in, oa, ob, da, db, in_d, arena);
+        if (wa->type == wb->type) {
+            if (batch_m == 1) {
+                backend_->matvec_pair(wa->type, wa->data, wb->data, in, oa, ob, da, db, in_d, arena);
+            } else {
+                backend_->matmul_pair(wa->type, wa->data, wb->data, in, oa, ob, batch_m, da, db, in_d, arena);
+            }
         } else {
             linear_op(wa, in, oa, da, in_d);
             linear_op(wb, in, ob, db, in_d);
@@ -1155,8 +1159,12 @@ prt_status_t EngineImpl::forward_qwen35_hybrid(
     };
     auto linear_pair = [&](const TensorView* wa, const TensorView* wb, const float* in,
                            float* oa, float* ob, uint32_t da, uint32_t db, uint32_t in_d) {
-        if (M == 1 && wa->type == wb->type) {
-            backend_->matvec_pair(wa->type, wa->data, wb->data, in, oa, ob, da, db, in_d, arena);
+        if (wa->type == wb->type) {
+            if (M == 1) {
+                backend_->matvec_pair(wa->type, wa->data, wb->data, in, oa, ob, da, db, in_d, arena);
+            } else {
+                backend_->matmul_pair(wa->type, wa->data, wb->data, in, oa, ob, M, da, db, in_d, arena);
+            }
         } else {
             linear(wa, in, oa, da, in_d);
             linear(wb, in, ob, db, in_d);
@@ -1427,8 +1435,12 @@ prt_status_t EngineImpl::forward_lfm2_hybrid(
     };
     auto linear_pair = [&](const TensorView* wa, const TensorView* wb, const float* in,
                            float* oa, float* ob, uint32_t da, uint32_t db, uint32_t in_d) {
-        if (M == 1 && wa->type == wb->type) {
-            backend_->matvec_pair(wa->type, wa->data, wb->data, in, oa, ob, da, db, in_d, arena);
+        if (wa->type == wb->type) {
+            if (M == 1) {
+                backend_->matvec_pair(wa->type, wa->data, wb->data, in, oa, ob, da, db, in_d, arena);
+            } else {
+                backend_->matmul_pair(wa->type, wa->data, wb->data, in, oa, ob, M, da, db, in_d, arena);
+            }
         } else {
             linear(wa, in, oa, da, in_d);
             linear(wb, in, ob, db, in_d);

@@ -1051,7 +1051,7 @@
             update_desc_set(0, weight_stage_buf_.buf, 0, align4_up(wb), in_buf_.buf, 0, align4_up(xb),
                             out_buf_.buf, 0, align4_up(yb), in2_buf_.buf, 0, align4_up(bb));
             FloatGemmPushHost fpc {0u, bm, rows, dim, 0u, 0u, 0u, 0u, 3u | 8u};
-            bool ok = submit_single(pipe_f16_bf16_gemm_, 0, &fpc, sizeof(fpc), (rows + 3u) / 4u, (bm + 3u) / 4u, 1);
+            bool ok = submit_single(pipe_f16_bf16_gemm_, 0, &fpc, sizeof(fpc), (rows + 31u) / 32u, (bm + 31u) / 32u, 1);
             if (ok) {
                 invalidate_buffer(out_buf_, 0, yb);
                 std::memcpy(gy.data(), out_buf_.mapped, static_cast<size_t>(yb));
