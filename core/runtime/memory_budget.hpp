@@ -523,7 +523,10 @@ public:
                static_cast<size_t>(kv_head) * head_dim_;
     }
 
-    size_t reserved_bytes() const noexcept { return total_reserved_bytes_ + recurrent_bytes() + hot_mmap_bytes_ + cons_mmap_bytes_; }
+    size_t reserved_bytes() const noexcept {
+        return total_reserved_bytes_ + recurrent_bytes() + ple_mmap_bytes_ +
+               hot_mmap_bytes_ + cons_mmap_bytes_ + qsa_mmap_bytes_ + quest_mmap_bytes_;
+    }
     size_t committed_bytes() const noexcept;
     size_t allocated_bytes() const noexcept { return committed_bytes(); }
 

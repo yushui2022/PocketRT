@@ -490,7 +490,7 @@ FAKE_QNN_EXPORT Qnn_ErrorHandle_t QnnInterface_getProviders(
     uint32_t* numProviders
 ) {
     if (!providerList || !numProviders) return 1;
-    static const QnnInterface_t kFakeProvider = [] {
+    static QnnInterface_t s_fake_provider = [] {
         QnnInterface_t p {};
         p.backendId                        = 6u; // QNN_BACKEND_ID_HTP
         p.providerName                     = "HTP_QTI_AISW";
@@ -513,7 +513,12 @@ FAKE_QNN_EXPORT Qnn_ErrorHandle_t QnnInterface_getProviders(
         p.v2.deviceFree                    = &QnnDevice_free;
         return p;
     }();
-    static const QnnInterface_t* kProviderArray[1] = { &kFakeProvider };
+    uint32_t maj = 2u, min = 28u;
+    if (const char* em = std::getenv("POCKETRT_FAKE_QNN_MAJOR")) maj = static_cast<uint32_t>(std::strtoul(em, nullptr, 10));
+    if (const char* en = std::getenv("POCKETRT_FAKE_QNN_MINOR")) min = static_cast<uint32_t>(std::strtoul(en, nullptr, 10));
+    s_fake_provider.apiVersion.coreApiVersion.major = maj;
+    s_fake_provider.apiVersion.coreApiVersion.minor = min;
+    static const QnnInterface_t* kProviderArray[1] = { &s_fake_provider };
     ++g_provider_queries;
     *providerList = kProviderArray;
     *numProviders = 1u;

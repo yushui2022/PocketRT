@@ -183,12 +183,12 @@ int main(int argc, char** argv) {
                 caps.has_arm_neon, caps.has_arm_dotprod, caps.has_arm_i8mm,
                 caps.has_vulkan_compute, caps.has_qualcomm_qnn_plugin);
 
-    // 1. Differential Silicon Oracle: FP32-Ref vs Arm64 KleidiAI-NEON vs Khronos Vulkan 1.1 GPU
+    // 1. Differential Silicon Oracle: FP32-Ref vs Arm64 NEON vs Khronos Vulkan 1.1 GPU
     auto ref_b  = create_cpu_ref_backend();
-    auto neon_b = create_kleidiai_cpu_backend(0);
+    auto neon_b = create_arm_neon_cpu_backend(0);
     auto vk_b   = create_vulkan_backend(nullptr); // standalone Vulkan GPU mode for Oracle & Roofline!
 
-    std::printf("[1/4] Silicon Differential Oracle (FP32-Ref vs Arm64-KleidiAI-NEON vs %s):\n",
+    std::printf("[1/4] Silicon Differential Oracle (FP32-Ref vs Arm64-NEON vs %s):\n",
                 vk_b ? vk_b->name() : "Vulkan-Unavailable");
 
     StaticArena arena;

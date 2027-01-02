@@ -1,6 +1,6 @@
 ## Summary
 
-- **Track**: `Track A (Core / iOS Metal & ANE)` | `Track B (Android Vulkan / KleidiAI / QNN)` | `Track C (Oracle & Benchmarks)` | `Track D (SDK & Showcase)`
+- **Track**: `Track A (Core / iOS Metal & ANE)` | `Track B (Android Vulkan / Arm64 NEON / QNN)` | `Track C (Oracle & Benchmarks)` | `Track D (SDK & Showcase)`
 - **What changed**:
 
 ## Hard Invariant Checklist

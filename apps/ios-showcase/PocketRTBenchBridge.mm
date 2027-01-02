@@ -64,7 +64,7 @@ void prt_showcase_run_roofline(prt_roofline_result_t* out_res) {
     StaticArena arena;
     arena.init(4 * 1024 * 1024);
 
-    auto neon = create_kleidiai_cpu_backend(0);
+    auto neon = create_arm_neon_cpu_backend(0);
     auto metal = create_metal_backend(nullptr);
     if (metal) metal->register_mmap_weights(raw_q4, q4_bytes);
 
@@ -73,7 +73,7 @@ void prt_showcase_run_roofline(prt_roofline_result_t* out_res) {
         return std::chrono::duration<double, std::milli>(b - a).count();
     };
 
-    // 1. Arm64-KleidiAI-NEON SDOT GEMV
+    // 1. Arm64-NEON SDOT GEMV
     for (int i = 0; i < 6; ++i) neon->matvec(TensorType::Q4_0, raw_q4, x.data(), y.data(), out_dim, in_dim, arena);
     auto t0 = Clock::now();
     constexpr int kNeonIters = 30;

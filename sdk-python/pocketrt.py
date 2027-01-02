@@ -56,8 +56,8 @@ class PocketRTError(RuntimeError):
 class PocketBackend(IntEnum):
     AUTO = 0
     CPU_REF = 1
-    KLEIDIAI_CPU = 2
-    ARM_NEON = 2  # Unambiguous alias for PocketRT's clean-room Arm64 NEON/SDOT/BFMMLA CPU backend
+    ARM_NEON = 2      # Clean-room MIT Arm64 NEON/SDOT/BFMMLA CPU backend (does not link Arm KleidiAI)
+    KLEIDIAI_CPU = 2  # Deprecated legacy alias for ARM_NEON
     METAL = 3
     VULKAN = 4
 

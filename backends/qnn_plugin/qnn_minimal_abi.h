@@ -505,9 +505,15 @@ typedef Qnn_ErrorHandle_t (*QnnSystemContext_FreeFn_t)(QnnSystemContext_Handle_t
  * Maven Central (`com.qualcomm.qti:qnn-runtime`) and OEM vendor `libQnnHtp.so`
  * builds compiled with `-fvisibility=hidden` export `QnnInterface_getProviders`
  * (and `libQnnSystem.so` exports `QnnSystemInterface_getProviders`) rather than
- * flat C symbols. All QNN v2.x minor releases append exclusively after slot 44
- * (`deviceFree`), preserving strict prefix binary compatibility across QAIRT 2.x.
+ * flat C symbols. All QNN v2.x minor releases >= 2.14 append exclusively after
+ * slot 44 (`deviceFree`), preserving prefix compatibility across QAIRT 2.14–2.45.
+ * Incompatible major versions (e.g. v1.x or future v3.x) MUST be rejected cleanly
+ * at runtime so PocketRT falls back to Arm64 NEON / Vulkan without ABI faults.
  */
+#define PRT_QNN_CORE_API_MAJOR_SUPPORTED   2u
+#define PRT_QNN_MIN_CORE_API_MINOR         14u
+#define PRT_QNN_MAX_TESTED_CORE_API_MINOR  45u
+#define PRT_QNN_SYSTEM_API_MAJOR_SUPPORTED 1u
 typedef struct {
     uint32_t major;
     uint32_t minor;
@@ -623,6 +629,15 @@ typedef Qnn_ErrorHandle_t (*QnnSystemInterface_GetProvidersFn_t)(
 
 #ifdef __cplusplus
 }
+
+#if INTPTR_MAX == INT64_MAX
+static_assert(sizeof(Qnn_Tensor_t) == 144, "QAIRT 2.x Qnn_Tensor_t union must be 144 bytes on 64-bit");
+static_assert(offsetof(QnnInterface_ImplementationV2_t, backendCreate) == 1 * sizeof(void*), "QNN v2 slot 2 offset");
+static_assert(offsetof(QnnInterface_ImplementationV2_t, graphExecute)  == 21 * sizeof(void*), "QNN v2 slot 22 offset");
+static_assert(offsetof(QnnInterface_ImplementationV2_t, memRegister)   == 35 * sizeof(void*), "QNN v2 slot 36 offset");
+static_assert(offsetof(QnnInterface_ImplementationV2_t, deviceFree)    == 43 * sizeof(void*), "QNN v2 slot 44 offset");
+#endif
+
 #endif
 
 #endif /* POCKET_RT_QNN_MINIMAL_ABI_H */

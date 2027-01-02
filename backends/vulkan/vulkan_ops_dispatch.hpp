@@ -807,8 +807,15 @@
         pc.inv_std_r = inv_std_rgb[0]; pc.inv_std_g = inv_std_rgb[1]; pc.inv_std_b = inv_std_rgb[2];
 
         const bool has_p1 = (src.format == PRT_PIXEL_NV12 && src.plane1_data != nullptr);
+        const uint32_t uv_h = (pc.src_h + 1u) / 2u;
         const VkDeviceSize p0_bytes = static_cast<VkDeviceSize>(pc.src_stride) * pc.src_h;
-        const VkDeviceSize p1_bytes = has_p1 ? static_cast<VkDeviceSize>(pc.uv_stride) * ((pc.src_h + 1u) / 2u) : 16;
+        const size_t p0_copy_bytes = (pc.src_h > 0 && pc.src_w > 0)
+            ? (static_cast<size_t>(pc.src_h - 1u) * pc.src_stride + static_cast<size_t>(pc.src_w) * bpp)
+            : 0ULL;
+        const VkDeviceSize p1_bytes = has_p1 ? static_cast<VkDeviceSize>(pc.uv_stride) * uv_h : 16;
+        const size_t p1_copy_bytes = (has_p1 && uv_h > 0 && pc.src_w > 0)
+            ? (static_cast<size_t>(uv_h - 1u) * pc.uv_stride + static_cast<size_t>((pc.src_w + 1u) & ~1u))
+            : 0ULL;
         const VkDeviceSize out_bytes = 3ULL * target_w * target_h * sizeof(float);
         const bool do_hash = (out_patch_hashes != nullptr && patch_size > 0 && pipe_hash_ != VK_NULL_HANDLE);
         const uint32_t gx = do_hash ? (target_w / patch_size) : 0u;
@@ -831,15 +838,21 @@
                 }
             }
 
-            if (align4_up(p0_bytes) <= in_buf_.size &&
+            if (p0_copy_bytes <= static_cast<size_t>(p0_bytes) &&
+                p1_copy_bytes <= static_cast<size_t>(p1_bytes) &&
+                align4_up(p0_bytes) <= in_buf_.size &&
                 (!has_p1 || align4_up(p1_bytes) <= in2_buf_.size) &&
                 align4_up(out_bytes) <= out_buf_.size &&
                 (!do_hash || hash_bytes <= aux_buf_.size)) {
 
-                std::memcpy(in_buf_.mapped, src.plane0_data, static_cast<size_t>(p0_bytes));
+                if (p0_copy_bytes > 0) {
+                    std::memcpy(in_buf_.mapped, src.plane0_data, p0_copy_bytes);
+                }
                 flush_buffer(in_buf_, 0, p0_bytes);
                 if (has_p1) {
-                    std::memcpy(in2_buf_.mapped, src.plane1_data, static_cast<size_t>(p1_bytes));
+                    if (p1_copy_bytes > 0) {
+                        std::memcpy(in2_buf_.mapped, src.plane1_data, p1_copy_bytes);
+                    }
                     flush_buffer(in2_buf_, 0, p1_bytes);
                 }
 

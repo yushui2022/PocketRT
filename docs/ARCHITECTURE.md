@@ -68,7 +68,7 @@ PocketRT/
 │   ├── metal/                     # Unified-graph Metal backend + 4 modular .metal sources + zlib packer
 │   ├── coreml_ane/                # Non-blocking async 16-Core CoreML ANE fixed-tile ViT accelerator
 │   ├── vulkan/                    # Dynamic dlopen("libvulkan.so") LLM + Whole-Graph ViT + 4GB budget guard
-│   ├── kleidiai_cpu/              # 100% clean-room MIT Arm64 NEON / SDOT / 8x8 BFMMLA + FP32 Reference
+│   ├── arm_neon_cpu/              # 100% clean-room MIT Arm64 NEON / SDOT / 8x8 BFMMLA + FP32 Reference
 │   └── qnn_plugin/                # Clean-room minimal QNN ABI & FastRPC bridge (excluded on iOS arm64)
 ├── tools/
 │   ├── qnn_htp_plugin/            # Standalone NDK-buildable libpocketrt_qnn.so (Vtable + rpcmem ION LRU)
@@ -90,9 +90,9 @@ PocketRT/
 ## 3. Core Architectural Mechanisms
 
 ### 3.1 Binary Size Discipline (`< 600 KB` iOS `arm64` Linked Delta)
-1. **Split Optimization Tiers**: Runtime orchestration (`core/runtime/`, `core/structured/`, `core/vision/`) compiles with `-Oz -ffunction-sections -fdata-sections -fvisibility=hidden`, while compute-bound kernels (`backends/kleidiai_cpu/`, `backends/vulkan/`) compile with `-O3` and runtime `AT_HWCAP` / `sysctlbyname` dispatch (`+dotprod` and `+bf16+fp16` in isolated translation units so older ARMv8.0 devices never hit `SIGILL`).
+1. **Split Optimization Tiers**: Runtime orchestration (`core/runtime/`, `core/structured/`, `core/vision/`) compiles with `-Oz -ffunction-sections -fdata-sections -fvisibility=hidden`, while compute-bound kernels (`backends/arm_neon_cpu/`, `backends/vulkan/`) compile with `-O3` and runtime `AT_HWCAP` / `sysctlbyname` dispatch (`+dotprod` and `+bf16+fp16` in isolated translation units so older ARMv8.0 devices never hit `SIGILL`).
 2. **Zlib-Compressed Embedded MSL**: All Apple Metal shaders (`~266 KB` raw MSL across `backends/metal/kernels/*.metal`) are comment-stripped, minified, and `zlib-9` compressed into `31.9 KB` inside `metal_kernels_packed.inc`, inflated once in memory via system `libz` at engine init.
-3. **Platform Dead-Code Elimination**: Optional Android Qualcomm FastRPC/QNN host glue is compiled out on `TARGET_OS_IPHONE`, keeping the linked iOS `arm64` Mach-O delta around **`+578 KB`** (`20×` smaller than `llama.cpp + libmtmd`).
+3. **Platform Dead-Code Elimination**: Optional Android Qualcomm FastRPC/QNN host glue is compiled out on `TARGET_OS_IPHONE`, keeping the linked iOS `arm64` Mach-O delta at **`+593.6 KB`** (`20.2×` smaller than `llama.cpp + libmtmd`'s `+11.72 MB`, targeting ~15 mobile model families vs. `llama.cpp`'s 100+ architectures).
 
 ### 3.2 Zero-Dirty-Weight `mmap` & Strict Zero-Alloc Decode
 - **iOS Jetsam Survival (`O_RDONLY + MAP_SHARED`)**: On iOS/XNU, mapping a GGUF with `MAP_PRIVATE` and passing it to `newBufferWithBytesNoCopy:` causes CPU-touched pages to be promoted into non-reclaimable `vm.internal` (`phys_footprint`) dirty pages, triggering Jetsam `SIGKILL` on 4GB iPhones. PocketRT maps GGUF checkpoints strictly read-only with `MAP_SHARED`, keeping all weight pages clean and OS-reclaimable.
@@ -113,7 +113,7 @@ PocketRT/
   - Binds `QnnInterface_getProviders` vtables (`QAIRT 2.x` `144 B` `Qnn_TensorV2_t` + `PowerMode=16` `DcvsV3` burst voting), single-pass register-resident Arm64 NEON direct unpackers for `Q4_0`/`Q8_0` and K-Quants (`Q4_K`/`Q6_K`/`Q2_K`/`Q3_K` → `W8A8`/`FP16`/`W8A16`), and `libcdsprpc.so` `rpcmem` segmented ION DMA LRU slots (respecting `<= 12 GB` `384 MB` / HyperOS `900 MB` FastRPC mapping caps).
   - Supports Hexagon v73 (`W8A8` INT8 HMX) and v75/v79/v81 (native `FP16` HMX, **row-chunked `prt_qnn_llm_matmul_pair` single-FastRPC `Gate+Up` dual-projection fusion across prefill & decode**, and **`POCKETRT_QNN_W8A16=1`** on-DSP `qti.aisw::Dequantize + FP16 MatMul` doubling resident weight capacity), with 2-strike SSR mid-decode fallback to Arm64 CPU.
 - **Clean-Room MIT Arm64 NEON (`PRT_BACKEND_ARM_NEON`)**:
-  - Self-contained MIT micro-kernels (`backends/kleidiai_cpu/`, keeping `PRT_BACKEND_KLEIDIAI_CPU` as a source-compatible enum alias without linking Arm's external KleidiAI library): 4-row `SDOT`, `ARMv8.6/v9 8×8 BFMMLA`, 2-barrier `Q2_K`/`Q3_K` MoE kernels, and Apple Accelerate AMX strip-dequant GEMM.
+  - Self-contained MIT micro-kernels (`backends/arm_neon_cpu/`, keeping `PRT_BACKEND_KLEIDIAI_CPU` solely as a deprecated backward-compatibility enum alias without linking Arm's external KleidiAI library): 4-row `SDOT`, `ARMv8.6/v9 8×8 BFMMLA`, 2-barrier `Q2_K`/`Q3_K` MoE kernels, and Apple Accelerate AMX strip-dequant GEMM.
 
 ### 3.4 Orthogonal KV Cache Stack & Flash-Streaming 35B MoE
 - **Demand-Paged 128K KV + Orthogonal Compression**:

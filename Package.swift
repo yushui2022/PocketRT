@@ -36,8 +36,8 @@ let package = Package(
             dependencies: ["PocketRTCore"],
             path: "backends",
             exclude: ["metal", "coreml_ane"],
-            sources: ["kleidiai_cpu", "vulkan", "qnn_plugin"],
-            publicHeadersPath: "kleidiai_cpu",
+            sources: ["arm_neon_cpu", "vulkan", "qnn_plugin"],
+            publicHeadersPath: "arm_neon_cpu",
             cxxSettings: [
                 .headerSearchPath("../core"),
                 .headerSearchPath("../core/include"),

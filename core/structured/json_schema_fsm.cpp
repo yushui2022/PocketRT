@@ -72,7 +72,8 @@ struct JsonParser {
         return false;
     }
 
-    bool parse_value(JsonNode& node) {
+    bool parse_value(JsonNode& node, int depth = 0) {
+        if (depth > 48) return false;
         skip_ws();
         if (p >= s.size()) return false;
         char c = s[p];
@@ -96,7 +97,7 @@ struct JsonParser {
                 if (p >= s.size() || s[p] != ':') return false;
                 ++p;
                 JsonNode val;
-                if (!parse_value(val)) return false;
+                if (!parse_value(val, depth + 1)) return false;
                 node.obj_fields.emplace_back(std::move(key), std::move(val));
                 skip_ws();
                 if (p < s.size() && s[p] == ',') {
@@ -122,7 +123,7 @@ struct JsonParser {
             }
             while (p < s.size()) {
                 JsonNode item;
-                if (!parse_value(item)) return false;
+                if (!parse_value(item, depth + 1)) return false;
                 node.arr_items.push_back(std::move(item));
                 skip_ws();
                 if (p < s.size() && s[p] == ',') {

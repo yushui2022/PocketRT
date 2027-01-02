@@ -55,6 +55,8 @@ typedef enum prt_status_e {
     PRT_ERR_BACKEND_UNAVAILABLE   = -7,
     PRT_ERR_SCHEMA_INVALID        = -8,
     PRT_ERR_CANCELLED             = -9,
+    PRT_ERR_BUFFER_TOO_SMALL      = -10, /* Caller output buffer < required length + 1 (out_len holds full size) */
+    PRT_ERR_JSON_INCOMPLETE       = -11, /* Constrained JSON stopped before schema completion (e.g. max_new_tokens) */
     PRT_ERR_INTERNAL              = -100
 } prt_status_t;
 
@@ -63,8 +65,8 @@ typedef enum prt_status_e {
 typedef enum prt_backend_type_e {
     PRT_BACKEND_AUTO         = 0, /* Metal on Apple, Vulkan->Arm64 NEON on Android */
     PRT_BACKEND_CPU_REF      = 1, /* Unoptimized FP32 scalar reference (Oracle)    */
-    PRT_BACKEND_KLEIDIAI_CPU = 2, /* Clean-room Arm64 NEON/SDOT/BFMMLA + Accelerate SIMD (no external Arm KleidiAI dep) */
-    PRT_BACKEND_ARM_NEON     = 2, /* Unambiguous alias for PRT_BACKEND_KLEIDIAI_CPU */
+    PRT_BACKEND_ARM_NEON     = 2, /* Clean-room MIT Arm64 NEON/SDOT/BFMMLA + Accelerate SIMD */
+    PRT_BACKEND_KLEIDIAI_CPU = 2, /* Deprecated legacy alias for PRT_BACKEND_ARM_NEON (does not link Arm KleidiAI) */
     PRT_BACKEND_METAL        = 3, /* Apple Metal GPU (A15-A20 / M-Series)          */
     PRT_BACKEND_VULKAN       = 4  /* Android / Linux Khronos Vulkan 1.1+ Compute   */
 } prt_backend_type_t;

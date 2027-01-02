@@ -21,8 +21,11 @@ import java.util.Enumeration;
 import java.util.List;
 import java.util.Locale;
 import java.util.UUID;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -92,6 +95,8 @@ public final class LocalApiServer {
     private final Delegate delegate;
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final AtomicInteger requestCount = new AtomicInteger(0);
+    private final String apiKey = "prt_" + UUID.randomUUID().toString().replace("-", "").substring(0, 20);
+    private volatile boolean lanAuthRequired = false;
     private ServerSocket serverSocket;
     private Thread acceptThread;
     private ExecutorService clientPool;
@@ -138,11 +143,14 @@ public final class LocalApiServer {
         }
         this.serverSocket = sock;
         this.boundPort = chosenPort;
+        this.lanAuthRequired = lan;
         String host = lan ? getLanIpAddress() : "127.0.0.1";
         this.endpointUrl = "http://" + host + ":" + chosenPort + "/v1";
-        this.lastStatus = "Listening on " + host + ":" + chosenPort;
+        this.lastStatus = lan
+                ? ("Listening on " + host + ":" + chosenPort + " (Bearer: " + apiKey + ")")
+                : ("Listening on " + host + ":" + chosenPort);
         this.running.set(true);
-        this.clientPool = Executors.newFixedThreadPool(4);
+        this.clientPool = new ThreadPoolExecutor(2, 4, 30L, TimeUnit.SECONDS, new ArrayBlockingQueue<>(8));
         delegate.onServerStateChanged(true, endpointUrl, requestCount.get(), lastStatus);
 
         final ServerSocket activeSock = sock;
@@ -152,7 +160,11 @@ public final class LocalApiServer {
                 try {
                     final Socket client = activeSock.accept();
                     client.setSoTimeout(60000);
-                    pool.execute(() -> handleClient(client));
+                    try {
+                        pool.execute(() -> handleClient(client));
+                    } catch (RejectedExecutionException rex) {
+                        try { client.close(); } catch (Throwable ignored) {}
+                    }
                 } catch (Throwable t) {
                     if (!running.get()) break;
                 }
@@ -207,7 +219,7 @@ public final class LocalApiServer {
             String path = reqParts.length > 1 ? reqParts[1] : "/";
 
             if ("OPTIONS".equalsIgnoreCase(method)) {
-                String resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\n"
+                String resp = "HTTP/1.1 204 No Content\r\n"
                         + "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
                         + "Access-Control-Allow-Headers: Content-Type, Authorization\r\nConnection: close\r\n\r\n";
                 out.write(resp.getBytes(StandardCharsets.UTF_8));
@@ -217,6 +229,7 @@ public final class LocalApiServer {
 
             int contentLen = 0;
             boolean badContentLen = false;
+            String authHdr = null;
             for (int i = 1; i < lines.length; ++i) {
                 String low = lines[i].toLowerCase(Locale.US);
                 if (low.startsWith("content-length:")) {
@@ -226,6 +239,15 @@ public final class LocalApiServer {
                     } catch (Throwable t) {
                         badContentLen = true;
                     }
+                } else if (low.startsWith("authorization:")) {
+                    authHdr = lines[i].substring(14).trim();
+                }
+            }
+            if (lanAuthRequired) {
+                String expected = "Bearer " + apiKey;
+                if (!expected.equals(authHdr)) {
+                    writeJson(out, "401 Unauthorized", "{\"error\":\"Missing or invalid Bearer token for LAN access\"}");
+                    return;
                 }
             }
             if (badContentLen) {
@@ -329,7 +351,7 @@ public final class LocalApiServer {
 
                 if (stream) {
                     String sseHdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n"
-                            + "Access-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
+                            + "Connection: close\r\n\r\n";
                     out.write(sseHdr.getBytes(StandardCharsets.UTF_8));
                     out.flush();
                     CompletionResult res = delegate.runChatCompletion(
@@ -450,7 +472,7 @@ public final class LocalApiServer {
     private void writeJson(OutputStream out, String status, String body) throws Exception {
         byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
         String hdr = "HTTP/1.1 " + status + "\r\nContent-Type: application/json\r\nContent-Length: " + bytes.length
-                + "\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
+                + "\r\nConnection: close\r\n\r\n";
         out.write(hdr.getBytes(StandardCharsets.UTF_8));
         out.write(bytes);
         out.flush();

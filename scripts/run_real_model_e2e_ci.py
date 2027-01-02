@@ -39,10 +39,18 @@ from pocketrt import PocketBackend, PocketEngine, PocketKVQuant  # noqa: E402
 
 DEFAULT_REPO = "Qwen/Qwen2.5-0.5B-Instruct-GGUF"
 DEFAULT_FILE = "qwen2.5-0.5b-instruct-q4_0.gguf"
+SECONDARY_REPO = "bartowski/SmolLM2-135M-Instruct-GGUF"
+SECONDARY_FILE = "SmolLM2-135M-Instruct-Q4_K_M.gguf"
 GGUF_MAGIC = b"GGUF"
 
 
-def resolve_or_download_model(model_arg: str | None, auto_download: bool) -> Path:
+def resolve_or_download_checkpoint(
+    model_arg: str | None,
+    auto_download: bool,
+    repo_id: str,
+    filename: str,
+    min_bytes: int = 75_000_000,
+) -> Path:
     if model_arg:
         p = Path(model_arg).expanduser().resolve()
         if not p.is_file():
@@ -50,15 +58,15 @@ def resolve_or_download_model(model_arg: str | None, auto_download: bool) -> Pat
         return p
 
     cache_dir = Path(os.environ.get("POCKETRT_MODEL_CACHE", Path.home() / ".cache" / "pocketrt"))
-    target = cache_dir / DEFAULT_FILE
-    if target.is_file() and target.stat().st_size > 100_000_000:
+    target = cache_dir / filename
+    if target.is_file() and target.stat().st_size > min_bytes:
         with target.open("rb") as fh:
             if fh.read(4) == GGUF_MAGIC:
                 return target
 
     if not auto_download:
         raise FileNotFoundError(
-            f"{target} not found. Pass --model /path/to/{DEFAULT_FILE} or --auto-download."
+            f"{target} not found. Pass explicit model path or --auto-download."
         )
 
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -71,7 +79,7 @@ def resolve_or_download_model(model_arg: str | None, auto_download: bool) -> Pat
     curl_bin = shutil.which("curl")
     last_err: Exception | None = None
     for hf_base in endpoints:
-        url = f"{hf_base}/{DEFAULT_REPO}/resolve/main/{DEFAULT_FILE}"
+        url = f"{hf_base}/{repo_id}/resolve/main/{filename}"
         print(f"==> Downloading official GGUF checkpoint from {url} ...")
         t0 = time.perf_counter()
         try:
@@ -90,7 +98,7 @@ def resolve_or_download_model(model_arg: str | None, auto_download: bool) -> Pat
                         out.write(chunk)
             with tmp_part.open("rb") as fh:
                 magic = fh.read(4)
-            if magic != GGUF_MAGIC or tmp_part.stat().st_size < 100_000_000:
+            if magic != GGUF_MAGIC or tmp_part.stat().st_size < min_bytes:
                 tmp_part.unlink(missing_ok=True)
                 raise RuntimeError(f"Downloaded file failed GGUF header/size check: {url}")
             tmp_part.replace(target)
@@ -102,7 +110,7 @@ def resolve_or_download_model(model_arg: str | None, auto_download: bool) -> Pat
             last_err = exc
             tmp_part.unlink(missing_ok=True)
             print(f"    Download attempt from {hf_base} failed ({exc}), trying next mirror if any...")
-    raise RuntimeError(f"Failed to download {DEFAULT_FILE} from {endpoints}: {last_err}")
+    raise RuntimeError(f"Failed to download {filename} from {endpoints}: {last_err}")
 
 
 def percentile(vals: list[float], q: float) -> float:
@@ -122,10 +130,115 @@ def sha256_prefix(path: Path) -> str:
     return h.hexdigest()
 
 
+def run_secondary_llama_kquant_gates(
+    smol_path: Path,
+    lib_path: str | None,
+    caps: dict,
+    require_vulkan: bool,
+) -> None:
+    digest2 = sha256_prefix(smol_path)
+    print(
+        f"\nModel 2: {smol_path.name} ({smol_path.stat().st_size / 1048576.0:.1f} MB, "
+        f"arch=llama Q4_K_M/Q6_K, sha256={digest2[:16]}...)"
+    )
+    if require_vulkan:
+        assert caps.get("has_vulkan_compute") is True, f"--require-vulkan set, but caps={caps}"
+        gpu_backend = PocketBackend.VULKAN
+        gpu_name = "VULKAN"
+    elif caps.get("has_metal_gpu"):
+        gpu_backend = PocketBackend.METAL
+        gpu_name = "METAL"
+    elif caps.get("has_vulkan_compute"):
+        gpu_backend = PocketBackend.VULKAN
+        gpu_name = "VULKAN"
+    else:
+        gpu_backend = PocketBackend.AUTO
+        gpu_name = "AUTO"
+
+    # [Gate 7] Real `llama` Architecture + `Q4_K_M`/`Q6_K` Weights on Explicit GPU Backend (Metal or Live Vulkan!)
+    with PocketEngine(smol_path, backend=gpu_backend, max_context_tokens=1024, lib_path=lib_path) as eng_g:
+        if gpu_backend in (PocketBackend.METAL, PocketBackend.VULKAN):
+            assert eng_g.active_backend == gpu_backend, (
+                f"Expected active_backend={gpu_backend}, got {eng_g.active_backend}"
+            )
+        ans_g, m_g = eng_g.chat(
+            [{"role": "user", "content": "What is the capital of France? Answer in one short sentence."}],
+            max_new_tokens=20,
+            temperature=0.0,
+        )
+        assert "paris" in ans_g.lower(), f"SmolLM2 {gpu_name} unexpected answer: {ans_g!r}"
+        assert eng_g.memory_stats().decode_heap_alloc_count == 0
+        print(f"  [PASS 7/9] Llama Q4_K_M ({gpu_name:6s}) | EN={ans_g.strip()!r} | {m_g.single_step_tokens_per_sec:.1f} tok/s | Allocs=0")
+
+        # [Gate 8] Jump-Ahead Strict JSON on Second Architecture (`llama` + `Q4_K_M`)
+        eng_g.reset()
+        item_schema = {
+            "type": "object",
+            "properties": {
+                "city": {"type": "string", "maxLength": 24},
+                "country": {"enum": ["France", "Japan"]},
+            },
+            "required": ["city", "country"],
+        }
+        js_g, jm_g = eng_g.extract_json(
+            "Extract JSON: Paris is the capital city of France.",
+            item_schema,
+        )
+        assert "paris" in str(js_g.get("city", "")).lower() and js_g.get("country") == "France", f"Bad JSON: {js_g}"
+        assert jm_g.jump_ahead_tokens_fast >= 4 and jm_g.model_forward_steps < jm_g.generated_tokens_total
+        assert eng_g.memory_stats().decode_heap_alloc_count == 0
+        print(
+            f"  [PASS 8/9] Llama Q4_K_M JSON    | {js_g} | Steps={jm_g.model_forward_steps}/{jm_g.generated_tokens_total} "
+            f"(fast={jm_g.jump_ahead_tokens_fast}) | Allocs=0"
+        )
+
+    # [Gate 9] Cross-Backend (`GPU -> ARM_NEON`) `TURBO3_2ZONE` + `.kvsnap` Restore on Real `llama` `Q4_K_M` Weights
+    with tempfile.TemporaryDirectory() as tmpd2:
+        snap_s = Path(tmpd2) / "real_smollm2_q4km_2zone.kvsnap"
+        msgs_s = [
+            {"role": "system", "content": "Helpful assistant. <tools>{\"name\":\"ping\"}</tools>"},
+            {"role": "user", "content": "The secret code is 4829. Repeat 4829."},
+        ]
+        with PocketEngine(
+            smol_path,
+            backend=gpu_backend,
+            kv_quant=PocketKVQuant.TURBO3_2ZONE,
+            max_context_tokens=1024,
+            lib_path=lib_path,
+        ) as eg2:
+            r1, _ = eg2.chat(msgs_s, max_new_tokens=16, temperature=0.0)
+            assert eg2.pinned_span_count >= 1
+            eg2.save_kv_snapshot(snap_s)
+
+        with PocketEngine(
+            smol_path,
+            backend=PocketBackend.ARM_NEON,
+            kv_quant=PocketKVQuant.TURBO3_2ZONE,
+            max_context_tokens=1024,
+            lib_path=lib_path,
+        ) as ec2:
+            ec2.load_kv_snapshot(snap_s)
+            assert ec2.pinned_span_count >= 1
+            r2, _ = ec2.chat(
+                msgs_s + [{"role": "assistant", "content": r1}, {"role": "user", "content": "What was the 4-digit secret code?"}],
+                max_new_tokens=16,
+                temperature=0.0,
+            )
+            assert "4829" in r2, f"SmolLM2 2Zone .kvsnap missed 4829: {r2!r}"
+            assert ec2.memory_stats().decode_heap_alloc_count == 0
+        print(
+            f"  [PASS 9/9] Llama 2Zone+.kvsnap  | {gpu_name} -> ARM_NEON restore HIT ({r2.strip()!r}) | Allocs=0"
+        )
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(description="PocketRT Real-Model Official GGUF E2E Regression Gate")
+    ap = argparse.ArgumentParser(description="PocketRT Multi-Architecture Real-Model Official GGUF E2E Regression Gate")
     ap.add_argument("--model", default=None, help="Path to qwen2.5-0.5b-instruct-q4_0.gguf")
-    ap.add_argument("--auto-download", action="store_true", help="Download official GGUF if absent")
+    ap.add_argument("--secondary-model", default=None, help="Path to SmolLM2-135M-Instruct-Q4_K_M.gguf")
+    ap.add_argument("--secondary-only", action="store_true", help="Run only compact Llama Q4_K_M gates (fast Linux/Vulkan CI)")
+    ap.add_argument("--skip-secondary", action="store_true", help="Skip secondary Llama Q4_K_M checkpoint")
+    ap.add_argument("--require-vulkan", action="store_true", help="Assert live Vulkan backend execution on Model 2")
+    ap.add_argument("--auto-download", action="store_true", help="Download official GGUF checkpoints if absent")
     ap.add_argument("--lib", default=None, help="Optional explicit path to libpocketrt.{dylib,so}")
     ap.add_argument("--trials", type=int, default=5, help="Warm JSON latency trials for P50/P95")
     args = ap.parse_args()
@@ -139,7 +252,17 @@ def main() -> int:
     assert ver == "0.3.1", f"Expected runtime version 0.3.1, got {ver}"
     assert abi == 0x000301, f"Expected packed ABI 0x000301, got 0x{abi:06X}"
 
-    model_path = resolve_or_download_model(args.model, args.auto_download)
+    if args.secondary_only:
+        smol_path = resolve_or_download_checkpoint(
+            args.secondary_model, args.auto_download, SECONDARY_REPO, SECONDARY_FILE, 75_000_000
+        )
+        run_secondary_llama_kquant_gates(smol_path, args.lib, caps, args.require_vulkan)
+        print("\nALL SECONDARY LLAMA Q4_K_M REAL-MODEL E2E & LIVE GPU GATES PASSED.")
+        return 0
+
+    model_path = resolve_or_download_checkpoint(
+        args.model, args.auto_download, DEFAULT_REPO, DEFAULT_FILE, 100_000_000
+    )
     digest = sha256_prefix(model_path)
     print(f"Model  : {model_path.name} ({model_path.stat().st_size / 1048576.0:.1f} MB, sha256={digest[:16]}...)")
 
@@ -361,11 +484,20 @@ def main() -> int:
             assert pinned_after >= 1, "Expected <tools> span to stay pinned after multi-turn LCP chat"
             assert eng_2z_res.memory_stats().decode_heap_alloc_count == 0
         print(
-            f"  [PASS 6/6] TURBO3_2ZONE+.kvsnap | pinned_spans={pinned_after}, "
+            f"  [PASS 6/9] TURBO3_2ZONE+.kvsnap | pinned_spans={pinned_after}, "
             f"quest_pages=6 -> Cross-Backend .kvsnap Restore HIT ({r_2z_f.strip()!r}) | Allocs=0"
         )
 
-    print("\nALL 6 REAL-MODEL OFFICIAL GGUF E2E QUALITY & ZERO-ALLOC GATES PASSED.")
+    if not args.skip_secondary and (args.auto_download or args.secondary_model or (
+        Path(os.environ.get("POCKETRT_MODEL_CACHE", Path.home() / ".cache" / "pocketrt")) / SECONDARY_FILE
+    ).is_file()):
+        smol_path = resolve_or_download_checkpoint(
+            args.secondary_model, args.auto_download, SECONDARY_REPO, SECONDARY_FILE, 75_000_000
+        )
+        run_secondary_llama_kquant_gates(smol_path, args.lib, caps, args.require_vulkan)
+        print("\nALL 9 DUAL-ARCHITECTURE (QWEN2 Q4_0 + LLAMA Q4_K_M) REAL-MODEL OFFICIAL GGUF E2E GATES PASSED.")
+    else:
+        print("\nALL 6 REAL-MODEL OFFICIAL GGUF E2E QUALITY & ZERO-ALLOC GATES PASSED.")
     return 0
 
 

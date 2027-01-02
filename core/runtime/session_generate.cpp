@@ -1,6 +1,6 @@
 #include "runtime_helpers.hpp"
 #include "lastkv_ops.hpp"
-#include "../../backends/kleidiai_cpu/kleidiai_cpu_dotprod.hpp"
+#include "../../backends/arm_neon_cpu/arm_neon_cpu_dotprod.hpp"
 
 #include <chrono>
 #include <cmath>
@@ -1421,6 +1421,13 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
     metrics.single_step_tokens_per_sec = static_cast<double>(metrics.model_forward_steps) / dec_s;
     const double weight_gb = static_cast<double>(engine_.weight_bytes()) / (1024.0 * 1024.0 * 1024.0);
     metrics.effective_bandwidth_gbps = static_cast<double>(std::max(1u, metrics.model_forward_steps)) * weight_gb / dec_s;
+
+    if (constrained) {
+        JsonNode final_ast;
+        if (!json_fsm_.is_finished() || !parse_json_strict(out_text, final_ast)) {
+            return PRT_ERR_JSON_INCOMPLETE;
+        }
+    }
 
     return PRT_OK;
 }

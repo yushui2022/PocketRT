@@ -1077,7 +1077,7 @@ void QuantizedKVCache::rewind_to(uint32_t new_len, uint32_t new_rope_pos) noexce
 }
 
 size_t QuantizedKVCache::committed_bytes() const noexcept {
-    if (num_layers_ == 0 || high_water_len_ == 0) return recurrent_bytes();
+    if (num_layers_ == 0 || high_water_len_ == 0) return recurrent_bytes() + ple_mmap_bytes_;
     const size_t k_active = static_cast<size_t>(high_water_len_) * token_row_bytes_;
     const size_t v_active = static_cast<size_t>(high_water_len_) * v_token_row_bytes_;
     const size_t k_paged = std::min((k_active + page_size_ - 1) & ~(page_size_ - 1), layer_stride_bytes_);
@@ -1104,7 +1104,27 @@ size_t QuantizedKVCache::committed_bytes() const noexcept {
                                 static_cast<size_t>(high_water_len_) * sizeof(int16_t);
         cons_active = std::min((raw_cons + page_size_ - 1) & ~(page_size_ - 1), cons_mmap_bytes_);
     }
-    return static_cast<size_t>(num_layers_) * (k_paged + v_paged) + recurrent_bytes() + hot_active + cons_active;
+    size_t qsa_active = 0;
+    if (qsa_mmap_ && qsa_num_layers_ > 0 && qsa_kpool_ > 0) {
+        const size_t n_pool = (static_cast<size_t>(high_water_len_) + qsa_kpool_ - 1) / qsa_kpool_;
+        const size_t pool_active = std::min(
+            ((n_pool * qsa_idx_dim_ * sizeof(uint16_t)) + page_size_ - 1) & ~(page_size_ - 1),
+            qsa_pool_layer_stride_
+        );
+        qsa_active = std::min(
+            qsa_pool_base_off_ + static_cast<size_t>(qsa_num_layers_) * pool_active,
+            qsa_mmap_bytes_
+        );
+    }
+    size_t quest_active = 0;
+    if (quest_mmap_ && quest_mmap_bytes_ > 0) {
+        const size_t n_pages = (static_cast<size_t>(high_water_len_) + kQuestPageSize - 1) / kQuestPageSize;
+        const size_t page_row_b = n_pages * num_kv_heads_ * head_dim_ * 2ULL * sizeof(uint16_t);
+        const size_t layer_b = std::min((page_row_b + page_size_ - 1) & ~(page_size_ - 1), quest_layer_stride_);
+        quest_active = std::min(static_cast<size_t>(num_layers_) * layer_b, quest_mmap_bytes_);
+    }
+    return static_cast<size_t>(num_layers_) * (k_paged + v_paged) +
+           recurrent_bytes() + ple_mmap_bytes_ + hot_active + cons_active + qsa_active + quest_active;
 }
 
 void QuantizedKVCache::trim_unused_pages() noexcept {

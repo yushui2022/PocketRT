@@ -1,0 +1,16 @@
+=== PocketRT v0.3.1 (ABI 0x000301) Real-Model Official GGUF E2E Gate ===
+Device : Apple M5 Max (18 cores, 64.0 GB RAM)
+Model  : qwen2.5-0.5b-instruct-q4_0.gguf (408.9 MB, sha256=7671c0c304e6ce5a...)
+  [PASS 1/6] Bilingual Q&A        | ZH='2' | EN='Paris, the capital city of France.' | Allocs=0
+  [PASS 2/6] Jump-Ahead JSON      | {'merchant': 'Starbucks Coffee Shanghai Xuhui', 'total': 85.5, 'currency': 'CNY'} | E2E P50=37.6ms P95=38.4ms (mean=37.8ms) | Steps=17/28 tok (fast=10, step=668.2 tok/s, eff=1100.6 tok/s) | Dirty=225.7MB | Allocs=0
+  [PASS 3/6] Offline Tool Router  | {'tool': 'add_expense', 'arguments': {'category': 'dining', 'amount': 38.5}} | Steps=13/25 tok | Allocs=0
+  [PASS 4/6] RAG Embeddings       | dim=896 L2=1.00000 | cos(receipt,invoice)=0.9258 > cos(receipt,k8s)=0.5435 | Allocs=0
+  [PASS 5/6] K8V3+.kvsnap+Parity  | ctx=452 tok (LCP prefill=21.0ms) -> Needle 7391 HIT & ARM_NEON==AUTO ('The exact 4-digit emergency vault verification code is 7391.') | Allocs=0
+  [PASS 6/9] TURBO3_2ZONE+.kvsnap | pinned_spans=1, quest_pages=6 -> Cross-Backend .kvsnap Restore HIT ('The 4-digit pin for the vault is 7391.') | Allocs=0
+
+Model 2: SmolLM2-135M-Instruct-Q4_K_M.gguf (100.6 MB, arch=llama Q4_K_M/Q6_K, sha256=2e8040ceae7815ab...)
+  [PASS 7/9] Llama Q4_K_M (AUTO  ) | EN='The capital of France is Paris.' | 549.9 tok/s | Allocs=0
+  [PASS 8/9] Llama Q4_K_M JSON    | {'city': 'Paris', 'country': 'France'} | Steps=4/12 (fast=7) | Allocs=0
+  [PASS 9/9] Llama 2Zone+.kvsnap  | AUTO -> ARM_NEON restore HIT ('The 4-digit secret code is 4829. Repeat') | Allocs=0
+
+ALL 9 DUAL-ARCHITECTURE (QWEN2 Q4_0 + LLAMA Q4_K_M) REAL-MODEL OFFICIAL GGUF E2E GATES PASSED.

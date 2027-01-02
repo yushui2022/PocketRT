@@ -31,10 +31,10 @@ CORE_SRCS=(
     "${ROOT_DIR}/core/vision/image_pipeline.cpp"
 )
 KERNEL_CPP_SRCS=(
-    "${ROOT_DIR}/backends/kleidiai_cpu/cpu_ref_backend.cpp"
-    "${ROOT_DIR}/backends/kleidiai_cpu/kleidiai_cpu_backend.cpp"
-    "${ROOT_DIR}/backends/kleidiai_cpu/kleidiai_cpu_dotprod.cpp"
-    "${ROOT_DIR}/backends/kleidiai_cpu/kleidiai_cpu_bf16.cpp"
+    "${ROOT_DIR}/backends/arm_neon_cpu/cpu_ref_backend.cpp"
+    "${ROOT_DIR}/backends/arm_neon_cpu/arm_neon_cpu_backend.cpp"
+    "${ROOT_DIR}/backends/arm_neon_cpu/arm_neon_cpu_dotprod.cpp"
+    "${ROOT_DIR}/backends/arm_neon_cpu/arm_neon_cpu_bf16.cpp"
     "${ROOT_DIR}/backends/vulkan/vulkan_backend.cpp"
     "${ROOT_DIR}/backends/qnn_plugin/qnn_htp_plugin.cpp"
 )
@@ -67,7 +67,7 @@ build_slice() {
     for src in "${KERNEL_CPP_SRCS[@]}"; do
         local obj="${obj_dir}/$(basename "${src}").o"
         local extra_flag=""
-        if [[ "$(basename "${src}")" == "kleidiai_cpu_dotprod.cpp" ]]; then
+        if [[ "$(basename "${src}")" == "arm_neon_cpu_dotprod.cpp" ]]; then
             # Runtime-dispatched via sysctlbyname("hw.optional.arm.FEAT_DotProd") -> zero SIGILL on A11/A12, full SDOT on A13-A20/M-series!
             extra_flag="-march=armv8.2-a+dotprod"
         fi

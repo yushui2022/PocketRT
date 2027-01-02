@@ -33,8 +33,8 @@ All four VLM families below are verified end-to-end on a physical **4GB iPhone 1
 
 | Model Architecture | Official / Community GGUF Repo | Filename | Disk Size (`mmap`) | Verified Hardware & Speed | Dirty RAM (`phys_footprint`) | Notes |
 | :--- | :--- | :--- | :---: | :--- | :---: | :--- |
-| **`Qwen4-35B-A3B`**<br>(`qwen4exp`: 40L Hybrid DeltaNet-Sigmoid + QSA 32K GQA, HC=4, PLE Engram, 256E/top-8, native `blk.40` MTP) | [`bartowski/Qwen4-35B-A3B-GGUF`](https://huggingface.co/bartowski/Qwen4-35B-A3B-GGUF) | `Qwen4-35B-A3B-Q4_0.gguf` | `32.17 GB` (`29.95 GiB`) | **Apple M5 Max Metal**: `642–838 tok/s` prefill · **`149.9 tok/s`** MTP `K=1` (`122.0` ZH) · **`212.4 eff tok/s`** JSON<br>**Arm64 KleidiAI-NEON CPU**: `29.9–41.1 tok/s` | **`417–476 MB`** *(Metal, up to 12.8K QSA)*<br>**`187.5 MB`** *(CPU)* | Zero-copy `MAP_SHARED` Metal (`416 ms` load), `32K` demand-paged QSA sparse attention, lossless native `blk.40` MTP (`+42.6%`), `0` decode allocs |
-| **`Qwen3.5-35B-A3B`**<br>(`qwen35moe`: 40L Hybrid DeltaNet-SiLU + GQA, 256E/top-8 + Shared Expert) | [`unsloth/Qwen3.5-35B-A3B-GGUF`](https://huggingface.co/unsloth/Qwen3.5-35B-A3B-GGUF) | `Qwen3.5-35B-A3B-Q2_K.gguf`<br>`Qwen3.5-35B-A3B-Q4_K_M.gguf` | `13.51 GB` (`Q2_K`)<br>`22.02 GB` (`Q4_K_M`) | **Redmi K70 (16GB Android HyperOS)**: **`7.49–9.40 tok/s`** (`Q2_K`, 2-barrier CPU MoE)<br>**Apple M5 Max Metal**: **`136.4 tok/s`** (`194.1` JSON) | **`137.8 MB`** *(Redmi K70 16GB)* | Native `Q2_K`/`Q3_K`/`Q4_K`/`Q5_K`/`Q6_K`/`Q8_0` across CPU/SDOT/BFMMLA/Metal + Flash-Streaming MoE (`madvise(MADV_WILLNEED)`), `0` decode allocs |
+| **`Qwen4-35B-A3B`**<br>(`qwen4exp`: 40L Hybrid DeltaNet-Sigmoid + QSA 32K GQA, HC=4, PLE Engram, 256E/top-8, native `blk.40` MTP) | [`bartowski/Qwen4-35B-A3B-GGUF`](https://huggingface.co/bartowski/Qwen4-35B-A3B-GGUF) | `Qwen4-35B-A3B-Q4_0.gguf` | `32.17 GB` (`29.95 GiB`) | **Apple M5 Max Metal**: `642–838 tok/s` prefill · **`105.1 tok/s`** (`M=1`) / **`149.9 tok/s`** (`blk.40` MTP `K=1`, `122.0` ZH) · **`212.4 eff tok/s`** JSON<br>**Arm64 NEON CPU**: `29.9–41.1 tok/s` | **`417–476 MB`** *(Metal, up to 12.8K QSA)*<br>**`187.5 MB`** *(CPU)* | Zero-copy `MAP_SHARED` Metal (`416 ms` load), `32K` demand-paged QSA sparse attention, lossless native `blk.40` MTP (`+42.6%` over `M=1`), `0` decode allocs |
+| **`Qwen3.5-35B-A3B`**<br>(`qwen35moe`: 40L Hybrid DeltaNet-SiLU + GQA, 256E/top-8 + Shared Expert) | [`bartowski/Qwen_Qwen3.5-35B-A3B-GGUF`](https://huggingface.co/bartowski/Qwen_Qwen3.5-35B-A3B-GGUF)<br>[`unsloth/Qwen3.5-35B-A3B-GGUF`](https://huggingface.co/unsloth/Qwen3.5-35B-A3B-GGUF) | `Qwen_Qwen3.5-35B-A3B-Q2_K.gguf` *(`bartowski`, `13.51 GB`)*<br>`Qwen3.5-35B-A3B-UD-Q2_K_XL.gguf` *(`unsloth`, `12.16 GB`)*<br>`Qwen3.5-35B-A3B-Q4_K_M.gguf` *(`unsloth`, `22.02 GB`)* | `13.51 GB` (`Q2_K`)<br>`12.16 GB` (`UD-Q2_K_XL`)<br>`22.02 GB` (`Q4_K_M`) | **Redmi K70 (16GB Android HyperOS)**: **`7.49–9.40 tok/s`** (`13.51 GB` `Q2_K`, 2-barrier CPU MoE)<br>**Apple M5 Max Metal**: **`136.4 tok/s`** (`194.1 eff tok/s` JSON) | **`137.8 MB`** *(Redmi K70 16GB)* | Verified on `bartowski` `Qwen_Qwen3.5-35B-A3B-Q2_K.gguf` (`13.51 GB`, sometimes locally aliased as `Qwen3.5-35B-A3B-Q2_K.gguf`); native `Q2_K`–`Q6_K`/`Q8_0` + Flash-Streaming MoE, `0` decode allocs |
 
 ---
 
@@ -81,6 +81,11 @@ huggingface-cli download Qwen/Qwen3-VL-2B-Instruct-GGUF \
 huggingface-cli download Qwen/Qwen2.5-0.5B-Instruct-GGUF qwen2.5-0.5b-instruct-q4_0.gguf --local-dir ./models
 huggingface-cli download Qwen/Qwen3-0.6B-GGUF Qwen3-0.6B-Q8_0.gguf --local-dir ./models
 huggingface-cli download openbmb/MiniCPM5-1B-gguf MiniCPM5-1B-Q8_0.gguf --local-dir ./models
+
+# 6. 35B-A3B Sparse MoE Models (16GB+ phones / Apple Silicon Macs)
+huggingface-cli download bartowski/Qwen_Qwen3.5-35B-A3B-GGUF Qwen_Qwen3.5-35B-A3B-Q2_K.gguf --local-dir ./models
+huggingface-cli download unsloth/Qwen3.5-35B-A3B-GGUF Qwen3.5-35B-A3B-UD-Q2_K_XL.gguf --local-dir ./models
+huggingface-cli download bartowski/Qwen4-35B-A3B-GGUF Qwen4-35B-A3B-Q4_0.gguf --local-dir ./models
 ```
 
 ---
@@ -106,7 +111,7 @@ python3 tools/export_qnn_htp.py --mmproj models/mmproj-LFM2.5-VL-450m-F16.gguf -
 ./scripts/build_qnn_plugin.sh
 ```
 
-> **Supported GGUF Quantizations**: `F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K` (`Q4_K_S` / `Q4_K_M`), `Q5_K`, `Q6_K`, **`IQ4_NL`** (`4.50 bpw`), and **`IQ4_XS`** (`4.25 bpw`) — including community `bartowski` / `unsloth` imatrix exports.
+> **Supported GGUF Quantizations**: `F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K` (`Q4_K_S` / `Q4_K_M`), `Q5_K`, `Q6_K`, **`IQ4_NL`** (`4.50 bpw`), and **`IQ4_XS`** (`4.25 bpw`) — including community `bartowski` / `unsloth` imatrix exports.
 
 ---
 

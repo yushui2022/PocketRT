@@ -1,6 +1,6 @@
 #include "runtime_helpers.hpp"
 #include "lastkv_ops.hpp"
-#include "../../backends/kleidiai_cpu/kleidiai_cpu_dotprod.hpp"
+#include "../../backends/arm_neon_cpu/arm_neon_cpu_dotprod.hpp"
 
 #include <chrono>
 #include <cmath>

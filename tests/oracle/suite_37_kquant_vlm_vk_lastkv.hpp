@@ -207,7 +207,24 @@ void test_qnn_kquants_wholetile_vlm_argmax_and_vk_lastkv_oracle() {
                   "s37a K-Quant QNN parity diverged: w8a8=%.6f f16=%.6f w8a16=%.6f",
                   cos_w8a8, cos_f16, cos_w8a16);
 
-            std::printf("  PASS QNN-KQuants   | Q4_K/Q6_K/Q2_K/Q3_K Direct NEON (%llu/4224 rows, Pair=%u) | cos: W8A8=%.6f FP16=%.6f W8A16=%.6f | Allocs=0\n",
+            // 4) Incompatible future QAIRT major ABI (`coreApiVersion=3.0`) & pre-v2.14 minor (`2.8`) MUST be
+            //    cleanly rejected by `libpocketrt_qnn` (0 crashes!) with transparent fallback to `Arm64-NEON`!
+            ::setenv("POCKETRT_FAKE_QNN_MAJOR", "3", 1);
+            {
+                prt_engine_config_t cfg = prt_default_engine_config();
+                cfg.backend = PRT_BACKEND_ARM_NEON;
+                cfg.qnn_plugin_lib_path = abs_plugin;
+                cfg.max_context_tokens = 128;
+                EngineImpl eng_v3;
+                CHECK(eng_v3.init(pk.c_str(), cfg) == PRT_OK, "s37a QNN v3.0 fallback eng init");
+                CHECK(std::string(eng_v3.backend().name()).find("QNN") == std::string::npos &&
+                      std::string(eng_v3.backend().name()).find("HTP") == std::string::npos,
+                      "Incompatible QNN coreApiVersion=3.0 MUST NOT bind v2 vtable (got backend=%s)",
+                      eng_v3.backend().name());
+            }
+            ::unsetenv("POCKETRT_FAKE_QNN_MAJOR");
+
+            std::printf("  PASS QNN-KQuants   | Q4_K/Q6_K/Q2_K/Q3_K Direct NEON (%llu/4224 rows, Pair=%u, v3-ABI-Guard OK) | cos: W8A8=%.6f FP16=%.6f W8A16=%.6f | Allocs=0\n",
                         static_cast<unsigned long long>(st_w8a16.direct_neon_unpack_rows),
                         st_w8a16.fused_pair_executes, cos_w8a8, cos_f16, cos_w8a16);
 

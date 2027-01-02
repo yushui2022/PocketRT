@@ -1,11 +1,11 @@
 # Contributing to PocketRT
 
-Thank you for contributing to **PocketRT**! To keep the runtime ultra-lightweight (**3–6 MB mobile app binary delta**), deterministic across heterogeneous mobile silicon, and safe on 4GB devices (e.g., iPhone 13 and mid-range Android phones), please follow the engineering rules below.
+Thank you for contributing to **PocketRT**! To keep the runtime ultra-lightweight (**`< 600 KB` linked iOS `arm64` binary delta / `< 6.0 MB` hard CI ceiling**), deterministic across heterogeneous mobile silicon, and safe on 4GB devices (e.g., iPhone 13 and mid-range Android phones), please follow the engineering rules below.
 
 ## 1. Parallel Development Tracks
 
 - **Track A (`core/`, `backends/metal/`, `backends/coreml_ane/`, `sdk-ios/`)**: Core C ABI, 4GB memory budget arena, Jump-Ahead JSON Schema / Function-Calling FSM, Apple Metal & CoreML ANE backends, and Swift `Codable` SDK.
-- **Track B (`backends/vulkan/`, `backends/kleidiai_cpu/`, `backends/qnn_plugin/`, `sdk-android/`)**: Arm64 KleidiAI-pattern SIMD kernels, Khronos Vulkan 1.1+ compute shaders, optional Qualcomm QNN HTP plugin, and Kotlin Coroutines AAR SDK.
+- **Track B (`backends/vulkan/`, `backends/arm_neon_cpu/`, `backends/qnn_plugin/`, `sdk-android/`)**: Clean-room MIT Arm64 NEON (`SDOT` / `BFMMLA`) SIMD kernels, Khronos Vulkan 1.1+ compute shaders, optional Qualcomm QNN HTP plugin, and Kotlin Coroutines AAR SDK.
 - **Track C (`tests/oracle/`, `tests/bench/`)**: Multi-model (`Qwen3-VL`, `MiniCPM-V / OCR`, `LFM2.5-VL`, `SmolVLM2`) numerical parity fixtures and Roofline / Jump-Ahead ablation benchmarks.
 - **Track D (`apps/`, `docs/`)**: iOS TestFlight & Android Showcase applications and bilingual developer documentation.
 

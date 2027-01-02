@@ -1,4 +1,4 @@
-# PocketRT v0.3.0 Verified Binary Size & Hardware Benchmark Report
+# PocketRT v0.3.1 Verified Binary Size & Hardware Benchmark Report
 
 All measurements below are reproducible via `./scripts/run_tests_and_bench.sh`, `python3 ./scripts/run_real_model_e2e_ci.py --auto-download`, `./scripts/bench_vs_llamacpp.sh`, `./scripts/build_xcframework.sh`, `./scripts/audit_binary_size.sh`, `./scripts/run_on_iphone.sh <UDID>`, `./scripts/build_android_aar.sh`, and `./scripts/run_on_android.sh`.
 
@@ -12,7 +12,7 @@ All measurements below are reproducible via `./scripts/run_tests_and_bench.sh`, 
 ### Memory & JSON Throughput Accounting Methodology (Important)
 
 Whenever this report or the README cites **Dirty RAM** (e.g., `31–153 MB`), it refers strictly to the OS kernel's **private dirty / wired memory counter** — NOT the total size of model weights on disk:
-- **Apple iOS / macOS**: `task_vm_info.phys_footprint` (the exact Mach counter iOS Jetsam uses to trigger OOM `SIGKILL`). Read-only `mmap(PROT_READ)` GGUF weight pages are clean file-backed pages that iOS can reclaim under pressure without killing the app, so they count toward **`resident_size` (Total RSS)** rather than `phys_footprint`.
+- **Apple iOS / macOS (`phys_footprint` vs. `resident_size` XNU Kernel Behavior)**: `task_vm_info.phys_footprint` is the exact Mach counter iOS Jetsam uses to trigger OOM `SIGKILL`; it includes CPU dirty pages + Metal `IOGPU` graphics ledger buffers while excluding clean, OS-reclaimable `MAP_SHARED` GGUF file pages. By contrast, `task_vm_info.resident_size` counts only pages faulted into the **CPU's** user `pmap` page table. Because PocketRT Unified Metal touches only the ~64 KB GGUF header on the CPU and lets the Apple GPU IOMMU read `newBufferWithBytesNoCopy:` weight pages directly (zero CPU page faults), `phys_footprint` (which includes `IOGPU` driver scratch buffers) reproducibly exceeds `resident_size` (`39–231 MB` CPU-mapped RSS vs. `177–335 MB` `phys_footprint` on M5 Max), whereas `llama.cpp` touches weight pages on the CPU during load.
 - **Android / Linux**: `/proc/self/smaps_rollup` `Private_Dirty + SwapPss` (excluding clean file-backed `RssFile`).
 - In the head-to-head tables below, **all three numbers** — **`phys_footprint` (Jetsam dirty)**, **`resident_size` (Total RSS)**, and **Clean `mmap` file size** — are reported side-by-side using the exact same Mach `task_vm_info` call in both PocketRT and `llama.cpp`.
 - **Structured JSON `eff tok/s` vs. `step tok/s` & End-to-End Wall-Clock Latency (`ms`)**: `eff tok/s` divides total emitted JSON tokens (including deterministic keys/punctuation skipped by Jump-Ahead FSM) by decode wall time, reflecting application-level schema extraction throughput rather than raw single-step GEMV speed (`step tok/s = model_forward_steps / decode_s`). `./scripts/bench_vs_llamacpp.sh` reports 5-trial P50/P95 end-to-end wall-clock milliseconds, actual forward step counts, and asserts JSON field semantic equivalence across both engines.
@@ -27,20 +27,21 @@ Both engines were compiled in `Release` mode with full vendor acceleration enabl
 
 ### 0A. Linked iOS `arm64` Stripped Mach-O Binary Delta (`-Wl,-dead_strip` + `xcrun strip -x`)
 
-Identical minimal `UIApplicationMain` iOS `arm64` app shell (`48.5 KB` baseline):
+Identical minimal `UIApplicationMain` iOS `arm64` app shell (`48.5 KB` baseline), audited via `./scripts/audit_binary_size.sh`:
 
-| Linked Engine (`arm64-apple-ios16.4`) | Stripped Executable | **Added App Binary Delta** | Ratio vs. PocketRT |
-| :--- | :---: | :---: | :---: |
-| Blank UIKit Shell | `48.5 KB` | `0 KB` | — |
-| **PocketRT v0.1.0** (Full LLM + 4-Family VLM + Unified Metal Graph + Async CoreML ANE + JSON FSM) | **`464.3 KB`** | **`+415.8 KB` (`+0.406 MB`)** | **1×** |
-| `llama.cpp v1.2.0` (LLM-only, Metal embedded + Accelerate) | `10,847.9 KB` | `+10,799.5 KB` (`+10.55 MB`) | `26.0×` larger |
-| `llama.cpp v1.2.0` (LLM + `libmtmd` Vision, Metal embedded + Accelerate) | `12,054.2 KB` | **`+12,005.8 KB` (`+11.72 MB`)** | **`28.9×` larger** |
+| Linked Engine (`arm64-apple-ios16.4`) | Architecture Scope | Stripped Executable | **Added App Binary Delta** | Ratio vs. PocketRT (`v0.3.1`) |
+| :--- | :---: | :---: | :---: | :---: |
+| Blank UIKit Shell | — | `48.5 KB` | `0 KB` | — |
+| **PocketRT `v0.3.1` (`main`, Current)** *(Full LLM + 4-VLM + 35B MoE/LES + LastKV/Quest/QSA + zlib Metal + Async ANE + JSON FSM)* | ~15 mobile families | **`642.1 KB`** | **`+593.6 KB` (`+0.580 MB`)** | **1×** |
+| *Historical: PocketRT `v0.1.0` (`v0.1` core LLM + 4-VLM snapshot)* | *7 mobile families* | *`464.3 KB`* | *`+415.8 KB` (`+0.406 MB`)* | *`0.70×` (`28.9×` vs `llama.cpp`)* |
+| `llama.cpp v1.2.0` (LLM-only, Metal embedded + Accelerate) | 100+ architectures | `10,847.9 KB` | `+10,799.5 KB` (`+10.55 MB`) | `18.2×` larger |
+| `llama.cpp v1.2.0` (LLM + `libmtmd` Vision, Metal embedded + Accelerate) | 100+ architectures | `12,054.2 KB` | **`+12,005.8 KB` (`+11.72 MB`)** | **`20.2×` larger** |
 
-*(Note: `audit_binary_size.sh` exercises the entire C ABI surface and measures `+416.3 KB`; minimal embed usage with `-dead_strip` is `+415.8 KB`.)*
+*(Scope & historical delta note: All current `v0.3.1` badges and docs report **`+593.6 KB`** — the full runtime exercising the entire C ABI surface. Earlier releases measured `+415.8 KB` (`v0.1.0`) and `+513.2 KB` (`v0.2.0`) prior to adding 35B MoE LES/LRU, Native `LastKV`, Compact QSA, and 2-Zone *Quest* kernels. Note also that PocketRT targets ~15 mobile model families rather than `llama.cpp`'s 100+ architectures.)*
 
 ### 0B. Physical 4GB iPhone 13 (`iPhone14,5`, Apple A15, iOS 27.2.1) Head-to-Head (Synchronized Metal)
 
-| Official GGUF & Task (`n_ctx=2048`) | Engine / Mode | Cold Load (`ms`) | Vision (`ms`) | Warm Prefill (`ms`) | Decode (`tok/s`) | **`phys_footprint` (Dirty)** | **`resident_size` (Total RSS)** | Clean `mmap` |
+| Official GGUF & Task (`n_ctx=2048`) | Engine / Mode | Cold Load (`ms`) | Vision (`ms`) | Warm Prefill (`ms`) | Decode (`tok/s`) | **`phys_footprint` (Dirty)** | **`resident_size` (CPU-Mapped RSS)** | Clean `mmap` |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **`Qwen2.5-0.5B-Instruct Q4_0`** (Text Q&A, `Q8_0` KV) | `llama.cpp` Metal (`ngl=99`) | `720.0 ms` | — | **`49.4 ms`** | `52.5 tok/s` | `101.5 MB` | `520.5 MB` | `408.9 MB` |
 | | `llama.cpp` CPU (`ngl=0`) | `304.3 ms` | — | `119.1 ms` | **`81.3 tok/s`** | `426.6 MB` | `728.5 MB` | `408.9 MB` |
@@ -67,7 +68,7 @@ Identical minimal `UIApplicationMain` iOS `arm64` app shell (`48.5 KB` baseline)
 
 Each entry ran in a fresh isolated macOS process (`n_ctx=2048`), with explicit `llama_synchronize(ctx)` on `llama.cpp v1.2.0`:
 
-| Official GGUF & Task | Engine / Mode | Vision (`ms`) | Warm Prefill (`ms`) | Decode (`tok/s`) | **`phys_footprint` (Dirty)** | **`resident_size` (Total RSS)** |
+| Official GGUF & Task | Engine / Mode | Vision (`ms`) | Warm Prefill (`ms`) | Decode (`tok/s`) | **`phys_footprint` (Dirty)** | **`resident_size` (CPU-Mapped RSS)** |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
 | **`Qwen2.5-0.5B Q4_0`** (Text Q&A) | `llama.cpp` Metal (`ngl=99`) | — | `8.5 ms` | `542.4 tok/s` | `266.1 MB` | `591.6 MB` |
 | | **PocketRT** (Unified Metal) | — | **`7.5 ms`** *(`1.13×`)* | **`730.4 tok/s`** *(`1.35×`)* | **`197.2 MB`** | **`64.2 MB`** |
@@ -90,7 +91,7 @@ Each entry ran in a fresh isolated macOS process (`n_ctx=2048`), with explicit `
 ### 0D. Honest Tradeoff Summary (Where Each Engine Wins)
 
 - **Where PocketRT wins**:
-  1. **Embedded binary footprint**: `+415.8 KB` vs `+11.72 MB` (`28.9×` smaller iOS `arm64` VLM binary).
+  1. **Embedded binary footprint**: `+593.6 KB` (`v0.3.1`, ~15 mobile model families) vs `+11.72 MB` (`llama.cpp + mtmd`, 100+ architectures) — **`20.2×` smaller** linked iOS `arm64` VLM binary.
   2. **Apple Silicon Metal LLM decode & short prefill (BOTH iPhone 13 AND M5 Max)**: Beats synchronized `llama.cpp v1.2.0` Metal across all 4 families (`+12%–42%` faster decode on M5 Max — up to **`1,157 tok/s`** on `LFM2.5-VL-450M` and **`730 tok/s`** on `Qwen2.5-0.5B`; **`1.11×–1.50×`** faster Metal decode on 4GB iPhone 13), AND beats `llama.cpp` Metal on all 4 text prefills on M5 Max (`1.13×–1.37×` faster).
   3. **4GB mobile Jetsam survival & dirty RAM**: `3.0×–8.1×` lower `phys_footprint` on iPhone 13 (`31.6 MB` vs `101.5 MB` on `Qwen2.5-0.5B`; `153.5 MB` vs `1,242.2 MB` on `MiniCPM-V-4.7-1B`; survives `Qwen3-VL-2B` VLM at `114.3 MB` where `llama.cpp` Metal hits `SIGKILL`), and `1.3×–4.9×` lower on M5 Max.
   4. **Mobile vision & cold load via Async 16-Core ANE**: `105–219 ms` non-blocking cold load (`20.4×` faster than `llama.cpp` `3,367 ms` on `MiniCPM-V-4.7`), with warm 16-Core ANE vision `2.0×–6.6×` faster on iPhone 13 (`112 ms` vs `228 ms` on `LFM2.5-VL`; `152 ms` vs `1,006 ms` on `MiniCPM-V-4.7`).
@@ -104,15 +105,15 @@ Each entry ran in a fresh isolated macOS process (`n_ctx=2048`), with explicit `
 
 ## 1. Binary Size Audit (`./scripts/audit_binary_size.sh`, `./scripts/build_android_aar.sh` & `./scripts/run_showcase_ios.sh`)
 
-| Artifact Tier | Baseline (`llama.xcframework + onnxruntime.xcframework`) | **PocketRT v0.2.0 (`POCKETRT_SLIM=ON`)** | Reduction |
+| Artifact Tier | Baseline (`llama.xcframework + onnxruntime.xcframework`) | **PocketRT `v0.3.1` (`POCKETRT_SLIM=ON`, Current `main`)** | Reduction |
 | :--- | :--- | :--- | :--- |
-| **1. Universal Apple `.xcframework` Disk Size** | ~369.00 MB (`189 MB + 180 MB`) | **4.20 MB** (`ios-arm64` + `ios-sim` + `macos-arm64`, full 128K/MoE/MTP/4-VLM/RAG/Samplers) | **88× smaller** |
-| **2. Single-Slice `ios-arm64` Library** | Multi-ten MB unstripped static archive | **`1,388.3 KB`** (`.a`) / **`596.3 KB`** (`.dylib`, `.dSYM` separated) | **>98% smaller** |
-| **3. Linked iOS `arm64` Mach-O App Binary Delta** | `+11.72 MB` (`llama.cpp + mtmd`) | **`+513.2 KB` (`+0.501 MB`)** (`48.5 KB` blank → `561.7 KB` linked; `v0.1.0` core `+415.8 KB`) | **12.0× under 6 MB budget (`23.4×` smaller than `llama.cpp`)** |
-| **4. Complete Installable iOS SwiftUI Showcase IPA (`PocketRTShowcase`)** | 50+ MB consumer mobile AI apps | **`1,374.0 KB` (`1.342 MB`)** unsigned `.ipa` (`1,609 KB` stripped Mach-O: Chat + Multi-Page PDF JSON + Profiler + Local OpenAI API + Zero-Copy Link) | **37× smaller** |
-| **5. Android `arm64-v8a` Stripped JNI `.so` (`c++_static`)** | Tens of MBs (`libllama.so + libonnxruntime.so`) | **`1,221.9 KB` (`1.193 MB`)** (**38** `spirv-val` SPIR-V shaders + whole-model Vulkan graph + `dp4a` + `8×8 BFMMLA` + 4-row `SDOT` + QNN HTP bridge, 16KB aligned `0x4000`, **34/34** JNI symbols) | **5.0× under 6 MB budget** |
-| **6. Android Packaged `PocketRT-arm64-v8a.aar`** | Tens of MBs | **`1,042.4 KB` (`1.018 MB`)** full AAR (`jni/` + NDK CMake Prefab v2 + `org.pocketrt.PocketNative` `classes.jar`; **`~522 KB`** compressed APK delta) | **Android 15/16+ 16KB & Prefab v2 ready** |
-| **7. Complete Installable Android Showcase APK (`PocketRTShowcase.apk`)** | 50+ MB consumer mobile AI apps | **`1,392.9 KB` (`1.360 MB`)** total signed 16KB-aligned APK (Zero Gradle, Chat + Multi-Page PDF JSON + Profiler + Local OpenAI API + Zero-Copy Link) | **36× smaller** |
+| **1. Universal Apple `.xcframework` Disk Size** | ~369.00 MB (`189 MB + 180 MB`) | **4.85 MB** (`ios-arm64` + `ios-sim` + `macos-arm64`, full 128K/MoE/MTP/LastKV/Quest/4-VLM/RAG/Samplers) | **76× smaller** |
+| **2. Single-Slice `ios-arm64` Library** | Multi-ten MB unstripped static archive | **`1,595.3 KB`** (`.a`) / **`677.0 KB`** (`.dylib`, `.dSYM` separated) | **>98% smaller** |
+| **3. Linked iOS `arm64` Mach-O App Binary Delta** | `+11.72 MB` (`llama.cpp + mtmd`, 100+ archs) | **`+593.6 KB` (`+0.580 MB`)** (`48.5 KB` blank → `642.1 KB` linked across ~15 mobile families) | **10.3× under 6 MB ceiling (`20.2×` smaller than `llama.cpp`)** |
+| **4. Complete Installable iOS SwiftUI Showcase IPA (`PocketRTShowcase`)** | 50+ MB consumer mobile AI apps | **`~1.42 MB`** unsigned `.ipa` (Chat + Multi-Page PDF JSON + Profiler + Local OpenAI API + Zero-Copy Link) | **35× smaller** |
+| **5. Android `arm64-v8a` Stripped JNI `.so` (`c++_static`)** | Tens of MBs (`libllama.so + libonnxruntime.so`) | **`1,633.9 KB` (`1.596 MB`)** (**52** `spirv-val` SPIR-V shaders + whole-model Vulkan LLM/ViT/LastKV/Argmax + `8×8 BFMMLA` + `SDOT`, 16KB aligned `0x4000`, **38/38** JNI symbols) | **3.8× under 6 MB ceiling** |
+| **6. Android Packaged `PocketRT-arm64-v8a.aar` & Optional QNN Plugin** | Tens of MBs | **`1,377.6 KB` (`1.345 MB`)** full Prefab-v2 AAR (**`~522 KB`** compressed core APK delta; optional 16KB-aligned `libpocketrt_qnn.so` is **`377 KB`**) | **Android 15/16+ 16KB & Prefab v2 ready** |
+| **7. Complete Installable Android Showcase APK (`PocketRTShowcase.apk`)** | 50+ MB consumer mobile AI apps | **`~1.62 MB`** total signed 16KB-aligned APK (Zero Gradle, Chat + Multi-Page PDF JSON + Profiler + Local OpenAI API + Zero-Copy Link) | **30× smaller** |
 
 ---
 
@@ -186,11 +187,11 @@ Verified on the same physical **4GB iPhone 13 (`iPhone14,5`, `3.58 GB` physical 
 | :--- | :--- | :--- |
 | **Auto Memory Tier Detection** | `3.58 GB RAM -> 4GB_STRICT (<350 MB Dirty)` | Automatically protects 4GB iPhones from iOS Jetsam kills |
 | **Silicon Differential Oracle (`Q4_0`, `Q8_0`, `Q4_K`)** | **`NEON cos = 1.000000` · `A15 Metal cos = 1.000000`** | Exact numerical parity on physical A15 CPU & GPU |
-| **1B-FFN `Q4_0` GEMV `[4096 × 2048]` (`M=1` KleidiAI-NEON)** | **`0.173–0.213 ms/op` · `20.6–25.4 GB/s`** | **60–74% of iPhone 13's 34.1 GB/s LPDDR4X peak** (2-row NEON `vdotq_s32` + zero-syscall P-core pool) |
+| **1B-FFN `Q4_0` GEMV `[4096 × 2048]` (`M=1` Arm64-NEON)** | **`0.173–0.213 ms/op` · `20.6–25.4 GB/s`** | **60–74% of iPhone 13's 34.1 GB/s LPDDR4X peak** (2-row NEON `vdotq_s32` + zero-syscall P-core pool) |
 | **1B-FFN `Q4_0` GEMV `[4096 × 2048]` (16-op A15 Metal Pipeline)** | **`0.274–0.295 ms/op` GPU HW (`14.9–16.0 GB/s`)** | Zero-copy 16KB page-aligned `mmap` (`newBufferWithBytesNoCopy`), 2-row aligned `ushort` simdgroup shader |
 | **Fused 1080p `NV12 → 448×448` ViT Preprocess + 1,024 Hashes** | **`1.19–1.58 ms/frame`** on A15 GPU | Single-pass YUV→RGB + bilinear resize + normalization + FNV-1a template patch hashes |
 | **Synthetic Receipt JSON Extraction (`Jump-Ahead FSM`)** | **`73 → 15` forward steps (`4.87×` fewer weight reads)** | `100%` valid JSON, `64` deterministic syntax tokens fast-forwarded (`3,378.7 eff tok/s`) |
-| **iOS Screen-Locked / Background GPU Guard** | **PASS (`exit code 0`)** | Automatically disables `MTLCommandBuffer` submission when screen-locked/backgrounded and falls back to `KleidiAI-NEON` without `IOGPU` crash |
+| **iOS Screen-Locked / Background GPU Guard** | **PASS (`exit code 0`)** | Automatically disables `MTLCommandBuffer` submission when screen-locked/backgrounded and falls back to `Arm64-NEON` without `IOGPU` crash |
 
 ---
 
@@ -198,7 +199,7 @@ Verified on the same physical **4GB iPhone 13 (`iPhone14,5`, `3.58 GB` physical 
 
 Validated against unoptimized FP32 scalar reference (`CPU-FP32-Reference-Oracle`):
 
-| Kernel / Pipeline | Arm64 KleidiAI-NEON Cosine Sim | Apple Metal Simdgroup Cosine Sim | Metal Max Abs Error | Status |
+| Kernel / Pipeline | Arm64 NEON Cosine Sim | Apple Metal Simdgroup Cosine Sim | Metal Max Abs Error | Status |
 | :--- | :--- | :--- | :--- | :--- |
 | `F32` Batched MatMul (`[4, 384] × [384, 512]`) | `1.000000` | `1.000000` | `7.63e-06` | PASS |
 | `Q8_0` Batched MatMul (`34B / 32-elem block`) | `1.000000` | `1.000000` | `1.53e-05` | PASS |
@@ -220,7 +221,7 @@ Validated against unoptimized FP32 scalar reference (`CPU-FP32-Reference-Oracle`
 
 1. **1B-Scale FFN `Q4_0` Matrix-Vector Multiply (`[4096 × 2048]`, 4.50 MB weights)**:
    - `CPU-FP32-Reference-Oracle`: `1.874 ms/op` (`2.34 GB/s`)
-   - `Arm64-KleidiAI-NEON-SIMD` (4-row `vpaddq_s32` NEON `vdotq_s32` + precomputed scales + persistent P-core pool): **`0.029 ms/op` (`150.34 GB/s`, `64.6×` speedup)**
+   - `Arm64-NEON-SIMD` (4-row `vpaddq_s32` NEON `vdotq_s32` + precomputed scales + persistent P-core pool): **`0.029 ms/op` (`150.34 GB/s`, `64.6×` speedup)**
 2. **Real Multi-Family VLMs + CoreML 16-Core ANE on Apple M5 Max (`4GB_STRICT` tier, `0` decode allocs)**:
    - **`MiniCPM-V-4.7-1B` + ANE (`520 MB` `lut8`, `cos=0.9981`)**: **ANE Vision `97.3 ms`** (`3.25×` vs CPU `316.3 ms`) · Q&A **`184.9 tok/s`** · JSON **`259.6 eff tok/s`** · Dirty RAM **`130.95 MB`**
    - **`SmolVLM2-500M-Video-Instruct` + ANE (`94 MB` `lut8`, `cos=0.9995`)**: **ANE Vision `45.3 ms`** (`3.45×` vs CPU `156.2 ms`) · Q&A **`257.8 tok/s`** · JSON **`337.5 eff tok/s`** · Dirty RAM **`95.86 MB`**
@@ -391,7 +392,7 @@ Upgrading to `v0.3.1` (`48` SPIR-V shaders, Vulkan ViT + DeltaNet GPU graphs, QN
 
 ## 6. Sparse MoE & `Qwen4-35B-A3B` (`qwen4exp`) Live Verification (Apple M5 Max + Physical Redmi K70)
 
-Added native end-to-end support for **`Qwen4-35B-A3B` (`qwen4exp`)** (40 trunk layers: 30 recurrent DeltaNet with **sigmoid** output gate + 10 full GQA, 4-stream Hyper-Connections, Layer-1 PLE n-gram Engram with `F16` dilated causal conv1d, 256-expert top-8 Sparse MoE + gated shared expert, `BF16` HC head mixer) and **`Qwen3.5-35B-A3B` (`qwen35moe`)**, along with native `Q4_1`, `Q5_0`, and `Q5_K` kernels across FP32-Ref, Arm64 KleidiAI-NEON (+ Android `8×8 BFMMLA`), and Apple Metal Unified Graph (fused `prt_hc_silu_up_collapse_q4_0`, NR=2 `Q4_0`/`Q4_1` MoE, Flash-Streaming `madvise(MADV_WILLNEED)` fallback).
+Added native end-to-end support for **`Qwen4-35B-A3B` (`qwen4exp`)** (40 trunk layers: 30 recurrent DeltaNet with **sigmoid** output gate + 10 full GQA, 4-stream Hyper-Connections, Layer-1 PLE n-gram Engram with `F16` dilated causal conv1d, 256-expert top-8 Sparse MoE + gated shared expert, `BF16` HC head mixer) and **`Qwen3.5-35B-A3B` (`qwen35moe`)**, along with native `Q4_1`, `Q5_0`, and `Q5_K` kernels across FP32-Ref, Arm64 NEON (+ Android `8×8 BFMMLA`), and Apple Metal Unified Graph (fused `prt_hc_silu_up_collapse_q4_0`, NR=2 `Q4_0`/`Q4_1` MoE, Flash-Streaming `madvise(MADV_WILLNEED)` fallback).
 
 ### 6A. Live `bartowski/Qwen4-35B-A3B-Q4_0.gguf` (`32.17 GB` / `29.95 GiB`, 912 Tensors) on Apple M5 Max (64 GB)
 
@@ -401,7 +402,7 @@ Added native end-to-end support for **`Qwen4-35B-A3B` (`qwen4exp`)** (40 trunk l
 | **Apple Metal Unified Graph** · C++ `fib(n)` Coding (`40 → 96` tok) | — | **`537.0 tok/s`** (`74.5 ms`) | **`111.22 tok/s`** (`863.1 ms`) | **`346.6 MB`** | **`130.2 MB`** | **`0`** |
 | **Apple Metal Unified Graph** · **Strict JSON FSM (`prt_extract_json`)** | — | — | **`184.53 eff tok/s`** (`18` steps / `31` tok, `12` JA, `100% VALID`) | **`346.6 MB`** | **`130.2 MB`** | **`0`** |
 | **Apple Metal Unified Graph** · Long Prompt (`347 → 48` tok) | — | **`837.6 tok/s`** (`414.3 ms`) | **`109.94 tok/s`** (`436.6 ms`) | **`352.1 MB`** | **`211.1 MB`** | **`0`** |
-| **Arm64 KleidiAI-NEON CPU** · Chinese MoE Explainer (`42 → 24` tok) | **`145.2 ms`** | `38.4–46.0 tok/s` | **`29.86–41.1 tok/s`** | **`187.5 MB`** | `9,893.4 MB` | **`0`** |
+| **Arm64 NEON CPU** · Chinese MoE Explainer (`42 → 24` tok) | **`145.2 ms`** | `38.4–46.0 tok/s` | **`29.86–41.1 tok/s`** | **`187.5 MB`** | `9,893.4 MB` | **`0`** |
 
 ### 6B. Cross-Platform 10/10 Oracle Suite & Updated Binary Size Gates (Post-MoE/Qwen4)
 
@@ -409,8 +410,8 @@ Added native end-to-end support for **`Qwen4-35B-A3B` (`qwen4exp`)** (40 trunk l
 | :--- | :--- |
 | **Apple M5 Max Host (`./scripts/run_tests_and_bench.sh`)** | **`10/10 PASS (0 failures)`** (`Q4_1`/`Q5_0`/`Q5_K` `cos=1.000000` Metal, `qwen35moe` & `qwen4exp` `Ref == NEON == Metal` bit-exact, `0` decode allocs) + **2/2 Swift XCTests PASS** |
 | **Physical Xiaomi Redmi K70 (`SM8550`, Android 16, ADB)** | **`10/10 PASS (0 failures)`** (`Q4_1`/`Q5_0`/`Q5_K` `8×8 BFMMLA` `cos=1.000000 / 1.000000 / 0.999973`, `qwen35moe` & `qwen4exp` `Ref == NEON` bit-exact, `0` decode allocs, `20.5 MB` Dirty RAM) |
-| **Apple Universal `PocketRT.xcframework` / iOS `arm64` Delta (v0.2.0, zlib-packed MSL)** | **`4.20 MB`** universal (`88×` smaller than `~369 MB` llama+ORT) · **`+513.2 KB` (`+0.501 MB`)** linked iOS `arm64` Mach-O delta · **`1,374.0 KB` (`1.342 MB`)** unsigned Showcase IPA |
-| **Android `arm64-v8a` JNI `.so` / AAR / Showcase APK (v0.2.0)** | **`1,221.9 KB` (`1.193 MB`)** `.so` (16KB aligned, 38 SPIR-V shaders, 34 JNI symbols) · **`1,042.4 KB`** Prefab-v2 AAR (`~522 KB` APK delta) · **`1,392.9 KB` (`1.360 MB`)** signed 16KB Showcase APK |
+| **Current `v0.3.1` Binary Footprint Summary** | See Section 1 above for full `v0.3.1` 7-tier breakdown: **`4.85 MB`** universal `.xcframework` · **`+593.6 KB` (`+0.580 MB`)** linked iOS `arm64` Mach-O delta · **`1,633.9 KB`** stripped Android JNI `.so` (52 SPIR-V shaders, 38 JNI symbols, 16KB aligned) · **`1,377.6 KB`** Prefab-v2 AAR (`~522 KB` compressed core APK delta) |
+| *Historical `v0.2.0` Milestone Snapshot* | *`4.20 MB` universal `.xcframework` · `+513.2 KB` linked iOS `arm64` delta · `1,221.9 KB` JNI `.so` (38 SPIR-V shaders)* |
 
 ---
 
@@ -418,7 +419,7 @@ Added native end-to-end support for **`Qwen4-35B-A3B` (`qwen4exp`)** (40 trunk l
 
 ### 7A. `Q2_K` / `Q3_K` & Live `35B-A3B` Sparse MoE on Physical 16GB Android Phone (PR #36)
 
-| Hardware & Model (`Qwen3.5-35B-A3B-Q2_K.gguf`, `13.51 GB`) | Decode Speed | Strict JSON Speed | Dirty RAM | Decode Allocs |
+| Hardware & Model (`bartowski` `Qwen_Qwen3.5-35B-A3B-Q2_K.gguf`, `13.51 GB`; also compatible w/ `unsloth` `UD-Q2_K_XL`, `12.16 GB`) | Decode Speed | Strict JSON Speed | Dirty RAM | Decode Allocs |
 | :--- | :---: | :---: | :---: | :---: |
 | **Xiaomi Redmi K70 (`SM8550`, 16 GB HyperOS 3.0)** · 2-Barrier Batched CPU MoE | **`7.49–9.40 tok/s`** | — | **`137.8 MB`** | **`0`** |
 | **Apple M5 Max (64 GB)** · Unified Metal Graph | **`136.39 tok/s`** | **`194.10 eff tok/s`** | — | **`0`** |
@@ -515,7 +516,7 @@ Short 10-second cold benchmarks mask mobile thermal throttling and battery drain
 | Device (SoC · RAM · OS) | Model & KV Mode | Backend | Cold Peak (`tok/s`) | `5m / 10m / 15m` (`tok/s`) | 15m Retention | Bat / SoC Peak (`°C`) | Avg Power (`W`) | Energy (`mAh / 1K tok`) | Peak Dirty RAM |
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **Apple M5 Max** (64 GB, macOS, CI Self-Test) | `Synthetic-Qwen3-Q4_0` · `Auto` | `Unified Metal` | `3,899.9` | `3,899.9 / 4,068.4 / 4,067.6` | **`104.3%`** | `AC / Host` | `AC-Powered` | `AC-Powered` | **`141.8 MB`** |
-| **HONOR WIN RT (`AAK-AN00`, `SM8750` · 12 GB · Android 17 / MagicOS 11, Unplugged Wi-Fi ADB)** | `Qwen3VL-2B-Instruct-Q4_K_M` · `K8V3` | `auto` (`Arm64 KleidiAI BFMMLA/SDOT`) | `18.4` *(warm)* / `15.6` *(steady peak)* | `13.4 / 15.5 / 15.5`* *(raw `2.1 / 10.1 / 0.4` w/ OS page reclaim)* | **`84.5%`** *(RAM-resident steady-state)* | **`40.0 / 74.3 °C`** | **`6.29 W`** | **`95.89 mAh`** *(overall w/ reclaim; `491 mAh` / `1,045 s`)* | **`55.4 MB`** |
+| **HONOR WIN RT (`AAK-AN00`, `SM8750` · 12 GB · Android 17 / MagicOS 11, Unplugged Wi-Fi ADB)** | `Qwen3VL-2B-Instruct-Q4_K_M` · `K8V3` | `auto` (`Arm64 NEON BFMMLA/SDOT`) | `18.4` *(warm)* / `15.6` *(steady peak)* | `13.4 / 15.5 / 15.5`* *(raw `2.1 / 10.1 / 0.4` w/ OS page reclaim)* | **`84.5%`** *(RAM-resident steady-state)* | **`40.0 / 74.3 °C`** | **`6.29 W`** | **`95.89 mAh`** *(overall w/ reclaim; `491 mAh` / `1,045 s`)* | **`55.4 MB`** |
 | *Target Slot: Snapdragon 8 Elite / 8 Gen 5 (`>=16 GB`)* | `Qwen3.5-35B-A3B Q4_0` · `2Zone` | `QNN HTP v79 + NEON` | *(run `--android --qnn`)* | — | — | — | — | — | — |
 | *Target Slot: Xiaomi Redmi K70 (`SM8550`)* | `Qwen3.5-35B-A3B Q2_K` · `Turbo3` | `QNN HTP v73 W8A8` | *(run `--android --qnn`)* | — | — | — | — | — | — |
 | *Target Slot: Dimensity 9400 / 9500 (Mali)* | `Qwen3-VL-2B Q4_K_M` · `K8V3` | `Vulkan 1.1 (48 SPIR-V + GPU ViT)` | *(run `--android`)* | — | — | — | — | — | — |

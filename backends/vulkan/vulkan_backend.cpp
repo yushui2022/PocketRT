@@ -33,7 +33,7 @@ class VulkanDynamicBackend final : public ComputeBackend {
 public:
     explicit VulkanDynamicBackend(ComputeBackend* cpu_fallback)
         : fallback_(cpu_fallback),
-          owned_fallback_(cpu_fallback ? nullptr : create_kleidiai_cpu_backend(0)),
+          owned_fallback_(cpu_fallback ? nullptr : create_arm_neon_cpu_backend(0)),
           hybrid_dispatch_(cpu_fallback != nullptr) {
         if (!fallback_) fallback_ = owned_fallback_.get();
         std::snprintf(display_name_, sizeof(display_name_), "Khronos-Vulkan1.1");

@@ -1,5 +1,5 @@
 #include "runtime_helpers.hpp"
-#include "../../backends/kleidiai_cpu/kleidiai_cpu_dotprod.hpp"
+#include "../../backends/arm_neon_cpu/arm_neon_cpu_dotprod.hpp"
 
 #include <algorithm>
 #include <condition_variable>
@@ -317,6 +317,8 @@ const char* prt_status_message(prt_status_t status) {
         case PRT_ERR_BACKEND_UNAVAILABLE: return "Requested hardware backend is unavailable";
         case PRT_ERR_SCHEMA_INVALID: return "Invalid JSON Schema or tool catalog JSON";
         case PRT_ERR_CANCELLED: return "Generation cancelled by caller callback";
+        case PRT_ERR_BUFFER_TOO_SMALL: return "Output buffer capacity is smaller than generated string + NUL";
+        case PRT_ERR_JSON_INCOMPLETE: return "Structured JSON generation stopped before schema completion";
         default: return "Internal runtime error";
     }
 }
@@ -622,10 +624,19 @@ static prt_status_t copy_output_string(
     size_t* out_len
 ) {
     if (out_len) *out_len = src.size();
-    if (dst && cap > 0) {
+    if (!dst && cap == 0) {
+        return PRT_OK;
+    }
+    if (!dst) {
+        return PRT_ERR_INVALID_ARGUMENT;
+    }
+    if (cap > 0) {
         const size_t n = std::min(src.size(), cap - 1);
-        std::memcpy(dst, src.data(), n);
+        if (n > 0) std::memcpy(dst, src.data(), n);
         dst[n] = '\0';
+    }
+    if (src.size() + 1 > cap) {
+        return PRT_ERR_BUFFER_TOO_SMALL;
     }
     return PRT_OK;
 }
@@ -996,6 +1007,10 @@ prt_status_t prt_extract_json(
     );
     if (out_metrics) *out_metrics = m;
     if (st != PRT_OK) return st;
+    pocketrt::JsonNode verify_ast;
+    if (!pocketrt::parse_json_strict(result, verify_ast)) {
+        return PRT_ERR_JSON_INCOMPLETE;
+    }
     return copy_output_string(result, out_json_buf, out_json_buf_cap, out_json_len);
 }
 
@@ -1046,6 +1061,10 @@ prt_status_t prt_route_tool_call(
     );
     if (out_metrics) *out_metrics = m;
     if (st != PRT_OK) return st;
+    pocketrt::JsonNode verify_ast;
+    if (!pocketrt::parse_json_strict(result, verify_ast)) {
+        return PRT_ERR_JSON_INCOMPLETE;
+    }
     return copy_output_string(result, out_tool_call_json_buf, out_tool_call_json_cap, out_tool_call_len);
 }
 

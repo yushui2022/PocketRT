@@ -1,4 +1,4 @@
-#include "kleidiai_cpu_bf16.hpp"
+#include "arm_neon_cpu_bf16.hpp"
 
 #include <algorithm>
 #include <cstring>

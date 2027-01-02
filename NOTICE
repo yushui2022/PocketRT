@@ -5,11 +5,14 @@ Licensed under the MIT License (see LICENSE).
 Third-Party Open-Source Specifications, Patterns & Attribution:
 ===============================================================
 
-1. GGUF Binary File Format & Block Quantization Layouts (Q4_0, Q8_0, Q4_K)
-   Compatible with the open GGUF v2/v3 specification and block quantization
-   structures originated by Georgi Gerganov and ggml contributors:
+1. GGUF Binary File Format, Model Tensor Conventions & Block Quantization Layouts
+   Compatible with the open GGUF v2/v3 specification, block quantization structures,
+   and model architecture tensor-naming / reference graph conventions (such as LFM2
+   ShortConv and Qwen4 Hyper-Connection / PLE tensor layouts) originated by Georgi
+   Gerganov, ggml, and llama.cpp contributors:
      https://github.com/ggml-org/ggml
-     Copyright (c) 2023-2026 Georgi Gerganov (MIT License)
+     https://github.com/ggml-org/llama.cpp
+     Copyright (c) 2023-2026 Georgi Gerganov and The ggml authors (MIT License)
 
 2. Arm64 SIMD / Integer Dot-Product Micro-Kernel Patterns
    `PRT_BACKEND_ARM_NEON` (also aliased as `PRT_BACKEND_KLEIDIAI_CPU` for backward

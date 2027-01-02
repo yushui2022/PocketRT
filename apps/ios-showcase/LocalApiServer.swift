@@ -10,12 +10,15 @@ final class LocalApiServer: ObservableObject {
     @Published var isRunning: Bool = false
     @Published var port: UInt16 = 8080
     @Published var allowLAN: Bool = false
+    @Published var apiKey: String = "prt_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(20)
     @Published var endpointURL: String = "http://127.0.0.1:8080/v1"
     @Published var requestCount: Int = 0
     @Published var lastStatus: String = "Stopped"
 
     private var listener: NWListener?
     private let queue = DispatchQueue(label: "org.pocketrt.localapi", qos: .userInitiated)
+    private let activeConnLock = NSLock()
+    private var activeConnections: Int = 0
     private weak var engine: EngineManager?
 
     func attach(engine: EngineManager) {
@@ -74,14 +77,34 @@ final class LocalApiServer: ObservableObject {
 
     var curlExample: String {
         let modelId = engine?.selectedModel?.displayName ?? "local-model"
+        let authLine = allowLAN ? "\n  -H \"Authorization: Bearer \(apiKey)\" \\" : ""
         return """
-        curl \(endpointURL)/chat/completions \\
+        curl \(endpointURL)/chat/completions \\\(authLine)
           -H "Content-Type: application/json" \\
           -d '{"model":"\(modelId)","stream":true,"messages":[{"role":"user","content":"Hello from PocketRT"}]}'
         """
     }
 
     private nonisolated func handleConnection(_ conn: NWConnection) {
+        activeConnLock.lock()
+        if activeConnections >= 4 {
+            activeConnLock.unlock()
+            conn.cancel()
+            return
+        }
+        activeConnections += 1
+        activeConnLock.unlock()
+        conn.stateUpdateHandler = { [weak self] st in
+            switch st {
+            case .cancelled, .failed:
+                guard let self else { return }
+                self.activeConnLock.lock()
+                self.activeConnections = max(0, self.activeConnections - 1)
+                self.activeConnLock.unlock()
+            default:
+                break
+            }
+        }
         conn.start(queue: queue)
         receiveHTTPRequest(conn: conn, buffer: Data())
     }
@@ -136,13 +159,20 @@ final class LocalApiServer: ObservableObject {
         let path = parts.count > 1 ? parts[1] : "/"
 
         if method == "OPTIONS" {
-            let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nConnection: close\r\n\r\n"
+            let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nConnection: close\r\n\r\n"
             sendRawAndClose(conn: conn, data: Data(resp.utf8))
             return
         }
 
         Task { @MainActor [weak self] in
             guard let self else { conn.cancel(); return }
+            if self.allowLAN {
+                let expected = "Bearer \(self.apiKey)"
+                if Self.parseAuthorization(header) != expected {
+                    self.sendJSON(conn: conn, status: "401 Unauthorized", body: "{\"error\":\"Missing or invalid Bearer token for LAN access\"}")
+                    return
+                }
+            }
             self.requestCount += 1
             guard let eng = self.engine else {
                 self.sendJSON(conn: conn, status: "503 Service Unavailable", body: "{\"error\":\"Engine unavailable\"}")
@@ -200,7 +230,7 @@ final class LocalApiServer: ObservableObject {
                 self.lastStatus = "Serving \(stream ? "SSE" : "JSON") · \(modelName)"
 
                 if stream {
-                    let sseHdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
+                    let sseHdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
                     conn.send(content: Data(sseHdr.utf8), completion: .idempotent)
                     let res = await eng.runInference(
                         image: apiImages.first,
@@ -310,10 +340,19 @@ final class LocalApiServer: ObservableObject {
 
     private nonisolated func sendJSON(conn: NWConnection, status: String, body: String) {
         let bodyBytes = Data(body.utf8)
-        let hdr = "HTTP/1.1 \(status)\r\nContent-Type: application/json\r\nContent-Length: \(bodyBytes.count)\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
+        let hdr = "HTTP/1.1 \(status)\r\nContent-Type: application/json\r\nContent-Length: \(bodyBytes.count)\r\nConnection: close\r\n\r\n"
         var payload = Data(hdr.utf8)
         payload.append(bodyBytes)
         sendRawAndClose(conn: conn, data: payload)
+    }
+
+    private nonisolated static func parseAuthorization(_ header: String) -> String? {
+        for line in header.components(separatedBy: "\r\n") {
+            if line.lowercased().hasPrefix("authorization:") {
+                return line.dropFirst(14).trimmingCharacters(in: .whitespaces)
+            }
+        }
+        return nil
     }
 
     private nonisolated func sendRawAndClose(conn: NWConnection, data: Data) {

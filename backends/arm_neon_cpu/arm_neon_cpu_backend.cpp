@@ -1,8 +1,8 @@
 #include "../../core/internal/backend_iface.hpp"
 #include "../../core/runtime/memory_budget.hpp"
 #include "../../core/runtime/lastkv_ops.hpp"
-#include "kleidiai_cpu_dotprod.hpp"
-#include "kleidiai_cpu_bf16.hpp"
+#include "arm_neon_cpu_dotprod.hpp"
+#include "arm_neon_cpu_bf16.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -112,7 +112,7 @@ inline void softmax_row_l1_neon(float* __restrict row, uint32_t n) noexcept {
     for (; j < n; ++j) row[j] *= inv;
 }
 
-// Arm KleidiAI-style dynamic activation quantizer (FP32 -> Q8_0 using NEON vector absmax & round)
+// Arm Clean-room Arm64 NEON dynamic activation quantizer (FP32 -> Q8_0 using NEON vector absmax & round)
 // Also optionally writes the FP32 block scales (`out_scales`) and scale*sum (`out_dsums = d * sum(qs)`)
 // so Q4_0/Q8_0/Q6_K/Q4_K matvec/matmul kernels never re-convert fp16->fp32 or re-sum activations per row.
 inline void quantize_row_q8_0_neon(
@@ -1609,9 +1609,9 @@ private:
 
 } // namespace
 
-class KleidiAICpuBackend final : public ComputeBackend {
+class ArmNeonCpuBackend final : public ComputeBackend {
 public:
-    explicit KleidiAICpuBackend(uint32_t num_threads)
+    explicit ArmNeonCpuBackend(uint32_t num_threads)
         : num_threads_(num_threads == 0
               ? std::clamp(query_performance_cpu_cores(), 1u, 8u)
               : std::clamp(num_threads, 1u, 16u)),
@@ -1620,7 +1620,7 @@ public:
           pool_(num_threads_),
           ref_(create_cpu_ref_backend()) {}
 
-    prt_backend_type_t type() const noexcept override { return PRT_BACKEND_KLEIDIAI_CPU; }
+    prt_backend_type_t type() const noexcept override { return PRT_BACKEND_ARM_NEON; }
     const char* name() const noexcept override { return "Arm64-NEON-DotProd-BFMMLA"; }
 
     void matvec(
@@ -4127,8 +4127,8 @@ private:
     std::unique_ptr<ComputeBackend> ref_;
 };
 
-std::unique_ptr<ComputeBackend> create_kleidiai_cpu_backend(uint32_t num_threads) {
-    return std::make_unique<KleidiAICpuBackend>(num_threads);
+std::unique_ptr<ComputeBackend> create_arm_neon_cpu_backend(uint32_t num_threads) {
+    return std::make_unique<ArmNeonCpuBackend>(num_threads);
 }
 
 } // namespace pocketrt

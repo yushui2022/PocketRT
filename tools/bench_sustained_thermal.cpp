@@ -363,7 +363,7 @@ struct WindowBucket {
 };
 
 prt_backend_type_t parse_backend(const std::string& s) {
-    if (s == "cpu" || s == "neon") return PRT_BACKEND_KLEIDIAI_CPU;
+    if (s == "cpu" || s == "neon") return PRT_BACKEND_ARM_NEON;
     if (s == "ref")                return PRT_BACKEND_CPU_REF;
     if (s == "metal")              return PRT_BACKEND_METAL;
     if (s == "vulkan")             return PRT_BACKEND_VULKAN;

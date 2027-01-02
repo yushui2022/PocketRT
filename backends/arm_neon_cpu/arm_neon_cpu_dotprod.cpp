@@ -1,4 +1,4 @@
-#include "kleidiai_cpu_dotprod.hpp"
+#include "arm_neon_cpu_dotprod.hpp"
 
 #if (defined(__aarch64__) || defined(_M_ARM64)) && (defined(__ANDROID__) || defined(__linux__))
 #  include <sys/auxv.h>
