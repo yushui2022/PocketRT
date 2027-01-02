@@ -4697,17 +4697,16 @@ public final class MainActivity extends Activity {
         lpCmpCard.setMargins(0, 0, 0, dp(AppSpacing.S24));
         root.addView(cmpCard, lpCmpCard);
 
-        // 2. 1B–2B 实测总榜（90题 + 16轮）
-        root.addView(DesignSystem.sectionHeader(this, "1B–2B 实测榜单（90题 + 16轮不失忆）"));
+        // 2. 2026 手机端实测总榜（90题 + 16轮）
+        root.addView(DesignSystem.sectionHeader(this, "2026 手机端实测榜单（90题 + 16轮）"));
         LinearLayout lbCard = DesignSystem.card(this);
         lbCard.setPadding(dp(AppSpacing.S16), dp(AppSpacing.S12), dp(AppSpacing.S16), dp(AppSpacing.S12));
-        lbCard.addView(buildModelScoreBar("MiniCPM-V-4.7-1B", 0.856f, "85.6% · 16轮 5/5 · 真128K", true));
-        lbCard.addView(buildModelScoreBar("Qwen3-VL-2B", 0.844f, "84.4% · 16轮 5/5 · 小票 11/11", true));
+        lbCard.addView(buildModelScoreBar("Qwen3.5-4B (2.6G)", 0.967f, "96.7% · GSM8K 100% · 16轮 5/5", true));
+        lbCard.addView(buildModelScoreBar("Qwen3.5-2B (1.2G)", 0.944f, "94.4% · 237 t/s · KV 106MB@32K", true));
+        lbCard.addView(buildModelScoreBar("MiniCPM-V-4.7-1B", 0.856f, "85.6% · 16轮 5/5 · 真128K", false));
+        lbCard.addView(buildModelScoreBar("Qwen3-VL-2B", 0.844f, "84.4% · 16轮 5/5 · 小票 11/11", false));
         lbCard.addView(buildModelScoreBar("Qwen3-1.7B", 0.800f, "80.0% · 16轮 5/5 · 0 死循环", false));
-        lbCard.addView(buildModelScoreBar("MiniCPM5-1B", 0.744f, "74.4% · 16轮 1/5 · 413 t/s", false));
-        lbCard.addView(buildModelScoreBar("Gemma-3-1B", 0.633f, "63.3% · JSON 173 ms · 滑窗待补", false));
-        lbCard.addView(buildModelScoreBar("Llama-3.2-1B", 0.589f, "58.9% · 16轮 3/5 · 442 t/s", false));
-        TextView tvSrc = DesignSystem.text(this, "来源：docs/benchmarks/raw/apple_m5_max/small_models_eval_v031.log",
+        TextView tvSrc = DesignSystem.text(this, "来源：docs/benchmarks/raw/apple_m5_max/{qwen35_2b_4b,small_models}_eval_v031.log",
                 AppType.CAPTION, AppType.W_REGULAR, AppColors.ON_SURFACE_VARIANT, false);
         tvSrc.setPadding(0, dp(AppSpacing.S8), 0, 0);
         lbCard.addView(tvSrc);

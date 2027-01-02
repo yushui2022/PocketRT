@@ -1,0 +1,14 @@
+=== PocketRT 2026 Flagship Small-Model Eval (Apple M5 Max Metal, 90-item + 16-turn + 32K) ===
+Commit base: b887b7a | Script: scripts/bench_small_models_eval.py | Fixture: tests/fixtures/eval/small_model_eval_set.json
+
+[Qwen3.5-4B-Q4_0 | TURBO3 | 2.6 GB]
+  GSM8K=30/30 (100.0%) | MMLU=29/30 (96.7%) | CEval=28/30 (93.3%) | TOTAL=87/90 (96.7%) | dec=114.0t/s | 51.5s
+  16T: mem=5/5 greet_rep=0/15 loops=0/16 alloc=0
+  T16='1. **姓名**：阿杰 2. **职业**：后端程序员 3. **忌口**：不吃辣 4. **最新总预算**：1200 元 5. **周日新增饮食偏好**：想吃海鲜，且保持清淡口味'
+  32K: tok=31825 prefill=42050ms (757t/s) dec=42.9t/s kv=281.0MB phys=627.9MB hit=True out='882147'
+
+[Qwen3.5-2B-Q4_K_M | TURBO3 | 1.2 GB]
+  GSM8K=27/30 (90.0%) | MMLU=29/30 (96.7%) | CEval=29/30 (96.7%) | TOTAL=85/90 (94.4%) | dec=236.8t/s | 16.6s
+  16T: mem=4/5 greet_rep=0/15 loops=0/16 alloc=0
+  T16='阿杰，你好！根据你的最新需求，整理如下信息供我记录：  1. **名字**：阿杰 2. **职业**：后端程序员 3. **忌口**：不吃辣、爱吃海鲜 4. **最新总预算**：**2400 元/两天**（原 800 元已调整至更高档） 5. **周日新加饮食偏好**：午餐想吃清淡地道的杭帮菜（非重口味），晚餐想尝试海鲜但无需吃辣，且需带伴手礼。  如有其他细节需要补充或修改，随时告诉我！'
+  32K: tok=31825 prefill=22184ms (1435t/s) dec=47.8t/s kv=105.9MB phys=534.4MB hit=True out='882147'

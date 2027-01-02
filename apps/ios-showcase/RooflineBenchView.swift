@@ -1284,16 +1284,15 @@ struct RooflineBenchView: View {
             }
 
             VStack(alignment: .leading, spacing: 0) {
-                AppSectionHeader(title: "1B–2B 实测榜单（90题 + 16轮不失忆）")
+                AppSectionHeader(title: "2026 手机端实测榜单（90题 + 16轮）")
                 AppCard(padding: AppSpacing.s16) {
                     VStack(alignment: .leading, spacing: AppSpacing.s12) {
-                        modelScoreBar("MiniCPM-V-4.7-1B", score: 0.856, detail: "85.6% · 16轮 5/5 · 371 t/s · 真128K", isTop: true)
-                        modelScoreBar("Qwen3-VL-2B", score: 0.844, detail: "84.4% · 16轮 5/5 · 小票 11/11", isTop: true)
+                        modelScoreBar("Qwen3.5-4B (2.6G)", score: 0.967, detail: "96.7% · GSM8K 100% · 16轮 5/5 · 32K✅", isTop: true)
+                        modelScoreBar("Qwen3.5-2B (1.2G)", score: 0.944, detail: "94.4% · 237 t/s · KV 106MB@32K✅", isTop: true)
+                        modelScoreBar("MiniCPM-V-4.7-1B", score: 0.856, detail: "85.6% · 16轮 5/5 · 371 t/s · 真128K", isTop: false)
+                        modelScoreBar("Qwen3-VL-2B", score: 0.844, detail: "84.4% · 16轮 5/5 · 小票 11/11", isTop: false)
                         modelScoreBar("Qwen3-1.7B", score: 0.800, detail: "80.0% · 16轮 5/5 · 0 死循环", isTop: false)
-                        modelScoreBar("MiniCPM5-1B", score: 0.744, detail: "74.4% · 16轮 1/5 · 413 t/s", isTop: false)
-                        modelScoreBar("Gemma-3-1B", score: 0.633, detail: "63.3% · JSON 173 ms · 滑窗待补", isTop: false)
-                        modelScoreBar("Llama-3.2-1B", score: 0.589, detail: "58.9% · 16轮 3/5 · 442 t/s", isTop: false)
-                        Text("来源：docs/benchmarks/raw/apple_m5_max/small_models_eval_v031.log")
+                        Text("来源：docs/benchmarks/raw/apple_m5_max/{qwen35_2b_4b,small_models}_eval_v031.log")
                             .font(AppType.caption)
                             .foregroundColor(AppColors.onSurfaceVariant)
                             .padding(.top, AppSpacing.s4)
