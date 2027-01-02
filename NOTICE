@@ -16,8 +16,8 @@ Third-Party Open-Source Specifications, Patterns & Attribution:
 
 2. Arm64 SIMD / Integer Dot-Product Micro-Kernel Patterns
    `PRT_BACKEND_ARM_NEON` (also aliased as `PRT_BACKEND_KLEIDIAI_CPU` for backward
-   source compatibility) consists entirely of clean-room Arm64 NEON / SDOT / BFMMLA
-   and Apple Accelerate micro-kernels written from scratch in this repository (MIT).
+   source compatibility) consists of an independent MIT-licensed Arm64 NEON / SDOT / BFMMLA
+   and Apple Accelerate micro-kernel implementation written in this repository (not forked from `llama.cpp`).
    It does NOT link or bundle Arm's external KleidiAI library, while acknowledging
    AArch64 integer micro-kernel scheduling patterns pioneered by Arm KleidiAI:
      https://github.com/ARM-software/kleidiai
@@ -37,7 +37,7 @@ Third-Party Open-Source Specifications, Patterns & Attribution:
    - Zero-copy compatibility with the open `les.moe.layout` v1 expert-major
      GGUF specification defined by OpenBMB `llama.cpp-omni` (MIT License):
        https://github.com/OpenBMB/llama.cpp-omni
-   - Clean-room C++20/Metal/Vulkan/NEON implementations inspired by public
+   - Independent C++20/Metal/Vulkan/NEON implementations inspired by public
      research papers including Google TurboQuant (ICLR 2026), LastKV (2026),
      MIT DuoAttention / Quest, MiniMax MFlashKV, Apple LLM in a Flash,
      SJTU IPADS PowerInfer-2, YaRN, vLLM PagedAttention, and SGLang RadixAttention /

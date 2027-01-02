@@ -572,3 +572,18 @@ Short 10-second cold benchmarks mask mobile thermal throttling and battery drain
 | *Target Slot: 4GB iPhone 13 (`A15 Bionic`)* | `MiniCPM-V-4.7-1B Q4_0` · `2Zone` | `Unified Metal + ANE` | *(Showcase Profiler)* | — | — | — | — | — | — |
 
 *\*Honest telemetry note on HONOR WIN RT (`12 GB` RAM, MagicOS 11, unplugged `AC=false / USB=false / Wireless=false` over native Wi-Fi TLS ADB, `Charge counter: 7165 → 6674 mAh` = `491 mAh` real Coulomb drain across `1,045.3 s`, `4.136 V → 4.066 V`, `Bat 33.0°C → 40.0°C` peak, real SoC die peak `74.3°C` at `514 s`): MagicOS reserves `~3.3 GB` `GPUUsed` + `~1.1 GB` `DMA-Buf`, leaving `~1.0–1.4 GB` `MemAvailable` for the `1.06 GB` `mmap` GGUF; during 4 brief OS background page-reclaim intervals the file paged from UFS flash (`0.37–2.36 tok/s`), while across RAM-resident windows (`450s–704s` at `Bat 38–40°C / SoC 64–74°C`) PocketRT sustained **`13.3–15.6 tok/s`** (`84.5%` of `18.4 tok/s` cold peak) inside a rock-steady **`55.4 MB`** Dirty RAM footprint (`0` decode allocs). `tools/bench_sustained_thermal.cpp` was also hardened with a rate-limited Android `dumpsys battery` fallback (handling MagicOS SELinux `/sys/class/power_supply` denial and `mAh` vs `uAh` fuel-gauge units) and `< 115°C` sentinel filtering.*
+
+---
+
+## 9. Archived Real-Model Parity Soak, Real-Receipt OCR & Telemetry Rechecks (`apple_m5_max/`)
+
+All rows below link directly to raw logs archived under [`docs/benchmarks/raw/apple_m5_max/`](benchmarks/raw/apple_m5_max/).
+
+| Verification Run | Raw Log Archive | Verified Result |
+| :--- | :--- | :--- |
+| **5-Model Cross-Backend Parity, 10-Turn Soak & Fail-Closed Schema** | [`real_model_parity_soak_v031.log`](benchmarks/raw/apple_m5_max/real_model_parity_soak_v031.log) | `tested=5 failures=0`; `Qwen2.5-0.5B` & `SmolLM2-135M` **`EXACT`** (`NEON==Metal`); `Qwen3-1.7B` / `LFM2.5-1.2B` / `MiniCPM-V-4.7-1B` diverge after `lcp=18..61` chars (rounding); 10T soak `d <= +0.1 MB`, `arena_ovf=0`, independent JSON validator `5/5`, fail-closed `3/3` |
+| **11 Real Receipts (SROIE-2019 + Asprise) — `LFM2.5-VL-450M Q4_0`** | [`sroie_receipts_lfm25_vl_450m_v031.log`](benchmarks/raw/apple_m5_max/sroie_receipts_lfm25_vl_450m_v031.log) | `ValidJSON=11/11`, **`ExactTotal=7/11`**, **`MerchantHit=8/11`**, `WarmAvg=76 ms` |
+| **11 Real Receipts (SROIE-2019 + Asprise) — `Qwen3-VL-2B Q4_K_M`** | [`sroie_receipts_qwen3_vl_2b_v031.log`](benchmarks/raw/apple_m5_max/sroie_receipts_qwen3_vl_2b_v031.log) | `ValidJSON=11/11`, **`ExactTotal=10/11`**, **`MerchantHit=7/11`**, `WarmAvg=538 ms` |
+| **`LFM2.5-2.6B` Local 90-Item `*-style` Sanity Recheck (`max_tok=160`)** | [`lfm25_26b_eval_v031_recheck.log`](benchmarks/raw/apple_m5_max/lfm25_26b_eval_v031_recheck.log) | `GSM8K-style=30/30`, `MMLU-style=27/30`, `CEval-style=20/30`, `16T mem=5/5 loops=0/16` (`210.0 tok/s`) |
+| **`Granite-4.2-3B` Local 90-Item `*-style` Sanity Recheck** | [`granite42_3b_eval_v031_recheck.log`](benchmarks/raw/apple_m5_max/granite42_3b_eval_v031_recheck.log) | `GSM8K-style=29/30`, `MMLU-style=28/30`, `CEval-style=20/30`, `16T mem=3/5 loops=0/16` (`T16` missed `1200` vs `120/day`) |
+| **`Ministral-3-3B` `mincore()` Metal `IOGPU` Telemetry Check** | [`ministral3_3b_mincore_recheck.log`](benchmarks/raw/apple_m5_max/ministral3_3b_mincore_recheck.log) | `NEON 32K ctx / 538 tok`: `kv_mincore=21.1 MB`, `phys=126.4 MB`; `Metal 32K ctx / 538 tok`: `kv_mincore=1248.0 MB` (`IOGPU` marks full no-copy `MTLBuffer` `INCORE`), `phys=218.0 MB` |

@@ -1,6 +1,6 @@
 # Contributing to PocketRT
 
-Thank you for contributing to **PocketRT**! To keep the runtime ultra-lightweight (**`< 600 KB` linked iOS `arm64` binary delta / `< 6.0 MB` hard CI ceiling**), deterministic across heterogeneous mobile silicon, and safe on 4GB devices (e.g., iPhone 13 and mid-range Android phones), please follow the engineering rules below.
+Thank you for contributing to **PocketRT**! To keep the runtime ultra-lightweight (**`< 800 KB` linked iOS `arm64` binary delta hard CI gate**), deterministic across heterogeneous mobile silicon, and safe on 4GB devices (e.g., iPhone 13 and mid-range Android phones), please follow the engineering rules below.
 
 ## 1. Parallel Development Tracks
 
@@ -17,9 +17,13 @@ Before opening or merging a Pull Request:
 # 1. Run differential numerical oracle, roofline benchmarks, and Swift Codable XCTests
 ./scripts/run_tests_and_bench.sh
 
-# 2. Cross-compile universal PocketRT.xcframework and verify iOS arm64 binary delta < 6.0 MB
+# 2. Cross-compile universal PocketRT.xcframework and verify iOS arm64 binary delta < 800 KB
 ./scripts/build_xcframework.sh
 ./scripts/audit_binary_size.sh
+
+# 3. Run docs consistency, ABI layout, and real-model parity/soak checks
+python3 ./scripts/check_docs_consistency.py
+python3 ./scripts/check_abi_layout.py --lib build-host/libpocketrt.dylib
 ```
 
 ## 3. Pull Request & Pair-Programming (`Co-authored-by`) Conventions
@@ -31,7 +35,7 @@ Before opening or merging a Pull Request:
 feat(structured): add compressed FSM jump-ahead JSON schema decoder
 
 Reduces serial weight-read forward steps by 2.2x-4.4x on typed receipt
-and function-calling schemas while guaranteeing 100% valid JSON output.
+and function-calling schemas over the supported subset (unsupported keywords fail closed).
 
 Co-authored-by: Collaborator Name <ID+username@users.noreply.github.com>
 ```

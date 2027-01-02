@@ -1,0 +1,13 @@
+=== PocketRT Real-Receipt Benchmark (LFM2.5-VL-450M-Q4_0.gguf, 11 images) ===
+  [asprise_mcdonalds.jpg] valid=True  total=XX (gt=  5.35) merch=OK |  188ms vtok=256 jump=10 | {"merchant":"McDonald's Toa Payok Central","date":"2016-01-01","total":0.35}
+  [sroie_000.jpg        ] valid=True  total=OK (gt=  9.00) merch=XX |   80ms vtok=256 jump=10 | {"merchant":"TAN WOON YANN","date":"25/12/2018 8:13:39 PM","total":9.00}
+  [sroie_001.jpg        ] valid=True  total=OK (gt= 60.30) merch=OK |   73ms vtok=256 jump=10 | {"merchant":"INDAH GIFT & HOME DECO","date":"19/10/2018","total":60.31}
+  [sroie_002.jpg        ] valid=True  total=XX (gt= 33.90) merch=OK |   78ms vtok=256 jump=10 | {"merchant":"MR D.I.Y., (JOHGR) SDN BHD","date":"2021-01-19","total":21.13}
+  [sroie_003.jpg        ] valid=True  total=OK (gt= 80.90) merch=XX |   70ms vtok=256 jump=10 | {"merchant":"Tan Woon Yann","date":"25/12/2018","total":80.91}
+  [sroie_004.jpg        ] valid=True  total=XX (gt= 30.90) merch=XX |   71ms vtok=256 jump=10 | {"merchant":"TAN WOON YANN","date":"07/05/2015","total":30.79}
+  [sroie_005.jpg        ] valid=True  total=OK (gt= 31.00) merch=OK |   76ms vtok=256 jump=10 | {"merchant":"ABC HO TRADING","date":"09/01/2019 8:01:11 PM","total":31.00}
+  [sroie_006.jpg        ] valid=True  total=OK (gt=327.00) merch=OK |   72ms vtok=256 jump=10 | {"merchant":"Soon Huat Machinery Enterprise","date":"11/01/2019","total":327.00}
+  [sroie_007.jpg        ] valid=True  total=OK (gt= 20.00) merch=OK |   87ms vtok=256 jump=10 | {"merchant":"S.H.H. MOTOR (SUNGAI RENGIT) SDN. BHD.","date":"23-01-2019","total":20.00}
+  [sroie_008.jpg        ] valid=True  total=XX (gt=112.45) merch=OK |   75ms vtok=256 jump=10 | {"merchant":"PERNIAGAAN ZHENG HUI","date":"12/02/2018","total":106.10}
+  [sroie_009.jpg        ] valid=True  total=OK (gt= 26.60) merch=OK |   76ms vtok=256 jump=10 | {"merchant":"Gerbang Alaf Restaurants Sdn Bhd","date":"10/27/2018","total":26.60}
+SUMMARY: ValidJSON=11/11 | ExactTotal=7/11 | MerchantHit=8/11 | WarmAvg=76ms

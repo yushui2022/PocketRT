@@ -94,27 +94,29 @@
 
 ---
 
-## 核心能力
+## 核心能力（精简版）
 
-- **三部分正交 KV Cache 架构（按需分页 · 量化/稀疏/共享 · 持久化）—— 合成/捞针实测覆盖 98K–128K 长上下文**：
-  - **底座（128K 按需分页内存 + 自动 YaRN RoPE + `hd=256` Flash-Prefill）**：16KB 页对齐匿名 `mmap` KV 池（虚存直达 128K，写入前 0 物理内存缺页），原生解析 GGUF `rope.scaling.*` 并在超出原生训练长度时自动启用 **YaRN NTK-by-parts RoPE**（含 `mscale^2` 注意力缩放——真模型 `Qwen3-0.6B` **`48K`（`46,555` tok）越过 `40,960` 原生上限仍 100% 大海捞针命中**）；全覆盖 `hd=64/128/256` FP32-SRAM Metal Flash-Prefill（`MiniCPM-V-4.7` **`32K` `1,906 tok/s`** / **`98K` `774 tok/s`**；`Qwen4-35B-A3B` **`64K` QSA `610 tok/s`**），接入 iOS/Android 内存告警主动 `madvise` 还页。
-  - **压缩与稀疏层（`Turbo3`、`K8V3`、`TURBO3_2ZONE` 与 MIT *Quest*）**：确定性随机 Walsh-Hadamard 正交旋转（RHT）+ 闭式最小二乘最优缩放因子重拟合。`PRT_KV_QUANT_AUTO` 按模型架构智能选型——混合架构模型（`MiniCPM-V-4.7` 98K 仅占 `270.9 MB` KV、`Qwen4-35B` 64K 仅占 `362.9 MB` KV，大海捞针全中）自动启用对称 **`Turbo3`**（`14 B / 32`，较 `Q8_0` 省 **-58.8%**、较 FP16 省 **-78.1%**）；稠密 24–28 层模型自动启用非对称 **`K8V3`**（`K=Q8_0 + V=Turbo3`，较 FP16 省 **-62.5%**）。**`PRT_KV_QUANT_TURBO3_2ZONE`** 免训练双区架构将常驻芯片 SLC 的无损 `FP16` 热窗口环形缓冲 + 非连续 `FP16` **多区间钉住池**（`prt_session_pin_span` 及 `<tools>...</tools>` 自动无损钉住）与远端 `3.50 bpe` `Turbo3` 池做严格无交集双区 Online-Softmax `LSE` 合并（局部与工具注意力误差降低 **`9,732×`**），并内置免训练 **MIT *Quest* 16-Token 页级外向舍入 `FP16` `[k_min, k_max]` 包围盒稀疏索引**（远端剪枝 `7.3×` 仍保持 `cos = 0.999722`）。
-  - **跨层共享与紧凑稀疏索引（原生 `LastKV` `N → 1L` 共享 Donor + MFlashKV 紧凑 QSA Indexer）**：原生零拷贝支持 `LastKV` GGUF（`<arch>.lastkv.*` + `FP16` `blk.<il>.lastkv.*`，内置 5 组参考对齐测试误差 `< 1e-5`；传入 `LASTKV_GOLDEN_DIR` 可直接对拍上游 `.safetensors` 导出）。支持将 `N → 1L` 跨层共享（`Qwen3.5` `8L → 1L`、`Qwen4-35B-A3B` `10L → 1L`）与 **`Turbo3` 3.5-bit** 正交叠加，使 `Qwen4-35B-A3B` 128K 全局 KV 从 `2.50 GB`（FP16）直降至 **`~56 MB`**；吸收 MiniMax **MFlashKV** 思路，将 Qwen4 QSA Indexer 升级为 `512` 槽位环形尾部 + `FP16` 压缩池，使 128K 10 层 QSA 内存从 `800.0 MiB` 直降至 **`82.50 MiB`（`-89.7%`）**，叠加 `LastKV` 单池共享后仅需 **`8.25 MiB`（`-99.0%`）**！
-  - **闪存流式稀疏 MoE 引擎（专家分桶批处理 Grouped GEMM + 无锁异步 `L → L+1` LES 前瞻预取 + 全局 Exact-LRU + 16KB 页对齐与 `LCO-*` 零拷贝兼容）**：零堆分配 `StaticArena` 计数排序 **Expert-Major Grouped GEMM**（`M > 1` Prefill 与投机/MTP 批校验将单专家内存/闪存重复扫描压缩为 1 次，电梯升序扫描，与 `M = 1` 逐比特 `0.00e+00` 对齐），零脏内存休眠式 SPSC I/O 线程驱动 **`L → L+1` 单调门控前瞻预取（命中率 `93.1%`，耗时 `~4 µs`/层）** 与跨层统一全局 Exact-LRU 冷专家按需驱逐（`MADV_DONTNEED`），配套 **`tools/repack_moe_gguf.py`** 零精度损失 16KB 页对齐重排工具并原生零拷贝直跑面壁 **`les.moe.layout` v1（`LCO-*`）** 专家紧邻打包 GGUF（单专家闪存随机读从 `3 → 1` 次，全通 CPU 与 Apple Metal GPU）。
-  - **持久化与复用层（`.kvsnap` v3、`R07` 抗思考回滚检查点、自动 LCP 复用与滚动压缩）**：仅落盘有效区间的原子 `.kvsnap` 快照（`PKVS` v3，含 64-bit 模型指纹、非连续钉住区间、紧凑 `LastKV` 环形状态与 FNV-1a 校验；8K–32K `MiniCPM-V-4.7` 恢复仅 `54–121 ms`），内置 **`R07` 提示词尾部环形检查点**（防止 `--think` 长思考超过 `2W` 绕环后回滚污染缓存前缀），自动 LCP 热前缀缓存命中（8K `Qwen3-0.6B` 冷启动全量 Prefill `4,457.7 ms` → 命中已缓存前缀后增量 Prefill `43.8 ms`，即热缓存复用比冷重算快 `101.9×`），并打通手动/自动滚动上下文压缩（`prt_session_compact_context`）。
-- **芯片原厂异构底座与免闭源头文件高通 QNN Hexagon HTP 动态算子库（`libpocketrt_qnn.so`）**：Apple Metal（含宽分块 `BM=64` 矩阵核 ViT/Prefill GEMM、整 Tile 首部 Patch+窗注意力+尾部 Projector 单 CommandBuffer 融合、单趟扫权重 `M=2..4` 投机验证 GPU Argmax、单 CommandBuffer 全 GPU 原生 `LastKV` 跨层共享与 SwiGLU `dynq/dyno` / `xhdual` / 单池 QSA、以及全 GPU 双区 `TURBO3_2ZONE` + MIT *Quest* 包围盒稀疏检索，0 CPU 回退）、Accelerate AMX、CoreML 16 核 ANE、运行时 `FEAT_DotProd` / `AT_HWCAP` 4 行 Arm64 `SDOT` 与 `AT_HWCAP2` `ARMv8.6/v9 8×8 BFMMLA`（`365 GFLOPS`）、**52 枚经 `spirv-val` 校验的内嵌 Vulkan 1.0/1.1+ SPIR-V 着色器**（在 GitHub Actions Linux Mesa Lavapipe 软件 Vulkan 1.3 上持续执行 **`37/37`** 全套数值对拍；含**整 Tile 单 `VkCommandBuffer` 与单层流式 ViT 视觉编码器** `32×32×16` 共享内存分块 `f16_bf16_gemm`、`vit_qkv_split_rope2d`、`vit_spatial_win` `2×2` 窗注意力下采样与 8 路并行归约 `vit_bidir_attn`；**GPU 端两阶段直接贪心与 `M=2..4` 投机验证 Argmax** `argmax_f32` 免除每步 `608 KB–2.4 MB` Logits 回传；**统一计算图全 GPU 原生 `LastKV`（`N → 1L`）** `lastkv_consumer_store` + `lastkv_consumer_gqa` 闭合 `PartialRoPE`、`SwiGLU`、`xhdual`、双区 `TURBO3_2ZONE` 与 `.kvsnap`；`dp4a` 整数点积、宽波 `TILE_M=4` GEMM、`IQ4_NL`、`GeGLU`、`Qwen3.5` / `MiniCPM-V 4.7` 混合 Gated DeltaNet 与 4D `IMRoPE`、全 GPU 双区 `TURBO3_2ZONE` + MIT *Quest* 页包围盒稀疏检索、`Turbo3`/`K8V3` 与 128K YaRN RoPE，全面兼容 Wave8/16/32/64/128 Adreno、Mali 与桌面驱动），以及仅凭标准 Android NDK 即可直接编译的 16KB 页对齐**高通 QNN / Hexagon HTP + FastRPC `rpcmem` 动态算子库实体**（`scripts/build_qnn_plugin.sh` 或 CMake `-DPOCKETRT_BUILD_QNN_PLUGIN=ON` -> `libpocketrt_qnn.so`，基于净室 `backends/qnn_plugin/qnn_minimal_abi.h`：原生支持 `QnnInterface_getProviders` 纯函数表绑定、**单趟寄存器级 Arm64 NEON 直解包 `Q4_0`/`Q8_0` 及全系 K 量化（`Q4_K`/`Q6_K`/`Q2_K`/`Q3_K`）-> `W8A8`/`FP16`/`W8A16`**、ViT `.bin` v1、动态 `qti.aisw::MatMul` 图缓存、**行分块对称双投影融合 `prt_qnn_llm_matmul_pair`（Prefill 与 Decode 单次 FastRPC 完成 `Gate+Up`）**、**`W8A16`（`POCKETRT_QNN_W8A16=1`）DSP 原生 `Dequantize + FP16 MatMul`（`rpcmem` 权重容量翻倍 `2×`）** + 计数排序稀疏 MoE v2，通过 `libcdsprpc.so` `rpcmem` ION 分段 LRU 槽位池严格保护 `<=12 GB` 机型 `384 MB` / HyperOS `900 MB` FastRPC 上限，支持 DCVS v3 `BURST` 投票与解码中途 2 次 DSP 故障零丢词回退）。
-- **通用开源 GGUF 生态、现代防复读采样器、多图 VLM 与多页 PDF 提取**：
-  - **主流架构、量化格式与外部零拷贝挂载**：原生零拷贝支持 `F32`/`F16`/`BF16`、`Q4_0`/`Q4_1`/`Q5_0`/`Q8_0`、`Q2_K`–`Q6_K` 及社区主流 **`IQ4_NL`（4.50 bpw）与 `IQ4_XS`（4.25 bpw）** 量化；支持 `Qwen2.5/3/3.5/4`、`Qwen3-VL`、`MiniCPM-V 4.7 / MiniCPM5`、`LiquidAI LFM2.5-VL`、`SmolVLM2`、**`Llama-3.2`**、**`Gemma-2 / Gemma-3`**、**`Phi-3.5 / Phi-4-mini`**、**`Mistral / Ministral`** 与 **`DeepSeek-R1-Distill`**；双端 Showcase 支持外部存储 GGUF **零拷贝原地挂载**（0 字节重复拷贝）、**多图对比问答**（`prt_session_generate_images` / `prt_session_chat_images`）及**多页 PDF 结构化 JSON 提取**（iOS `PDFKit` / Android `PdfRenderer`，零第三方依赖）。
-  - **零堆分配现代采样器（`repeat_penalty` / `min_p` / `top_p` / `top_k`）**：在预分配 Arena 环形窗口内完成防复读惩罚与 `min_p`/核采样，并与 `M=4` 及 Qwen4 原生 MTP 投机解码保持逐比特无损一致（Decode 0 堆分配）。
-  - **7 大家族自动对话模板、多模态 OpenAI `image_url` 与预编译 Python Wheel**：C ABI、Swift/Kotlin/Python SDK（含 GitHub Actions 自动构建的 `macos-arm64` / `linux-x86_64` / `linux-aarch64` 预编译 Wheel、Android Prefab v2 AAR 与二进制 XCFramework）、`pocketrt-serve` 与双端 Showcase `LocalApiServer` 全面接入 GGUF 自动模板识别、OpenAI `/v1/chat/completions` 多模态 `data:image/...;base64,...` `image_url` 及 `POST /v1/embeddings` 语义向量接口。
-- **强约束结构化 JSON 与工具调用**：Jump-Ahead 压缩状态机跳过确定性语法字面量，并配合稀疏 LM Head（`matvec_rows`）仅计算合法候选词行；未支持的 Schema 关键字严格 fail-closed 返回 `PRT_ERR_SCHEMA_INVALID (-8)`（详见上方支持子集）。
-- **安全加固与零网络核心**：包含 GGUF / JSON Schema 越界与递归防护、Attention-Sink 滑动窗口、`cancel()` 原子中断、超大图片降采样；核心 SDK（`core/` 与 `backends/`）严格 `0` 网络符号，可选本地 OpenAI 兼容服务端严格隔离在 `apps/` / `tools/`。官方模型直链与镜像见 [MODELS.md](MODELS.md)。
+完整着色器清单、内部设计与分级支持范围见 [ARCHITECTURE.md](ARCHITECTURE.md) 与 [SUPPORT_MATRIX.md](SUPPORT_MATRIX.md)。
+
+- **三部分正交 KV Cache 架构**：
+  - **按需分页与长上下文**：16KB 页对齐匿名 `mmap` KV 池（写入前 0 物理内存缺页）、内存告警自动 `madvise` 还页与 GGUF 自动 YaRN RoPE 缩放。
+  - **压缩、稀疏与共享** *（实际业务任务质量建议先测目标集；默认最稳为 `Q8_0`）*：Hadamard 旋转 `Turbo3`（`3.50 bpe`）/ `K8V3`（`6.00 bpe`）、`TURBO3_2ZONE` 双区 `FP16` 热窗 + 钉住区间 + MIT *Quest* 页级包围盒、原生 `LastKV`（`N -> 1L` 共享 Donor）及紧凑 `512`-Ring + `FP16` QSA 索引。
+  - **持久化与复用**：原子 `.kvsnap` v3 快照、`R07` 抗思考回滚检查点、自动 LCP 前缀缓存复用与滚动上下文压缩（`prt_session_compact_context`）。
+- **跨平台异构后端（核心库 `0` 网络符号，`dlopen` 动态加载加速器）**：
+  - **Apple**：统一 Metal 计算图（`MAP_SHARED` 零拷贝 `mmap`）+ 异步 16 核 CoreML ANE 视觉卸载 + 退后台自动回退 CPU。
+  - **Android / Linux**：自研独立 MIT Arm64 NEON（`SDOT` / `8×8 BFMMLA`）内核、**58 枚 `spirv-val` 校验 Vulkan 1.0/1.1+ SPIR-V 着色器**（GitHub Actions Linux Mesa Lavapipe 实时跑全 `40/40` 套件；覆盖全部 15 种量化、稀疏 MoE、Qwen4 HC/PLE/QSA、ViT、`LastKV`），以及可选 16KB 对齐 `dlopen` 高通 QNN Hexagon HTP 插件（`libpocketrt_qnn.so`，运行期依赖手机侧高通 QNN/FastRPC 系统库）。
+- **真实小票 OCR 实测与 Fail-Closed Schema 子集**：
+  - Jump-Ahead 压缩状态机跳过确定性语法字面量并仅算合法词表行（`matvec_rows`）；未支持的 JSON Schema 关键字直接 fail-closed 返回 `PRT_ERR_SCHEMA_INVALID (-8)`。
+  - 在仓库自带的 **11 张真实小票**（10 张 ICDAR-2019 SROIE + 1 张实拍图，原始日志已归档）上实测：
+    - **`LFM2.5-VL-450M Q4_0`**：`ValidJSON=11/11`、`ExactTotal=7/11`、`MerchantHit=8/11`、`WarmAvg=76 ms`（[原始日志](benchmarks/raw/apple_m5_max/sroie_receipts_lfm25_vl_450m_v031.log)）
+    - **`Qwen3-VL-2B Q4_K_M`**：`ValidJSON=11/11`、`ExactTotal=10/11`、`MerchantHit=7/11`、`WarmAvg=538 ms`（[原始日志](benchmarks/raw/apple_m5_max/sroie_receipts_qwen3_vl_2b_v031.log)）
+- **其他内置能力**：闪存流式 35B-A3B MoE（计数排序 Grouped GEMM、`L -> L+1` LES 前瞻、`les.moe.layout` v1 `LCO-*`）、零堆分配现代采样器、7 大家族自动对话模板、多图 VLM 对比、L2 归一化 Embedding 及可选本地 `pocketrt-serve`。
 
 ---
 
 ## 前沿论文与系统工程渊源
 
-PocketRT 系统吸收并改编了 2023–2026 年各大实验室与大厂的高含金量端侧/系统推理成果，在**零重训兼容标准 GGUF、Decode 阶段 0 堆分配、核心包体 `< 600 KB`** 三条铁律下完成工程化落地：
+PocketRT 将公开文献中的核心思路工程化到独立 MIT C++20 运行时（门禁：`< 800 KB` iOS 增量；详见 [ARCHITECTURE.md](ARCHITECTURE.md)）：
 
 | 核心子系统 | 参考论文 / 代表系统 | 借鉴维度与 PocketRT 移动端工程落地 |
 | :--- | :--- | :--- |
