@@ -1,0 +1,79 @@
+#version 450
+
+// PocketRT Vulkan 1.0+ Native LastKV Consumer FP16 Sink + Bounded O(1) Ring + Pinned Span Store
+// Grid: (n_kv_heads, batch_m, 1), local_size_x = 64
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer KNewBuf       { float k_new[];        };
+layout(std430, binding = 1) readonly buffer VNewBuf       { float v_new[];        };
+layout(std430, binding = 2) readonly buffer ConsPinMapBuf { uint  pin_map_words[]; };
+layout(std430, binding = 3) writeonly buffer ConsLayerBuf { uint  cons_words[];   };
+
+layout(push_constant) uniform LastKvStorePush {
+    uint batch_m;
+    uint start_pos;
+    uint n_kv_heads;
+    uint head_dim;
+    uint sink_tokens;
+    uint cons_ring_cap;
+    uint pin_stride_cap;
+    uint max_seq_len;
+} pc;
+
+int read_cons_pin_slot(uint pos) {
+    if (pos >= pc.max_seq_len) return -1;
+    uint w = pin_map_words[pos >> 1];
+    uint raw16 = ((pos & 1u) == 0u) ? (w & 0xFFFFu) : (w >> 16);
+    return ((raw16 & 0x8000u) != 0u) ? (int(raw16) - 65536) : int(raw16);
+}
+
+void main() {
+    uint kh  = gl_WorkGroupID.x;
+    uint m   = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    if (kh >= pc.n_kv_heads || m >= pc.batch_m) return;
+
+    uint pos       = pc.start_pos + m;
+    uint end_pos   = pc.start_pos + pc.batch_m;
+    uint hw        = pc.head_dim >> 1;
+    uint row_words = pc.n_kv_heads * hw;
+    uint src_base  = (m * pc.n_kv_heads + kh) * pc.head_dim;
+
+    uint k_sink_base = 0u;
+    uint v_sink_base = pc.sink_tokens * row_words;
+    uint k_ring_base = 2u * pc.sink_tokens * row_words;
+    uint v_ring_base = (2u * pc.sink_tokens + pc.cons_ring_cap) * row_words;
+    uint k_pin_base  = 2u * (pc.sink_tokens + pc.cons_ring_cap) * row_words;
+    uint v_pin_base  = (2u * (pc.sink_tokens + pc.cons_ring_cap) + pc.pin_stride_cap) * row_words;
+
+    if (pos < pc.sink_tokens) {
+        uint dst = (pos * pc.n_kv_heads + kh) * hw;
+        for (uint p = tid; p < hw; p += 64u) {
+            uint d0 = src_base + (p << 1);
+            cons_words[k_sink_base + dst + p] = packHalf2x16(vec2(k_new[d0], k_new[d0 + 1u]));
+            cons_words[v_sink_base + dst + p] = packHalf2x16(vec2(v_new[d0], v_new[d0 + 1u]));
+        }
+        return;
+    }
+
+    if (pc.cons_ring_cap > 0u && (pos + pc.cons_ring_cap) >= end_pos) {
+        uint rslot = pos % pc.cons_ring_cap;
+        uint dst   = (rslot * pc.n_kv_heads + kh) * hw;
+        for (uint p = tid; p < hw; p += 64u) {
+            uint d0 = src_base + (p << 1);
+            cons_words[k_ring_base + dst + p] = packHalf2x16(vec2(k_new[d0], k_new[d0 + 1u]));
+            cons_words[v_ring_base + dst + p] = packHalf2x16(vec2(v_new[d0], v_new[d0 + 1u]));
+        }
+    }
+
+    int pslot = read_cons_pin_slot(pos);
+    if (pslot >= 0 && uint(pslot) < pc.pin_stride_cap) {
+        uint dst = (uint(pslot) * pc.n_kv_heads + kh) * hw;
+        for (uint p = tid; p < hw; p += 64u) {
+            uint d0 = src_base + (p << 1);
+            cons_words[k_pin_base + dst + p] = packHalf2x16(vec2(k_new[d0], k_new[d0 + 1u]));
+            cons_words[v_pin_base + dst + p] = packHalf2x16(vec2(v_new[d0], v_new[d0 + 1u]));
+        }
+    }
+}

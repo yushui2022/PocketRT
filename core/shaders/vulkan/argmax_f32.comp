@@ -1,0 +1,88 @@
+#version 450
+
+// PocketRT Vulkan 1.0+ Wave-Portable Two-Stage Exact Greedy Argmax
+// - Stage 0: reduces `[batch_m, vocab_size]` logits into `[batch_m, n_groups]` partial `(val, idx)` pairs,
+//   applying `logit_scale` and optional Gemma `final_logit_softcap` on-the-fly.
+// - Stage 1: reduces `[batch_m, n_groups]` (`n_groups <= 256`) into `out_idx[out_slot + m]`.
+// - Ties strictly favor the smallest token ID, matching CPU `std::max_element`.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer LogitsBuf { float logits[]; };
+layout(std430, binding = 1) buffer PartValBuf         { float part_val[]; };
+layout(std430, binding = 2) buffer PartIdxBuf         { uint  part_idx[]; };
+layout(std430, binding = 3) writeonly buffer OutBuf   { uint  out_idx[]; };
+
+layout(push_constant) uniform ArgmaxPush {
+    uint  stage;
+    uint  n_elems;
+    uint  n_groups;
+    uint  out_slot;
+    float logit_scale;
+    float softcap;
+} pc;
+
+shared float s_val[256];
+shared uint  s_idx[256];
+
+bool better_pair(float vc, uint ic, float vb, uint ib) {
+    if (ic == 0xFFFFFFFFu) return false;
+    if (ib == 0xFFFFFFFFu) return true;
+    return (vc > vb) || ((vc == vb) && (ic < ib));
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint m   = gl_WorkGroupID.y;
+
+    float best_v = -3.402823466e38;
+    uint  best_i = 0xFFFFFFFFu;
+
+    if (pc.stage == 0u) {
+        uint wg     = gl_WorkGroupID.x;
+        uint base   = m * pc.n_elems;
+        uint stride = pc.n_groups * 256u;
+        bool has_sc = (pc.softcap > 0.0);
+        float inv_sc = has_sc ? (1.0 / pc.softcap) : 0.0;
+        for (uint i = wg * 256u + tid; i < pc.n_elems; i += stride) {
+            float v = logits[base + i] * pc.logit_scale;
+            if (has_sc) v = pc.softcap * tanh(v * inv_sc);
+            if (better_pair(v, i, best_v, best_i)) {
+                best_v = v;
+                best_i = i;
+            }
+        }
+    } else {
+        uint pbase = m * pc.n_groups;
+        if (tid < pc.n_groups) {
+            best_v = part_val[pbase + tid];
+            best_i = part_idx[pbase + tid];
+        }
+    }
+
+    s_val[tid] = best_v;
+    s_idx[tid] = best_i;
+    barrier();
+
+    for (uint s = 128u; s > 0u; s >>= 1) {
+        if (tid < s) {
+            float vc = s_val[tid + s];
+            uint  ic = s_idx[tid + s];
+            if (better_pair(vc, ic, s_val[tid], s_idx[tid])) {
+                s_val[tid] = vc;
+                s_idx[tid] = ic;
+            }
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        if (pc.stage == 0u) {
+            uint dst = m * pc.n_groups + gl_WorkGroupID.x;
+            part_val[dst] = s_val[0];
+            part_idx[dst] = s_idx[0];
+        } else {
+            out_idx[pc.out_slot + m] = (s_idx[0] == 0xFFFFFFFFu) ? 0u : s_idx[0];
+        }
+    }
+}

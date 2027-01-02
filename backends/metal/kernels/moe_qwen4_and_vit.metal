@@ -1388,3 +1388,100 @@ kernel void prt_vit_bidir_attn_mma(
         }
     }
 }
+
+struct VitSpatialParams {
+    uint op;      // 0: patch_merge_permute (scale x scale), 1: mean_4x_pool (4 contiguous tokens -> 1)
+    uint n_elems; // total output floats
+    uint vh;
+    uint pos_w;
+    uint scale;
+};
+
+kernel void prt_vit_spatial_ops(
+    device const float* src       [[buffer(0)]],
+    device float* dst             [[buffer(1)]],
+    constant VitSpatialParams& p  [[buffer(2)]],
+    uint gid                      [[thread_position_in_grid]]
+) {
+    if (gid >= p.n_elems) return;
+    const uint d = gid % p.vh;
+    const uint t = gid / p.vh;
+    if (p.op == 0u) {
+        const uint s2    = p.scale * p.scale;
+        const uint out_w = p.pos_w / p.scale;
+        const uint grp   = t / s2;
+        const uint sub   = t - grp * s2;
+        const uint gy    = grp / out_w;
+        const uint gx    = grp - gy * out_w;
+        const uint dy    = sub / p.scale;
+        const uint dx    = sub - dy * p.scale;
+        const uint st    = (gy * p.scale + dy) * p.pos_w + (gx * p.scale + dx);
+        dst[gid] = src[ulong(st) * ulong(p.vh) + ulong(d)];
+    } else {
+        const ulong base = ulong(4u * t) * ulong(p.vh) + ulong(d);
+        dst[gid] = 0.25f * (src[base] + src[base + p.vh] + src[base + 2ul * p.vh] + src[base + 3ul * p.vh]);
+    }
+}
+
+// Exact 4x4 per-window multi-head self-attention for MiniCPM-V 4.7 Intra-ViT Merger
+// Grid: (n_heads, n_win, 1), 32 threads (1 simdgroup), zero threadgroup SRAM!
+kernel void prt_vit_win_attn_4x4(
+    device const float* q     [[buffer(0)]],
+    device const float* k     [[buffer(1)]],
+    device const float* v     [[buffer(2)]],
+    device float* out         [[buffer(3)]],
+    constant VitAttnParams& p [[buffer(4)]],
+    uint3 tgid                [[threadgroup_position_in_grid]],
+    uint tiisg                [[thread_index_in_simdgroup]]
+) {
+    const uint h = tgid.x;
+    const uint w = tgid.y;
+    if (h >= p.n_heads || w >= p.n_tok) return;
+
+    const uint hd    = p.head_dim;
+    const ulong vh   = ulong(p.n_heads) * ulong(hd);
+    const ulong base = ulong(4u * w) * vh + ulong(h) * ulong(hd);
+
+    float qr[4][4];
+    float kr[4][4];
+    float vr[4][4];
+    #pragma clang loop unroll(full)
+    for (uint t = 0; t < 4u; ++t) {
+        #pragma clang loop unroll(full)
+        for (uint c = 0; c < 4u; ++c) {
+            const uint d = c * 32u + tiisg;
+            const bool ok = (d < hd);
+            qr[t][c] = ok ? q[base + ulong(t) * vh + d] : 0.0f;
+            kr[t][c] = ok ? k[base + ulong(t) * vh + d] : 0.0f;
+            vr[t][c] = ok ? v[base + ulong(t) * vh + d] : 0.0f;
+        }
+    }
+
+    #pragma clang loop unroll(full)
+    for (uint qi = 0; qi < 4u; ++qi) {
+        float sc[4];
+        float m_val = -3.402823e38f;
+        #pragma clang loop unroll(full)
+        for (uint ki = 0; ki < 4u; ++ki) {
+            float dp = fma(qr[qi][0], kr[ki][0], fma(qr[qi][1], kr[ki][1], fma(qr[qi][2], kr[ki][2], qr[qi][3] * kr[ki][3])));
+            sc[ki] = simd_sum(dp) * p.scale;
+            m_val = max(m_val, sc[ki]);
+        }
+        float pr[4];
+        float s_exp = 0.0f;
+        #pragma clang loop unroll(full)
+        for (uint ki = 0; ki < 4u; ++ki) {
+            pr[ki] = exp(sc[ki] - m_val);
+            s_exp += pr[ki];
+        }
+        const float inv_s = (s_exp > 0.0f) ? (1.0f / s_exp) : 0.0f;
+        device float* op = out + base + ulong(qi) * vh;
+        #pragma clang loop unroll(full)
+        for (uint c = 0; c < 4u; ++c) {
+            const uint d = c * 32u + tiisg;
+            if (d < hd) {
+                op[d] = (pr[0] * vr[0][c] + pr[1] * vr[1][c] + pr[2] * vr[2][c] + pr[3] * vr[3][c]) * inv_s;
+            }
+        }
+    }
+}

@@ -46,6 +46,7 @@ public:
     #include "vulkan_ops_dispatch.hpp"
     #include "vulkan_llm_graph.hpp"
     #include "vulkan_vit_graph.hpp"
+    #include "vulkan_vit_streaming.hpp"
 
 private:
     #include "vulkan_device_pipelines.hpp"
@@ -137,6 +138,10 @@ private:
     VkPipeline pipe_f16_bf16_gemm_ = VK_NULL_HANDLE;
     VkPipeline pipe_vit_qkv_rope2d_ = VK_NULL_HANDLE;
     VkPipeline pipe_vit_bidir_attn_ = VK_NULL_HANDLE;
+    VkPipeline pipe_vit_spatial_win_ = VK_NULL_HANDLE;
+    VkPipeline pipe_argmax_ = VK_NULL_HANDLE;
+    VkPipeline pipe_lkv_store_ = VK_NULL_HANDLE;
+    VkPipeline pipe_lkv_gqa_ = VK_NULL_HANDLE;
 
     GpuBuffer in_buf_ {};
     GpuBuffer in2_buf_ {};
@@ -166,19 +171,24 @@ private:
     VkDescriptorPool graph_desc_pool_ = VK_NULL_HANDLE;
     VkDescriptorSet g_ds_out_norm_ = VK_NULL_HANDLE;
     VkDescriptorSet g_ds_out_norm_q8_ = VK_NULL_HANDLE;
+    VkDescriptorSet g_ds_argmax_ = VK_NULL_HANDLE;
     bool g_dp4a_ready_ = false;
+    uint32_t graph_logit_rows_cap_ = 1;
     uint32_t g_xq_meta_word_off_ = 0;
     VkDeviceSize g_xq_off_ = 0, g_xm_off_ = 0, g_xq_total_sz_ = 0;
     GpuBuffer graph_act_buf_ {};
     GpuBuffer graph_kv_k_buf_ {};
     GpuBuffer graph_kv_v_buf_ {};
     GpuBuffer graph_2zone_buf_ {};
+    GpuBuffer graph_lkv_cons_buf_ {};
     GpuBuffer graph_sc_state_buf_ {};
     GpuBuffer graph_ds_buf_ {};
     VkDeviceSize g_x_off_ = 0, g_x_norm_off_ = 0, g_q_off_ = 0, g_q_pre_off_ = 0, g_k_off_ = 0, g_k_pre_off_ = 0, g_v_off_ = 0;
-    VkDeviceSize g_attn_out_off_ = 0, g_pin_map_off_ = 0, g_proj_out_off_ = 0, g_post_norm_off_ = 0, g_gate_off_ = 0, g_up_off_ = 0, g_act_off_ = 0;
-    VkDeviceSize g_pos_off_ = 0, g_logits_off_ = 0, g_bcx_off_ = 0, g_conv_y_off_ = 0;
+    VkDeviceSize g_attn_out_off_ = 0, g_pin_map_off_ = 0, g_cons_pin_map_off_ = 0, g_proj_out_off_ = 0, g_post_norm_off_ = 0, g_gate_off_ = 0, g_up_off_ = 0, g_act_off_ = 0;
+    VkDeviceSize g_pos_off_ = 0, g_logits_off_ = 0, g_am_val_off_ = 0, g_am_idx_off_ = 0, g_am_out_off_ = 0, g_bcx_off_ = 0, g_conv_y_off_ = 0;
     VkDeviceSize g_q35_qgate_off_ = 0, g_q35_z_off_ = 0, g_beta_off_ = 0, g_alpha_off_ = 0, g_q35_core_off_ = 0;
+    VkDeviceSize g_lkv_donor_v_off_ = 0, g_lkv_donor_z1_off_ = 0, graph_lkv_cons_layer_bytes_ = 0;
+    uint32_t graph_lkv_num_consumers_ = 0, graph_lkv_sink_cap_ = 0, graph_lkv_ring_cap_ = 0, graph_lkv_pin_cap_ = 0;
     uint32_t graph_n_attn_layers_ = 0;
     uint32_t graph_n_rec_layers_ = 0;
     VkDeviceSize graph_q35_conv_bytes_ = 0;

@@ -1007,6 +1007,14 @@ void test_metal_lastkv_unified_graph_and_vulkan_128k_turbo3_oracle() {
             const double l_cos = cosine_similarity(l_ref.data(), l_mtl.data(), l_ref.size());
             CHECK(l_cos > 0.9999 && max_l_err < 2.5e-2f,
                   "s31 kvq=%d Metal LastKV raw logits diverged (cos=%.7f max_err=%.3e)", int(kvq), l_cos, max_l_err);
+#else
+            prt_capabilities_t vk_caps {};
+            prt_probe_capabilities(&vk_caps);
+            if (vk_caps.has_vulkan_compute) {
+                const auto l_vk = eval_logits(PRT_BACKEND_VULKAN);
+                const double vk_cos = cosine_similarity(l_ref.data(), l_vk.data(), l_ref.size());
+                CHECK(vk_cos > 0.9995, "s31 kvq=%d Vulkan LastKV raw logits diverged (cos=%.7f)", int(kvq), vk_cos);
+            }
 #endif
 
             // 2) End-to-end 2-turn chat + `<tools>` auto-pinning + `.kvsnap` session restore (0 decode allocs!)
@@ -1034,6 +1042,22 @@ void test_metal_lastkv_unified_graph_and_vulkan_128k_turbo3_oracle() {
                     rp.out_logits = probe_logits.data();
                     CHECK(eng.backend().forward_llm_unified_graph(rp),
                           "MetalBackend::forward_llm_unified_graph MUST execute LastKV natively (0 CPU fallback)!");
+                    sess.kv_cache_mut().clear(false);
+                }
+#else
+                if (bt == PRT_BACKEND_VULKAN) {
+                    // Prove directly that Vulkan Unified Graph prepared and accepts LastKV + SwiGLU dynq/dyno!
+                    StaticArena ar;
+                    CHECK(ar.init(1024 * 1024), "s31 vk probe arena");
+                    auto probe_emb = make_det_floats(size_t(h), 0.1f, 7199);
+                    std::vector<float> probe_logits(vocab.size(), 0.0f);
+                    LlmGraphRunParams rp {};
+                    rp.kv_cache = &sess.kv_cache_mut();
+                    rp.input_embeds = probe_emb.data();
+                    rp.batch_m = 1u; rp.start_pos = 0u; rp.rope_base = 0u;
+                    rp.out_logits = probe_logits.data();
+                    CHECK(eng.backend().forward_llm_unified_graph(rp),
+                          "VulkanDynamicBackend::forward_llm_unified_graph MUST execute LastKV natively (0 CPU fallback)!");
                     sess.kv_cache_mut().clear(false);
                 }
 #endif
@@ -1075,12 +1099,24 @@ void test_metal_lastkv_unified_graph_and_vulkan_128k_turbo3_oracle() {
                   int(kvq), r_mtl.c_str(), r_ref.c_str());
             CHECK(r_mtl_snap == r_ref, "s31 kvq=%d Unified Metal LastKV .kvsnap diverged: [%s] vs [%s]",
                   int(kvq), r_mtl_snap.c_str(), r_ref.c_str());
+#else
+            if (vk_caps.has_vulkan_compute) {
+                const std::string r_vk      = run_e2e(PRT_BACKEND_VULKAN, false);
+                const std::string r_vk_snap = run_e2e(PRT_BACKEND_VULKAN, true);
+                CHECK(r_vk == r_vk_snap, "s31 kvq=%d Unified Vulkan LastKV .kvsnap diverged: [%s] vs [%s]",
+                      int(kvq), r_vk.c_str(), r_vk_snap.c_str());
+                const size_t sep_vk = r_vk.find('|'), sep_ref = r_ref.find('|');
+                CHECK(r_vk == r_ref || (sep_vk != std::string::npos && sep_vk == sep_ref &&
+                      r_vk.compare(0, sep_vk, r_ref, 0, sep_ref) == 0),
+                      "s31 kvq=%d Unified Vulkan LastKV vs Ref diverged: [%s] vs [%s]",
+                      int(kvq), r_vk.c_str(), r_ref.c_str());
+            }
 #endif
         }
 #if defined(__APPLE__)
         std::printf("  PASS Metal-LastKV  | 4L->1L + PartialRoPE + SwiGLU dynq/dyno (F32/F16/BF16) + 2Zone/K8V3 + .kvsnap: Ref==NEON==Metal | Allocs=0\n");
 #else
-        std::printf("  PASS LastKV-Dyn    | 4L->1L + PartialRoPE + SwiGLU dynq/dyno (F32/F16/BF16) + 2Zone/K8V3: Ref==NEON | Allocs=0\n");
+        std::printf("  PASS Vulkan-LastKV | 4L->1L + PartialRoPE + SwiGLU dynq/dyno (F32/F16/BF16) + 2Zone/K8V3 + .kvsnap: Ref==NEON==Vulkan | Allocs=0\n");
 #endif
         ::unlink(snap_p.c_str());
         ::unlink(p.c_str());

@@ -323,8 +323,15 @@ struct GraphLayerState {
     VkDeviceSize ssm_state_range = 0;
     bool q35_merged_qkvz = false;
     bool q35_merged_ba = false;
+    int32_t lkv_consumer_slot = -1;
+    bool lkv_xhdual = false;
+    SlabSlice lkv_adapter_blob {};
+    VkDeviceSize cons_layer_off = 0;
+    VkDeviceSize cons_layer_range = 0;
 
     VkDescriptorSet ds_attn_norm = VK_NULL_HANDLE;
+    VkDescriptorSet ds_lkv_gqa = VK_NULL_HANDLE;
+    VkDescriptorSet ds_lkv_store = VK_NULL_HANDLE;
     VkDescriptorSet ds_wq = VK_NULL_HANDLE;
     VkDescriptorSet ds_wk = VK_NULL_HANDLE;
     VkDescriptorSet ds_wv = VK_NULL_HANDLE;
@@ -417,6 +424,54 @@ struct VitAttnPushHost {
     float    scale;
 };
 
+struct VitSpatialWinPushHost {
+    uint32_t op;
+    uint32_t n_items;
+    uint32_t vh_or_nh;
+    uint32_t pos_w_or_hd;
+    uint32_t scale_or_bits;
+};
+
+struct ArgmaxPushHost {
+    uint32_t stage;
+    uint32_t n_elems;
+    uint32_t n_groups;
+    uint32_t out_slot;
+    float    logit_scale;
+    float    softcap;
+};
+
+struct LastKvStorePushHost {
+    uint32_t batch_m;
+    uint32_t start_pos;
+    uint32_t n_kv_heads;
+    uint32_t head_dim;
+    uint32_t sink_tokens;
+    uint32_t cons_ring_cap;
+    uint32_t pin_stride_cap;
+    uint32_t max_seq_len;
+};
+
+struct LastKvGqaPushHost {
+    uint32_t batch_m;
+    uint32_t start_pos;
+    uint32_t cons_valid_floor;
+    uint32_t cons_max_written_end;
+    uint32_t chunk_size;
+    uint32_t sink_tokens;
+    uint32_t cons_ring_cap;
+    uint32_t cons_pin_stride_cap;
+    uint32_t pinned_len;
+    uint32_t max_seq_len;
+    uint32_t hot_window;
+    uint32_t hot_ring_cap;
+    uint32_t hot_pin_cap;
+    uint32_t hot_valid_floor;
+    uint32_t hot_max_written_end;
+    float    scale;
+};
+static_assert(sizeof(LastKvGqaPushHost) <= kPushConstBytes, "LastKvGqaPushHost exceeds 64B push constant budget");
+
 struct VitBoundWeight {
     VkBuffer     buf       = VK_NULL_HANDLE;
     VkDeviceSize bind_off  = 0;
@@ -457,6 +512,8 @@ struct VitGraphSlot {
     uint64_t                        last_touch       = 0;
     const void*                     first_ln1_ptr    = nullptr;
     const void*                     post_ln_ptr      = nullptr;
+    const void*                     patch_w_ptr      = nullptr;
+    const void*                     proj_w_ptr       = nullptr;
     uint32_t                        n_layers         = 0;
     uint32_t                        vh               = 0;
     uint32_t                        vff              = 0;
@@ -468,15 +525,42 @@ struct VitGraphSlot {
     uint32_t                        cap_n_tok        = 0;
     bool                            has_fused_qkv    = false;
     bool                            has_quant_linear = false;
+    bool                            has_patch        = false;
+    bool                            has_patch_w1     = false;
+    bool                            has_pos_embd     = false;
+    uint32_t                        patch_in_dim     = 0;
+    uint32_t                        patch_reorder    = 1;
+    bool                            has_win_merger   = false;
+    uint32_t                        win_after_layer  = 0;
+    uint32_t                        wm_ds_ffn_dim    = 0;
+    bool                            has_proj         = false;
+    bool                            proj_is_linear   = false;
+    bool                            proj_pre_merged  = false;
+    bool                            proj_gelu_erf    = false;
+    uint32_t                        proj_merge       = 0;
+    uint32_t                        proj_up_dim      = 0;
     std::vector<GpuBuffer>          weight_slabs;
     std::vector<VitLayerGraphState> layers;
+    VitLinearOp                     patch_w {}, patch_w1 {};
+    VkDescriptorSet                 ds_patch_perm    = VK_NULL_HANDLE;
+    VitBoundWeight                  wm_ln1_w {}, wm_ln1_b {}, wm_ds_ln_w {}, wm_ds_ln_b {};
+    VitLinearOp                     wm_wq {}, wm_wk {}, wm_wv {}, wm_wo {}, wm_ds_up {}, wm_ds_down {};
+    VkDescriptorSet                 ds_win_perm      = VK_NULL_HANDLE;
+    VkDescriptorSet                 ds_win_ln1       = VK_NULL_HANDLE;
+    VkDescriptorSet                 ds_win_attn      = VK_NULL_HANDLE;
+    VkDescriptorSet                 ds_win_mean      = VK_NULL_HANDLE;
+    VkDescriptorSet                 ds_win_dsln      = VK_NULL_HANDLE;
     VitBoundWeight                  post_ln_w {}, post_ln_b {};
     VkDescriptorSet                 ds_post_ln       = VK_NULL_HANDLE;
+    VitBoundWeight                  proj_ln_w {}, proj_ln_b {};
+    VitLinearOp                     proj_lin {}, proj_up {}, proj_down {};
+    VkDescriptorSet                 ds_proj_perm     = VK_NULL_HANDLE;
+    VkDescriptorSet                 ds_proj_ln       = VK_NULL_HANDLE;
     VkDescriptorPool                desc_pool        = VK_NULL_HANDLE;
     GpuBuffer                       act_buf {};
     VkDeviceSize                    off_x = 0, off_norm = 0, off_q = 0, off_k = 0, off_v = 0;
-    VkDeviceSize                    off_work = 0, off_tmp = 0, off_ds = 0;
-    VkDeviceSize                    tok_bytes = 0, work_bytes = 0, tmp_bytes = 0, ds_one_bytes = 0;
+    VkDeviceSize                    off_work = 0, off_tmp = 0, off_ds = 0, off_proj = 0;
+    VkDeviceSize                    tok_bytes = 0, work_bytes = 0, tmp_bytes = 0, ds_one_bytes = 0, proj_bytes = 0;
 };
 
 } // namespace

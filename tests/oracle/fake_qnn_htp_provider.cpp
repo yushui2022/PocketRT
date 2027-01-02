@@ -68,6 +68,13 @@ struct FakeMatMulGraph {
     uint32_t        num_mm    = 0;
     FakeDequantNode dq[2]     {};
     FakeMmNode      mm[2]     {};
+
+    void reset() noexcept {
+        used      = false;
+        finalized = false;
+        num_dq    = 0;
+        num_mm    = 0;
+    }
 };
 
 constexpr uint32_t kMaxRpcBlocks = 128u;
@@ -177,7 +184,7 @@ FAKE_QNN_EXPORT Qnn_ErrorHandle_t QnnBackend_create(Qnn_LogHandle_t, const void*
     *out = reinterpret_cast<Qnn_BackendHandle_t>(0xB001ULL);
     g_dcvs_burst_votes = 0;
     g_memhandle_execs  = 0;
-    for (auto& g : g_graphs) g = FakeMatMulGraph{};
+    for (auto& g : g_graphs) g.reset();
     for (auto& m : g_mem)    m = FakeMemReg{};
     return QNN_SUCCESS;
 }
@@ -205,7 +212,7 @@ FAKE_QNN_EXPORT Qnn_ErrorHandle_t QnnContext_create(Qnn_BackendHandle_t, Qnn_Dev
 }
 
 FAKE_QNN_EXPORT Qnn_ErrorHandle_t QnnContext_free(Qnn_ContextHandle_t, Qnn_ProfileHandle_t) {
-    for (auto& g : g_graphs) g = FakeMatMulGraph{};
+    for (auto& g : g_graphs) g.reset();
     return QNN_SUCCESS;
 }
 
@@ -259,7 +266,7 @@ FAKE_QNN_EXPORT Qnn_ErrorHandle_t QnnGraph_create(Qnn_ContextHandle_t, const cha
     if (!out) return 1;
     for (uint32_t i = 0; i < kMaxGraphs; ++i) {
         if (!g_graphs[i].used) {
-            g_graphs[i] = FakeMatMulGraph{};
+            g_graphs[i].reset();
             g_graphs[i].used = true;
             *out = reinterpret_cast<Qnn_GraphHandle_t>(&g_graphs[i]);
             return QNN_SUCCESS;

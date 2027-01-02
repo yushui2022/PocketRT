@@ -79,6 +79,10 @@ SHADERS=(
   f16_bf16_gemm:vulkan1.0
   vit_qkv_split_rope2d:vulkan1.0
   vit_bidir_attn:vulkan1.0
+  vit_spatial_win:vulkan1.0
+  argmax_f32:vulkan1.0
+  lastkv_consumer_store:vulkan1.0
+  lastkv_consumer_gqa:vulkan1.0
 )
 
 {

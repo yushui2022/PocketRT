@@ -1032,6 +1032,516 @@ inline float unpack_q8_0_row_to_w8a8(
     return amax;
 }
 
+#if defined(__aarch64__) || defined(_M_ARM64)
+inline void neon_store_u8x16_affine_fp16(
+    uint8x16_t uq,
+    float dl,
+    float neg_ml,
+    uint16_t* __restrict dst16
+) noexcept {
+    const float32x4_t vdl  = vdupq_n_f32(dl);
+    const float32x4_t vnml = vdupq_n_f32(neg_ml);
+    const uint16x8_t lo16  = vmovl_u8(vget_low_u8(uq));
+    const uint16x8_t hi16  = vmovl_u8(vget_high_u8(uq));
+    const float16x4_t h0 = vcvt_f16_f32(vfmaq_f32(vnml, vcvtq_f32_u32(vmovl_u16(vget_low_u16(lo16))),  vdl));
+    const float16x4_t h1 = vcvt_f16_f32(vfmaq_f32(vnml, vcvtq_f32_u32(vmovl_u16(vget_high_u16(lo16))), vdl));
+    const float16x4_t h2 = vcvt_f16_f32(vfmaq_f32(vnml, vcvtq_f32_u32(vmovl_u16(vget_low_u16(hi16))),  vdl));
+    const float16x4_t h3 = vcvt_f16_f32(vfmaq_f32(vnml, vcvtq_f32_u32(vmovl_u16(vget_high_u16(hi16))), vdl));
+    vst1q_u16(dst16,      vreinterpretq_u16_f16(vcombine_f16(h0, h1)));
+    vst1q_u16(dst16 + 8u, vreinterpretq_u16_f16(vcombine_f16(h2, h3)));
+}
+
+inline float neon_amax_u8x16_affine(uint8x16_t uq, float dl, float neg_ml) noexcept {
+    const float v0 = std::fabs(dl * static_cast<float>(vminvq_u8(uq)) + neg_ml);
+    const float v1 = std::fabs(dl * static_cast<float>(vmaxvq_u8(uq)) + neg_ml);
+    return std::max(v0, v1);
+}
+
+inline void neon_store_u8x16_affine_s8(
+    uint8x16_t uq,
+    float dl,
+    float neg_ml,
+    float32x4_t vinv,
+    int8_t* __restrict dst8
+) noexcept {
+    const float32x4_t vdl  = vdupq_n_f32(dl);
+    const float32x4_t vnml = vdupq_n_f32(neg_ml);
+    const uint16x8_t lo16  = vmovl_u8(vget_low_u8(uq));
+    const uint16x8_t hi16  = vmovl_u8(vget_high_u8(uq));
+    const int32x4_t q0 = vcvtnq_s32_f32(vmulq_f32(vfmaq_f32(vnml, vcvtq_f32_u32(vmovl_u16(vget_low_u16(lo16))),  vdl), vinv));
+    const int32x4_t q1 = vcvtnq_s32_f32(vmulq_f32(vfmaq_f32(vnml, vcvtq_f32_u32(vmovl_u16(vget_high_u16(lo16))), vdl), vinv));
+    const int32x4_t q2 = vcvtnq_s32_f32(vmulq_f32(vfmaq_f32(vnml, vcvtq_f32_u32(vmovl_u16(vget_low_u16(hi16))),  vdl), vinv));
+    const int32x4_t q3 = vcvtnq_s32_f32(vmulq_f32(vfmaq_f32(vnml, vcvtq_f32_u32(vmovl_u16(vget_high_u16(hi16))), vdl), vinv));
+    const int8x16_t b = vmaxq_s8(
+        vcombine_s8(vqmovn_s16(vcombine_s16(vqmovn_s32(q0), vqmovn_s32(q1))),
+                    vqmovn_s16(vcombine_s16(vqmovn_s32(q2), vqmovn_s32(q3)))),
+        vdupq_n_s8(-127));
+    vst1q_s8(dst8, b);
+}
+#endif
+
+// Single-pass register-resident K-Quant (`Q4_K`, `Q6_K`, `Q2_K`, `Q3_K`) -> `rpcmem` `FP16` & `W8A8/W8A16` unpackers
+inline void unpack_q4_k_row_to_fp16(
+    const pocketrt::BlockQ4_K* __restrict blks,
+    uint16_t* __restrict dst,
+    uint32_t in_dim
+) noexcept {
+    const uint32_t nb = in_dim / pocketrt::QK_K;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    const uint8x16_t v0f = vdupq_n_u8(0x0Fu);
+    for (uint32_t b = 0; b < nb; ++b) {
+        const float d    = fp16_to_fp32(blks[b].d);
+        const float dmin = fp16_to_fp32(blks[b].dmin);
+        const uint8_t* q = blks[b].qs;
+        uint16_t* y      = dst + static_cast<size_t>(b) * pocketrt::QK_K;
+        for (int grp = 0; grp < 4; ++grp) {
+            uint8_t sc0, m0, sc1, m1;
+            pocketrt::unpack_q4_k_scale_min(grp * 2 + 0, blks[b].scales, sc0, m0);
+            pocketrt::unpack_q4_k_scale_min(grp * 2 + 1, blks[b].scales, sc1, m1);
+            const float d1 = d * sc0, nm1 = -dmin * m0;
+            const float d2 = d * sc1, nm2 = -dmin * m1;
+            const uint8x16_t r0 = vld1q_u8(q + grp * 32 + 0);
+            const uint8x16_t r1 = vld1q_u8(q + grp * 32 + 16);
+            neon_store_u8x16_affine_fp16(vandq_u8(r0, v0f), d1, nm1, y + grp * 64 + 0);
+            neon_store_u8x16_affine_fp16(vandq_u8(r1, v0f), d1, nm1, y + grp * 64 + 16);
+            neon_store_u8x16_affine_fp16(vshrq_n_u8(r0, 4), d2, nm2, y + grp * 64 + 32);
+            neon_store_u8x16_affine_fp16(vshrq_n_u8(r1, 4), d2, nm2, y + grp * 64 + 48);
+        }
+    }
+#else
+    for (uint32_t b = 0; b < nb; ++b) {
+        float tmp[pocketrt::QK_K];
+        pocketrt::dequantize_row_q4_K(blks + b, tmp, pocketrt::QK_K);
+        convert_f32_row_to_fp16(tmp, dst + static_cast<size_t>(b) * pocketrt::QK_K, pocketrt::QK_K);
+    }
+#endif
+}
+
+inline float unpack_q4_k_row_to_w8a8(
+    const pocketrt::BlockQ4_K* __restrict blks,
+    int8_t* __restrict dst,
+    uint32_t in_dim
+) noexcept {
+    const uint32_t nb = in_dim / pocketrt::QK_K;
+    float amax = 0.0f;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    const uint8x16_t v0f = vdupq_n_u8(0x0Fu);
+    for (uint32_t b = 0; b < nb; ++b) {
+        const float d    = fp16_to_fp32(blks[b].d);
+        const float dmin = fp16_to_fp32(blks[b].dmin);
+        const uint8_t* q = blks[b].qs;
+        for (int grp = 0; grp < 4; ++grp) {
+            uint8_t sc0, m0, sc1, m1;
+            pocketrt::unpack_q4_k_scale_min(grp * 2 + 0, blks[b].scales, sc0, m0);
+            pocketrt::unpack_q4_k_scale_min(grp * 2 + 1, blks[b].scales, sc1, m1);
+            const float d1 = d * sc0, nm1 = -dmin * m0;
+            const float d2 = d * sc1, nm2 = -dmin * m1;
+            const uint8x16_t r0 = vld1q_u8(q + grp * 32 + 0);
+            const uint8x16_t r1 = vld1q_u8(q + grp * 32 + 16);
+            amax = std::max(amax, neon_amax_u8x16_affine(vandq_u8(r0, v0f), d1, nm1));
+            amax = std::max(amax, neon_amax_u8x16_affine(vandq_u8(r1, v0f), d1, nm1));
+            amax = std::max(amax, neon_amax_u8x16_affine(vshrq_n_u8(r0, 4), d2, nm2));
+            amax = std::max(amax, neon_amax_u8x16_affine(vshrq_n_u8(r1, 4), d2, nm2));
+        }
+    }
+    if (amax == 0.0f) { std::memset(dst, 0, in_dim); return 0.0f; }
+    const float32x4_t vinv = vdupq_n_f32(127.0f / amax);
+    for (uint32_t b = 0; b < nb; ++b) {
+        const float d    = fp16_to_fp32(blks[b].d);
+        const float dmin = fp16_to_fp32(blks[b].dmin);
+        const uint8_t* q = blks[b].qs;
+        int8_t* y        = dst + static_cast<size_t>(b) * pocketrt::QK_K;
+        for (int grp = 0; grp < 4; ++grp) {
+            uint8_t sc0, m0, sc1, m1;
+            pocketrt::unpack_q4_k_scale_min(grp * 2 + 0, blks[b].scales, sc0, m0);
+            pocketrt::unpack_q4_k_scale_min(grp * 2 + 1, blks[b].scales, sc1, m1);
+            const float d1 = d * sc0, nm1 = -dmin * m0;
+            const float d2 = d * sc1, nm2 = -dmin * m1;
+            const uint8x16_t r0 = vld1q_u8(q + grp * 32 + 0);
+            const uint8x16_t r1 = vld1q_u8(q + grp * 32 + 16);
+            neon_store_u8x16_affine_s8(vandq_u8(r0, v0f), d1, nm1, vinv, y + grp * 64 + 0);
+            neon_store_u8x16_affine_s8(vandq_u8(r1, v0f), d1, nm1, vinv, y + grp * 64 + 16);
+            neon_store_u8x16_affine_s8(vshrq_n_u8(r0, 4), d2, nm2, vinv, y + grp * 64 + 32);
+            neon_store_u8x16_affine_s8(vshrq_n_u8(r1, 4), d2, nm2, vinv, y + grp * 64 + 48);
+        }
+    }
+#else
+    for (uint32_t b = 0; b < nb; ++b) {
+        float tmp[pocketrt::QK_K];
+        pocketrt::dequantize_row_q4_K(blks + b, tmp, pocketrt::QK_K);
+        for (uint32_t j = 0; j < pocketrt::QK_K; ++j) amax = std::max(amax, std::fabs(tmp[j]));
+    }
+    if (amax == 0.0f) { std::memset(dst, 0, in_dim); return 0.0f; }
+    const float inv = 127.0f / amax;
+    for (uint32_t b = 0; b < nb; ++b) {
+        float tmp[pocketrt::QK_K];
+        pocketrt::dequantize_row_q4_K(blks + b, tmp, pocketrt::QK_K);
+        int8_t* y = dst + static_cast<size_t>(b) * pocketrt::QK_K;
+        for (uint32_t j = 0; j < pocketrt::QK_K; ++j) {
+            y[j] = static_cast<int8_t>(std::clamp(static_cast<int>(std::round(tmp[j] * inv)), -127, 127));
+        }
+    }
+#endif
+    return amax;
+}
+
+inline void unpack_q6_k_row_to_fp16(
+    const pocketrt::BlockQ6_K* __restrict blks,
+    uint16_t* __restrict dst,
+    uint32_t in_dim
+) noexcept {
+    const uint32_t nb = in_dim / pocketrt::QK_K;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    const uint8x16_t v0f = vdupq_n_u8(0x0Fu);
+    const uint8x16_t v30 = vdupq_n_u8(0x30u);
+    for (uint32_t b = 0; b < nb; ++b) {
+        const float d = fp16_to_fp32(blks[b].d);
+        for (int hf = 0; hf < 2; ++hf) {
+            const uint8_t* ql = blks[b].ql + hf * 64;
+            const uint8_t* qh = blks[b].qh + hf * 32;
+            const int8_t*  sc = blks[b].scales + hf * 8;
+            uint16_t* y = dst + static_cast<size_t>(b) * pocketrt::QK_K + hf * 128;
+
+            const uint8x16_t ql0 = vld1q_u8(ql + 0),  ql1 = vld1q_u8(ql + 16);
+            const uint8x16_t ql2 = vld1q_u8(ql + 32), ql3 = vld1q_u8(ql + 48);
+            const uint8x16_t qh0 = vld1q_u8(qh + 0),  qh1 = vld1q_u8(qh + 16);
+
+            const uint8x16_t u0 = vorrq_u8(vandq_u8(ql0, v0f), vandq_u8(vshlq_n_u8(qh0, 4), v30));
+            const uint8x16_t u1 = vorrq_u8(vandq_u8(ql1, v0f), vandq_u8(vshlq_n_u8(qh1, 4), v30));
+            const uint8x16_t u2 = vorrq_u8(vandq_u8(ql2, v0f), vandq_u8(vshlq_n_u8(qh0, 2), v30));
+            const uint8x16_t u3 = vorrq_u8(vandq_u8(ql3, v0f), vandq_u8(vshlq_n_u8(qh1, 2), v30));
+            const uint8x16_t u4 = vorrq_u8(vshrq_n_u8(ql0, 4), vandq_u8(qh0, v30));
+            const uint8x16_t u5 = vorrq_u8(vshrq_n_u8(ql1, 4), vandq_u8(qh1, v30));
+            const uint8x16_t u6 = vorrq_u8(vshrq_n_u8(ql2, 4), vandq_u8(vshrq_n_u8(qh0, 2), v30));
+            const uint8x16_t u7 = vorrq_u8(vshrq_n_u8(ql3, 4), vandq_u8(vshrq_n_u8(qh1, 2), v30));
+
+            const uint8x16_t us[8] = { u0, u1, u2, u3, u4, u5, u6, u7 };
+            for (int k = 0; k < 8; ++k) {
+                const float dl = d * static_cast<float>(sc[k]);
+                neon_store_u8x16_affine_fp16(us[k], dl, -32.0f * dl, y + k * 16);
+            }
+        }
+    }
+#else
+    for (uint32_t b = 0; b < nb; ++b) {
+        float tmp[pocketrt::QK_K];
+        pocketrt::dequantize_row_q6_K(blks + b, tmp, pocketrt::QK_K);
+        convert_f32_row_to_fp16(tmp, dst + static_cast<size_t>(b) * pocketrt::QK_K, pocketrt::QK_K);
+    }
+#endif
+}
+
+inline float unpack_q6_k_row_to_w8a8(
+    const pocketrt::BlockQ6_K* __restrict blks,
+    int8_t* __restrict dst,
+    uint32_t in_dim
+) noexcept {
+    const uint32_t nb = in_dim / pocketrt::QK_K;
+    float amax = 0.0f;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    const uint8x16_t v0f = vdupq_n_u8(0x0Fu);
+    const uint8x16_t v30 = vdupq_n_u8(0x30u);
+    for (uint32_t b = 0; b < nb; ++b) {
+        const float d = fp16_to_fp32(blks[b].d);
+        for (int hf = 0; hf < 2; ++hf) {
+            const uint8_t* ql = blks[b].ql + hf * 64;
+            const uint8_t* qh = blks[b].qh + hf * 32;
+            const int8_t*  sc = blks[b].scales + hf * 8;
+            const uint8x16_t ql0 = vld1q_u8(ql + 0),  ql1 = vld1q_u8(ql + 16);
+            const uint8x16_t ql2 = vld1q_u8(ql + 32), ql3 = vld1q_u8(ql + 48);
+            const uint8x16_t qh0 = vld1q_u8(qh + 0),  qh1 = vld1q_u8(qh + 16);
+            const uint8x16_t us[8] = {
+                vorrq_u8(vandq_u8(ql0, v0f), vandq_u8(vshlq_n_u8(qh0, 4), v30)),
+                vorrq_u8(vandq_u8(ql1, v0f), vandq_u8(vshlq_n_u8(qh1, 4), v30)),
+                vorrq_u8(vandq_u8(ql2, v0f), vandq_u8(vshlq_n_u8(qh0, 2), v30)),
+                vorrq_u8(vandq_u8(ql3, v0f), vandq_u8(vshlq_n_u8(qh1, 2), v30)),
+                vorrq_u8(vshrq_n_u8(ql0, 4), vandq_u8(qh0, v30)),
+                vorrq_u8(vshrq_n_u8(ql1, 4), vandq_u8(qh1, v30)),
+                vorrq_u8(vshrq_n_u8(ql2, 4), vandq_u8(vshrq_n_u8(qh0, 2), v30)),
+                vorrq_u8(vshrq_n_u8(ql3, 4), vandq_u8(vshrq_n_u8(qh1, 2), v30))
+            };
+            for (int k = 0; k < 8; ++k) {
+                const float dl = d * static_cast<float>(sc[k]);
+                amax = std::max(amax, neon_amax_u8x16_affine(us[k], dl, -32.0f * dl));
+            }
+        }
+    }
+    if (amax == 0.0f) { std::memset(dst, 0, in_dim); return 0.0f; }
+    const float32x4_t vinv = vdupq_n_f32(127.0f / amax);
+    for (uint32_t b = 0; b < nb; ++b) {
+        const float d = fp16_to_fp32(blks[b].d);
+        for (int hf = 0; hf < 2; ++hf) {
+            const uint8_t* ql = blks[b].ql + hf * 64;
+            const uint8_t* qh = blks[b].qh + hf * 32;
+            const int8_t*  sc = blks[b].scales + hf * 8;
+            int8_t* y = dst + static_cast<size_t>(b) * pocketrt::QK_K + hf * 128;
+            const uint8x16_t ql0 = vld1q_u8(ql + 0),  ql1 = vld1q_u8(ql + 16);
+            const uint8x16_t ql2 = vld1q_u8(ql + 32), ql3 = vld1q_u8(ql + 48);
+            const uint8x16_t qh0 = vld1q_u8(qh + 0),  qh1 = vld1q_u8(qh + 16);
+            const uint8x16_t us[8] = {
+                vorrq_u8(vandq_u8(ql0, v0f), vandq_u8(vshlq_n_u8(qh0, 4), v30)),
+                vorrq_u8(vandq_u8(ql1, v0f), vandq_u8(vshlq_n_u8(qh1, 4), v30)),
+                vorrq_u8(vandq_u8(ql2, v0f), vandq_u8(vshlq_n_u8(qh0, 2), v30)),
+                vorrq_u8(vandq_u8(ql3, v0f), vandq_u8(vshlq_n_u8(qh1, 2), v30)),
+                vorrq_u8(vshrq_n_u8(ql0, 4), vandq_u8(qh0, v30)),
+                vorrq_u8(vshrq_n_u8(ql1, 4), vandq_u8(qh1, v30)),
+                vorrq_u8(vshrq_n_u8(ql2, 4), vandq_u8(vshrq_n_u8(qh0, 2), v30)),
+                vorrq_u8(vshrq_n_u8(ql3, 4), vandq_u8(vshrq_n_u8(qh1, 2), v30))
+            };
+            for (int k = 0; k < 8; ++k) {
+                const float dl = d * static_cast<float>(sc[k]);
+                neon_store_u8x16_affine_s8(us[k], dl, -32.0f * dl, vinv, y + k * 16);
+            }
+        }
+    }
+#else
+    for (uint32_t b = 0; b < nb; ++b) {
+        float tmp[pocketrt::QK_K];
+        pocketrt::dequantize_row_q6_K(blks + b, tmp, pocketrt::QK_K);
+        for (uint32_t j = 0; j < pocketrt::QK_K; ++j) amax = std::max(amax, std::fabs(tmp[j]));
+    }
+    if (amax == 0.0f) { std::memset(dst, 0, in_dim); return 0.0f; }
+    const float inv = 127.0f / amax;
+    for (uint32_t b = 0; b < nb; ++b) {
+        float tmp[pocketrt::QK_K];
+        pocketrt::dequantize_row_q6_K(blks + b, tmp, pocketrt::QK_K);
+        int8_t* y = dst + static_cast<size_t>(b) * pocketrt::QK_K;
+        for (uint32_t j = 0; j < pocketrt::QK_K; ++j) {
+            y[j] = static_cast<int8_t>(std::clamp(static_cast<int>(std::round(tmp[j] * inv)), -127, 127));
+        }
+    }
+#endif
+    return amax;
+}
+
+inline void unpack_q2_k_row_to_fp16(
+    const pocketrt::BlockQ2_K* __restrict blks,
+    uint16_t* __restrict dst,
+    uint32_t in_dim
+) noexcept {
+    const uint32_t nb = in_dim / pocketrt::QK_K;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    const uint8x16_t v03 = vdupq_n_u8(0x03u);
+    for (uint32_t b = 0; b < nb; ++b) {
+        const float d    = fp16_to_fp32(blks[b].d);
+        const float dmin = fp16_to_fp32(blks[b].dmin);
+        uint16_t* y      = dst + static_cast<size_t>(b) * pocketrt::QK_K;
+        for (int hf = 0; hf < 2; ++hf) {
+            const uint8x16_t q0 = vld1q_u8(blks[b].qs + hf * 32 + 0);
+            const uint8x16_t q1 = vld1q_u8(blks[b].qs + hf * 32 + 16);
+            const uint8x16_t u[8] = {
+                vandq_u8(q0, v03), vandq_u8(q1, v03),
+                vandq_u8(vshrq_n_u8(q0, 2), v03), vandq_u8(vshrq_n_u8(q1, 2), v03),
+                vandq_u8(vshrq_n_u8(q0, 4), v03), vandq_u8(vshrq_n_u8(q1, 4), v03),
+                vshrq_n_u8(q0, 6),                vshrq_n_u8(q1, 6)
+            };
+            for (int k = 0; k < 8; ++k) {
+                const uint8_t sc = blks[b].scales[hf * 8 + k];
+                neon_store_u8x16_affine_fp16(u[k], d * static_cast<float>(sc & 0x0Fu),
+                                             -dmin * static_cast<float>(sc >> 4), y + hf * 128 + k * 16);
+            }
+        }
+    }
+#else
+    for (uint32_t b = 0; b < nb; ++b) {
+        float tmp[pocketrt::QK_K];
+        pocketrt::dequantize_row_q2_K(blks + b, tmp, pocketrt::QK_K);
+        convert_f32_row_to_fp16(tmp, dst + static_cast<size_t>(b) * pocketrt::QK_K, pocketrt::QK_K);
+    }
+#endif
+}
+
+inline float unpack_q2_k_row_to_w8a8(
+    const pocketrt::BlockQ2_K* __restrict blks,
+    int8_t* __restrict dst,
+    uint32_t in_dim
+) noexcept {
+    const uint32_t nb = in_dim / pocketrt::QK_K;
+    float amax = 0.0f;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    const uint8x16_t v03 = vdupq_n_u8(0x03u);
+    for (uint32_t b = 0; b < nb; ++b) {
+        const float d    = fp16_to_fp32(blks[b].d);
+        const float dmin = fp16_to_fp32(blks[b].dmin);
+        for (int hf = 0; hf < 2; ++hf) {
+            const uint8x16_t q0 = vld1q_u8(blks[b].qs + hf * 32 + 0);
+            const uint8x16_t q1 = vld1q_u8(blks[b].qs + hf * 32 + 16);
+            const uint8x16_t u[8] = {
+                vandq_u8(q0, v03), vandq_u8(q1, v03),
+                vandq_u8(vshrq_n_u8(q0, 2), v03), vandq_u8(vshrq_n_u8(q1, 2), v03),
+                vandq_u8(vshrq_n_u8(q0, 4), v03), vandq_u8(vshrq_n_u8(q1, 4), v03),
+                vshrq_n_u8(q0, 6),                vshrq_n_u8(q1, 6)
+            };
+            for (int k = 0; k < 8; ++k) {
+                const uint8_t sc = blks[b].scales[hf * 8 + k];
+                amax = std::max(amax, neon_amax_u8x16_affine(u[k], d * static_cast<float>(sc & 0x0Fu),
+                                                             -dmin * static_cast<float>(sc >> 4)));
+            }
+        }
+    }
+    if (amax == 0.0f) { std::memset(dst, 0, in_dim); return 0.0f; }
+    const float32x4_t vinv = vdupq_n_f32(127.0f / amax);
+    for (uint32_t b = 0; b < nb; ++b) {
+        const float d    = fp16_to_fp32(blks[b].d);
+        const float dmin = fp16_to_fp32(blks[b].dmin);
+        int8_t* y        = dst + static_cast<size_t>(b) * pocketrt::QK_K;
+        for (int hf = 0; hf < 2; ++hf) {
+            const uint8x16_t q0 = vld1q_u8(blks[b].qs + hf * 32 + 0);
+            const uint8x16_t q1 = vld1q_u8(blks[b].qs + hf * 32 + 16);
+            const uint8x16_t u[8] = {
+                vandq_u8(q0, v03), vandq_u8(q1, v03),
+                vandq_u8(vshrq_n_u8(q0, 2), v03), vandq_u8(vshrq_n_u8(q1, 2), v03),
+                vandq_u8(vshrq_n_u8(q0, 4), v03), vandq_u8(vshrq_n_u8(q1, 4), v03),
+                vshrq_n_u8(q0, 6),                vshrq_n_u8(q1, 6)
+            };
+            for (int k = 0; k < 8; ++k) {
+                const uint8_t sc = blks[b].scales[hf * 8 + k];
+                neon_store_u8x16_affine_s8(u[k], d * static_cast<float>(sc & 0x0Fu),
+                                           -dmin * static_cast<float>(sc >> 4), vinv, y + hf * 128 + k * 16);
+            }
+        }
+    }
+#else
+    for (uint32_t b = 0; b < nb; ++b) {
+        float tmp[pocketrt::QK_K];
+        pocketrt::dequantize_row_q2_K(blks + b, tmp, pocketrt::QK_K);
+        for (uint32_t j = 0; j < pocketrt::QK_K; ++j) amax = std::max(amax, std::fabs(tmp[j]));
+    }
+    if (amax == 0.0f) { std::memset(dst, 0, in_dim); return 0.0f; }
+    const float inv = 127.0f / amax;
+    for (uint32_t b = 0; b < nb; ++b) {
+        float tmp[pocketrt::QK_K];
+        pocketrt::dequantize_row_q2_K(blks + b, tmp, pocketrt::QK_K);
+        int8_t* y = dst + static_cast<size_t>(b) * pocketrt::QK_K;
+        for (uint32_t j = 0; j < pocketrt::QK_K; ++j) {
+            y[j] = static_cast<int8_t>(std::clamp(static_cast<int>(std::round(tmp[j] * inv)), -127, 127));
+        }
+    }
+#endif
+    return amax;
+}
+
+inline void unpack_q3_k_row_to_fp16(
+    const pocketrt::BlockQ3_K* __restrict blks,
+    uint16_t* __restrict dst,
+    uint32_t in_dim
+) noexcept {
+    const uint32_t nb = in_dim / pocketrt::QK_K;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    const uint8x16_t v03 = vdupq_n_u8(0x03u);
+    const uint8x16_t v04 = vdupq_n_u8(0x04u);
+    for (uint32_t b = 0; b < nb; ++b) {
+        const float d = fp16_to_fp32(blks[b].d);
+        int8_t sc[16];
+        pocketrt::unpack_q3_k_scales(blks[b].scales, sc);
+        const uint8x16_t hm0 = vld1q_u8(blks[b].hmask + 0);
+        const uint8x16_t hm1 = vld1q_u8(blks[b].hmask + 16);
+        uint16_t* y = dst + static_cast<size_t>(b) * pocketrt::QK_K;
+        for (int hf = 0; hf < 2; ++hf) {
+            const uint8x16_t q0 = vld1q_u8(blks[b].qs + hf * 32 + 0);
+            const uint8x16_t q1 = vld1q_u8(blks[b].qs + hf * 32 + 16);
+            const uint8x16_t lo[8] = {
+                vandq_u8(q0, v03), vandq_u8(q1, v03),
+                vandq_u8(vshrq_n_u8(q0, 2), v03), vandq_u8(vshrq_n_u8(q1, 2), v03),
+                vandq_u8(vshrq_n_u8(q0, 4), v03), vandq_u8(vshrq_n_u8(q1, 4), v03),
+                vshrq_n_u8(q0, 6),                vshrq_n_u8(q1, 6)
+            };
+            for (int k = 0; k < 8; ++k) {
+                const uint8x16_t vm = vdupq_n_u8(static_cast<uint8_t>(1u << (hf * 4 + (k >> 1))));
+                const uint8x16_t hbit = vandq_u8(vtstq_u8((k & 1) ? hm1 : hm0, vm), v04);
+                const float dl = d * static_cast<float>(sc[hf * 8 + k]);
+                neon_store_u8x16_affine_fp16(vorrq_u8(lo[k], hbit), dl, -4.0f * dl, y + hf * 128 + k * 16);
+            }
+        }
+    }
+#else
+    for (uint32_t b = 0; b < nb; ++b) {
+        float tmp[pocketrt::QK_K];
+        pocketrt::dequantize_row_q3_K(blks + b, tmp, pocketrt::QK_K);
+        convert_f32_row_to_fp16(tmp, dst + static_cast<size_t>(b) * pocketrt::QK_K, pocketrt::QK_K);
+    }
+#endif
+}
+
+inline float unpack_q3_k_row_to_w8a8(
+    const pocketrt::BlockQ3_K* __restrict blks,
+    int8_t* __restrict dst,
+    uint32_t in_dim
+) noexcept {
+    const uint32_t nb = in_dim / pocketrt::QK_K;
+    float amax = 0.0f;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    const uint8x16_t v03 = vdupq_n_u8(0x03u);
+    const uint8x16_t v04 = vdupq_n_u8(0x04u);
+    for (uint32_t b = 0; b < nb; ++b) {
+        const float d = fp16_to_fp32(blks[b].d);
+        int8_t sc[16];
+        pocketrt::unpack_q3_k_scales(blks[b].scales, sc);
+        const uint8x16_t hm0 = vld1q_u8(blks[b].hmask + 0);
+        const uint8x16_t hm1 = vld1q_u8(blks[b].hmask + 16);
+        for (int hf = 0; hf < 2; ++hf) {
+            const uint8x16_t q0 = vld1q_u8(blks[b].qs + hf * 32 + 0);
+            const uint8x16_t q1 = vld1q_u8(blks[b].qs + hf * 32 + 16);
+            const uint8x16_t lo[8] = {
+                vandq_u8(q0, v03), vandq_u8(q1, v03),
+                vandq_u8(vshrq_n_u8(q0, 2), v03), vandq_u8(vshrq_n_u8(q1, 2), v03),
+                vandq_u8(vshrq_n_u8(q0, 4), v03), vandq_u8(vshrq_n_u8(q1, 4), v03),
+                vshrq_n_u8(q0, 6),                vshrq_n_u8(q1, 6)
+            };
+            for (int k = 0; k < 8; ++k) {
+                const uint8x16_t vm = vdupq_n_u8(static_cast<uint8_t>(1u << (hf * 4 + (k >> 1))));
+                const uint8x16_t hbit = vandq_u8(vtstq_u8((k & 1) ? hm1 : hm0, vm), v04);
+                const float dl = d * static_cast<float>(sc[hf * 8 + k]);
+                amax = std::max(amax, neon_amax_u8x16_affine(vorrq_u8(lo[k], hbit), dl, -4.0f * dl));
+            }
+        }
+    }
+    if (amax == 0.0f) { std::memset(dst, 0, in_dim); return 0.0f; }
+    const float32x4_t vinv = vdupq_n_f32(127.0f / amax);
+    for (uint32_t b = 0; b < nb; ++b) {
+        const float d = fp16_to_fp32(blks[b].d);
+        int8_t sc[16];
+        pocketrt::unpack_q3_k_scales(blks[b].scales, sc);
+        const uint8x16_t hm0 = vld1q_u8(blks[b].hmask + 0);
+        const uint8x16_t hm1 = vld1q_u8(blks[b].hmask + 16);
+        int8_t* y = dst + static_cast<size_t>(b) * pocketrt::QK_K;
+        for (int hf = 0; hf < 2; ++hf) {
+            const uint8x16_t q0 = vld1q_u8(blks[b].qs + hf * 32 + 0);
+            const uint8x16_t q1 = vld1q_u8(blks[b].qs + hf * 32 + 16);
+            const uint8x16_t lo[8] = {
+                vandq_u8(q0, v03), vandq_u8(q1, v03),
+                vandq_u8(vshrq_n_u8(q0, 2), v03), vandq_u8(vshrq_n_u8(q1, 2), v03),
+                vandq_u8(vshrq_n_u8(q0, 4), v03), vandq_u8(vshrq_n_u8(q1, 4), v03),
+                vshrq_n_u8(q0, 6),                vshrq_n_u8(q1, 6)
+            };
+            for (int k = 0; k < 8; ++k) {
+                const uint8x16_t vm = vdupq_n_u8(static_cast<uint8_t>(1u << (hf * 4 + (k >> 1))));
+                const uint8x16_t hbit = vandq_u8(vtstq_u8((k & 1) ? hm1 : hm0, vm), v04);
+                const float dl = d * static_cast<float>(sc[hf * 8 + k]);
+                neon_store_u8x16_affine_s8(vorrq_u8(lo[k], hbit), dl, -4.0f * dl, vinv, y + hf * 128 + k * 16);
+            }
+        }
+    }
+#else
+    for (uint32_t b = 0; b < nb; ++b) {
+        float tmp[pocketrt::QK_K];
+        pocketrt::dequantize_row_q3_K(blks + b, tmp, pocketrt::QK_K);
+        for (uint32_t j = 0; j < pocketrt::QK_K; ++j) amax = std::max(amax, std::fabs(tmp[j]));
+    }
+    if (amax == 0.0f) { std::memset(dst, 0, in_dim); return 0.0f; }
+    const float inv = 127.0f / amax;
+    for (uint32_t b = 0; b < nb; ++b) {
+        float tmp[pocketrt::QK_K];
+        pocketrt::dequantize_row_q3_K(blks + b, tmp, pocketrt::QK_K);
+        int8_t* y = dst + static_cast<size_t>(b) * pocketrt::QK_K;
+        for (uint32_t j = 0; j < pocketrt::QK_K; ++j) {
+            y[j] = static_cast<int8_t>(std::clamp(static_cast<int>(std::round(tmp[j] * inv)), -127, 127));
+        }
+    }
+#endif
+    return amax;
+}
+
 struct RpcDmaBuffer {
     void*    ptr        = nullptr;
     size_t   bytes      = 0;
@@ -1944,6 +2454,30 @@ private:
                     unpack_q8_0_row_to_fp16(sblk, out16 + static_cast<size_t>(r) * in_dim, in_dim);
                 }
                 stats_.direct_neon_unpack_rows += n_tile;
+            } else if (tt == TensorType::Q4_K && (in_dim % pocketrt::QK_K) == 0u) {
+                for (uint32_t r = 0; r < n_tile; ++r) {
+                    const auto* sblk = reinterpret_cast<const pocketrt::BlockQ4_K*>(base_u8 + static_cast<size_t>(r) * w_row_src_bytes);
+                    unpack_q4_k_row_to_fp16(sblk, out16 + static_cast<size_t>(r) * in_dim, in_dim);
+                }
+                stats_.direct_neon_unpack_rows += n_tile;
+            } else if (tt == TensorType::Q6_K && (in_dim % pocketrt::QK_K) == 0u) {
+                for (uint32_t r = 0; r < n_tile; ++r) {
+                    const auto* sblk = reinterpret_cast<const pocketrt::BlockQ6_K*>(base_u8 + static_cast<size_t>(r) * w_row_src_bytes);
+                    unpack_q6_k_row_to_fp16(sblk, out16 + static_cast<size_t>(r) * in_dim, in_dim);
+                }
+                stats_.direct_neon_unpack_rows += n_tile;
+            } else if (tt == TensorType::Q2_K && (in_dim % pocketrt::QK_K) == 0u) {
+                for (uint32_t r = 0; r < n_tile; ++r) {
+                    const auto* sblk = reinterpret_cast<const pocketrt::BlockQ2_K*>(base_u8 + static_cast<size_t>(r) * w_row_src_bytes);
+                    unpack_q2_k_row_to_fp16(sblk, out16 + static_cast<size_t>(r) * in_dim, in_dim);
+                }
+                stats_.direct_neon_unpack_rows += n_tile;
+            } else if (tt == TensorType::Q3_K && (in_dim % pocketrt::QK_K) == 0u) {
+                for (uint32_t r = 0; r < n_tile; ++r) {
+                    const auto* sblk = reinterpret_cast<const pocketrt::BlockQ3_K*>(base_u8 + static_cast<size_t>(r) * w_row_src_bytes);
+                    unpack_q3_k_row_to_fp16(sblk, out16 + static_cast<size_t>(r) * in_dim, in_dim);
+                }
+                stats_.direct_neon_unpack_rows += n_tile;
             } else {
                 for (uint32_t r = 0; r < n_tile; ++r) {
                     if (!dequant_gguf_row_to_f32(ggml_type, base_u8 + static_cast<size_t>(r) * w_row_src_bytes, dequant_row_, in_dim)) {
@@ -1965,6 +2499,30 @@ private:
                 for (uint32_t r = 0; r < n_tile; ++r) {
                     const auto* sblk = reinterpret_cast<const pocketrt::BlockQ8_0*>(base_u8 + static_cast<size_t>(r) * w_row_src_bytes);
                     dst_slot.row_amax[r] = unpack_q8_0_row_to_w8a8(sblk, out8 + static_cast<size_t>(r) * in_dim, in_dim);
+                }
+                stats_.direct_neon_unpack_rows += n_tile;
+            } else if (tt == TensorType::Q4_K && (in_dim % pocketrt::QK_K) == 0u) {
+                for (uint32_t r = 0; r < n_tile; ++r) {
+                    const auto* sblk = reinterpret_cast<const pocketrt::BlockQ4_K*>(base_u8 + static_cast<size_t>(r) * w_row_src_bytes);
+                    dst_slot.row_amax[r] = unpack_q4_k_row_to_w8a8(sblk, out8 + static_cast<size_t>(r) * in_dim, in_dim);
+                }
+                stats_.direct_neon_unpack_rows += n_tile;
+            } else if (tt == TensorType::Q6_K && (in_dim % pocketrt::QK_K) == 0u) {
+                for (uint32_t r = 0; r < n_tile; ++r) {
+                    const auto* sblk = reinterpret_cast<const pocketrt::BlockQ6_K*>(base_u8 + static_cast<size_t>(r) * w_row_src_bytes);
+                    dst_slot.row_amax[r] = unpack_q6_k_row_to_w8a8(sblk, out8 + static_cast<size_t>(r) * in_dim, in_dim);
+                }
+                stats_.direct_neon_unpack_rows += n_tile;
+            } else if (tt == TensorType::Q2_K && (in_dim % pocketrt::QK_K) == 0u) {
+                for (uint32_t r = 0; r < n_tile; ++r) {
+                    const auto* sblk = reinterpret_cast<const pocketrt::BlockQ2_K*>(base_u8 + static_cast<size_t>(r) * w_row_src_bytes);
+                    dst_slot.row_amax[r] = unpack_q2_k_row_to_w8a8(sblk, out8 + static_cast<size_t>(r) * in_dim, in_dim);
+                }
+                stats_.direct_neon_unpack_rows += n_tile;
+            } else if (tt == TensorType::Q3_K && (in_dim % pocketrt::QK_K) == 0u) {
+                for (uint32_t r = 0; r < n_tile; ++r) {
+                    const auto* sblk = reinterpret_cast<const pocketrt::BlockQ3_K*>(base_u8 + static_cast<size_t>(r) * w_row_src_bytes);
+                    dst_slot.row_amax[r] = unpack_q3_k_row_to_w8a8(sblk, out8 + static_cast<size_t>(r) * in_dim, in_dim);
                 }
                 stats_.direct_neon_unpack_rows += n_tile;
             } else {
@@ -2327,7 +2885,6 @@ private:
     uint32_t                          num_slots_         = 0;
     size_t                            slot_bytes_        = 0;
     uint32_t                          max_rows_per_slot_ = 0;
-    uint32_t                          pad_unused_        = 0;
     uint64_t                          touch_clock_       = 0;
 
     CachedMatMulGraph                 graphs_[kMaxCachedGraphs] {};

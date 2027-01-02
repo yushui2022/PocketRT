@@ -67,7 +67,7 @@ else
     clang++ -shared "${OBJS[@]}" "${LINK_FLAGS[@]}" -o "${BUILD_DIR}/libpocketrt.so"
 fi
 
-echo "==> [2/4] Building Host QNN HTP Operator Module & Running 36 Operator & Runtime Differential Suites..."
+echo "==> [2/4] Building Host QNN HTP Operator Module & Running 37 Operator & Runtime Differential Suites..."
 "${ROOT_DIR}/scripts/build_qnn_plugin.sh" --host
 FAKE_EXT="so"
 FAKE_LDFLAGS=(-ldl)

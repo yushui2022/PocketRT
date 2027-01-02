@@ -32,25 +32,38 @@ jobs:
         run: python3 ./scripts/run_real_model_e2e_ci.py --auto-download --lib build-host/libpocketrt.dylib
 
   linux-cmake-and-oracle:
-    name: Linux C++20 CMake & Oracle Suite
+    name: Linux C++20 CMake, Live Mesa Lavapipe Vulkan & 37-Suite Oracle
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
-      - name: Configure & Build via CMake (POCKETRT_SLIM=ON)
+      - name: Install Vulkan Headers & Mesa Lavapipe Software Vulkan 1.3 ICD
         run: |
-          cmake -B build -DCMAKE_BUILD_TYPE=Release -DPOCKETRT_SLIM=ON -DPOCKETRT_BUILD_TESTS=ON
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libvulkan-dev mesa-vulkan-drivers
+
+      - name: Configure & Build via CMake (POCKETRT_SLIM=ON + QNN Plugin + Fake HTP Provider)
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DPOCKETRT_SLIM=ON -DPOCKETRT_BUILD_TESTS=ON -DPOCKETRT_BUILD_QNN_PLUGIN=ON
           cmake --build build -j$(nproc)
+          mkdir -p build-host
+          cp build/libpocketrt_qnn.so build-host/libpocketrt_qnn.so
+          c++ -std=c++20 -O3 -shared -fPIC -fvisibility=hidden \
+            -Icore -Icore/include -Icore/internal \
+            tests/oracle/fake_qnn_htp_provider.cpp -ldl \
+            -o build-host/libfake_qnn_htp.so
+          ln -sfn ../build-host build/build-host
 
-      - name: Run CTest Numerical Oracle Suite
-        run: ctest --test-dir build --output-on-failure
+      - name: Run Live Mesa Lavapipe Vulkan + QNN Dynamic Plugin 37-Suite Oracle
+        run: ctest --test-dir build --output-on-failure -V
 
-      - name: Verify Shared Library Zero-Network Audit & Python SDK Probe
+      - name: Verify Shared Library Zero-Network, Pure dlopen Vulkan & Python SDK Probe
         run: |
           cmake -B build-shared -DCMAKE_BUILD_TYPE=Release -DPOCKETRT_SLIM=ON -DPOCKETRT_BUILD_SHARED=ON -DPOCKETRT_BUILD_TESTS=OFF
           cmake --build build-shared -j$(nproc)
           ! nm -D build-shared/libpocketrt.so | grep -E " (socket|connect|getaddrinfo)(@|$)"
-          python3 -c 'import sys; sys.path.insert(0, "sdk-python"); import pocketrt; assert pocketrt.version("build-shared/libpocketrt.so") == "0.3.1"; assert pocketrt.abi_version("build-shared/libpocketrt.so") == 0x000301; caps = pocketrt.probe_capabilities("build-shared/libpocketrt.so"); print("Linux Python SDK probe OK:", caps)'
+          ! ldd build-shared/libpocketrt.so | grep -q "libvulkan"
+          python3 -c 'import sys; sys.path.insert(0, "sdk-python"); import pocketrt; assert pocketrt.version("build-shared/libpocketrt.so") == "0.3.1"; assert pocketrt.abi_version("build-shared/libpocketrt.so") == 0x000301; caps = pocketrt.probe_capabilities("build-shared/libpocketrt.so"); assert caps["has_vulkan_compute"] is True, f"Expected live Lavapipe Vulkan in CI, got {caps}"; print("Linux Python SDK + Live Lavapipe Vulkan probe OK:", caps)'
 
   android-ndk-arm64-size-gate:
     name: Android NDK arm64-v8a (Vulkan + dotprod + 16KB Align + <6MB Gate)

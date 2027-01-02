@@ -342,7 +342,6 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
                                  backend_->supports_zero_copy_weights() ||
                                  !hw_caps.has_arm_dotprod;
     const bool enable_vulkan_graph = (!hp_.is_moe && !hp_.is_qwen4 &&
-                                      !hp_.has_lastkv &&
                                       cfg.sliding_window_sink_tokens == 0 &&
                                       backend_->type() == PRT_BACKEND_VULKAN &&
                                       prefer_vk_graph &&
@@ -462,6 +461,8 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
         gd.lastkv_donor_slot  = hp_.lastkv_donor_slot;
         gd.lastkv_rotary_dim  = hp_.lastkv_rotary_dim;
         gd.lastkv_dyn_rank    = hp_.lastkv_dyn_rank;
+        gd.lastkv_chunk_size  = hp_.lastkv_chunk_size;
+        gd.lastkv_sink_tokens = hp_.lastkv_sink_tokens;
         gd.kv_is_q4           = (resolved_kv_quant_ == PRT_KV_QUANT_Q4_0);
         gd.kv_quant           = resolved_kv_quant_;
         gd.n_deepstack_layers = hp_.n_deepstack_layers;

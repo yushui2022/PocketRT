@@ -138,6 +138,8 @@ struct LlmModelGraphDesc {
     uint32_t lastkv_donor_slot = 0;
     uint32_t lastkv_rotary_dim = 0;
     uint32_t lastkv_dyn_rank = 0;
+    uint32_t lastkv_chunk_size = 0;
+    uint32_t lastkv_sink_tokens = 0;
     bool kv_is_q4 = false;
     prt_kv_quant_t kv_quant = PRT_KV_QUANT_Q8_0;
     uint32_t n_deepstack_layers = 0;
@@ -238,6 +240,16 @@ struct VitLayerGraphDesc {
     uint32_t ds_fc1_dim = 0;
 };
 
+struct VitWinMergerGraphDesc {
+    GraphTensorRef ln1_w, ln1_b;
+    GraphTensorRef wq, qb, wk, kb, wv, vb;
+    GraphTensorRef wo, ob;
+    GraphTensorRef ds_ln_w, ds_ln_b;
+    GraphTensorRef ds_up_w, ds_up_b;
+    GraphTensorRef ds_down_w, ds_down_b;
+    uint32_t ds_ffn_dim = 0;
+};
+
 struct VitBlockGraphParams {
     const VitLayerGraphDesc* layers = nullptr;
     uint32_t n_layers = 0;
@@ -253,7 +265,7 @@ struct VitBlockGraphParams {
     uint32_t spatial_merge = 2;
     // Optional trailing post-LayerNorm
     GraphTensorRef post_ln_w, post_ln_b;
-    // Input/Output [n_tok, hidden_dim] updated in-place
+    // Input/Output [n_tok, hidden_dim] updated in-place (optional when patch_cols + out_projected are both used)
     float* x_inout = nullptr;
     // Optional DeepStack outputs [n_out, n_ds, llm_hidden_dim] (token-interleaved)
     uint32_t n_deepstack_layers = 0;
@@ -261,6 +273,28 @@ struct VitBlockGraphParams {
     float* out_deepstack = nullptr;
     // Optional dirty-RAM upload budget (0 = explicit GPU mode / unbounded; >0 = enforce non-zero-copy ceiling)
     uint64_t gpu_budget_bytes = 0;
+    // Optional fused Head Patch Projection (eliminates separate patch GEMM + pos_embd + window-reorder syncs)
+    const float* patch_cols = nullptr;      // [n_tok, patch_in_dim]
+    const float* pos_embd_host = nullptr;   // optional pre-evaluated [n_tok, hidden_dim] position embedding
+    uint32_t patch_in_dim = 0;
+    uint32_t patch_reorder_merge = 1;       // >1 (e.g. 2 for Qwen3-VL) permutes patch output into window-major order
+    GraphTensorRef patch_w, patch_w1, patch_b;
+    // Optional MiniCPM-V 4.7 Intra-ViT 2x2 Window Attention + 4->1 Spatial Downsample Merger
+    bool has_win_merger = false;
+    uint32_t win_merger_after_layer = 0;
+    VitWinMergerGraphDesc win_merger {};
+    // Optional fused Trailing Spatial-Merge Multimodal Projector -> out_projected [n_proj_out, llm_hidden_dim]
+    uint32_t proj_merge = 0;
+    bool proj_pre_merged = false;           // true when tokens are already in (proj_merge x proj_merge) window order
+    float proj_ln_eps = 1e-6f;
+    GraphTensorRef proj_ln_w, proj_ln_b;
+    GraphTensorRef proj_linear_w, proj_linear_b;
+    GraphTensorRef proj_up_w, proj_up_b;
+    GraphTensorRef proj_down_w, proj_down_b;
+    uint32_t proj_up_dim = 0;
+    bool proj_gelu_erf = false;
+    float* out_projected = nullptr;
+    bool writeback_x_inout = false;
 };
 
 // Pluggable Hardware Execution Interface (Metal / Vulkan / Arm KleidiAI-NEON / FP32 Reference)
