@@ -2,7 +2,7 @@
 
 // ── 40. Vulkan 1.0 Extra 7 Quants (Q4_1/Q5_0/Q5_1/Q2_K/Q3_K/Q5_K/IQ4_XS) + MoE & Qwen4 (HC/PLE/QSA) Unified Graph ──
 void test_vulkan_extra_quants_moe_and_qwen4_oracle() {
-    std::printf("\n[Suite 40/40] Vulkan 58-Shader SPIR-V Audit + 7 Extra Quants + MoE/Qwen4 (HC/PLE/QSA) Graph...\n");
+    std::printf("\n[Suite 40] Vulkan 58-Shader SPIR-V Audit + 7 Extra Quants + MoE/Qwen4 (HC/PLE/QSA) Graph...\n");
 
     // 40A. Static SPIR-V magic & size audit for the 6 new Vulkan 1.0 compute shaders (52 -> 58 total)
     static_assert(vk_spv::k_q_extra_32_matmul[0]  == 0x07230203u, "Invalid SPIR-V magic on k_q_extra_32_matmul");

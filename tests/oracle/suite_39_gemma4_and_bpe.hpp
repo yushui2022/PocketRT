@@ -2,7 +2,7 @@
 
 // ── 39. Gemma-4 Differential Oracle (Dual head_dim 64/32, p-RoPE rope_freqs, shared_kv_layers, v_norm, PLE, layer_output_scale, final_logit_softcap) ──
 void test_gemma4_unified_metal_and_bpe_oracle() {
-    std::printf("\n[Suite 39/39] Gemma-4 Differential Oracle (Ref vs NEON vs Metal: dual-hd, p-RoPE, shared KV, PLE, softcap)...\n");
+    std::printf("\n[Suite 39] Gemma-4 Differential Oracle (Ref vs NEON vs Metal: dual-hd, p-RoPE, shared KV, PLE, softcap)...\n");
     const std::string path = get_tmp_path("pocketrt_gemma4_s39.gguf");
     const uint32_t V = 64, H = 64, L = 4, KV_OWN = 2, NH = 2, NKV = 1, HD_G = 64, HD_S = 32, PLE = 32;
     const uint32_t ffn_arr[L] = {96, 96, 128, 128};

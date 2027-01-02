@@ -1,7 +1,7 @@
 #pragma once
     const char* gpu_label = "GPU";
     auto gpu = create_standalone_gpu_backend(&gpu_label); // standalone GPU mode (zero size-based CPU fallback)
-    std::printf("[1/5] Differential Kernel Oracle (FP32-Ref vs KleidiAI-NEON vs %s)...\n", gpu_label);
+    std::printf("[Suite 01] Differential Kernel Oracle (FP32-Ref vs KleidiAI-NEON vs %s)...\n", gpu_label);
     if (gpu) std::printf("  Active GPU: %s\n", gpu->name());
     auto ref = create_cpu_ref_backend();
     auto neon = create_kleidiai_cpu_backend(2);
@@ -274,7 +274,7 @@
 }
 
 void test_fused_image_preprocess_oracle() {
-    std::printf("[2/5] Fused Image Preprocess Shader Oracle (RGBA & NV12 Bi-Planar YUV)...\n");
+    std::printf("[Suite 02] Fused Image Preprocess Shader Oracle (RGBA & NV12 Bi-Planar YUV)...\n");
     const char* gpu_label = "GPU";
     auto ref = create_cpu_ref_backend();
     auto gpu = create_standalone_gpu_backend(&gpu_label);
@@ -319,7 +319,7 @@ void test_fused_image_preprocess_oracle() {
 }
 
 void test_end_to_end_backends_and_memory_budget() {
-    std::printf("[3/5] End-to-End Multimodal GGUF mmap Parity & 4GB Strict Memory Gate...\n");
+    std::printf("[Suite 03] End-to-End Multimodal GGUF mmap Parity & 4GB Strict Memory Gate...\n");
     const std::string gguf_path = get_tmp_path("pocketrt_oracle_vlm.gguf");
     CHECK(build_test_multimodal_gguf(gguf_path, "minicpmv"), "Failed to write test GGUF");
 
@@ -403,7 +403,7 @@ void test_end_to_end_backends_and_memory_budget() {
 }
 
 void test_jump_ahead_json_and_tool_calling() {
-    std::printf("[4/5] Jump-Ahead Compressed FSM JSON Extraction & Offline Function Calling...\n");
+    std::printf("[Suite 04] Jump-Ahead Compressed FSM JSON Extraction & Offline Function Calling...\n");
     const std::string gguf_path = get_tmp_path("pocketrt_fsm_test.gguf");
     CHECK(build_test_multimodal_gguf(gguf_path, "minicpmv"), "Failed to write test GGUF");
 
@@ -565,7 +565,7 @@ void test_jump_ahead_json_and_tool_calling() {
 }
 
 void test_pipelined_album_batch_and_patch_cache() {
-    std::printf("[5/5] Async NPU+GPU Overlapped Album Batch Pipeline & Template Patch Cache...\n");
+    std::printf("[Suite 05] Async NPU+GPU Overlapped Album Batch Pipeline & Template Patch Cache...\n");
     const std::string gguf_path = get_tmp_path("pocketrt_batch_test.gguf");
     CHECK(build_test_multimodal_gguf(gguf_path, "minicpmv"), "Failed to write test GGUF");
 
@@ -618,7 +618,7 @@ void test_pipelined_album_batch_and_patch_cache() {
 }
 
 void test_production_hardening_q4kv_cancel_oversized_isolation() {
-    std::printf("[6/6] Production Hardening (Q4_0 4-bit KV, Atomic Cancel, Oversized 4096x3072 Clamp, 20-Turn Isolation)...\n");
+    std::printf("[Suite 06] Production Hardening (Q4_0 4-bit KV, Atomic Cancel, Oversized 4096x3072 Clamp, 20-Turn Isolation)...\n");
 
     // 6A. Q4_0 4-bit KV Cache GQA differential parity & 47% RAM reduction
     {
@@ -756,7 +756,7 @@ void test_production_hardening_q4kv_cancel_oversized_isolation() {
 }
 
 void test_long_context_demand_paged_kv_and_sliding_sink() {
-    std::printf("\n[7/7] Long-Context Demand-Paged KV, Adaptive Sizing & Sliding-Window Sink Test\n");
+    std::printf("\n[Suite 07] Long-Context Demand-Paged KV, Adaptive Sizing & Sliding-Window Sink Test\n");
 
     // 7A. Demand-paged anonymous mmap KV: reserve 32,768 tokens (6 Attn layers, Q4_0 = ~108 MB virtual)
     //     Touch only 64 tokens -> committed_bytes() stays tiny (<1 MB), then trim_unused_pages() drops tail cleanly.
@@ -846,7 +846,7 @@ void test_long_context_demand_paged_kv_and_sliding_sink() {
 }
 
 void test_lossless_speculative_decoding() {
-    std::printf("\n[8/8] Lossless Speculative Decoding (M=4 Verify + Prompt-Lookup N-gram Draft)...\n");
+    std::printf("\n[Suite 08] Lossless Speculative Decoding (M=4 Verify + Prompt-Lookup N-gram Draft)...\n");
 
     const std::string gguf_path = get_tmp_path("pocketrt_spec_test.gguf");
     CHECK(build_test_multimodal_gguf(gguf_path, "minicpmv"), "Failed to write speculative test GGUF");
@@ -921,7 +921,7 @@ void test_lossless_speculative_decoding() {
 }
 
 void test_incremental_multiturn_conversation() {
-    std::printf("\n[9/9] Incremental Multi-Turn Conversation (KV Continuity & Bit-Exact Parity)...\n");
+    std::printf("\n[Suite 09] Incremental Multi-Turn Conversation (KV Continuity & Bit-Exact Parity)...\n");
 
     const std::string gguf_path = get_tmp_path("pocketrt_multiturn_test.gguf");
     CHECK(build_test_multimodal_gguf(gguf_path, "minicpmv"), "Failed to write multiturn test GGUF");

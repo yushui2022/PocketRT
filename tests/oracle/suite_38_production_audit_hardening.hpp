@@ -2,7 +2,7 @@
 
 // ── 38. External Security & Production Audit Hardening (JSON Completion/Truncation, Hostile head_dim=512, KV Auxiliary Accounting) ──
 void test_external_audit_security_and_json_contract_oracle() {
-    std::printf("\n[Suite 38/38] JSON Incomplete/Buffer-Too-Small Contracts, Hostile head_dim=512 GGUF & Auxiliary KV Accounting...\n");
+    std::printf("\n[Suite 38] JSON Incomplete/Buffer-Too-Small Contracts, Hostile head_dim=512 GGUF & Auxiliary KV Accounting...\n");
 
     // 38A. `PRT_ERR_JSON_INCOMPLETE` (-11) on premature `max_new_tokens` cutoff & `PRT_ERR_BUFFER_TOO_SMALL` (-10) on output truncation
     {
@@ -172,12 +172,15 @@ void test_external_audit_security_and_json_contract_oracle() {
               "Expected maxItems:0 to emit '[]', got [%s]", dec.accumulated_json().c_str());
 
         // 3) Real global operator new probe: forward decode step vs JSON FSM candidate selection
+        const auto& hp = eng.hparams();
+        const uint32_t H_d = hp.hidden_dim;
+        const uint32_t V_d = hp.vocab_size;
         QuantizedKVCache kv;
-        CHECK(kv.init(2, 128, 2, 32, PRT_KV_QUANT_Q8_0), "s38d kv init");
+        CHECK(kv.init(hp.n_layers, 128, hp.n_kv_heads, hp.head_dim, PRT_KV_QUANT_Q8_0), "s38d kv init");
         StaticArena arena;
         CHECK(arena.init(eng.recommended_session_arena_bytes(32)), "s38d arena init");
         const uint32_t pre_id = 1u, dec_id = 2u;
-        std::vector<float> emb(64), logits(256);
+        std::vector<float> emb(H_d), logits(V_d);
         eng.embed_tokens(&pre_id, 1, emb.data());
         CHECK(eng.forward_llm_embeddings(emb.data(), 1, 0, kv, arena, logits.data(), nullptr, nullptr, 0, nullptr, false, nullptr, nullptr, nullptr, &pre_id) == PRT_OK, "s38d prefill");
         eng.embed_tokens(&dec_id, 1, emb.data());
@@ -200,7 +203,7 @@ void test_external_audit_security_and_json_contract_oracle() {
 
         prt_heap_probe::new_calls = 0;
         prt_heap_probe::enabled = true;
-        (void)dec.select_next_value_token(logits.data(), 256, 0.0f, 0u, picked);
+        (void)dec.select_next_value_token(logits.data(), V_d, 0.0f, 0u, picked);
         prt_heap_probe::enabled = false;
         const uint64_t fsm_new = prt_heap_probe::new_calls;
         std::printf("  PASS Schema+Heap   | 13 unsupported schemas rejected | maxItems:0 -> '[]' | real op new: fwd=%llu, fsm_select=%llu (honest)\n",

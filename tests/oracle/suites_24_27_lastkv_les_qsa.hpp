@@ -1,5 +1,5 @@
 #pragma once
-    std::printf("\n[24/24] Native LastKV (N->1L Shared Donor, PartialRoPE + Qwen4 xhdual + Single-Pool QSA + Compact .kvsnap)...\n");
+    std::printf("\n[Suite 24] Native LastKV (N->1L Shared Donor, PartialRoPE + Qwen4 xhdual + Single-Pool QSA + Compact .kvsnap)...\n");
 
     auto make_vocab = []() {
         std::vector<std::string> vocab = {"<pad>", "<bos>", "<eos>"};
@@ -493,7 +493,7 @@
 
 // ── Suite 25: Official 5-Case LastKV Golden Parity Verification (< 1e-4 Spec) ──
 void test_lastkv_official_golden_parity_5cases_oracle() {
-    std::printf("\n[25/25] LastKV Official 5-Case Golden Parity (< 1e-4 Spec: sliding_1c, PartialRoPE, xhdual+dyn, Pinned, APC)...\n");
+    std::printf("\n[Suite 25] LastKV Official 5-Case Golden Parity (< 1e-4 Spec: sliding_1c, PartialRoPE, xhdual+dyn, Pinned, APC)...\n");
 
     auto bhsd_to_shd = [](const std::vector<float>& src, uint32_t H, uint32_t S, uint32_t D) {
         std::vector<float> dst(static_cast<size_t>(S) * H * D);
@@ -933,7 +933,7 @@ void test_lastkv_official_golden_parity_5cases_oracle() {
 
 // ── 26. MoE Counting-Sort Grouped GEMM (Prefill + MTP Verify) & Async LES Prefetcher ──
 void test_moe_grouped_prefill_and_async_les_oracle() {
-    std::printf("\n[Suite 26/26] MoE Counting-Sort Grouped GEMM (M=1 vs M=5/37) & Async LES Cross-Layer Prefetcher...\n");
+    std::printf("\n[Suite 26] MoE Counting-Sort Grouped GEMM (M=1 vs M=5/37) & Async LES Cross-Layer Prefetcher...\n");
 
     const std::string p = get_tmp_path("pocketrt_moe_grouped_les_s26.gguf");
     std::vector<std::string> vocab = {"<pad>", "<bos>", "<eos>"};
@@ -1204,7 +1204,7 @@ void test_moe_grouped_prefill_and_async_les_oracle() {
 
 // ── 27. MFlashKV Compact QSA Indexer (-90% RAM, >512 Ring Wrap) & Quest Page Bounding-Box Sparsity ──
 void test_mflashkv_compact_qsa_and_quest_oracle() {
-    std::printf("\n[Suite 27/28] MFlashKV Compact QSA (512-Ring + FP16 Pool, -90%% RAM) & Quest Page Bounding-Box Sparsity...\n");
+    std::printf("\n[Suite 27] MFlashKV Compact QSA (512-Ring + FP16 Pool, -90%% RAM) & Quest Page Bounding-Box Sparsity...\n");
 
     // 27A-1. Verify 128K Qwen4 QSA virtual/physical footprint collapse: 839 MB -> ~86.5 MB (and ~8.65 MB under LastKV!)
     {

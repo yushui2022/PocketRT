@@ -1,7 +1,7 @@
 #pragma once
     const char* gpu_label = "GPU";
     auto gpu = create_standalone_gpu_backend(&gpu_label);
-    std::printf("\n[10/10] Sparse MoE (Qwen3.5-MoE & Qwen4-35B-A3B HC/PLE/DeltaNet) + Q4_1/Q5_0/Q5_K Oracle...\n");
+    std::printf("\n[Suite 10] Sparse MoE (Qwen3.5-MoE & Qwen4-35B-A3B HC/PLE/DeltaNet) + Q4_1/Q5_0/Q5_K Oracle...\n");
 
     // 10A. Differential kernel oracle for Q4_1, Q5_0, Q5_K across FP32-Ref == KleidiAI-NEON == GPU (MV + GEMM)
     {
@@ -657,7 +657,7 @@
 }
 
 void test_corrupt_gguf_hardening() {
-    std::printf("\n[11/11] Hostile & Corrupt GGUF Crash-Proofing Suite\n");
+    std::printf("\n[Suite 11] Hostile & Corrupt GGUF Crash-Proofing Suite\n");
     auto write_tmp = [](const char* suffix, const std::vector<uint8_t>& data) -> std::string {
         std::string p = std::string("/tmp/pocketrt_corrupt_") + suffix + ".gguf";
         FILE* fp = std::fopen(p.c_str(), "wb");
@@ -755,7 +755,7 @@ void test_corrupt_gguf_hardening() {
 }
 
 void test_turbo3_hadamard_kv_cache() {
-    std::printf("\n[12/12] Turbo3 Hadamard-Rotated 3.5-bit Lloyd-Max KV Cache Oracle (RHT + Outlier Torture + Ref==NEON==Metal)...\n");
+    std::printf("\n[Suite 12] Turbo3 Hadamard-Rotated 3.5-bit Lloyd-Max KV Cache Oracle (RHT + Outlier Torture + Ref==NEON==Metal)...\n");
 
     // 12A. RHT Exact Orthogonality & Exact Inverse across power-of-2 (64, 128, 256) and non-pow2 (96) head_dims
     for (uint32_t hd : {64u, 96u, 128u, 256u}) {
@@ -1008,7 +1008,7 @@ void test_turbo3_hadamard_kv_cache() {
 }
 
 void test_kvsnap_session_persistence() {
-    std::printf("\n[13/13] Persistent Compressed KV Snapshots (.kvsnap) & Instant Cross-Restart Resume...\n");
+    std::printf("\n[Suite 13] Persistent Compressed KV Snapshots (.kvsnap) & Instant Cross-Restart Resume...\n");
 
     const std::string gguf_a = get_tmp_path("pocketrt_kvsnap_a.gguf");
     const std::string gguf_b = get_tmp_path("pocketrt_kvsnap_b.gguf");
@@ -1177,7 +1177,7 @@ void test_kvsnap_session_persistence() {
 }
 
 void test_auto_lcp_prefix_cache_reuse() {
-    std::printf("\n[14/14] Automatic Longest-Common-Prefix (LCP) KV Reuse + .kvsnap Combo Oracle...\n");
+    std::printf("\n[Suite 14] Automatic Longest-Common-Prefix (LCP) KV Reuse + .kvsnap Combo Oracle...\n");
 
     const std::string gguf_path = get_tmp_path("pocketrt_lcp_test.gguf");
     const std::string snap_path = get_tmp_path("pocketrt_lcp.kvsnap");
@@ -1276,7 +1276,7 @@ void test_auto_lcp_prefix_cache_reuse() {
 
 // ── 15. 128K (131,072-tok) Demand-Paged Turbo3 KV & Auto-YaRN RoPE Oracle ──
 void test_128k_context_and_yarn_rope() {
-    std::printf("\n[Suite 15/15] 128K (131,072-tok) Context + Auto-Turbo3 + YaRN RoPE Oracle...\n");
+    std::printf("\n[Suite 15] 128K (131,072-tok) Context + Auto-Turbo3 + YaRN RoPE Oracle...\n");
 
     // A. Analytical YaRN & Linear RoPE frequency checks
     {
@@ -1444,7 +1444,7 @@ void test_128k_context_and_yarn_rope() {
 
 // ── 16. Universal Chat Templates & Multi-Turn prt_session_chat Oracle ───────
 void test_universal_chat_templates_and_multiturn_chat() {
-    std::printf("\n[Suite 16/16] Universal Chat Templates (7 Families) + Multi-Turn prt_session_chat Oracle...\n");
+    std::printf("\n[Suite 16] Universal Chat Templates (7 Families) + Multi-Turn prt_session_chat Oracle...\n");
 
     const prt_chat_message_t msgs[3] = {
         {"system", "You are PocketRT, an ultra-compact on-device inference engine."},

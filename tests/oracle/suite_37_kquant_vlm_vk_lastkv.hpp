@@ -2,7 +2,7 @@
 
 // ── 37. QNN Single-Pass K-Quant NEON Unpack, Whole-Tile 1-CmdBuf VLM Fusion, On-GPU Argmax & Vulkan LastKV xhdual ──
 void test_qnn_kquants_wholetile_vlm_argmax_and_vk_lastkv_oracle() {
-    std::printf("\n[Suite 37/37] QNN K-Quant Direct NEON, Whole-Tile 1-CmdBuf VLM, On-GPU Argmax & Unified-GPU LastKV xhdual...\n");
+    std::printf("\n[Suite 37] QNN K-Quant Direct NEON, Whole-Tile 1-CmdBuf VLM, On-GPU Argmax & Unified-GPU LastKV xhdual...\n");
 
     // 37A. Live `dlopen(libpocketrt_qnn)` K-Quant (`Q4_K`, `Q6_K`, `Q2_K`, `Q3_K`) Single-Pass Arm64 NEON Direct Unpack
     //      across `v73 W8A8`, `v79 FP16`, and `v79 W8A16` (0 FP32 scratch bounce, 0 decode heap allocs!)

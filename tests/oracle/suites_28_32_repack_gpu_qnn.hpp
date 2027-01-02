@@ -1,6 +1,6 @@
 #pragma once
 void test_moe_16kb_repack_and_les_lco_loader_oracle() {
-    std::printf("\n[Suite 28/28] 16KB Page-Aligned MoE Repack & OpenBMB les.moe.layout v1 (LCO-*) Zero-Copy Loader...\n");
+    std::printf("\n[Suite 28] 16KB Page-Aligned MoE Repack & OpenBMB les.moe.layout v1 (LCO-*) Zero-Copy Loader...\n");
 
     const std::string p_raw    = get_tmp_path("pocketrt_moe_raw32_s28.gguf");
     const std::string p_std16k = get_tmp_path("pocketrt_moe_std16k_s28.gguf");
@@ -321,7 +321,7 @@ void test_moe_16kb_repack_and_les_lco_loader_oracle() {
 
 // ── 29. Apple Metal Unified Graph `TURBO3_2ZONE` (+ Quest Sparsity) & Wide-M `BM=64` Matrix-Core GEMM ──
 void test_metal_2zone_quest_and_gemm64x32_oracle() {
-    std::printf("\n[Suite 29/30] Unified GPU TURBO3_2ZONE (+ Pinned Spans + Quest) & Wide-M BM=64 Matrix-Core GEMM...\n");
+    std::printf("\n[Suite 29] Unified GPU TURBO3_2ZONE (+ Pinned Spans + Quest) & Wide-M BM=64 Matrix-Core GEMM...\n");
 
     // 29A. Wide-M `BM=64` (`M=64`, `M=131`, `M=256` ViT patch count) Matrix-Core GEMM Differential Oracle
     {
@@ -643,7 +643,7 @@ extern "C" void mock_qnn_llm_shutdown(void) {}
 } // namespace
 
 void test_qnn_htp_llm_moe_v2_bridge_oracle() {
-    std::printf("\n[Suite 30/30] Qualcomm QNN HTP v2 LLM/MoE Bridge (v73 W8A8 Guard + HyperOS Segmented Slots + SSR)...\n");
+    std::printf("\n[Suite 30] Qualcomm QNN HTP v2 LLM/MoE Bridge (v73 W8A8 Guard + HyperOS Segmented Slots + SSR)...\n");
 
     const std::string p = get_tmp_path("pocketrt_qnn_moe_v2_s30.gguf");
     std::vector<std::string> vocab = {"<pad>", "<bos>", "<eos>"};
@@ -841,7 +841,7 @@ void test_qnn_htp_llm_moe_v2_bridge_oracle() {
 
 // ── 31. Native Unified-GPU LastKV (`dynq/dyno` SwiGLU + `xhdual` + `TURBO3_2ZONE` + `K8V3`) & Vulkan 128K/Turbo3 ──
 void test_metal_lastkv_unified_graph_and_vulkan_128k_turbo3_oracle() {
-    std::printf("\n[Suite 31/31] Unified-GPU LastKV (PartialRoPE + SwiGLU dynq/dyno + xhdual + 2-Zone) & Vulkan 128K/Turbo3...\n");
+    std::printf("\n[Suite 31] Unified-GPU LastKV (PartialRoPE + SwiGLU dynq/dyno + xhdual + 2-Zone) & Vulkan 128K/Turbo3...\n");
 
     // 31A. Dense 4-Layer `qwen3` with LastKV (`4L -> 1L` [Donor L2]) + PartialRoPE (`rot=16`) + SwiGLU `dynq/dyno` (`dyn_rank=8`)
     //      + `BF16` & `F16` mixed adapter weights + `PRT_KV_QUANT_TURBO3_2ZONE` & `PRT_KV_QUANT_K8V3` + `<tools>` Pin + `.kvsnap`!
@@ -1172,7 +1172,7 @@ void test_metal_lastkv_unified_graph_and_vulkan_128k_turbo3_oracle() {
 
 // ── 32. Live `dlopen` of Zero-Header `libpocketrt_qnn` (`qti.aisw::MatMul` + `rpcmem` ION DMA LRU Slots) ──
 void test_qnn_htp_dynamic_plugin_rpcmem_and_graph_oracle() {
-    std::printf("\n[Suite 32/34] Live dlopen(libpocketrt_qnn) + rpcmem Segmented ION LRU Slots + qti.aisw::MatMul...\n");
+    std::printf("\n[Suite 32] Live dlopen(libpocketrt_qnn) + rpcmem Segmented ION LRU Slots + qti.aisw::MatMul...\n");
 #if defined(__APPLE__)
     const char* plugin_rel = "build-host/libpocketrt_qnn.dylib";
     const char* fake_rel   = "build-host/libfake_qnn_htp.dylib";
@@ -1426,7 +1426,7 @@ void test_qnn_htp_dynamic_plugin_rpcmem_and_graph_oracle() {
 
 // ── 33. Zero-Header `QnnInterface_getProviders` Vtable + Direct NEON Unpack & Unified-GPU `Qwen3.5` + `2Zone` Quest ──
 void test_qnn_vtable_direct_neon_and_hybrid_qwen35_2zone_gpu_oracle() {
-    std::printf("\n[Suite 33/34] QnnInterface_getProviders Vtable + NEON Direct Unpack & Unified-GPU Qwen3.5 + 2Zone Quest...\n");
+    std::printf("\n[Suite 33] QnnInterface_getProviders Vtable + NEON Direct Unpack & Unified-GPU Qwen3.5 + 2Zone Quest...\n");
 
     // 33A. Zero-Header `QnnInterface_getProviders` Vtable-Only Binding (`-fvisibility=hidden` Maven/OEM `libQnnHtp.so`)
     //      + Single-Pass Register-Resident Arm64 NEON `Q4_0`/`Q8_0` -> `W8A8` & `FP16` Direct Unpacking
@@ -1925,7 +1925,7 @@ void test_qnn_vtable_direct_neon_and_hybrid_qwen35_2zone_gpu_oracle() {
 
 // ── 34. v0.3.x C ABI `struct_size` Prefix Negotiation, `prt_abi_version()` & `PRT_BACKEND_ARM_NEON` Parity ──
 void test_abi_v030_struct_size_negotiation_and_sdk_parity_oracle() {
-    std::printf("\n[Suite 34/35] C ABI v0.3.x struct_size Prefix Negotiation, prt_abi_version() & Quest C ABI Parity...\n");
+    std::printf("\n[Suite 34] C ABI v0.3.x struct_size Prefix Negotiation, prt_abi_version() & Quest C ABI Parity...\n");
 
     CHECK(std::strcmp(prt_version_string(), "0.3.1") == 0, "Expected prt_version_string()==0.3.1, got %s", prt_version_string());
     CHECK(prt_abi_version() == PRT_ABI_VERSION_PACK(0, 3, 1), "Expected prt_abi_version()==0x000301, got 0x%06X", prt_abi_version());
@@ -2023,7 +2023,7 @@ void test_abi_v030_struct_size_negotiation_and_sdk_parity_oracle() {
 
 // ── 35. Whole-Graph GPU ViT (48 SPIR-V + SigLIP hd=72 / Qwen3-VL 2D-RoPE+DeepStack) & QNN Fused Pair + W8A16 ──
 void test_vulkan_vit_shaders_and_qnn_pair_w8a16_oracle() {
-    std::printf("\n[Suite 35/35] Whole-Graph GPU ViT (48 SPIR-V, SigLIP hd=72 & Qwen3-VL DeepStack) + QNN Fused Pair & W8A16...\n");
+    std::printf("\n[Suite 35] Whole-Graph GPU ViT (48 SPIR-V, SigLIP hd=72 & Qwen3-VL DeepStack) + QNN Fused Pair & W8A16...\n");
 
     // 35A-1. Verify all 3 new Vulkan 1.0 ViT SPIR-V shader modules carry valid Khronos SPIR-V magic 0x07230203
     static_assert(vk_spv::k_f16_bf16_gemm[0]        == 0x07230203u, "Invalid SPIR-V magic on k_f16_bf16_gemm");
@@ -2479,7 +2479,7 @@ void test_vulkan_vit_shaders_and_qnn_pair_w8a16_oracle() {
 
 // ── 36. Matrix-Core MMA ViT FlashAttention-2 (N>=64, hd=72/80) & 4GB ViT Dirty-RAM Budget Guard ──
 void test_metal_mma_vit_flashattn_and_4gb_vit_budget_oracle() {
-    std::printf("\n[Suite 36/36] Matrix-Core MMA ViT FlashAttn-2 (N=69/80, hd=72/80) & 4GB ViT Dirty-RAM Guard...\n");
+    std::printf("\n[Suite 36] Matrix-Core MMA ViT FlashAttn-2 (N=69/80, hd=72/80) & 4GB ViT Dirty-RAM Guard...\n");
 
     // 36A. Clean-room MIT Arm64 backend naming check
     {
