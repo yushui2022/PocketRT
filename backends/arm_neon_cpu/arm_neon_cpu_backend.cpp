@@ -4159,7 +4159,11 @@ public:
             return;
         }
 #endif
+        ref_->set_attention_sliding_window(attn_sliding_window_);
+        ref_->set_attention_skip_kv_write(attn_skip_kv_write_);
         ref_->gqa_attention_q8kv(layer_idx, q, k_new, v_new, attn_out, batch_m, start_pos, n_heads, n_kv_heads, head_dim, scale, kv_cache, scratch);
+        ref_->set_attention_skip_kv_write(false);
+        ref_->set_attention_sliding_window(0u);
     }
 
     void preprocess_image_fused(

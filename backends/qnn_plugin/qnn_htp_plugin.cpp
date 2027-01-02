@@ -570,7 +570,11 @@ public:
     void gqa_attention_q8kv(uint32_t l, const float* q, const float* kn, const float* vn, float* o,
                             uint32_t m, uint32_t sp, uint32_t nh, uint32_t nkv, uint32_t hd, float sc,
                             QuantizedKVCache& kv, StaticArena& s) override {
+        inner_->set_attention_sliding_window(attn_sliding_window_);
+        inner_->set_attention_skip_kv_write(attn_skip_kv_write_);
         inner_->gqa_attention_q8kv(l, q, kn, vn, o, m, sp, nh, nkv, hd, sc, kv, s);
+        inner_->set_attention_skip_kv_write(false);
+        inner_->set_attention_sliding_window(0u);
     }
     void preprocess_image_fused(const prt_image_view_t& src, uint32_t tw, uint32_t th, uint32_t ps,
                                 const float m[3], const float is[3], float* o, uint64_t* ph) override {

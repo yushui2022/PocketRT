@@ -357,33 +357,62 @@ void test_vulkan_extra_quants_moe_and_qwen4_oracle() {
         }
         CHECK(b.write_to_file(p, 16384), "s40 write qwen4exp gguf");
 
-        auto run_q4 = [&](prt_backend_type_t bt, uint64_t* allocs) -> std::string {
+        const uint32_t V_q4 = static_cast<uint32_t>(vocab.size());
+        auto run_q4_logits = [&](prt_backend_type_t bt, std::vector<float>& out_pre, std::vector<float>& out_dec, uint64_t* allocs) {
+            EngineImpl eng;
             prt_engine_config_t cfg = prt_default_engine_config();
             cfg.backend = bt;
             cfg.max_context_tokens = 128;
-            prt_engine_t* e = nullptr;
-            prt_session_t* s = nullptr;
-            CHECK(prt_engine_create(p.c_str(), &cfg, &e) == PRT_OK, "s40 q4 eng create");
-            CHECK(prt_session_create(e, &s) == PRT_OK, "s40 q4 sess create");
-            DecodeAllocationTracker::reset_violations();
-            prt_generation_options_t o = prt_default_generation_options();
-            o.max_new_tokens = 10; o.temperature = 0.0f; o.enable_speculative_decode = false;
-            char buf[256] = {0};
-            prt_perf_metrics_t pm {};
-            // Prompt + 10 decode tokens crosses 12+ tokens -> triggers sparse QSA top-2-pool attention!
-            CHECK(prt_session_generate(s, "Hello World ABCDEF 0123", nullptr, &o, nullptr, nullptr, buf, sizeof(buf), nullptr, &pm) == PRT_OK,
-                  "s40 q4 gen");
-            if (allocs) *allocs = DecodeAllocationTracker::violation_count();
-            prt_session_destroy(s); prt_engine_destroy(e);
-            return std::string(buf);
+            cfg.kv_quant = PRT_KV_QUANT_Q8_0;
+            CHECK(eng.init(p.c_str(), cfg) == PRT_OK, "s40 q4 eng init");
+            const auto& hp = eng.hparams();
+            const uint32_t kv_layers = hp.n_attn_layers ? hp.n_attn_layers : hp.n_layers;
+            QuantizedKVCache kv;
+            CHECK(kv.init(kv_layers, 128, nkv, hd, PRT_KV_QUANT_Q8_0), "s40 q4 kv init");
+            CHECK(kv.init_qsa_indexer(kv_layers, 128, hp.indexer_head_size, hp.indexer_kpool), "s40 q4 qsa init");
+            CHECK(kv.init_recurrent(hp.n_rec_layers, hp.ssm_conv_kernel - 1u, hp.ssm_conv_channels(),
+                                    static_cast<size_t>(hp.ssm_n_v_heads) * hp.ssm_head_v_dim * hp.ssm_head_k_dim),
+                  "s40 q4 rec init");
+            const uint32_t ple_hist = (hp.ple_conv_kernel > 0u ? (hp.ple_conv_kernel - 1u) : 0u) * hp.ple_ngram_size;
+            CHECK(kv.init_ple(ple_hist, hp.hc_mult * hp.hidden_dim, hp.ple_ngram_size), "s40 q4 ple init");
+            StaticArena arena;
+            CHECK(arena.init(eng.recommended_session_arena_bytes(32)), "s40 q4 arena init");
+            // 13-token prefill + 4 decode steps => pos 16 crosses kpool=4 top-2-pool QSA sparsity threshold!
+            const uint32_t pre_ids[13] = {3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16};
+            std::vector<float> pre_emb(13u * h);
+            eng.embed_tokens(pre_ids, 13u, pre_emb.data());
+            out_pre.assign(V_q4, 0.0f);
+            CHECK(eng.forward_llm_embeddings(pre_emb.data(), 13u, 0u, kv, arena, out_pre.data(),
+                                             nullptr, nullptr, 0, nullptr, false, nullptr, nullptr, nullptr, pre_ids) == PRT_OK,
+                  "s40 q4 prefill");
+            out_dec.assign(V_q4, 0.0f);
+            uint64_t a_tot = 0;
+            for (uint32_t step = 0; step < 4u; ++step) {
+                const uint32_t tid = 17u + step;
+                std::vector<float> emb(h);
+                eng.embed_tokens(&tid, 1u, emb.data());
+                const uint64_t a0 = DecodeAllocationTracker::violation_count();
+                {
+                    DecodeNoMallocGuard g;
+                    CHECK(eng.forward_llm_embeddings(emb.data(), 1u, 13u + step, kv, arena, out_dec.data(),
+                                                     nullptr, nullptr, 0, nullptr, false, nullptr, nullptr, nullptr, &tid) == PRT_OK,
+                          "s40 q4 decode");
+                }
+                a_tot += (DecodeAllocationTracker::violation_count() - a0);
+            }
+            if (allocs) *allocs = a_tot;
         };
+        std::vector<float> r_pre, r_dec, v_pre, v_dec;
         uint64_t vk_allocs = 999;
-        const std::string sr = run_q4(PRT_BACKEND_CPU_REF, nullptr);
-        const std::string sv = run_q4(PRT_BACKEND_VULKAN, &vk_allocs);
-        CHECK(!sr.empty() && sr == sv && vk_allocs == 0,
-              "s40 Vulkan Qwen4 mismatch: ref=[%s] vk=[%s] alloc=%llu",
-              sr.c_str(), sv.c_str(), static_cast<unsigned long long>(vk_allocs));
-        std::printf("  PASS Vulkan qwen4exp Unified Graph (HC=4, PLE-F16, GDN-Sig, QSA sparse) | Ref==Vulkan | Allocs=0\n");
+        run_q4_logits(PRT_BACKEND_CPU_REF, r_pre, r_dec, nullptr);
+        run_q4_logits(PRT_BACKEND_VULKAN,  v_pre, v_dec, &vk_allocs);
+        const double cp = cosine_similarity(r_pre.data(), v_pre.data(), V_q4);
+        const double cd = cosine_similarity(r_dec.data(), v_dec.data(), V_q4);
+        CHECK(std::isfinite(cp) && std::isfinite(cd) && cp >= 0.999 && cd >= 0.999 && vk_allocs == 0,
+              "s40 Vulkan Qwen4 mismatch: pre=%.6f dec=%.6f alloc=%llu",
+              cp, cd, static_cast<unsigned long long>(vk_allocs));
+        std::printf("  PASS Vulkan qwen4exp Unified Graph (HC=4, PLE-F16, GDN-Sig, QSA sparse) | pre=%.6f dec=%.6f | Allocs=0\n",
+                    cp, cd);
 
         // Guardrail check: tiny gpu_budget_bytes MUST reject Vulkan graph upload cleanly without OOM
         LlmModelGraphDesc tiny_d {};

@@ -3604,7 +3604,9 @@ public:
                             uint32_t batch_m, uint32_t start_pos, uint32_t n_heads, uint32_t n_kv_heads, uint32_t head_dim,
                             float scale, QuantizedKVCache& kv_cache, StaticArena& scratch) override {
         fallback_->set_attention_sliding_window(attn_sliding_window_);
+        fallback_->set_attention_skip_kv_write(attn_skip_kv_write_);
         fallback_->gqa_attention_q8kv(layer_idx, q, k_new, v_new, attn_out, batch_m, start_pos, n_heads, n_kv_heads, head_dim, scale, kv_cache, scratch);
+        fallback_->set_attention_skip_kv_write(false);
         fallback_->set_attention_sliding_window(0u);
     }
 

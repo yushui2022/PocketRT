@@ -735,14 +735,20 @@
         // (Whole-model forward_llm_unified_graph runs GQA natively on GPU with zero copies!)
         if (hybrid_dispatch_ || kv_cache.is_q4_kv() || kv_cache.is_turbo3_kv() || kv_cache.is_k8v3_kv() || !gpu_usable() || pipe_gqa_ == VK_NULL_HANDLE || batch_m == 0 ||
             n_heads == 0 || n_kv_heads == 0 || head_dim == 0 || head_dim > 512 || (head_dim % 32u) != 0) {
+            fallback_->set_attention_sliding_window(attn_sliding_window_);
+            fallback_->set_attention_skip_kv_write(attn_skip_kv_write_);
             fallback_->gqa_attention_q8kv(
                 layer_idx, q, k_new, v_new, attn_out, batch_m, start_pos,
                 n_heads, n_kv_heads, head_dim, scale, kv_cache, scratch);
+            fallback_->set_attention_skip_kv_write(false);
+            fallback_->set_attention_sliding_window(0u);
             return;
         }
 
         // Keep QuantizedKVCache authoritative in host memory (matching MetalBackend/CpuRefBackend contract).
-        kv_cache.write_kv_batch(layer_idx, start_pos, batch_m, k_new, v_new);
+        if (!attn_skip_kv_write_) {
+            kv_cache.write_kv_batch(layer_idx, start_pos, batch_m, k_new, v_new);
+        }
 
         const uint32_t causal_len = start_pos + batch_m;
         const VkDeviceSize kv_bytes = static_cast<VkDeviceSize>(causal_len) * n_kv_heads *
