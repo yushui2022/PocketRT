@@ -16,18 +16,20 @@ struct PocketRTShowcaseApp: App {
     var body: some Scene {
         WindowGroup {
             VStack(spacing: 0) {
-                // Single restrained glass header bar (1/3 glass budget, respects Reduce Transparency)
-                HStack(spacing: AppSpacing.s8) {
+                // Clean TopAppBar (per Enterprise spec §3.4): brand + stacked status on left, roomy model picker on right
+                HStack(spacing: AppSpacing.s12) {
                     AppBrandLogo(size: 28)
-                    Text("PocketRT")
-                        .font(AppType.title)
-                        .foregroundColor(AppColors.onSurface)
-
-                    AppTag(text: "v\(String(cString: prt_version_string()))")
-                    AppTag(
-                        text: String(format: "%.1f MB", engine.dirtyRamMB),
-                        fg: engine.dirtyRamMB < engine.budgetMB ? AppColors.onSurfaceVariant : AppColors.error
-                    )
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text("PocketRT")
+                            .font(AppType.title)
+                            .foregroundColor(AppColors.onSurface)
+                            .lineLimit(1)
+                        Text(String(format: "v%@ · %.1f MB", String(cString: prt_version_string()), engine.dirtyRamMB))
+                            .font(Font.system(size: 11, weight: .medium).monospacedDigit())
+                            .foregroundColor(engine.dirtyRamMB < engine.budgetMB ? AppColors.onSurfaceVariant : AppColors.error)
+                            .lineLimit(1)
+                    }
+                    .layoutPriority(1)
 
                     Spacer(minLength: AppSpacing.s8)
 
@@ -35,9 +37,10 @@ struct PocketRTShowcaseApp: App {
                         showModelsSheet = true
                     } label: {
                         HStack(spacing: AppSpacing.s4) {
-                            Text(engine.selectedModel?.displayName ?? "Models")
+                            Text(engine.selectedModel?.displayName ?? "选择模型")
                                 .font(AppType.label)
                                 .lineLimit(1)
+                                .truncationMode(.tail)
                             Image(systemName: "chevron.down")
                                 .font(.system(size: 10, weight: .medium))
                         }
@@ -53,7 +56,7 @@ struct PocketRTShowcaseApp: App {
                     }
                 }
                 .padding(.horizontal, AppSpacing.s16)
-                .padding(.vertical, AppSpacing.s12)
+                .padding(.vertical, AppSpacing.s8)
                 .background {
                     if reduceTransparency {
                         AppColors.surface

@@ -142,7 +142,7 @@ struct AppButtonStyle: ButtonStyle {
     }
 }
 
-/// 8pt square-rounded tag — strictly non-capsule.
+/// 8pt square-rounded tag — strictly non-capsule, single-line (no vertical wrapping).
 struct AppTag: View {
     let text: String
     var fg: Color = AppColors.onSurfaceVariant
@@ -152,6 +152,8 @@ struct AppTag: View {
         Text(text)
             .font(Font.system(size: 12, weight: .medium).monospacedDigit())
             .foregroundColor(fg)
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
             .padding(.horizontal, AppSpacing.s8)
             .padding(.vertical, AppSpacing.s4)
             .background(bg)

@@ -2053,23 +2053,49 @@ public final class MainActivity extends Activity {
         btnNewChat.setTextColor(AppColors.PRIMARY);
         btnNewChat.setOnClickListener(v -> startNewChat());
 
-        strip.addView(btnChatHistory, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(30)));
+        strip.addView(btnChatHistory, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)));
         LinearLayout.LayoutParams lpKv = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lpKv.setMargins(dp(AppSpacing.S4), 0, 0, 0);
+        lpKv.setMargins(dp(AppSpacing.S8), 0, 0, 0);
         strip.addView(tvChatKvTag, lpKv);
-        LinearLayout.LayoutParams lpCmpKv = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(28));
-        lpCmpKv.setMargins(dp(AppSpacing.S4), 0, 0, 0);
-        strip.addView(btnCompactKv, lpCmpKv);
         strip.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
-        LinearLayout.LayoutParams lpTagGap = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lpTagGap.setMargins(0, 0, dp(AppSpacing.S4), 0);
-        strip.addView(tvChatVoiceTag, lpTagGap);
-        LinearLayout.LayoutParams lpTagGap2 = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lpTagGap2.setMargins(0, 0, dp(AppSpacing.S4), 0);
-        strip.addView(tvChatXRayTag, lpTagGap2);
-        LinearLayout.LayoutParams lpApi = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lpApi.setMargins(0, 0, dp(AppSpacing.S4), 0);
-        strip.addView(tvChatApiTag, lpApi);
+
+        // Per Enterprise TopAppBar spec §3.4: fold secondary toggles into a native PopupMenu ("更多")
+        Button btnMoreChat = makeToggleChip("更多 ▾", false);
+        btnMoreChat.setTextColor(AppColors.ON_SURFACE);
+        btnMoreChat.setOnClickListener(v -> {
+            android.widget.PopupMenu menu = new android.widget.PopupMenu(this, v);
+            int mid = 1;
+            final int ID_COMPACT = mid++;
+            final int ID_VOICE = mid++;
+            final int ID_XRAY = mid++;
+            final int ID_API = mid++;
+            if (btnCompactKv != null && btnCompactKv.getVisibility() == View.VISIBLE) {
+                menu.getMenu().add(0, ID_COMPACT, 0, "压缩上下文");
+            }
+            boolean vOn = (voiceAssistant != null && voiceAssistant.isAutoSpeak());
+            menu.getMenu().add(0, ID_VOICE, 1, vOn ? "自动语音播报：开" : "自动语音播报：关");
+            menu.getMenu().add(0, ID_XRAY, 2, chatShowXRay ? "引擎透视 HUD：开" : "引擎透视 HUD：关");
+            boolean apiOn = (localApiServer != null && localApiServer.isRunning());
+            menu.getMenu().add(0, ID_API, 3, apiOn ? ("本地 API (:" + localApiServer.getPort() + ")") : "本地 OpenAI API");
+            menu.setOnMenuItemClickListener(item -> {
+                int id = item.getItemId();
+                if (id == ID_COMPACT) {
+                    compactChatSessionAsync();
+                } else if (id == ID_VOICE && voiceAssistant != null) {
+                    voiceAssistant.setAutoSpeak(!voiceAssistant.isAutoSpeak());
+                } else if (id == ID_XRAY) {
+                    chatShowXRay = !chatShowXRay;
+                    renderChatMessages();
+                } else if (id == ID_API) {
+                    openLocalApiDialog();
+                }
+                return true;
+            });
+            menu.show();
+        });
+        LinearLayout.LayoutParams lpMore = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32));
+        lpMore.setMargins(0, 0, dp(AppSpacing.S4), 0);
+        strip.addView(btnMoreChat, lpMore);
         strip.addView(btnNewChat);
         col.addView(strip);
         col.addView(DesignSystem.divider(this));

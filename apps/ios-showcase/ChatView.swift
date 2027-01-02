@@ -239,85 +239,114 @@ struct ChatView: View {
         let maxCtx = max(1, engine.maxContextTokens)
         let kvPct = Double(engine.currentContextTokens) / Double(maxCtx)
         let kvColor: Color = kvPct > 0.85 ? AppColors.warning : AppColors.onSurfaceVariant
+        let hasActiveToggle = voice.autoSpeakReplies || showXRayTelemetry || apiServer.isRunning
 
+        // Clean single-line session bar (per Enterprise spec §3.4: max 2 icon actions, overflow in native Menu)
         return HStack(spacing: AppSpacing.s8) {
             Button {
                 showSessionsSheet = true
             } label: {
                 HStack(spacing: AppSpacing.s4) {
                     Image(systemName: "clock.arrow.circlepath")
-                        .font(.system(size: 12, weight: .medium))
+                        .font(.system(size: 13, weight: .medium))
                     Text("历史")
-                        .font(AppType.caption)
+                        .font(AppType.label)
+                        .lineLimit(1)
                 }
+                .fixedSize(horizontal: true, vertical: false)
                 .foregroundColor(AppColors.onSurface)
                 .padding(.horizontal, AppSpacing.s8)
-                .frame(height: 30)
-                .background(AppColors.bg)
+                .frame(height: 32)
+                .background(AppColors.surfaceHigh)
                 .clipShape(RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous)
-                        .stroke(AppColors.outline, lineWidth: 1)
-                )
             }
             .disabled(engine.isRunning)
 
             if engine.maxContextTokens > 0 {
-                AppTag(
-                    text: "KV \(EngineManager.formatTokCount(engine.currentContextTokens))/\(EngineManager.formatTokCount(engine.maxContextTokens))",
-                    fg: kvColor,
-                    bg: AppColors.surfaceHigh
-                )
+                HStack(spacing: 4) {
+                    Text(EngineManager.formatTokCount(engine.currentContextTokens))
+                        .font(Font.system(size: 12, weight: .semibold).monospacedDigit())
+                        .foregroundColor(kvColor)
+                    Text("/ \(EngineManager.formatTokCount(engine.maxContextTokens))")
+                        .font(Font.system(size: 12, weight: .regular).monospacedDigit())
+                        .foregroundColor(AppColors.onSurfaceVariant)
+                }
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+            }
+
+            Spacer(minLength: AppSpacing.s8)
+
+            Menu {
                 if engine.currentContextTokens > 48 {
                     Button {
                         compactChatContext()
                     } label: {
-                        AppTag(text: "压缩", fg: AppColors.primary, bg: AppColors.primaryContainer)
+                        Label("压缩上下文", systemImage: "arrow.triangle.2.circlepath")
                     }
                     .disabled(engine.isRunning)
                 }
-            }
 
-            Spacer(minLength: AppSpacing.s4)
+                Button {
+                    voice.autoSpeakReplies.toggle()
+                    if !voice.autoSpeakReplies { voice.stopSpeaking() }
+                } label: {
+                    Label(voice.autoSpeakReplies ? "自动语音播报：开" : "自动语音播报：关",
+                          systemImage: voice.autoSpeakReplies ? "speaker.wave.2.fill" : "speaker.slash")
+                }
 
-            // Doubao-style Auto-TTS Voice Broadcast toggle
-            Button {
-                voice.autoSpeakReplies.toggle()
-                if !voice.autoSpeakReplies { voice.stopSpeaking() }
+                Button {
+                    withAnimation(.easeOut(duration: 0.15)) { showXRayTelemetry.toggle() }
+                } label: {
+                    Label(showXRayTelemetry ? "引擎透视 HUD：开" : "引擎透视 HUD：关",
+                          systemImage: showXRayTelemetry ? "eye.fill" : "eye")
+                }
+
+                Divider()
+
+                Button {
+                    showParamsSheet = true
+                } label: {
+                    Label("采样与提示词参数", systemImage: "slider.horizontal.3")
+                }
+
+                Button {
+                    showApiSheet = true
+                } label: {
+                    Label(apiServer.isRunning ? "本地 API (:\(apiServer.port))" : "本地 OpenAI API",
+                          systemImage: "network")
+                }
             } label: {
-                AppTag(
-                    text: voice.autoSpeakReplies ? "播报开" : "语音播报",
-                    fg: voice.autoSpeakReplies ? AppColors.primary : AppColors.onSurfaceVariant,
-                    bg: voice.autoSpeakReplies ? AppColors.primaryContainer : AppColors.bg
-                )
-            }
-
-            // Geek Engine X-Ray HUD toggle (shows full hardware telemetry on demand)
-            Button {
-                withAnimation(.easeOut(duration: 0.15)) { showXRayTelemetry.toggle() }
-            } label: {
-                AppTag(
-                    text: showXRayTelemetry ? "透视开" : "透视",
-                    fg: showXRayTelemetry ? AppColors.success : AppColors.onSurfaceVariant,
-                    bg: showXRayTelemetry ? AppColors.successContainer : AppColors.bg
-                )
+                HStack(spacing: 4) {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 13, weight: .semibold))
+                    if hasActiveToggle {
+                        Circle()
+                            .fill(AppColors.primary)
+                            .frame(width: 5, height: 5)
+                    }
+                }
+                .foregroundColor(hasActiveToggle ? AppColors.primary : AppColors.onSurface)
+                .frame(width: 32, height: 32)
+                .background(hasActiveToggle ? AppColors.primaryContainer : AppColors.surfaceHigh)
+                .clipShape(RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous))
             }
 
             Button {
-                showApiSheet = true
-            } label: {
-                AppTag(
-                    text: apiServer.isRunning ? "API:\(apiServer.port)" : "API",
-                    fg: apiServer.isRunning ? AppColors.success : AppColors.onSurfaceVariant,
-                    bg: apiServer.isRunning ? AppColors.successContainer : AppColors.bg
-                )
-            }
-
-            Button("新对话") {
                 startNewChat()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "square.and.pencil")
+                        .font(.system(size: 13, weight: .medium))
+                    Text("新对话")
+                        .font(AppType.label)
+                        .lineLimit(1)
+                }
+                .fixedSize(horizontal: true, vertical: false)
+                .foregroundColor(AppColors.primary)
+                .padding(.horizontal, AppSpacing.s8)
+                .frame(height: 32)
             }
-            .font(AppType.caption)
-            .foregroundColor(AppColors.primary)
             .disabled(engine.isRunning)
             .opacity(engine.isRunning ? 0.38 : 1.0)
         }
@@ -368,11 +397,10 @@ struct ChatView: View {
     }
 
     private var hardwareChipBanner: some View {
-        let chipName = engine.gpuName.isEmpty ? engine.machineID : engine.gpuName
+        let rawChip = engine.gpuName.isEmpty ? engine.machineID : engine.gpuName
+        let chipName = rawChip.localizedCaseInsensitiveContains("simulator") ? "Apple Simulator" : rawChip
         let kvMode = engine.activeKVLabel == "AUTO" ? "自适应 KV" : "\(engine.activeKVLabel) KV"
         return HStack(spacing: 4) {
-            Text("当前芯片")
-                .foregroundColor(AppColors.onSurfaceVariant)
             Text(chipName)
                 .fontWeight(.medium)
                 .foregroundColor(AppColors.primary)
@@ -381,7 +409,7 @@ struct ChatView: View {
             Text(engine.activeAcceleratorShortLabel)
                 .fontWeight(.medium)
                 .foregroundColor(AppColors.success)
-            Text("· \(kvMode) 离线推理")
+            Text("· \(kvMode) · 离线")
                 .foregroundColor(AppColors.onSurfaceVariant)
         }
         .font(AppType.caption)
