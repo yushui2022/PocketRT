@@ -148,7 +148,7 @@ struct PrtQnnLlmDebugStats {
     uint32_t active_slots;
     uint32_t htp_arch;
     uint32_t bound_via_vtable;
-    uint32_t reserved_pad;
+    uint32_t fused_pair_executes;
 };
 
 // ── Dynamically Resolved QNN + FastRPC `rpcmem` Function Table ──────────────
@@ -1055,23 +1055,63 @@ struct WeightLruSlot {
     float*       row_amax   = nullptr; // points into pre-allocated `row_amax_slab_`
 };
 
+enum class HtpExecMode : uint8_t {
+    W8A8  = 0, // SFIXED_POINT_8 X & W -> FLOAT_16 Y (v68/v73 HMX_I8ONLY & v75+ fallback)
+    FP16  = 1, // FLOAT_16 X & W       -> FLOAT_16 Y (v75/v79/v81 native FP16 HMX)
+    W8A16 = 2  // FLOAT_16 X + SFIXED_POINT_8 W -> on-DSP qti.aisw::Dequantize -> FLOAT_16 HMX (2x rpcmem density!)
+};
+
 struct CachedMatMulGraph {
     bool              used     = false;
     uint32_t          m_bucket = 0;
     uint32_t          n_dim    = 0;
     uint32_t          k_dim    = 0;
-    bool              is_fp16  = false;
+    HtpExecMode       mode     = HtpExecMode::W8A8;
     Qnn_GraphHandle_t graph    = nullptr;
     uint32_t          dims_x[2] = {0, 0};
     uint32_t          dims_w[2] = {0, 0};
     uint32_t          dims_y[2] = {0, 0};
-    char              g_name[48] = {0};
-    char              x_name[32] = {0};
-    char              w_name[32] = {0};
-    char              y_name[32] = {0};
+    char              g_name[56]  = {0};
+    char              x_name[32]  = {0};
+    char              w_name[32]  = {0};
+    char              wd_name[32] = {0};
+    char              y_name[32]  = {0};
     Qnn_Tensor_t      t_x {};
     Qnn_Tensor_t      t_w {};
+    Qnn_Tensor_t      t_w_deq {};
     Qnn_Tensor_t      t_y {};
+};
+
+constexpr uint32_t kMaxCachedPairGraphs = 32u;
+
+struct CachedPairMatMulGraph {
+    bool              used     = false;
+    uint32_t          m_bucket = 0;
+    uint32_t          na_dim   = 0;
+    uint32_t          nb_dim   = 0;
+    uint32_t          k_dim    = 0;
+    HtpExecMode       mode     = HtpExecMode::W8A8;
+    Qnn_GraphHandle_t graph    = nullptr;
+    uint32_t          dims_x[2]  = {0, 0};
+    uint32_t          dims_wa[2] = {0, 0};
+    uint32_t          dims_wb[2] = {0, 0};
+    uint32_t          dims_ya[2] = {0, 0};
+    uint32_t          dims_yb[2] = {0, 0};
+    char              g_name[64]   = {0};
+    char              x_name[32]   = {0};
+    char              wa_name[32]  = {0};
+    char              wb_name[32]  = {0};
+    char              wad_name[32] = {0};
+    char              wbd_name[32] = {0};
+    char              ya_name[32]  = {0};
+    char              yb_name[32]  = {0};
+    Qnn_Tensor_t      t_x {};
+    Qnn_Tensor_t      t_wa {};
+    Qnn_Tensor_t      t_wb {};
+    Qnn_Tensor_t      t_wa_deq {};
+    Qnn_Tensor_t      t_wb_deq {};
+    Qnn_Tensor_t      t_ya {};
+    Qnn_Tensor_t      t_yb {};
 };
 
 class QnnHtpLlmOperatorEngine {
@@ -1122,6 +1162,12 @@ public:
         if (const char* pref = std::getenv("POCKETRT_QNN_PREFER_FP16")) {
             prefer_fp16_ = allow_fp16 && (pref[0] == '1');
         }
+        w8a16_mode_ = false;
+        if (allow_fp16) {
+            if (const char* w816 = std::getenv("POCKETRT_QNN_W8A16")) {
+                w8a16_mode_ = (w816[0] == '1');
+            }
+        }
 
         uint32_t mask =
             (1u << uint32_t(TensorType::Q4_0))   |
@@ -1167,6 +1213,59 @@ public:
         return 0;
     }
 
+    HtpExecMode select_exec_mode(TensorType tt) const noexcept {
+        if ((route_flags_ & PRT_QNN_ROUTE_HMX_FP16) == 0u) return HtpExecMode::W8A8;
+        const bool is_float_w = (tt == TensorType::F16 || tt == TensorType::BF16 || tt == TensorType::F32);
+        if (is_float_w) return HtpExecMode::FP16;
+        if (w8a16_mode_) return HtpExecMode::W8A16;
+        return prefer_fp16_ ? HtpExecMode::FP16 : HtpExecMode::W8A8;
+    }
+
+    static void unpack_htp_out_rows(
+        const uint16_t* htp_out16,
+        float* y,
+        uint32_t m_off,
+        uint32_t m_run,
+        uint32_t out_dim,
+        uint32_t n_off,
+        uint32_t n_tile,
+        HtpExecMode mode,
+        const float* act_amax,
+        const float* w_scales
+    ) noexcept {
+        if (mode == HtpExecMode::FP16) {
+            for (uint32_t m = 0; m < m_run; ++m) {
+                const uint16_t* src_row = htp_out16 + static_cast<size_t>(m) * n_tile;
+                float* dst_row = y + static_cast<size_t>(m_off + m) * out_dim + n_off;
+                uint32_t j = 0;
+#if (defined(__aarch64__) || defined(_M_ARM64)) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+                for (; j + 7u < n_tile; j += 8u) {
+                    const float16x8_t h = vld1q_f16(reinterpret_cast<const __fp16*>(src_row + j));
+                    vst1q_f32(dst_row + j,      vcvt_f32_f16(vget_low_f16(h)));
+                    vst1q_f32(dst_row + j + 4u, vcvt_f32_f16(vget_high_f16(h)));
+                }
+#endif
+                for (; j < n_tile; ++j) dst_row[j] = fp16_to_fp32(src_row[j]);
+            }
+        } else {
+            for (uint32_t m = 0; m < m_run; ++m) {
+                const float a_sc = (mode == HtpExecMode::W8A16) ? 1.0f : act_amax[m];
+                const uint16_t* src_row = htp_out16 + static_cast<size_t>(m) * n_tile;
+                float* dst_row = y + static_cast<size_t>(m_off + m) * out_dim + n_off;
+                uint32_t j = 0;
+#if (defined(__aarch64__) || defined(_M_ARM64)) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+                const float32x4_t va = vdupq_n_f32(a_sc);
+                for (; j + 7u < n_tile; j += 8u) {
+                    const float16x8_t h = vld1q_f16(reinterpret_cast<const __fp16*>(src_row + j));
+                    vst1q_f32(dst_row + j,      vmulq_f32(vcvt_f32_f16(vget_low_f16(h)),  vmulq_f32(va, vld1q_f32(w_scales + j))));
+                    vst1q_f32(dst_row + j + 4u, vmulq_f32(vcvt_f32_f16(vget_high_f16(h)), vmulq_f32(va, vld1q_f32(w_scales + j + 4u))));
+                }
+#endif
+                for (; j < n_tile; ++j) dst_row[j] = fp16_to_fp32(src_row[j]) * (a_sc * w_scales[j]);
+            }
+        }
+    }
+
     int matmul(
         uint32_t ggml_type,
         const void* w_data,
@@ -1180,40 +1279,183 @@ public:
         if (in_dim > kMaxDequantK) return -2;
 
         const TensorType tt = static_cast<TensorType>(ggml_type);
-        const bool is_float_w = (tt == TensorType::F16 || tt == TensorType::BF16 || tt == TensorType::F32);
-        const bool use_fp16 = ((route_flags_ & PRT_QNN_ROUTE_HMX_FP16) != 0u) && (is_float_w || prefer_fp16_);
-        const size_t w_elem_bytes = use_fp16 ? sizeof(uint16_t) : sizeof(int8_t);
+        HtpExecMode mode = select_exec_mode(tt);
         const size_t w_row_src_bytes = pocketrt::tensor_row_bytes(tt, in_dim);
         if (w_row_src_bytes == 0) return -3;
 
-        // Determine maximum rows per `rpcmem` DMA slot & maximum M tile fitting inside `act_in_dma_` / `act_out_dma_`
-        const size_t row_dma_bytes = static_cast<size_t>(in_dim) * w_elem_bytes;
-        if (row_dma_bytes > slot_bytes_) return -4;
-        uint32_t max_slot_rows = static_cast<uint32_t>(std::min<size_t>(max_rows_per_slot_, slot_bytes_ / row_dma_bytes));
-        if (max_slot_rows > 64u) max_slot_rows &= ~31u; // keep tile sizes 32-aligned for HMX tiling
-        if (max_slot_rows == 0u) return -4;
-        const uint32_t n_step_cap = std::min<uint32_t>(out_dim, max_slot_rows);
+        auto run_with_mode = [&](HtpExecMode cur_mode) -> int {
+            const bool x_fp16 = (cur_mode != HtpExecMode::W8A8);
+            const bool w_fp16 = (cur_mode == HtpExecMode::FP16);
+            const size_t x_elem_bytes = x_fp16 ? sizeof(uint16_t) : sizeof(int8_t);
+            const size_t w_elem_bytes = w_fp16 ? sizeof(uint16_t) : sizeof(int8_t);
 
+            const size_t row_w_dma_bytes = static_cast<size_t>(in_dim) * w_elem_bytes;
+            const size_t row_x_dma_bytes = static_cast<size_t>(in_dim) * x_elem_bytes;
+            if (row_w_dma_bytes > slot_bytes_ || row_x_dma_bytes > act_in_dma_.bytes) return -4;
+            uint32_t max_slot_rows = static_cast<uint32_t>(std::min<size_t>(max_rows_per_slot_, slot_bytes_ / row_w_dma_bytes));
+            if (max_slot_rows > 64u) max_slot_rows &= ~31u;
+            if (max_slot_rows == 0u) return -4;
+            const uint32_t n_step_cap = std::min<uint32_t>(out_dim, max_slot_rows);
+
+            const Qnn_DataType_t x_dt   = x_fp16 ? QNN_DATATYPE_FLOAT_16 : QNN_DATATYPE_SFIXED_POINT_8;
+            const Qnn_DataType_t w_dt   = w_fp16 ? QNN_DATATYPE_FLOAT_16 : QNN_DATATYPE_SFIXED_POINT_8;
+            const Qnn_DataType_t out_dt = QNN_DATATYPE_FLOAT_16;
+            const size_t out_elem_bytes = sizeof(uint16_t);
+
+            const uint32_t max_m_in  = static_cast<uint32_t>(act_in_dma_.bytes / row_x_dma_bytes);
+            const uint32_t max_m_out = static_cast<uint32_t>(act_out_dma_.bytes / (static_cast<size_t>(n_step_cap) * out_elem_bytes));
+            const uint32_t max_m_cap = std::min<uint32_t>({64u, max_m_in, max_m_out});
+            if (max_m_cap == 0u) return -5;
+
+            for (uint32_t m_off = 0; m_off < batch_m; ) {
+                const uint32_t m_rem = std::min<uint32_t>(batch_m - m_off, max_m_cap);
+                const uint32_t m_bkt = select_m_bucket(m_rem, max_m_cap);
+                const uint32_t m_run = std::min<uint32_t>(m_rem, m_bkt);
+
+                if (x_fp16) {
+                    auto* dst16 = static_cast<uint16_t*>(act_in_dma_.ptr);
+                    for (uint32_t m = 0; m < m_run; ++m) {
+                        convert_f32_row_to_fp16(x + static_cast<size_t>(m_off + m) * in_dim,
+                                                dst16 + static_cast<size_t>(m) * in_dim, in_dim);
+                    }
+                    if (m_bkt > m_run) {
+                        std::memset(dst16 + static_cast<size_t>(m_run) * in_dim, 0,
+                                    static_cast<size_t>(m_bkt - m_run) * in_dim * sizeof(uint16_t));
+                    }
+                } else {
+                    auto* dst8 = static_cast<int8_t*>(act_in_dma_.ptr);
+                    for (uint32_t m = 0; m < m_run; ++m) {
+                        act_amax_[m] = quantize_f32_row_to_s8(x + static_cast<size_t>(m_off + m) * in_dim,
+                                                              dst8 + static_cast<size_t>(m) * in_dim, in_dim);
+                    }
+                    if (m_bkt > m_run) {
+                        std::memset(dst8 + static_cast<size_t>(m_run) * in_dim, 0,
+                                    static_cast<size_t>(m_bkt - m_run) * in_dim * sizeof(int8_t));
+                    }
+                }
+                ensure_dma_mem_registered(act_in_dma_, m_bkt, in_dim, x_dt);
+
+                for (uint32_t n_off = 0; n_off < out_dim; n_off += n_step_cap) {
+                    const uint32_t n_tile = std::min<uint32_t>(n_step_cap, out_dim - n_off);
+                    const void* tile_src = static_cast<const uint8_t*>(w_data) + static_cast<size_t>(n_off) * w_row_src_bytes;
+
+                    WeightLruSlot* slot = acquire_weight_slot(ggml_type, tile_src, n_tile, in_dim, w_row_src_bytes, w_fp16);
+                    if (!slot) return -6;
+
+                    CachedMatMulGraph* cg = get_or_compile_matmul_graph(m_bkt, n_tile, in_dim, cur_mode);
+                    if (!cg) return -77;
+
+                    ensure_dma_mem_registered(slot->dma, n_tile, in_dim, w_dt);
+                    ensure_dma_mem_registered(act_out_dma_, m_bkt, n_tile, out_dt);
+
+                    Qnn_Tensor_t ins[2]  = { cg->t_x, cg->t_w };
+                    Qnn_Tensor_t outs[1] = { cg->t_y };
+                    bind_tensor_dma(ins[0],  act_in_dma_,  static_cast<size_t>(m_bkt) * in_dim * x_elem_bytes);
+                    bind_tensor_dma(ins[1],  slot->dma,    static_cast<size_t>(n_tile) * in_dim * w_elem_bytes);
+                    bind_tensor_dma(outs[0], act_out_dma_, static_cast<size_t>(m_bkt) * n_tile * out_elem_bytes);
+
+                    if (api_.graphExecute(cg->graph, ins, 2u, outs, 1u, nullptr, nullptr) != QNN_SUCCESS) {
+                        return -8;
+                    }
+                    ++stats_.graph_executes;
+
+                    unpack_htp_out_rows(static_cast<const uint16_t*>(act_out_dma_.ptr),
+                                        y, m_off, m_run, out_dim, n_off, n_tile,
+                                        cur_mode, act_amax_, slot->row_amax);
+                }
+                m_off += m_run;
+            }
+            return 0;
+        };
+
+        int rc = run_with_mode(mode);
+        if (rc == -77 && mode == HtpExecMode::W8A16) {
+            w8a16_mode_ = false;
+            rc = run_with_mode(HtpExecMode::FP16);
+        }
+        return rc;
+    }
+
+    int matmul_pair(
+        uint32_t ggml_type,
+        const void* w_a,
+        const void* w_b,
+        const float* x,
+        float* y_a,
+        float* y_b,
+        uint32_t batch_m,
+        uint32_t out_a,
+        uint32_t out_b,
+        uint32_t in_dim
+    ) noexcept {
+        if (!initialized_ || !w_a || !w_b || !x || !y_a || !y_b ||
+            batch_m == 0 || out_a == 0 || out_b == 0 || in_dim == 0) {
+            return -1;
+        }
+        if (in_dim > kMaxDequantK) return -2;
+
+        const TensorType tt = static_cast<TensorType>(ggml_type);
+        HtpExecMode mode = select_exec_mode(tt);
+        const bool w_fp16 = (mode == HtpExecMode::FP16);
+        const bool x_fp16 = (mode != HtpExecMode::W8A8);
+        const size_t w_elem_bytes = w_fp16 ? sizeof(uint16_t) : sizeof(int8_t);
+        const size_t x_elem_bytes = x_fp16 ? sizeof(uint16_t) : sizeof(int8_t);
+        const size_t w_row_src_bytes = pocketrt::tensor_row_bytes(tt, in_dim);
+        if (w_row_src_bytes == 0) return -3;
+
+        const size_t row_w_dma = static_cast<size_t>(in_dim) * w_elem_bytes;
+        const size_t row_x_dma = static_cast<size_t>(in_dim) * x_elem_bytes;
+        const uint32_t max_slot_rows = (row_w_dma <= slot_bytes_ && row_w_dma > 0)
+            ? static_cast<uint32_t>(std::min<size_t>(max_rows_per_slot_, slot_bytes_ / row_w_dma))
+            : 0u;
+        if (num_slots_ < 2u || act_out_b_dma_.ptr == nullptr || w_a == w_b ||
+            out_a > max_slot_rows || out_b > max_slot_rows || row_x_dma > act_in_dma_.bytes) {
+            int r0 = matmul(ggml_type, w_a, x, y_a, batch_m, out_a, in_dim);
+            if (r0 != 0) return r0;
+            return matmul(ggml_type, w_b, x, y_b, batch_m, out_b, in_dim);
+        }
+
+        const Qnn_DataType_t x_dt   = x_fp16 ? QNN_DATATYPE_FLOAT_16 : QNN_DATATYPE_SFIXED_POINT_8;
+        const Qnn_DataType_t w_dt   = w_fp16 ? QNN_DATATYPE_FLOAT_16 : QNN_DATATYPE_SFIXED_POINT_8;
         const Qnn_DataType_t out_dt = QNN_DATATYPE_FLOAT_16;
         const size_t out_elem_bytes = sizeof(uint16_t);
-        const float out_s16_scale   = 1.0f;
 
-        const uint32_t max_m_in  = static_cast<uint32_t>(act_in_dma_.bytes / row_dma_bytes);
-        const uint32_t max_m_out = static_cast<uint32_t>(act_out_dma_.bytes / (static_cast<size_t>(n_step_cap) * out_elem_bytes));
-        const uint32_t max_m_cap = std::min<uint32_t>({64u, max_m_in, max_m_out});
-        if (max_m_cap == 0u) return -5;
+        const uint32_t max_m_in   = static_cast<uint32_t>(act_in_dma_.bytes / row_x_dma);
+        const uint32_t max_m_outa = static_cast<uint32_t>(act_out_dma_.bytes / (static_cast<size_t>(out_a) * out_elem_bytes));
+        const uint32_t max_m_outb = static_cast<uint32_t>(act_out_b_dma_.bytes / (static_cast<size_t>(out_b) * out_elem_bytes));
+        const uint32_t max_m_cap  = std::min<uint32_t>({64u, max_m_in, max_m_outa, max_m_outb});
+        if (max_m_cap == 0u) {
+            int r0 = matmul(ggml_type, w_a, x, y_a, batch_m, out_a, in_dim);
+            return (r0 != 0) ? r0 : matmul(ggml_type, w_b, x, y_b, batch_m, out_b, in_dim);
+        }
+
+        WeightLruSlot* slot_a = acquire_weight_slot(ggml_type, w_a, out_a, in_dim, w_row_src_bytes, w_fp16);
+        if (!slot_a) return -6;
+        slot_a->last_touch = ~0ULL;
+        WeightLruSlot* slot_b = acquire_weight_slot(ggml_type, w_b, out_b, in_dim, w_row_src_bytes, w_fp16);
+        slot_a->last_touch = ++touch_clock_;
+        if (!slot_b || slot_b == slot_a) return -6;
+
+        ensure_dma_mem_registered(slot_a->dma, out_a, in_dim, w_dt);
+        ensure_dma_mem_registered(slot_b->dma, out_b, in_dim, w_dt);
 
         for (uint32_t m_off = 0; m_off < batch_m; ) {
             const uint32_t m_rem = std::min<uint32_t>(batch_m - m_off, max_m_cap);
             const uint32_t m_bkt = select_m_bucket(m_rem, max_m_cap);
             const uint32_t m_run = std::min<uint32_t>(m_rem, m_bkt);
 
-            // Pack input activations `[m_run, in_dim]` (zero-padding rows `[m_run .. m_bkt)`) into `act_in_dma_`
-            if (use_fp16) {
+            CachedPairMatMulGraph* cg = get_or_compile_pair_matmul_graph(m_bkt, out_a, out_b, in_dim, mode);
+            if (!cg) {
+                if (mode == HtpExecMode::W8A16) w8a16_mode_ = false;
+                int r0 = matmul(ggml_type, w_a, x, y_a, batch_m, out_a, in_dim);
+                return (r0 != 0) ? r0 : matmul(ggml_type, w_b, x, y_b, batch_m, out_b, in_dim);
+            }
+
+            if (x_fp16) {
                 auto* dst16 = static_cast<uint16_t*>(act_in_dma_.ptr);
                 for (uint32_t m = 0; m < m_run; ++m) {
-                    const float* xm = x + static_cast<size_t>(m_off + m) * in_dim;
-                    convert_f32_row_to_fp16(xm, dst16 + static_cast<size_t>(m) * in_dim, in_dim);
+                    convert_f32_row_to_fp16(x + static_cast<size_t>(m_off + m) * in_dim,
+                                            dst16 + static_cast<size_t>(m) * in_dim, in_dim);
                 }
                 if (m_bkt > m_run) {
                     std::memset(dst16 + static_cast<size_t>(m_run) * in_dim, 0,
@@ -1222,8 +1464,8 @@ public:
             } else {
                 auto* dst8 = static_cast<int8_t*>(act_in_dma_.ptr);
                 for (uint32_t m = 0; m < m_run; ++m) {
-                    const float* xm = x + static_cast<size_t>(m_off + m) * in_dim;
-                    act_amax_[m] = quantize_f32_row_to_s8(xm, dst8 + static_cast<size_t>(m) * in_dim, in_dim);
+                    act_amax_[m] = quantize_f32_row_to_s8(x + static_cast<size_t>(m_off + m) * in_dim,
+                                                          dst8 + static_cast<size_t>(m) * in_dim, in_dim);
                 }
                 if (m_bkt > m_run) {
                     std::memset(dst8 + static_cast<size_t>(m_run) * in_dim, 0,
@@ -1231,68 +1473,30 @@ public:
                 }
             }
 
-            const Qnn_DataType_t in_dt = use_fp16 ? QNN_DATATYPE_FLOAT_16 : QNN_DATATYPE_SFIXED_POINT_8;
-            ensure_dma_mem_registered(act_in_dma_, m_bkt, in_dim, in_dt);
+            ensure_dma_mem_registered(act_in_dma_,    m_bkt, in_dim, x_dt);
+            ensure_dma_mem_registered(act_out_dma_,   m_bkt, out_a,  out_dt);
+            ensure_dma_mem_registered(act_out_b_dma_, m_bkt, out_b,  out_dt);
 
-            for (uint32_t n_off = 0; n_off < out_dim; n_off += n_step_cap) {
-                const uint32_t n_tile = std::min<uint32_t>(n_step_cap, out_dim - n_off);
-                const void* tile_src = static_cast<const uint8_t*>(w_data) + static_cast<size_t>(n_off) * w_row_src_bytes;
+            Qnn_Tensor_t ins[3]  = { cg->t_x, cg->t_wa, cg->t_wb };
+            Qnn_Tensor_t outs[2] = { cg->t_ya, cg->t_yb };
+            bind_tensor_dma(ins[0],  act_in_dma_,    static_cast<size_t>(m_bkt) * in_dim * x_elem_bytes);
+            bind_tensor_dma(ins[1],  slot_a->dma,    static_cast<size_t>(out_a) * in_dim * w_elem_bytes);
+            bind_tensor_dma(ins[2],  slot_b->dma,    static_cast<size_t>(out_b) * in_dim * w_elem_bytes);
+            bind_tensor_dma(outs[0], act_out_dma_,   static_cast<size_t>(m_bkt) * out_a  * out_elem_bytes);
+            bind_tensor_dma(outs[1], act_out_b_dma_, static_cast<size_t>(m_bkt) * out_b  * out_elem_bytes);
 
-                WeightLruSlot* slot = acquire_weight_slot(ggml_type, tile_src, n_tile, in_dim, w_row_src_bytes, use_fp16);
-                if (!slot) return -6;
-
-                CachedMatMulGraph* cg = get_or_compile_matmul_graph(m_bkt, n_tile, in_dim, use_fp16, out_s16_scale);
-                if (!cg) return -7;
-
-                ensure_dma_mem_registered(slot->dma, n_tile, in_dim, in_dt);
-                ensure_dma_mem_registered(act_out_dma_, m_bkt, n_tile, out_dt);
-
-                Qnn_Tensor_t ins[2]  = { cg->t_x, cg->t_w };
-                Qnn_Tensor_t outs[1] = { cg->t_y };
-                bind_tensor_dma(ins[0],  act_in_dma_,  static_cast<size_t>(m_bkt) * in_dim * w_elem_bytes);
-                bind_tensor_dma(ins[1],  slot->dma,    static_cast<size_t>(n_tile) * in_dim * w_elem_bytes);
-                bind_tensor_dma(outs[0], act_out_dma_, static_cast<size_t>(m_bkt) * n_tile * out_elem_bytes);
-
-                if (api_.graphExecute(cg->graph, ins, 2u, outs, 1u, nullptr, nullptr) != QNN_SUCCESS) {
-                    return -8;
-                }
-                ++stats_.graph_executes;
-
-                if (use_fp16) {
-                    const auto* htp_out16 = static_cast<const uint16_t*>(act_out_dma_.ptr);
-                    for (uint32_t m = 0; m < m_run; ++m) {
-                        const uint16_t* src_row = htp_out16 + static_cast<size_t>(m) * n_tile;
-                        float* dst_row = y + static_cast<size_t>(m_off + m) * out_dim + n_off;
-                        uint32_t j = 0;
-#if (defined(__aarch64__) || defined(_M_ARM64)) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
-                        for (; j + 7u < n_tile; j += 8u) {
-                            const float16x8_t h = vld1q_f16(reinterpret_cast<const __fp16*>(src_row + j));
-                            vst1q_f32(dst_row + j,      vcvt_f32_f16(vget_low_f16(h)));
-                            vst1q_f32(dst_row + j + 4u, vcvt_f32_f16(vget_high_f16(h)));
-                        }
-#endif
-                        for (; j < n_tile; ++j) dst_row[j] = fp16_to_fp32(src_row[j]);
-                    }
-                } else {
-                    const auto* htp_out16 = static_cast<const uint16_t*>(act_out_dma_.ptr);
-                    const float* w_scales = slot->row_amax;
-                    for (uint32_t m = 0; m < m_run; ++m) {
-                        const float a_sc = act_amax_[m];
-                        const uint16_t* src_row = htp_out16 + static_cast<size_t>(m) * n_tile;
-                        float* dst_row = y + static_cast<size_t>(m_off + m) * out_dim + n_off;
-                        uint32_t j = 0;
-#if (defined(__aarch64__) || defined(_M_ARM64)) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
-                        const float32x4_t va = vdupq_n_f32(a_sc);
-                        for (; j + 7u < n_tile; j += 8u) {
-                            const float16x8_t h = vld1q_f16(reinterpret_cast<const __fp16*>(src_row + j));
-                            vst1q_f32(dst_row + j,      vmulq_f32(vcvt_f32_f16(vget_low_f16(h)),  vmulq_f32(va, vld1q_f32(w_scales + j))));
-                            vst1q_f32(dst_row + j + 4u, vmulq_f32(vcvt_f32_f16(vget_high_f16(h)), vmulq_f32(va, vld1q_f32(w_scales + j + 4u))));
-                        }
-#endif
-                        for (; j < n_tile; ++j) dst_row[j] = fp16_to_fp32(src_row[j]) * (a_sc * w_scales[j]);
-                    }
-                }
+            if (api_.graphExecute(cg->graph, ins, 3u, outs, 2u, nullptr, nullptr) != QNN_SUCCESS) {
+                return -8;
             }
+            ++stats_.graph_executes;
+            ++stats_.fused_pair_executes;
+
+            unpack_htp_out_rows(static_cast<const uint16_t*>(act_out_dma_.ptr),
+                                y_a, m_off, m_run, out_a, 0u, out_a,
+                                mode, act_amax_, slot_a->row_amax);
+            unpack_htp_out_rows(static_cast<const uint16_t*>(act_out_b_dma_.ptr),
+                                y_b, m_off, m_run, out_b, 0u, out_b,
+                                mode, act_amax_, slot_b->row_amax);
             m_off += m_run;
         }
         return 0;
@@ -1385,14 +1589,18 @@ public:
                 } else {
                     const void* w_g = static_cast<const uint8_t*>(d->gate_data) + static_cast<size_t>(eid) * d->gate_exp_stride;
                     const void* w_u = static_cast<const uint8_t*>(d->up_data)   + static_cast<size_t>(eid) * d->up_exp_stride;
-                    if (matmul(d->gate_type, w_g, x_batch, moe_gu_buf_, bm, E, H) != 0) return -5;
-                    if (matmul(d->up_type,   w_u, x_batch, moe_gu_buf_ + static_cast<size_t>(bm) * E, bm, E, H) != 0) return -6;
-                    const float* g_ptr = moe_gu_buf_;
-                    const float* u_ptr = moe_gu_buf_ + static_cast<size_t>(bm) * E;
+                    float* g_dst = moe_gu_buf_;
+                    float* u_dst = moe_gu_buf_ + static_cast<size_t>(bm) * E;
+                    if (d->gate_type == d->up_type) {
+                        if (matmul_pair(d->gate_type, w_g, w_u, x_batch, g_dst, u_dst, bm, E, E, H) != 0) return -5;
+                    } else {
+                        if (matmul(d->gate_type, w_g, x_batch, g_dst, bm, E, H) != 0) return -5;
+                        if (matmul(d->up_type,   w_u, x_batch, u_dst, bm, E, H) != 0) return -6;
+                    }
                     const uint32_t n_elem = bm * E;
                     for (uint32_t j = 0; j < n_elem; ++j) {
-                        const float g = g_ptr[j];
-                        moe_act_buf_[j] = (g / (1.0f + std::exp(-g))) * u_ptr[j];
+                        const float g = g_dst[j];
+                        moe_act_buf_[j] = (g / (1.0f + std::exp(-g))) * u_dst[j];
                     }
                 }
 
@@ -1429,6 +1637,9 @@ public:
         release_dma_pools();
         for (uint32_t i = 0; i < kMaxCachedGraphs; ++i) {
             graphs_[i] = CachedMatMulGraph{};
+        }
+        for (uint32_t i = 0; i < kMaxCachedPairGraphs; ++i) {
+            pair_graphs_[i] = CachedPairMatMulGraph{};
         }
         if (context_ && api_.contextFree) api_.contextFree(context_, nullptr);
         if (device_  && api_.deviceFree)  api_.deviceFree(device_);
@@ -1547,6 +1758,7 @@ private:
     void release_dma_pools() noexcept {
         free_one_dma(act_in_dma_);
         free_one_dma(act_out_dma_);
+        free_one_dma(act_out_b_dma_);
         for (uint32_t i = 0; i < kMaxWeightSlots; ++i) {
             free_one_dma(slots_[i].dma);
             slots_[i] = WeightLruSlot{};
@@ -1574,7 +1786,14 @@ private:
         const size_t per_slot = static_cast<size_t>((rem_pool / want_slots) & ~4095ULL);
         if (per_slot < 16ULL * 1024ULL) return false;
 
-        if (!alloc_one_dma(act_in_dma_, eff_in) || !alloc_one_dma(act_out_dma_, eff_out)) {
+        // Partition `eff_out` evenly into `act_out_dma_` + `act_out_b_dma_` so fused dual-MatMul
+        // (`Gate + Up` / `K + V`) fits inside the exact same `<= window_cap_bytes_` ION ceiling!
+        const size_t eff_out_a = (eff_out >= 32ULL * 1024ULL) ? ((eff_out / 2ULL) & ~4095ULL) : eff_out;
+        const size_t eff_out_b = (eff_out > eff_out_a) ? (eff_out - eff_out_a) : 0ULL;
+
+        if (!alloc_one_dma(act_in_dma_, eff_in) ||
+            !alloc_one_dma(act_out_dma_, eff_out_a) ||
+            (eff_out_b >= 16ULL * 1024ULL && !alloc_one_dma(act_out_b_dma_, eff_out_b))) {
             release_dma_pools();
             return false;
         }
@@ -1789,11 +2008,11 @@ private:
         return t;
     }
 
-    CachedMatMulGraph* get_or_compile_matmul_graph(uint32_t m_bkt, uint32_t n_dim, uint32_t k_dim, bool is_fp16, float out_s16_scale) noexcept {
+    CachedMatMulGraph* get_or_compile_matmul_graph(uint32_t m_bkt, uint32_t n_dim, uint32_t k_dim, HtpExecMode mode) noexcept {
         for (uint32_t i = 0; i < kMaxCachedGraphs; ++i) {
             if (graphs_[i].used && graphs_[i].m_bucket == m_bkt &&
                 graphs_[i].n_dim == n_dim && graphs_[i].k_dim == k_dim &&
-                graphs_[i].is_fp16 == is_fp16) {
+                graphs_[i].mode == mode) {
                 return &graphs_[i];
             }
         }
@@ -1808,17 +2027,19 @@ private:
         cg.m_bucket  = m_bkt;
         cg.n_dim     = n_dim;
         cg.k_dim     = k_dim;
-        cg.is_fp16   = is_fp16;
+        cg.mode      = mode;
         cg.dims_x[0] = m_bkt; cg.dims_x[1] = k_dim;
         cg.dims_w[0] = n_dim; cg.dims_w[1] = k_dim;
         cg.dims_y[0] = m_bkt; cg.dims_y[1] = n_dim;
 
-        std::snprintf(cg.g_name, sizeof(cg.g_name), "prt_mm_%s_%ux%ux%u_%u",
-                      is_fp16 ? "f16" : "w8a8", m_bkt, n_dim, k_dim, slot);
-        std::snprintf(cg.x_name, sizeof(cg.x_name), "x_%u", slot);
-        std::snprintf(cg.w_name, sizeof(cg.w_name), "w_%u", slot);
-        std::snprintf(cg.y_name, sizeof(cg.y_name), "y_%u", slot);
+        const char* mtag = (mode == HtpExecMode::FP16) ? "f16" : ((mode == HtpExecMode::W8A16) ? "w8a16" : "w8a8");
+        std::snprintf(cg.g_name,  sizeof(cg.g_name),  "prt_mm_%s_%ux%ux%u_%u", mtag, m_bkt, n_dim, k_dim, slot);
+        std::snprintf(cg.x_name,  sizeof(cg.x_name),  "x_%u",  slot);
+        std::snprintf(cg.w_name,  sizeof(cg.w_name),  "w_%u",  slot);
+        std::snprintf(cg.wd_name, sizeof(cg.wd_name), "wd_%u", slot);
+        std::snprintf(cg.y_name,  sizeof(cg.y_name),  "y_%u",  slot);
 
+        const bool hmx_fp16 = (mode != HtpExecMode::W8A8);
 #if !defined(POCKETRT_WITH_QAIRT_SDK)
         QnnHtpGraph_CustomConfig_t htp_prec {};
         htp_prec.option    = QNN_HTP_GRAPH_CONFIG_OPTION_PRECISION;
@@ -1835,8 +2056,9 @@ private:
         g_cfg_opt.customConfig = &htp_opt;
         const void* g_cfgs_f16[] = { &g_cfg_prec, &g_cfg_opt, nullptr };
         const void* g_cfgs_q8[]  = { &g_cfg_opt, nullptr };
-        const void** g_cfgs = is_fp16 ? g_cfgs_f16 : g_cfgs_q8;
+        const void** g_cfgs = hmx_fp16 ? g_cfgs_f16 : g_cfgs_q8;
 #else
+        (void)hmx_fp16;
         const void** g_cfgs = nullptr;
 #endif
         if (api_.graphCreate(context_, cg.g_name, g_cfgs, &cg.graph) != QNN_SUCCESS || !cg.graph) {
@@ -1845,12 +2067,12 @@ private:
             }
         }
 
-        (void)out_s16_scale;
-        const Qnn_DataType_t in_dt  = is_fp16 ? QNN_DATATYPE_FLOAT_16 : QNN_DATATYPE_SFIXED_POINT_8;
+        const Qnn_DataType_t x_dt   = (mode == HtpExecMode::W8A8) ? QNN_DATATYPE_SFIXED_POINT_8 : QNN_DATATYPE_FLOAT_16;
+        const Qnn_DataType_t w_dt   = (mode == HtpExecMode::FP16) ? QNN_DATATYPE_FLOAT_16 : QNN_DATATYPE_SFIXED_POINT_8;
         const Qnn_DataType_t out_dt = QNN_DATATYPE_FLOAT_16;
-        const uint32_t base_id = (slot + 1u) * 8u;
-        cg.t_x = make_tensor_v1(base_id + 1u, cg.x_name, QNN_TENSOR_TYPE_APP_WRITE, in_dt,  cg.dims_x, !is_fp16, kW8A8UnitScale);
-        cg.t_w = make_tensor_v1(base_id + 2u, cg.w_name, QNN_TENSOR_TYPE_APP_WRITE, in_dt,  cg.dims_w, !is_fp16, kW8A8UnitScale);
+        const uint32_t base_id = (slot + 1u) * 16u;
+        cg.t_x = make_tensor_v1(base_id + 1u, cg.x_name, QNN_TENSOR_TYPE_APP_WRITE, x_dt,   cg.dims_x, (x_dt == QNN_DATATYPE_SFIXED_POINT_8), kW8A8UnitScale);
+        cg.t_w = make_tensor_v1(base_id + 2u, cg.w_name, QNN_TENSOR_TYPE_APP_WRITE, w_dt,   cg.dims_w, (w_dt == QNN_DATATYPE_SFIXED_POINT_8), kW8A8UnitScale);
         cg.t_y = make_tensor_v1(base_id + 3u, cg.y_name, QNN_TENSOR_TYPE_APP_READ,  out_dt, cg.dims_y, false, 1.0f);
 
         auto create_gt = [&](Qnn_Tensor_t& t) -> bool {
@@ -1861,6 +2083,29 @@ private:
         };
         if (!create_gt(cg.t_x) || !create_gt(cg.t_w) || !create_gt(cg.t_y)) {
             return nullptr;
+        }
+
+        Qnn_Tensor_t w_for_mm = cg.t_w;
+        if (mode == HtpExecMode::W8A16) {
+            cg.t_w_deq = make_tensor_v1(base_id + 4u, cg.wd_name, QNN_TENSOR_TYPE_NATIVE, QNN_DATATYPE_FLOAT_16, cg.dims_w, false, 1.0f);
+            if (!create_gt(cg.t_w_deq)) return nullptr;
+            Qnn_Tensor_t dq_in[1]  = { cg.t_w };
+            Qnn_Tensor_t dq_out[1] = { cg.t_w_deq };
+            Qnn_OpConfig_t dq_op {};
+            dq_op.version          = QNN_OPCONFIG_VERSION_1;
+            dq_op.v1.name          = "dq_w_node";
+            dq_op.v1.packageName   = "qti.aisw";
+            dq_op.v1.typeName      = "Dequantize";
+            dq_op.v1.numOfParams   = 0u;
+            dq_op.v1.params        = nullptr;
+            dq_op.v1.numOfInputs   = 1u;
+            dq_op.v1.inputTensors  = dq_in;
+            dq_op.v1.numOfOutputs  = 1u;
+            dq_op.v1.outputTensors = dq_out;
+            if (api_.graphAddNode(cg.graph, dq_op) != QNN_SUCCESS) {
+                return nullptr;
+            }
+            w_for_mm = cg.t_w_deq;
         }
 
         // Standard QNN `qti.aisw::MatMul` with `transpose_in0 = false, transpose_in1 = true` (`X @ W^T -> Y`)
@@ -1874,7 +2119,7 @@ private:
         params[1].scalarParam.dataType   = QNN_DATATYPE_BOOL_8;
         params[1].scalarParam.bool8Value = 1u;
 
-        Qnn_Tensor_t op_in[2]  = { cg.t_x, cg.t_w };
+        Qnn_Tensor_t op_in[2]  = { cg.t_x, w_for_mm };
         Qnn_Tensor_t op_out[1] = { cg.t_y };
 
         Qnn_OpConfig_t op {};
@@ -1898,6 +2143,157 @@ private:
         return &cg;
     }
 
+    CachedPairMatMulGraph* get_or_compile_pair_matmul_graph(
+        uint32_t m_bkt, uint32_t na_dim, uint32_t nb_dim, uint32_t k_dim, HtpExecMode mode
+    ) noexcept {
+        for (uint32_t i = 0; i < kMaxCachedPairGraphs; ++i) {
+            const auto& g = pair_graphs_[i];
+            if (g.used && g.m_bucket == m_bkt && g.na_dim == na_dim &&
+                g.nb_dim == nb_dim && g.k_dim == k_dim && g.mode == mode) {
+                return &pair_graphs_[i];
+            }
+        }
+        uint32_t slot = kMaxCachedPairGraphs;
+        for (uint32_t i = 0; i < kMaxCachedPairGraphs; ++i) {
+            if (!pair_graphs_[i].used) { slot = i; break; }
+        }
+        if (slot >= kMaxCachedPairGraphs) return nullptr;
+
+        CachedPairMatMulGraph& cg = pair_graphs_[slot];
+        cg = CachedPairMatMulGraph{};
+        cg.m_bucket   = m_bkt;
+        cg.na_dim     = na_dim;
+        cg.nb_dim     = nb_dim;
+        cg.k_dim      = k_dim;
+        cg.mode       = mode;
+        cg.dims_x[0]  = m_bkt;  cg.dims_x[1]  = k_dim;
+        cg.dims_wa[0] = na_dim; cg.dims_wa[1] = k_dim;
+        cg.dims_wb[0] = nb_dim; cg.dims_wb[1] = k_dim;
+        cg.dims_ya[0] = m_bkt;  cg.dims_ya[1] = na_dim;
+        cg.dims_yb[0] = m_bkt;  cg.dims_yb[1] = nb_dim;
+
+        const char* mtag = (mode == HtpExecMode::FP16) ? "f16" : ((mode == HtpExecMode::W8A16) ? "w8a16" : "w8a8");
+        std::snprintf(cg.g_name,   sizeof(cg.g_name),   "prt_mmp_%s_%ux%u_%ux%u_%u", mtag, m_bkt, na_dim, nb_dim, k_dim, slot);
+        std::snprintf(cg.x_name,   sizeof(cg.x_name),   "px_%u",   slot);
+        std::snprintf(cg.wa_name,  sizeof(cg.wa_name),  "pwa_%u",  slot);
+        std::snprintf(cg.wb_name,  sizeof(cg.wb_name),  "pwb_%u",  slot);
+        std::snprintf(cg.wad_name, sizeof(cg.wad_name), "pwad_%u", slot);
+        std::snprintf(cg.wbd_name, sizeof(cg.wbd_name), "pwbd_%u", slot);
+        std::snprintf(cg.ya_name,  sizeof(cg.ya_name),  "pya_%u",  slot);
+        std::snprintf(cg.yb_name,  sizeof(cg.yb_name),  "pyb_%u",  slot);
+
+        const bool hmx_fp16 = (mode != HtpExecMode::W8A8);
+#if !defined(POCKETRT_WITH_QAIRT_SDK)
+        QnnHtpGraph_CustomConfig_t htp_prec {};
+        htp_prec.option    = QNN_HTP_GRAPH_CONFIG_OPTION_PRECISION;
+        htp_prec.precision = QNN_PRECISION_FLOAT16;
+        QnnHtpGraph_CustomConfig_t htp_opt {};
+        htp_opt.option                        = QNN_HTP_GRAPH_CONFIG_OPTION_OPTIMIZATION;
+        htp_opt.optimizationOption.type       = 1u;
+        htp_opt.optimizationOption.floatValue = 2.0f;
+        QnnGraph_Config_t g_cfg_prec {};
+        g_cfg_prec.option       = QNN_GRAPH_CONFIG_OPTION_CUSTOM;
+        g_cfg_prec.customConfig = &htp_prec;
+        QnnGraph_Config_t g_cfg_opt {};
+        g_cfg_opt.option       = QNN_GRAPH_CONFIG_OPTION_CUSTOM;
+        g_cfg_opt.customConfig = &htp_opt;
+        const void* g_cfgs_f16[] = { &g_cfg_prec, &g_cfg_opt, nullptr };
+        const void* g_cfgs_q8[]  = { &g_cfg_opt, nullptr };
+        const void** g_cfgs = hmx_fp16 ? g_cfgs_f16 : g_cfgs_q8;
+#else
+        (void)hmx_fp16;
+        const void** g_cfgs = nullptr;
+#endif
+        if (api_.graphCreate(context_, cg.g_name, g_cfgs, &cg.graph) != QNN_SUCCESS || !cg.graph) {
+            if (api_.graphCreate(context_, cg.g_name, nullptr, &cg.graph) != QNN_SUCCESS || !cg.graph) {
+                return nullptr;
+            }
+        }
+
+        const Qnn_DataType_t x_dt   = (mode == HtpExecMode::W8A8) ? QNN_DATATYPE_SFIXED_POINT_8 : QNN_DATATYPE_FLOAT_16;
+        const Qnn_DataType_t w_dt   = (mode == HtpExecMode::FP16) ? QNN_DATATYPE_FLOAT_16 : QNN_DATATYPE_SFIXED_POINT_8;
+        const Qnn_DataType_t out_dt = QNN_DATATYPE_FLOAT_16;
+        const uint32_t base_id = 4096u + (slot + 1u) * 16u;
+        cg.t_x  = make_tensor_v1(base_id + 1u, cg.x_name,  QNN_TENSOR_TYPE_APP_WRITE, x_dt,   cg.dims_x,  (x_dt == QNN_DATATYPE_SFIXED_POINT_8), kW8A8UnitScale);
+        cg.t_wa = make_tensor_v1(base_id + 2u, cg.wa_name, QNN_TENSOR_TYPE_APP_WRITE, w_dt,   cg.dims_wa, (w_dt == QNN_DATATYPE_SFIXED_POINT_8), kW8A8UnitScale);
+        cg.t_wb = make_tensor_v1(base_id + 3u, cg.wb_name, QNN_TENSOR_TYPE_APP_WRITE, w_dt,   cg.dims_wb, (w_dt == QNN_DATATYPE_SFIXED_POINT_8), kW8A8UnitScale);
+        cg.t_ya = make_tensor_v1(base_id + 4u, cg.ya_name, QNN_TENSOR_TYPE_APP_READ,  out_dt, cg.dims_ya, false, 1.0f);
+        cg.t_yb = make_tensor_v1(base_id + 5u, cg.yb_name, QNN_TENSOR_TYPE_APP_READ,  out_dt, cg.dims_yb, false, 1.0f);
+
+        auto create_gt = [&](Qnn_Tensor_t& t) -> bool {
+            if (api_.tensorCreateGraphTensor) return api_.tensorCreateGraphTensor(cg.graph, &t) == QNN_SUCCESS;
+            return api_.tensorCreateContextTensor(context_, &t) == QNN_SUCCESS;
+        };
+        if (!create_gt(cg.t_x) || !create_gt(cg.t_wa) || !create_gt(cg.t_wb) ||
+            !create_gt(cg.t_ya) || !create_gt(cg.t_yb)) {
+            return nullptr;
+        }
+
+        Qnn_Tensor_t wa_for_mm = cg.t_wa;
+        Qnn_Tensor_t wb_for_mm = cg.t_wb;
+        if (mode == HtpExecMode::W8A16) {
+            cg.t_wa_deq = make_tensor_v1(base_id + 6u, cg.wad_name, QNN_TENSOR_TYPE_NATIVE, QNN_DATATYPE_FLOAT_16, cg.dims_wa, false, 1.0f);
+            cg.t_wb_deq = make_tensor_v1(base_id + 7u, cg.wbd_name, QNN_TENSOR_TYPE_NATIVE, QNN_DATATYPE_FLOAT_16, cg.dims_wb, false, 1.0f);
+            if (!create_gt(cg.t_wa_deq) || !create_gt(cg.t_wb_deq)) return nullptr;
+
+            auto add_dq = [&](const char* nm, Qnn_Tensor_t& tin, Qnn_Tensor_t& tout) -> bool {
+                Qnn_Tensor_t dqi[1] = { tin };
+                Qnn_Tensor_t dqo[1] = { tout };
+                Qnn_OpConfig_t dqo_cfg {};
+                dqo_cfg.version          = QNN_OPCONFIG_VERSION_1;
+                dqo_cfg.v1.name          = nm;
+                dqo_cfg.v1.packageName   = "qti.aisw";
+                dqo_cfg.v1.typeName      = "Dequantize";
+                dqo_cfg.v1.numOfInputs   = 1u;
+                dqo_cfg.v1.inputTensors  = dqi;
+                dqo_cfg.v1.numOfOutputs  = 1u;
+                dqo_cfg.v1.outputTensors = dqo;
+                return api_.graphAddNode(cg.graph, dqo_cfg) == QNN_SUCCESS;
+            };
+            if (!add_dq("dq_wa_node", cg.t_wa, cg.t_wa_deq) ||
+                !add_dq("dq_wb_node", cg.t_wb, cg.t_wb_deq)) {
+                return nullptr;
+            }
+            wa_for_mm = cg.t_wa_deq;
+            wb_for_mm = cg.t_wb_deq;
+        }
+
+        Qnn_Param_t params_a[2] {};
+        params_a[0].paramType = QNN_PARAMTYPE_SCALAR; params_a[0].name = "transpose_in0";
+        params_a[0].scalarParam.dataType = QNN_DATATYPE_BOOL_8; params_a[0].scalarParam.bool8Value = 0u;
+        params_a[1].paramType = QNN_PARAMTYPE_SCALAR; params_a[1].name = "transpose_in1";
+        params_a[1].scalarParam.dataType = QNN_DATATYPE_BOOL_8; params_a[1].scalarParam.bool8Value = 1u;
+
+        Qnn_Param_t params_b[2] = { params_a[0], params_a[1] };
+
+        Qnn_Tensor_t ina[2] = { cg.t_x, wa_for_mm };
+        Qnn_Tensor_t outa[1] = { cg.t_ya };
+        Qnn_OpConfig_t opa {};
+        opa.version = QNN_OPCONFIG_VERSION_1;
+        opa.v1.name = "mm_a_node"; opa.v1.packageName = "qti.aisw"; opa.v1.typeName = "MatMul";
+        opa.v1.numOfParams = 2u; opa.v1.params = params_a;
+        opa.v1.numOfInputs = 2u; opa.v1.inputTensors = ina;
+        opa.v1.numOfOutputs = 1u; opa.v1.outputTensors = outa;
+
+        Qnn_Tensor_t inb[2] = { cg.t_x, wb_for_mm };
+        Qnn_Tensor_t outb[1] = { cg.t_yb };
+        Qnn_OpConfig_t opb {};
+        opb.version = QNN_OPCONFIG_VERSION_1;
+        opb.v1.name = "mm_b_node"; opb.v1.packageName = "qti.aisw"; opb.v1.typeName = "MatMul";
+        opb.v1.numOfParams = 2u; opb.v1.params = params_b;
+        opb.v1.numOfInputs = 2u; opb.v1.inputTensors = inb;
+        opb.v1.numOfOutputs = 1u; opb.v1.outputTensors = outb;
+
+        if (api_.graphAddNode(cg.graph, opa) != QNN_SUCCESS ||
+            api_.graphAddNode(cg.graph, opb) != QNN_SUCCESS ||
+            api_.graphFinalize(cg.graph, nullptr, nullptr) != QNN_SUCCESS) {
+            return nullptr;
+        }
+        cg.used = true;
+        ++stats_.graphs_compiled;
+        return &cg;
+    }
+
     QnnDynamicApi                     api_ {};
     Qnn_BackendHandle_t               backend_       = nullptr;
     Qnn_DeviceHandle_t                device_        = nullptr;
@@ -1907,19 +2303,23 @@ private:
     bool                              has_power_cfg_ = false;
     bool                              initialized_   = false;
     bool                              prefer_fp16_   = false;
+    bool                              w8a16_mode_    = false;
     uint32_t                          htp_arch_      = PRT_QNN_HTP_V73;
     uint32_t                          route_flags_   = 0;
     uint64_t                          window_cap_bytes_ = 0;
 
-    RpcDmaBuffer                      act_in_dma_  {};
-    RpcDmaBuffer                      act_out_dma_ {};
+    RpcDmaBuffer                      act_in_dma_    {};
+    RpcDmaBuffer                      act_out_dma_   {};
+    RpcDmaBuffer                      act_out_b_dma_ {};
     WeightLruSlot                     slots_[kMaxWeightSlots] {};
     uint32_t                          num_slots_         = 0;
     size_t                            slot_bytes_        = 0;
     uint32_t                          max_rows_per_slot_ = 0;
+    uint32_t                          pad_unused_        = 0;
     uint64_t                          touch_clock_       = 0;
 
     CachedMatMulGraph                 graphs_[kMaxCachedGraphs] {};
+    CachedPairMatMulGraph             pair_graphs_[kMaxCachedPairGraphs] {};
     float                             act_amax_[64] = {0.0f};
     float*                            dequant_row_   = nullptr;
     float*                            row_amax_slab_ = nullptr;
@@ -1970,6 +2370,22 @@ extern "C" QNN_PLUGIN_EXPORT int prt_qnn_llm_matmul(
 ) {
     std::lock_guard<std::mutex> lk(g_qnn_llm_mu);
     return g_qnn_llm.matmul(ggml_type, w_data, x, y, batch_m, out_dim, in_dim);
+}
+
+extern "C" QNN_PLUGIN_EXPORT int prt_qnn_llm_matmul_pair(
+    uint32_t     ggml_type,
+    const void*  w_a,
+    const void*  w_b,
+    const float* x,
+    float*       y_a,
+    float*       y_b,
+    uint32_t     batch_m,
+    uint32_t     out_a,
+    uint32_t     out_b,
+    uint32_t     in_dim
+) {
+    std::lock_guard<std::mutex> lk(g_qnn_llm_mu);
+    return g_qnn_llm.matmul_pair(ggml_type, w_a, w_b, x, y_a, y_b, batch_m, out_a, out_b, in_dim);
 }
 
 extern "C" QNN_PLUGIN_EXPORT int prt_qnn_llm_moe_routed(

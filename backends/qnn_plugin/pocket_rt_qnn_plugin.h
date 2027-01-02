@@ -103,6 +103,19 @@ typedef int  (*prt_qnn_llm_matmul_fn)(
     uint32_t    out_dim,
     uint32_t    in_dim
 );
+/* Optional v2.1 Fused Dual-Projection Entrypoint (1 FastRPC call for Gate+Up / K+V) */
+typedef int  (*prt_qnn_llm_matmul_pair_fn)(
+    uint32_t     ggml_type,
+    const void*  w_a,
+    const void*  w_b,
+    const float* x,
+    float*       y_a,
+    float*       y_b,
+    uint32_t     batch_m,
+    uint32_t     out_a,
+    uint32_t     out_b,
+    uint32_t     in_dim
+);
 typedef int  (*prt_qnn_llm_moe_routed_fn)(
     const prt_qnn_moe_routed_desc_t* desc,
     const float*                     x_in,

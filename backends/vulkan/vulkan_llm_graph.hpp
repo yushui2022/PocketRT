@@ -1785,6 +1785,8 @@ private:
             case TensorType::Q8_0:   return (in_dim % 32u == 0u)  ? pipe_q8_0_   : VK_NULL_HANDLE;
             case TensorType::Q4_K:   return (in_dim % 256u == 0u) ? pipe_q4_k_   : VK_NULL_HANDLE;
             case TensorType::Q6_K:   return (in_dim % 256u == 0u) ? pipe_q6_k_   : VK_NULL_HANDLE;
+            case TensorType::F16:
+            case TensorType::BF16:   return (in_dim > 0u) ? pipe_f16_bf16_gemm_  : VK_NULL_HANDLE;
             case TensorType::F32:    return pipe_f32_;
             default: return VK_NULL_HANDLE;
         }
@@ -1878,21 +1880,22 @@ private:
         uint32_t& out_w_byte_off
     ) {
         const VkDeviceSize align = std::max<VkDeviceSize>(min_storage_align_, 4);
-        if (mmap_weight_buf_.buf != VK_NULL_HANDLE &&
-            w_u8 >= mmap_aligned_base_ &&
-            w_u8 + w_bytes <= mmap_aligned_end_) {
-            const VkDeviceSize raw_off = static_cast<VkDeviceSize>(w_u8 - mmap_aligned_base_);
-            const VkDeviceSize b_off = (raw_off / align) * align;
-            const VkDeviceSize rem = raw_off - b_off;
-            const VkDeviceSize range = align4_up(rem + w_bytes);
-            if (range <= max_storage_buffer_range_ && b_off + range <= mmap_weight_buf_.size) {
-                out_buf = mmap_weight_buf_.buf;
-                out_bind_off = b_off;
-                out_bind_range = range;
-                out_w_byte_off = static_cast<uint32_t>(rem);
-                return true;
+        for (const auto& reg : mmap_regions_) {
+            if (reg.buf.buf != VK_NULL_HANDLE &&
+                w_u8 >= reg.aligned_base &&
+                w_u8 + w_bytes <= reg.aligned_end) {
+                const VkDeviceSize raw_off = static_cast<VkDeviceSize>(w_u8 - reg.aligned_base);
+                const VkDeviceSize b_off = (raw_off / align) * align;
+                const VkDeviceSize rem = raw_off - b_off;
+                const VkDeviceSize range = align4_up(rem + w_bytes);
+                if (range <= max_storage_buffer_range_ && b_off + range <= reg.buf.size) {
+                    out_buf = reg.buf.buf;
+                    out_bind_off = b_off;
+                    out_bind_range = range;
+                    out_w_byte_off = static_cast<uint32_t>(rem);
+                    return true;
+                }
             }
-            return false;
         }
 
         // In hybrid production mode, never copy unmapped weights into GPU RAM during decode!

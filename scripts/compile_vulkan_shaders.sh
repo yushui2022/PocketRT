@@ -12,6 +12,20 @@ SPIRV_OPT="${SPIRV_OPT:-$(command -v spirv-opt || true)}"
 SPIRV_VAL="${SPIRV_VAL:-$(command -v spirv-val || true)}"
 
 if [[ -z "$GLSLC" ]]; then
+  for ndk_root in "${ANDROID_NDK_HOME:-}" "$HOME/Library/Android/sdk/ndk" "$HOME/Android/Sdk/ndk" "/usr/local/lib/android/sdk/ndk"; do
+    [[ -n "$ndk_root" && -d "$ndk_root" ]] || continue
+    cand="$(find "$ndk_root" -path "*/shader-tools/*/glslc" -type f 2>/dev/null | sort | tail -n 1 || true)"
+    if [[ -n "$cand" && -x "$cand" ]]; then
+      GLSLC="$cand"
+      tool_dir="$(dirname "$cand")"
+      [[ -z "$SPIRV_OPT" && -x "$tool_dir/spirv-opt" ]] && SPIRV_OPT="$tool_dir/spirv-opt"
+      [[ -z "$SPIRV_VAL" && -x "$tool_dir/spirv-val" ]] && SPIRV_VAL="$tool_dir/spirv-val"
+      break
+    fi
+  done
+fi
+
+if [[ -z "$GLSLC" ]]; then
   echo "ERROR: glslc not found. Install shaderc / Vulkan SDK or Android NDK." >&2
   exit 1
 fi
@@ -62,6 +76,9 @@ SHADERS=(
   q35_delta_net_multi:vulkan1.0
   q35_gated_rmsnorm_silu:vulkan1.0
   mul_sigmoid_interleaved:vulkan1.0
+  f16_bf16_gemm:vulkan1.0
+  vit_qkv_split_rope2d:vulkan1.0
+  vit_bidir_attn:vulkan1.0
 )
 
 {

@@ -13,8 +13,8 @@ struct SampleReceipt: Codable, Equatable {
 final class PocketRTTests: XCTestCase {
 
     func testCapabilitiesProbeAndVersion() {
-        XCTAssertEqual(PocketEngine.version, "0.3.0")
-        XCTAssertEqual(PocketEngine.abiVersion, UInt32((0 << 16) | (3 << 8) | 0))
+        XCTAssertEqual(PocketEngine.version, "0.3.1")
+        XCTAssertEqual(PocketEngine.abiVersion, UInt32((0 << 16) | (3 << 8) | 1))
         XCTAssertEqual(PocketBackend.armNeon, .kleidiAICPU)
         var caps = prt_capabilities_t()
         XCTAssertEqual(prt_probe_capabilities(&caps), PRT_OK)

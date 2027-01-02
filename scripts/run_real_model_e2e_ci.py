@@ -6,7 +6,7 @@ Real-Model End-to-End Quality, Latency & Zero-Alloc Regression Gate (`Qwen2.5-0.
 Addresses synthetic-only test limitations by running an official HuggingFace GGUF checkpoint
 (`Qwen/Qwen2.5-0.5B-Instruct-GGUF` :: `qwen2.5-0.5b-instruct-q4_0.gguf`) through PocketRT's
 zero-dependency Python SDK (`sdk-python/pocketrt.py`) and verifying:
-  1. Runtime & C ABI version synchronization (`0.3.0` / `0x000300`)
+  1. Runtime & C ABI version synchronization (`0.3.1` / `0x000301`)
   2. Real Chinese & English factual Q&A quality + strictly `0` decode heap allocations
   3. Jump-Ahead Structured JSON Extraction: field accuracy, forward-step reduction, and
      5-trial P50 / P95 end-to-end wall-clock latency (`ms`) alongside `step tok/s` & `eff tok/s`
@@ -81,7 +81,7 @@ def resolve_or_download_model(model_arg: str | None, auto_download: bool) -> Pat
                     check=True,
                 )
             else:
-                req = urllib.request.Request(url, headers={"User-Agent": "PocketRT-RealModel-CI/0.3.0"})
+                req = urllib.request.Request(url, headers={"User-Agent": "PocketRT-RealModel-CI/0.3.1"})
                 with urllib.request.urlopen(req, timeout=180) as resp, tmp_part.open("wb") as out:
                     while True:
                         chunk = resp.read(4 * 1024 * 1024)
@@ -136,8 +136,8 @@ def main() -> int:
     print(f"=== PocketRT v{ver} (ABI 0x{abi:06X}) Real-Model Official GGUF E2E Gate ===")
     print(f"Device : {caps['device_name']} ({caps['cpu_logical_cores']} cores, "
           f"{caps['total_physical_ram_bytes'] / (1024**3):.1f} GB RAM)")
-    assert ver == "0.3.0", f"Expected runtime version 0.3.0, got {ver}"
-    assert abi == 0x000300, f"Expected packed ABI 0x000300, got 0x{abi:06X}"
+    assert ver == "0.3.1", f"Expected runtime version 0.3.1, got {ver}"
+    assert abi == 0x000301, f"Expected packed ABI 0x000301, got 0x{abi:06X}"
 
     model_path = resolve_or_download_model(args.model, args.auto_download)
     digest = sha256_prefix(model_path)

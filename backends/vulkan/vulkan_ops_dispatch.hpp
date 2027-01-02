@@ -71,7 +71,7 @@
 
     prt_backend_type_t type() const noexcept override { return PRT_BACKEND_VULKAN; }
     const char* name() const noexcept override { return display_name_; }
-    bool supports_zero_copy_weights() const noexcept override { return mmap_weight_buf_.buf != VK_NULL_HANDLE; }
+    bool supports_zero_copy_weights() const noexcept override { return !mmap_regions_.empty(); }
 
     void set_app_foreground(bool fg) noexcept override {
         is_foreground_.store(fg, std::memory_order_relaxed);
@@ -92,12 +92,21 @@
         const size_t prefix = static_cast<size_t>(raw_addr - aligned_addr);
         const VkDeviceSize aligned_len =
             (static_cast<VkDeviceSize>(byte_len) + prefix + import_align - 1) & ~(import_align - 1);
+        const auto* a_base = reinterpret_cast<const uint8_t*>(aligned_addr);
+        const auto* a_end  = a_base + aligned_len;
 
         std::lock_guard<std::mutex> lk(gpu_mu_);
-        destroy_buffer(mmap_weight_buf_);
-        mmap_aligned_base_ = nullptr;
-        mmap_aligned_end_ = nullptr;
+        for (const auto& reg : mmap_regions_) {
+            if (reg.buf.buf != VK_NULL_HANDLE && a_base >= reg.aligned_base && a_end <= reg.aligned_end) {
+                return;
+            }
+        }
+        if (mmap_regions_.size() >= 8u) {
+            destroy_buffer(mmap_regions_.front().buf);
+            mmap_regions_.erase(mmap_regions_.begin());
+        }
 
+        MappedHostRegion reg {};
         VkExternalMemoryBufferCreateInfo ext_buf_ci {};
         ext_buf_ci.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
         ext_buf_ci.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
@@ -109,20 +118,19 @@
         bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
         bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 
-        if (fn_.create_buffer(device_, &bci, nullptr, &mmap_weight_buf_.buf) != VK_SUCCESS) {
-            mmap_weight_buf_.buf = VK_NULL_HANDLE;
+        if (fn_.create_buffer(device_, &bci, nullptr, &reg.buf.buf) != VK_SUCCESS) {
             return;
         }
 
         VkMemoryRequirements mr {};
-        fn_.get_buf_mem_reqs(device_, mmap_weight_buf_.buf, &mr);
+        fn_.get_buf_mem_reqs(device_, reg.buf.buf, &mr);
 
         uint32_t mem_idx = find_memory_type(
             mr.memoryTypeBits,
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         if (mem_idx == UINT32_MAX) {
-            destroy_buffer(mmap_weight_buf_);
+            destroy_buffer(reg.buf);
             return;
         }
 
@@ -137,16 +145,17 @@
         mai.allocationSize = std::max(mr.size, aligned_len);
         mai.memoryTypeIndex = mem_idx;
 
-        if (fn_.alloc_memory(device_, &mai, nullptr, &mmap_weight_buf_.mem) != VK_SUCCESS ||
-            fn_.bind_buf_mem(device_, mmap_weight_buf_.buf, mmap_weight_buf_.mem, 0) != VK_SUCCESS) {
-            destroy_buffer(mmap_weight_buf_);
+        if (fn_.alloc_memory(device_, &mai, nullptr, &reg.buf.mem) != VK_SUCCESS ||
+            fn_.bind_buf_mem(device_, reg.buf.buf, reg.buf.mem, 0) != VK_SUCCESS) {
+            destroy_buffer(reg.buf);
             return;
         }
 
-        mmap_weight_buf_.size = aligned_len;
-        mmap_weight_buf_.imported_host = true;
-        mmap_aligned_base_ = reinterpret_cast<const uint8_t*>(aligned_addr);
-        mmap_aligned_end_ = mmap_aligned_base_ + aligned_len;
+        reg.buf.size = aligned_len;
+        reg.buf.imported_host = true;
+        reg.aligned_base = a_base;
+        reg.aligned_end = a_end;
+        mmap_regions_.push_back(reg);
     }
 
     void matvec(
@@ -209,7 +218,7 @@
         if (hybrid_dispatch_) {
             const size_t work_elements = static_cast<size_t>(batch_m) * out_dim * in_dim;
             constexpr size_t kHybridGpuMinWorkElements = 33554432ULL;
-            if (mmap_weight_buf_.buf == VK_NULL_HANDLE || work_elements < kHybridGpuMinWorkElements) {
+            if (mmap_regions_.empty() || work_elements < kHybridGpuMinWorkElements) {
                 fallback_->matmul(w_type, w_data, x, y, batch_m, out_dim, in_dim, scratch);
                 return;
             }
@@ -240,6 +249,35 @@
 
         if (!resolve_weight_binding(w_u8, w_bytes, w_buf, bind_off, bind_range, w_byte_off)) {
             fallback_->matmul(w_type, w_data, x, y, batch_m, out_dim, in_dim, scratch);
+            return;
+        }
+
+        if (w_type == TensorType::F16 || w_type == TensorType::BF16) {
+            if (pipe_f16_bf16_gemm_ == VK_NULL_HANDLE || (w_byte_off & 1u) != 0u) {
+                fallback_->matmul(w_type, w_data, x, y, batch_m, out_dim, in_dim, scratch);
+                return;
+            }
+            const uint32_t fgx = (out_dim + 3u) / 4u;
+            const uint32_t fgy = (batch_m + 3u) / 4u;
+            if (fgx > max_wg_count_[0] || fgy > max_wg_count_[1]) {
+                fallback_->matmul(w_type, w_data, x, y, batch_m, out_dim, in_dim, scratch);
+                return;
+            }
+            std::memcpy(in_buf_.mapped, x, static_cast<size_t>(x_bytes));
+            flush_buffer(in_buf_, 0, x_bytes);
+            update_desc_set(0,
+                w_buf, bind_off, bind_range,
+                in_buf_.buf, 0, align4_up(x_bytes),
+                out_buf_.buf, 0, align4_up(y_bytes),
+                dummy_buf_.buf, 0, dummy_buf_.size);
+            FloatGemmPushHost fpc {w_byte_off, batch_m, out_dim, in_dim, 0u, 0u, 0u,
+                                   (w_type == TensorType::F16) ? 0u : 1u, 0u};
+            if (!submit_single(pipe_f16_bf16_gemm_, 0, &fpc, sizeof(fpc), fgx, fgy, 1)) {
+                fallback_->matmul(w_type, w_data, x, y, batch_m, out_dim, in_dim, scratch);
+                return;
+            }
+            invalidate_buffer(out_buf_, 0, y_bytes);
+            std::memcpy(y, out_buf_.mapped, static_cast<size_t>(y_bytes));
             return;
         }
 

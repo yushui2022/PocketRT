@@ -8,7 +8,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_ROOT="${ROOT_DIR}/build-apple"
-VERSION="${POCKETRT_VERSION:-0.3.0}"
+VERSION="${POCKETRT_VERSION:-0.3.1}"
 REPO_URL="${POCKETRT_REPO_URL:-https://github.com/yushui2022/PocketRT}"
 ZIP_PATH="${OUT_ROOT}/PocketRT.xcframework.zip"
 MANIFEST_OUT="${OUT_ROOT}/Package.binary.swift"

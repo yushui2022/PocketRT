@@ -67,7 +67,10 @@ $Shaders = @(
     @{ Name = 'q35_conv_silu_l2norm';    File = 'q35_conv_silu_l2norm.comp';    Target = 'vulkan1.0' },
     @{ Name = 'q35_delta_net_multi';     File = 'q35_delta_net_multi.comp';     Target = 'vulkan1.0' },
     @{ Name = 'q35_gated_rmsnorm_silu';  File = 'q35_gated_rmsnorm_silu.comp';  Target = 'vulkan1.0' },
-    @{ Name = 'mul_sigmoid_interleaved'; File = 'mul_sigmoid_interleaved.comp'; Target = 'vulkan1.0' }
+    @{ Name = 'mul_sigmoid_interleaved'; File = 'mul_sigmoid_interleaved.comp'; Target = 'vulkan1.0' },
+    @{ Name = 'f16_bf16_gemm';           File = 'f16_bf16_gemm.comp';           Target = 'vulkan1.0' },
+    @{ Name = 'vit_qkv_split_rope2d';    File = 'vit_qkv_split_rope2d.comp';    Target = 'vulkan1.0' },
+    @{ Name = 'vit_bidir_attn';          File = 'vit_bidir_attn.comp';          Target = 'vulkan1.0' }
 )
 
 $TmpDir = Join-Path $env:TEMP 'pocketrt_spv'

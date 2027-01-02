@@ -45,6 +45,7 @@ public:
 
     #include "vulkan_ops_dispatch.hpp"
     #include "vulkan_llm_graph.hpp"
+    #include "vulkan_vit_graph.hpp"
 
 private:
     #include "vulkan_device_pipelines.hpp"
@@ -133,6 +134,9 @@ private:
     VkPipeline pipe_q35_dmulti_ = VK_NULL_HANDLE;
     VkPipeline pipe_q35_gnorm_ = VK_NULL_HANDLE;
     VkPipeline pipe_mul_sig_ig_ = VK_NULL_HANDLE;
+    VkPipeline pipe_f16_bf16_gemm_ = VK_NULL_HANDLE;
+    VkPipeline pipe_vit_qkv_rope2d_ = VK_NULL_HANDLE;
+    VkPipeline pipe_vit_bidir_attn_ = VK_NULL_HANDLE;
 
     GpuBuffer in_buf_ {};
     GpuBuffer in2_buf_ {};
@@ -141,8 +145,10 @@ private:
     GpuBuffer xq_buf_ {};
     GpuBuffer xm_buf_ {};
     GpuBuffer weight_stage_buf_ {};
-    GpuBuffer mmap_weight_buf_ {};
     GpuBuffer dummy_buf_ {};
+    std::vector<MappedHostRegion> mmap_regions_;
+    VitGraphSlot vit_slots_[2] {};
+    uint64_t vit_touch_clock_ = 0;
 
     // Resident single-command-buffer LLM graph state
     bool compute_pipes_ready_ = false;
@@ -187,8 +193,6 @@ private:
     std::vector<float> sparse_norm_buf_;
     StaticArena sparse_arena_;
 
-    const uint8_t* mmap_aligned_base_ = nullptr;
-    const uint8_t* mmap_aligned_end_ = nullptr;
     const uint8_t* cached_w_ptr_ = nullptr;
     VkDeviceSize cached_w_bytes_ = 0;
 };

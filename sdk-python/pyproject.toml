@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pocketrt"
-version = "0.3.0"
+version = "0.3.1"
 description = "Zero-dependency Python ctypes SDK for PocketRT (lightweight C++20 multimodal, RAG embedding & structured-JSON inference runtime)"
 license = { text = "MIT" }
 requires-python = ">=3.9"

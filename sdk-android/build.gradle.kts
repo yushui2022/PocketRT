@@ -67,7 +67,7 @@ afterEvaluate {
             create<MavenPublication>("release") {
                 groupId = providers.gradleProperty("GROUP").orElse("com.github.yushui2022").get()
                 artifactId = providers.gradleProperty("POM_ARTIFACT_ID").orElse("pocketrt-android").get()
-                version = providers.gradleProperty("VERSION_NAME").orElse("0.3.0").get()
+                version = providers.gradleProperty("VERSION_NAME").orElse("0.3.1").get()
                 from(components["release"])
                 pom {
                     name.set("PocketRT Android SDK")
