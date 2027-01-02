@@ -1,0 +1,23 @@
+=== PocketRT v0.3.1 Android Arm64 Device Verification & Roofline ===
+Device       : AAK-AN00 (SM8750) / Vulkan (Adreno (TM) 830)
+Physical RAM : 10.97 GB (8 logical cores) -> Auto Tier: 8GB_PRO
+Capabilities : NEON=1 DotProd=1 I8MM=1 Vulkan1.1=1 QNN_HTP_Plugin=0
+
+[1/4] Silicon Differential Oracle (FP32-Ref vs Arm64-NEON vs Vulkan (Adreno (TM) 830)):
+  PASS F32   | NEON cos=1.000000 | Vulkan cos=1.000000 (max_err=9.54e-07)
+  PASS Q4_0  | NEON cos=0.999992 | Vulkan cos=1.000000 (max_err=1.43e-06)
+  PASS Q8_0  | NEON cos=0.999992 | Vulkan cos=1.000000 (max_err=1.43e-06)
+  PASS Fused matvec_pair & Sparse matvec_rows Oracles
+  PASS Vulkan NV12->CHW Fused Shader | max_err=3.28e-05 | 16/16 patch hashes exact
+
+[2/4] 1B-FFN Q4_0 GEMV [4096 x 2048] (4.50 MB weights):
+  Arm64-NEON-DotProd (M=1 decode)     :  0.183 ms |  24.02 GB/s
+  Khronos-Vulkan1.1-GPU (8-op cmdbuf) :  0.082 ms |  53.50 GB/s
+
+[3/4] End-to-End Jump-Ahead FSM, Sparse LM Head & 4GB RssAnon Gate:
+  Active Backend  : 4 (Vulkan+Arm64-NEON Hybrid)
+  JSON Output     : {"merchant":"            ","total":-0,"currency":"CNY","verified":false} (VALID)
+  Steps Reduction : 42 -> 25 (1.68x fewer weight reads, 4558.4 eff tok/s)
+  Kernel RssAnon  : 32.80 MB / 350.0 MB | Decode Heap Allocs: 0
+
+RESULT: ALL POCKETRT ANDROID ARM64 HARDWARE GATES PASSED!

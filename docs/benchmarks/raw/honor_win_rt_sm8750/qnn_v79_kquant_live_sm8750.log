@@ -1,0 +1,35 @@
+=== HTP v79 FP16 (Q4_0 + NEW Q4_K Direct NEON + F16 + Pair) ===
+[1] dlopen(/data/local/tmp/pocketrt/libpocketrt_qnn.so) | budget=256 MB | POCKETRT_QNN_W8A16=(unset)
+[2] prt_qnn_llm_init rc=0 | abi=2 htp_arch=v79 route_flags=0x3 type_mask=0x40907d4f min_out=64 | has_pair=1
+prt_qnn_llm_register_weights rc=0
+ # LIBNATIVE: No alternate configuration present in libnative_tls.conf or from LIBNATIVE_CONFIG environment variable - using default thread-local behavior.
+  [OK] Q4_0 M=1  256x256            | rc=0 | cos=1.000000 max_err=0.0026 | cold=252.65 ms | warm=0.076 ms
+  [OK] Q4_0 M=16 1024x1024          | rc=0 | cos=1.000000 max_err=0.0056 | cold=36.20 ms | warm=0.187 ms
+  [OK] Q4_0 M=64 2048x2048          | rc=0 | cos=1.000000 max_err=0.0084 | cold=126.14 ms | warm=3.222 ms
+  [OK] Q4_K M=16 1024x1024          | rc=0 | cos=1.000000 max_err=0.0125 | cold=3.03 ms | warm=0.195 ms
+  [OK] Q4_K M=64 2048x2048          | rc=0 | cos=1.000000 max_err=0.0138 | cold=6.69 ms | warm=2.570 ms
+  [OK] F16  M=1  256x256            | rc=0 | cos=1.000000 max_err=0.0022 | cold=1.78 ms | warm=0.070 ms
+  [OK] F16  M=16 1024x1024          | rc=0 | cos=1.000000 max_err=0.0032 | cold=2.29 ms | warm=0.189 ms
+  [OK] F16  M=64 2048x2048          | rc=0 | cos=1.000000 max_err=0.0060 | cold=5.83 ms | warm=2.542 ms
+  [OK] Pair Q4_0 M=1  3072+3072x1024 | rc=0 | cosA=1.000000 cosB=1.000000 | 2x=4.254 ms -> pair=3.979 ms (1.07x) | cold=276.58 ms
+  [OK] Pair Q4_0 M=16 3072+3072x1024 | rc=0 | cosA=1.000000 cosB=1.000000 | 2x=4.378 ms -> pair=4.050 ms (1.08x) | cold=276.29 ms
+  [OK] Pair Q4_0 M=64 6144+6144x2048 | rc=0 | cosA=1.000000 cosB=1.000000 | 2x=9.753 ms -> pair=9.516 ms (1.02x) | cold=217.16 ms
+STATS: rpcmem_alloc=256.00 MB peak=256.00 MB cap=256 MB | slots=64 hits=606 misses=32 evict=0 | mem_reg=378 | graphs=15 execs=517 fused_pair=121 | neon_unpack=24832 | vtable=1 arch=v79
+
+=== HTP v79 W8A16=1 (Q4_0 + NEW Q4_K Direct NEON + F16 + Pair) ===
+[1] dlopen(/data/local/tmp/pocketrt/libpocketrt_qnn.so) | budget=256 MB | POCKETRT_QNN_W8A16=1
+[2] prt_qnn_llm_init rc=0 | abi=2 htp_arch=v79 route_flags=0x3 type_mask=0x40907d4f min_out=64 | has_pair=1
+prt_qnn_llm_register_weights rc=0
+ # LIBNATIVE: No alternate configuration present in libnative_tls.conf or from LIBNATIVE_CONFIG environment variable - using default thread-local behavior.
+  [OK] Q4_0 M=1  256x256            | rc=0 | cos=0.999998 max_err=0.0240 | cold=145.28 ms | warm=0.083 ms
+  [OK] Q4_0 M=16 1024x1024          | rc=0 | cos=0.999987 max_err=0.0522 | cold=37.95 ms | warm=0.187 ms
+  [OK] Q4_0 M=64 2048x2048          | rc=0 | cos=0.999990 max_err=0.0726 | cold=108.97 ms | warm=2.043 ms
+  [OK] Q4_K M=16 1024x1024          | rc=0 | cos=0.999961 max_err=0.0981 | cold=2.65 ms | warm=0.187 ms
+  [OK] Q4_K M=64 2048x2048          | rc=0 | cos=0.999964 max_err=0.1640 | cold=7.08 ms | warm=2.080 ms
+  [OK] F16  M=1  256x256            | rc=0 | cos=1.000000 max_err=0.0022 | cold=19.90 ms | warm=0.072 ms
+  [OK] F16  M=16 1024x1024          | rc=0 | cos=1.000000 max_err=0.0032 | cold=35.09 ms | warm=0.188 ms
+  [OK] F16  M=64 2048x2048          | rc=0 | cos=1.000000 max_err=0.0060 | cold=114.83 ms | warm=2.631 ms
+  [OK] Pair Q4_0 M=1  3072+3072x1024 | rc=0 | cosA=0.999991 cosB=1.000000 | 2x=1.083 ms -> pair=1.000 ms (1.08x) | cold=95.72 ms
+  [OK] Pair Q4_0 M=16 3072+3072x1024 | rc=0 | cosA=0.999987 cosB=1.000000 | 2x=1.124 ms -> pair=1.029 ms (1.09x) | cold=92.38 ms
+  [OK] Pair Q4_0 M=64 6144+6144x2048 | rc=0 | cosA=0.999989 cosB=1.000000 | 2x=6.679 ms -> pair=6.048 ms (1.10x) | cold=191.07 ms
+STATS: rpcmem_alloc=256.00 MB peak=256.00 MB cap=256 MB | slots=64 hits=374 misses=22 evict=0 | mem_reg=196 | graphs=15 execs=330 fused_pair=66 | neon_unpack=24832 | vtable=1 arch=v79

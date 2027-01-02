@@ -1,0 +1,39 @@
+MemAvailable:    2166392 kB
+GPUUsed:         3048136 kB
+=== 1. LFM2.5-VL-450M (Whole-Tile 1-CmdBuf Vulkan ViT + On-GPU Argmax) ===
+  [OK] LFM2.5-450M-Text       | Vulkan-Adreno830   | Load=2634.7ms | Vis=   0.0ms | Pre= 332.1 tok/s (43tok) | Dec=128.35 tok/s (30tok) | JSON= 216.0 eff (VALID) | Dirty= 238.9MB | Allocs=0
+       OUT:  Quantized on-device LLM inference reduces latency by compressing model weights, while quantization also lowers computati
+       JSON: {"merchant_name":"FamilyMart Shanghai Xuhui","order_id":88421,"total_amount":38.5,"currency":"CNY","verified":true}
+  [OK] LFM2.5-450M-VLM        | CPU-KleidiAI       | Load=1453.2ms | Vis= 629.5ms | Pre=  84.3 tok/s (40tok) | Dec= 84.59 tok/s (41tok) | JSON= 186.3 eff (VALID) | Dirty=  69.9MB | Allocs=0
+       OUT:  The image is a vibrant and colorful pattern that appears to be a digital representation of a mosaic or a grid of squares
+       JSON: {"merchant_name":"FamilyMart Shanghai Xuhui","order_id":88421,"total_amount":38.5,"currency":"CNY","verified":true}
+  [OK] LFM2.5-450M-VLM        | Vulkan-Adreno830   | Load=3092.5ms | Vis= 623.5ms | Pre=  83.8 tok/s (40tok) | Dec= 85.74 tok/s (41tok) | JSON= 191.7 eff (VALID) | Dirty= 472.4MB | Allocs=0
+       OUT:  The image is a vibrant and colorful pattern that appears to be a digital representation of a mosaic or a grid of squares
+       JSON: {"merchant_name":"FamilyMart Shanghai Xuhui","order_id":88421,"total_amount":38.5,"currency":"CNY","verified":true}
+
+=== 2. MiniCPM-V-4.7-1B (Whole-Tile 1-CmdBuf Vulkan ViT + DeltaNet + On-GPU Argmax) ===
+  [OK] MiniCPM-V4.7-Text      | Vulkan-Adreno830   | Load=20757.9ms | Vis=   0.0ms | Pre= 150.5 tok/s (41tok) | Dec= 49.17 tok/s (48tok) | JSON= 101.4 eff (VALID) | Dirty= 554.2MB | Allocs=0
+       OUT:  <think> Okay, let me break this down. The user is asking for why quantized on-device LLM inference benefits mobile priva
+       JSON: {"merchant_name":"FamilyMart Shanghai","order_id":88421,"total_amount":38.5,"currency":"CNY","verified":true}
+  [OK] MiniCPM-V4.7-VLM       | CPU-KleidiAI       | Load=2108.3ms | Vis=6444.8ms | Pre=  22.4 tok/s (39tok) | Dec= 21.60 tok/s (48tok) | JSON=  89.0 eff (VALID) | Dirty= 115.5MB | Allocs=0
+       OUT:  <think> Hmm, the user wants a description of the image and then two sentences about on-device AI inference. Let me start
+       JSON: {"merchant_name":"FamilyMart Shanghai","order_id":88421,"total_amount":38.5,"currency":"CNY","verified":true}
+  [OK] MiniCPM-V4.7-VLM       | Vulkan-Adreno830   | Load=9390.0ms | Vis=6042.6ms | Pre=  20.3 tok/s (39tok) | Dec=  1.46 tok/s (48tok) | JSON=   8.7 eff (VALID) | Dirty= 800.5MB | Allocs=0
+       OUT:  <think> Hmm, the user wants a description of the image and then two sentences about on-device AI inference. Let me start
+       JSON: {"merchant_name":"FamilyMart Shanghai","order_id":88421,"total_amount":38.5,"currency":"CNY","verified":true}
+
+=== 3. Qwen3-VL-2B-Instruct-Q4_K_M (Whole-Tile Streaming ViT + DeepStack + HTP K-Quant W8A16) ===
+  [OK] Qwen3-VL-2B-Text       | Vulkan-Adreno830   | Load=40430.5ms | Vis=   0.0ms | Pre=  56.4 tok/s (41tok) | Dec= 24.82 tok/s (48tok) | JSON=  38.8 eff (VALID) | Dirty=1099.3MB | Allocs=0
+       OUT:  Quantized on-device LLM inference reduces data transmission by compressing model weights and activations, minimizing pri
+       JSON: {"merchant_name":"FamilyMart Shanghai Xuhui","order_id":88421,"total_amount":38.5,"currency":"CNY","verified":true}
+ # LIBNATIVE: No alternate configuration present in libnative_tls.conf or from LIBNATIVE_CONFIG environment variable - using default thread-local behavior.
+  [OK] Qwen3-VL-2B-Text       | HTP-v79-W8A16-KQuant | Load=2587.0ms | Vis=   0.0ms | Pre=   1.7 tok/s (41tok) | Dec=  0.41 tok/s (41tok) | JSON=   0.9 eff (VALID) | Dirty=  98.9MB | Allocs=0
+       OUT:  Quantized on-device LLM inference reduces data transmission by compressing model weights, enhancing privacy since sensit
+       JSON: {"merchant_name":"FamilyMart Shanghai Xuhui","order_id":88421,"total_amount":38.5,"currency":"CNY","verified":true}
+       QNN_STATS: rpcmem_alloc=384.0MB peak=384.0MB cap=384MB | slots=64 hits=0 misses=1092 evict=1028 | graphs=7 execs=798 fused_pair=294 | neon_unpack=1720320 | arch=v79
+  [OK] Qwen3-VL-2B-VLM        | CPU-KleidiAI       | Load=2979.5ms | Vis=4295.2ms | Pre=   7.4 tok/s (37tok) | Dec=  0.39 tok/s (48tok) | JSON=   2.2 eff (VALID) | Dirty= 112.2MB | Allocs=0
+       OUT:  The image is a colorful, pixelated gradient that transitions from blue and purple in the top-left to red and magenta in
+       JSON: {"merchant_name":"FamilyMart Shanghai Xuhui","order_id":88421,"total_amount":38.5,"currency":"CNY","verified":true}
+  [OK] Qwen3-VL-2B-VLM        | Vulkan-Adreno830   | Load=29822.3ms | Vis=26574.5ms | Pre=   7.3 tok/s (37tok) | Dec= 15.16 tok/s (48tok) | JSON=  31.8 eff (VALID) | Dirty=1127.7MB | Allocs=0
+       OUT:  The image is a colorful, pixelated gradient that transitions smoothly from blue and purple in the top-left to red and ma
+       JSON: {"merchant_name":"FamilyMart Shanghai Xuhui","order_id":88421,"total_amount":38.5,"currency":"CNY","verified":true}
