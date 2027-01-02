@@ -3,7 +3,14 @@
 #include <new>
 
 // Real C++ global operator new counter for Suite 38D (disabled under ASan, which interposes operator new itself).
-#if !defined(__SANITIZE_ADDRESS__) && !(defined(__has_feature) && __has_feature(address_sanitizer))
+#if defined(__SANITIZE_ADDRESS__)
+#  define PRT_ASAN_ACTIVE 1
+#elif defined(__has_feature)
+#  if __has_feature(address_sanitizer)
+#    define PRT_ASAN_ACTIVE 1
+#  endif
+#endif
+#if !defined(PRT_ASAN_ACTIVE)
 namespace prt_heap_probe {
 inline thread_local bool enabled = false;
 inline thread_local uint64_t new_calls = 0;
