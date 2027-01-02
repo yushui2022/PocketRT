@@ -1561,7 +1561,7 @@ public:
                         [enc setBuffer:graph_scratch_ offset:attn_out_off atIndex:2];
                         [enc setBytes:&gqp length:sizeof(gqp) atIndex:3];
                         [enc setThreadgroupMemoryLength:(16u * hd * sizeof(float)) atIndex:0];
-                        [enc dispatchThreadgroups:MTLSizeMake(nh, (M + 7u) / 8u, 1)
+                        [enc dispatchThreadgroups:MTLSizeMake(nh, (M + 15u) / 16u, 1)
                             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                     } else {
                         [enc setComputePipelineState:gqa_pso];
@@ -2385,7 +2385,7 @@ public:
                     [enc setBuffer:graph_scratch_ offset:L.mid1 atIndex:2];
                     [enc setBytes:&gqp length:sizeof(gqp) atIndex:3];
                     [enc setThreadgroupMemoryLength:(16u * hd * sizeof(float)) atIndex:0];
-                    [enc dispatchThreadgroups:MTLSizeMake(nh, (M + 7u) / 8u, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    [enc dispatchThreadgroups:MTLSizeMake(nh, (M + 15u) / 16u, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 } else {
                     [enc setComputePipelineState:gqa_pso];
                     [enc setBuffer:graph_scratch_ offset:L.mid2 atIndex:0];

@@ -1002,7 +1002,7 @@ kernel void prt_gqa_attn(
     }
 }
 
-// Flash-Prefill GQA (BQ=8 queries/TG, BKV=8 keys/tile -> 8x less KV DRAM & dequant on VLM/long-ctx prefill!)
+// Flash-Prefill GQA (BQ=16 queries/TG = 2 queries/simdgroup, BKV=8 keys/tile -> 2x less KV DRAM & dequant vs BQ=8!)
 // Supports compile-time specialized head_dim = 64, 128, and 256 (MiniCPM-V 4.7 & Qwen4-35B-A3B!).
 // Uses full-precision FP32 threadgroup tile (4/8/16 KB <= 32 KB Apple GPU SRAM) to avoid FP16 truncation
 // and eliminate half* -> float* type-punning on Turbo3 inverse RHT across all Apple GPU generations.
@@ -1017,30 +1017,44 @@ kernel void prt_gqa_flash_prefill(
     uint sgitg                  [[simdgroup_index_in_threadgroup]]
 ) {
     const uint h  = tgid.x;
-    const uint m0 = tgid.y * 8u;
-    const uint m  = m0 + sgitg;
+    const uint m0 = tgid.y * 16u;
+    const uint ma = m0 + sgitg;
+    const uint mb = m0 + sgitg + 8u;
     if (h >= p.n_heads || m0 >= p.batch_m) return;
 
-    const bool m_valid = (m < p.batch_m);
-    const uint kv_h    = h / (p.n_heads / p.n_kv_heads);
-    const uint hd      = (ATTN_HD > 0u) ? ATTN_HD : p.head_dim;
-    const uint bph     = hd >> 5;
-    const uint max_kv  = p.start_pos + min(m0 + 8u, p.batch_m);
-    const uint my_kv   = p.start_pos + m + 1u;
+    const bool m_valid_a = (ma < p.batch_m);
+    const bool m_valid_b = (mb < p.batch_m);
+    const uint kv_h      = h / (p.n_heads / p.n_kv_heads);
+    const uint hd        = (ATTN_HD > 0u) ? ATTN_HD : p.head_dim;
+    const uint bph       = hd >> 5;
+    const uint max_kv    = p.start_pos + min(m0 + 16u, p.batch_m);
+    const uint my_kv_a   = p.start_pos + ma + 1u;
+    const uint my_kv_b   = p.start_pos + mb + 1u;
+    const uint kv_mode   = p.kv_mode;
     constexpr float kLog2E = 1.4426950408889634f;
 
-    float q_reg[8];
-    float acc[8];
-    if (m_valid) {
-        device const float* qh = q_buf + (ulong(m) * ulong(p.n_heads) + ulong(h)) * ulong(hd);
+    float q_a[8], q_b[8];
+    float acc_a[8], acc_b[8];
+    if (m_valid_a) {
+        device const float* qh = q_buf + (ulong(ma) * ulong(p.n_heads) + ulong(h)) * ulong(hd);
         for (uint c = 0; c < bph; ++c) {
-            q_reg[c] = qh[c * 32u + tiisg] * p.scale;
-            acc[c]   = 0.0f;
+            q_a[c]   = qh[c * 32u + tiisg] * p.scale;
+            acc_a[c] = 0.0f;
         }
     } else {
-        for (uint c = 0; c < bph; ++c) { q_reg[c] = 0.0f; acc[c] = 0.0f; }
+        for (uint c = 0; c < bph; ++c) { q_a[c] = 0.0f; acc_a[c] = 0.0f; }
     }
-    float m_i = -1e30f, l_i = 0.0f;
+    if (m_valid_b) {
+        device const float* qh = q_buf + (ulong(mb) * ulong(p.n_heads) + ulong(h)) * ulong(hd);
+        for (uint c = 0; c < bph; ++c) {
+            q_b[c]   = qh[c * 32u + tiisg] * p.scale;
+            acc_b[c] = 0.0f;
+        }
+    } else {
+        for (uint c = 0; c < bph; ++c) { q_b[c] = 0.0f; acc_b[c] = 0.0f; }
+    }
+    float m_ia = -1e30f, l_ia = 0.0f;
+    float m_ib = -1e30f, l_ib = 0.0f;
 
     threadgroup float* sk = smem_kv;
     threadgroup float* sv = smem_kv + 8u * hd;
@@ -1055,21 +1069,21 @@ kernel void prt_gqa_flash_prefill(
             const ulong bb = (ulong(kpos) * ulong(p.n_kv_heads) + ulong(kv_h)) * ulong(bph);
             threadgroup float* kd = sk + sgitg * hd;
             threadgroup float* vd = sv + sgitg * hd;
-            if (p.kv_mode == 3u) {
+            if (kv_mode == 3u) {
                 for (uint c = 0; c < bph; ++c) {
                     device const uchar* kb = kl + (bb + ulong(c)) * 34ul;
                     device const uchar* vb = vl + (bb + ulong(c)) * 14ul;
                     kd[c * 32u + tiisg] = float(*reinterpret_cast<device const half*>(kb)) * float(as_type<char>(kb[2u + tiisg]));
                     vd[c * 32u + tiisg] = turbo3_unpack_elem(vb, tiisg);
                 }
-            } else if (p.kv_mode == 2u) {
+            } else if (kv_mode == 2u) {
                 for (uint c = 0; c < bph; ++c) {
                     device const uchar* kb = kl + (bb + ulong(c)) * 14ul;
                     device const uchar* vb = vl + (bb + ulong(c)) * 14ul;
                     kd[c * 32u + tiisg] = turbo3_unpack_elem(kb, tiisg);
                     vd[c * 32u + tiisg] = turbo3_unpack_elem(vb, tiisg);
                 }
-            } else if (p.kv_mode == 1u) {
+            } else if (kv_mode == 1u) {
                 for (uint c = 0; c < bph; ++c) {
                     device const uchar* kb = kl + (bb + ulong(c)) * 18ul;
                     device const uchar* vb = vl + (bb + ulong(c)) * 18ul;
@@ -1089,32 +1103,89 @@ kernel void prt_gqa_flash_prefill(
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (m_valid) {
-            const uint kend = min(8u, (k0 < my_kv) ? (my_kv - k0) : 0u);
-            for (uint j = 0; j < kend; ++j) {
+
+        // Full causal interior fast path: both queries attend to all 8 keys in tile (no per-key branches!)
+        if (m_valid_a && m_valid_b && (k0 + 8u) <= my_kv_a) {
+            for (uint j = 0; j < 8u; ++j) {
                 threadgroup const float* kj = sk + j * hd;
-                float dl = 0.0f;
-                for (uint c = 0; c < bph; ++c) dl = fma(q_reg[c], kj[c * 32u + tiisg], dl);
-                const float sc = simd_sum(dl);
-                const float mn = max(m_i, sc);
-                const float al = fast::exp2((m_i - mn) * kLog2E);
-                const float w  = fast::exp2((sc  - mn) * kLog2E);
-                l_i = fma(l_i, al, w);
-                m_i = mn;
                 threadgroup const float* vj = sv + j * hd;
-                for (uint c = 0; c < bph; ++c) acc[c] = fma(acc[c], al, w * vj[c * 32u + tiisg]);
+                float dla = 0.0f, dlb = 0.0f;
+                for (uint c = 0; c < bph; ++c) {
+                    const float kval = kj[c * 32u + tiisg];
+                    dla = fma(q_a[c], kval, dla);
+                    dlb = fma(q_b[c], kval, dlb);
+                }
+                const float sca = simd_sum(dla);
+                const float scb = simd_sum(dlb);
+                const float mna = max(m_ia, sca);
+                const float mnb = max(m_ib, scb);
+                const float ala = fast::exp2((m_ia - mna) * kLog2E);
+                const float alb = fast::exp2((m_ib - mnb) * kLog2E);
+                const float wa  = fast::exp2((sca  - mna) * kLog2E);
+                const float wb  = fast::exp2((scb  - mnb) * kLog2E);
+                l_ia = fma(l_ia, ala, wa);
+                l_ib = fma(l_ib, alb, wb);
+                m_ia = mna;
+                m_ib = mnb;
+                for (uint c = 0; c < bph; ++c) {
+                    const float vval = vj[c * 32u + tiisg];
+                    acc_a[c] = fma(acc_a[c], ala, wa * vval);
+                    acc_b[c] = fma(acc_b[c], alb, wb * vval);
+                }
+            }
+        } else {
+            if (m_valid_a) {
+                const uint kenda = min(8u, (k0 < my_kv_a) ? (my_kv_a - k0) : 0u);
+                for (uint j = 0; j < kenda; ++j) {
+                    threadgroup const float* kj = sk + j * hd;
+                    float dl = 0.0f;
+                    for (uint c = 0; c < bph; ++c) dl = fma(q_a[c], kj[c * 32u + tiisg], dl);
+                    const float sc = simd_sum(dl);
+                    const float mn = max(m_ia, sc);
+                    const float al = fast::exp2((m_ia - mn) * kLog2E);
+                    const float w  = fast::exp2((sc  - mn) * kLog2E);
+                    l_ia = fma(l_ia, al, w);
+                    m_ia = mn;
+                    threadgroup const float* vj = sv + j * hd;
+                    for (uint c = 0; c < bph; ++c) acc_a[c] = fma(acc_a[c], al, w * vj[c * 32u + tiisg]);
+                }
+            }
+            if (m_valid_b) {
+                const uint kendb = min(8u, (k0 < my_kv_b) ? (my_kv_b - k0) : 0u);
+                for (uint j = 0; j < kendb; ++j) {
+                    threadgroup const float* kj = sk + j * hd;
+                    float dl = 0.0f;
+                    for (uint c = 0; c < bph; ++c) dl = fma(q_b[c], kj[c * 32u + tiisg], dl);
+                    const float sc = simd_sum(dl);
+                    const float mn = max(m_ib, sc);
+                    const float al = fast::exp2((m_ib - mn) * kLog2E);
+                    const float w  = fast::exp2((sc  - mn) * kLog2E);
+                    l_ib = fma(l_ib, al, w);
+                    m_ib = mn;
+                    threadgroup const float* vj = sv + j * hd;
+                    for (uint c = 0; c < bph; ++c) acc_b[c] = fma(acc_b[c], al, w * vj[c * 32u + tiisg]);
+                }
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if (m_valid) {
-        const float il = 1.0f / max(1e-30f, l_i);
-        device float* oh = attn_out + (ulong(m) * ulong(p.n_heads) + ulong(h)) * ulong(hd);
-        for (uint c = 0; c < bph; ++c) acc[c] *= il;
-        if (p.kv_mode == 2u || p.kv_mode == 3u) {
-            turbo3_rht_regs_32(acc, bph, hd, true, tiisg);
+    if (m_valid_a) {
+        const float il = 1.0f / max(1e-30f, l_ia);
+        device float* oh = attn_out + (ulong(ma) * ulong(p.n_heads) + ulong(h)) * ulong(hd);
+        for (uint c = 0; c < bph; ++c) acc_a[c] *= il;
+        if (kv_mode == 2u || kv_mode == 3u) {
+            turbo3_rht_regs_32(acc_a, bph, hd, true, tiisg);
         }
-        for (uint c = 0; c < bph; ++c) oh[c * 32u + tiisg] = acc[c];
+        for (uint c = 0; c < bph; ++c) oh[c * 32u + tiisg] = acc_a[c];
+    }
+    if (m_valid_b) {
+        const float il = 1.0f / max(1e-30f, l_ib);
+        device float* oh = attn_out + (ulong(mb) * ulong(p.n_heads) + ulong(h)) * ulong(hd);
+        for (uint c = 0; c < bph; ++c) acc_b[c] *= il;
+        if (kv_mode == 2u || kv_mode == 3u) {
+            turbo3_rht_regs_32(acc_b, bph, hd, true, tiisg);
+        }
+        for (uint c = 0; c < bph; ++c) oh[c * 32u + tiisg] = acc_b[c];
     }
 }
 
@@ -1326,6 +1397,7 @@ kernel void prt_gqa_2zone_attn(
     device const uchar* vl      = kv_mmap + p.v_layer_off;
 
     threadgroup uint        pg_valid_bits[256]; // 1 KB bitset covering up to 8,192 pages (128K context!)
+    threadgroup uint        pg_z1_bits[256];    // 1 KB bitset marking pages containing Zone-1 (hot or pinned) tokens
     threadgroup uint        pg_cache[2048];     // 8 KB L1 SRAM cache for fast single-read radix select
     threadgroup atomic_uint hist[256];
     threadgroup uint        sg_tmp[8];
@@ -1338,6 +1410,7 @@ kernel void prt_gqa_2zone_attn(
     if (p.quest_far_page_budget > 0u && n_cand_pages > p.quest_far_page_budget) {
         const uint n_words = (n_cand_pages + 31u) >> 5;
         uint mask_w = 0u;
+        uint z1_w   = 0u;
         if (tid < n_words) {
             const uint p0 = tid << 5;
             for (uint bit = 0u; bit < 32u; ++bit) {
@@ -1345,17 +1418,26 @@ kernel void prt_gqa_2zone_attn(
                 if (pid >= n_cand_pages) break;
                 const uint tb = pid << 4;
                 const uint te = min(tb + 16u, far_limit);
+                if (tb >= hot_start && te <= p.hot_max_written_end) {
+                    z1_w |= (1u << bit);
+                    continue;
+                }
                 bool has_z2 = false;
+                bool has_z1 = false;
                 for (uint t = tb; t < te; ++t) {
-                    if (pin_map[t] < 0 && !(t >= hot_start && t < p.hot_max_written_end)) {
+                    if (pin_map[t] >= 0 || (t >= hot_start && t < p.hot_max_written_end)) {
+                        has_z1 = true;
+                    } else {
                         has_z2 = true;
-                        break;
                     }
+                    if (has_z1 && has_z2) break;
                 }
                 if (has_z2) mask_w |= (1u << bit);
+                if (has_z1) z1_w   |= (1u << bit);
             }
         }
         pg_valid_bits[tid] = mask_w;
+        pg_z1_bits[tid]    = z1_w;
         const uint sg_cnt = simd_sum(uint(popcount(mask_w)));
         if (tiisg == 0u) sg_tmp[sgitg] = sg_cnt;
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1477,10 +1559,87 @@ kernel void prt_gqa_2zone_attn(
 
     float m_i = -1e30f;
     float l_i = 0.0f;
-    for (uint pos = sgitg; pos < causal_len; pos += 8u) {
-        const short pslot = pin_map[pos];
-        const bool in_z1  = (pslot >= 0) || (pos >= hot_start && pos < p.hot_max_written_end);
-        if (in_z1) {
+    if (use_quest_mask) {
+        // True page-skipping Quest far-zone scan: skips pruned 16-token pages in 1 bit-op (no pin_map/KV reads!)
+        const uint n_words = (n_cand_pages + 31u) >> 5;
+        for (uint w = 0u; w < n_words; ++w) {
+            const uint z1_w = pg_z1_bits[w];
+            uint active_w   = pg_valid_bits[w] | z1_w;
+            while (active_w != 0u) {
+                const uint bit = uint(ctz(active_w));
+                active_w &= (active_w - 1u);
+                const uint pid = (w << 5) + bit;
+                const uint tb  = pid << 4;
+                const uint te  = min(tb + 16u, far_limit);
+                const bool page_has_z1 = ((z1_w >> bit) & 1u) != 0u;
+                if (!page_has_z1) {
+                    // Pure Zone-2 (Turbo3) page: zero pin_map loads!
+                    for (uint pos = tb + sgitg; pos < te; pos += 8u) {
+                        const ulong base_blk = (ulong(pos) * ulong(p.n_kv_heads) + ulong(kv_h)) * ulong(bph);
+                        float dot_local = 0.0f;
+                        for (uint c = 0; c < bph; ++c) {
+                            dot_local = fma(q_rot[c], turbo3_unpack_elem(kl + (base_blk + ulong(c)) * 14ul, tiisg), dot_local);
+                        }
+                        const float score = simd_sum(dot_local);
+                        const float m_new = max(m_i, score);
+                        const float alpha = fast::exp2((m_i - m_new) * kLog2E);
+                        const float w_s   = fast::exp2((score - m_new) * kLog2E);
+                        l_i = fma(l_i, alpha, w_s);
+                        m_i = m_new;
+                        for (uint c = 0; c < bph; ++c) {
+                            acc_raw[c] *= alpha;
+                            acc_rot[c] = fma(acc_rot[c], alpha, w_s * turbo3_unpack_elem(vl + (base_blk + ulong(c)) * 14ul, tiisg));
+                        }
+                    }
+                } else {
+                    const bool keep_z2 = ((pg_valid_bits[w] >> bit) & 1u) != 0u;
+                    for (uint pos = tb + sgitg; pos < te; pos += 8u) {
+                        const short pslot = pin_map[pos];
+                        const bool in_z1  = (pslot >= 0) || (pos >= hot_start && pos < p.hot_max_written_end);
+                        if (in_z1) {
+                            const ulong row_el = (pslot >= 0)
+                                ? ((ulong(uint(pslot)) * ulong(p.n_kv_heads) + ulong(kv_h)) * ulong(hd))
+                                : ((ulong(pos % p.hot_ring_cap) * ulong(p.n_kv_heads) + ulong(kv_h)) * ulong(hd));
+                            device const half* kp = ((pslot >= 0) ? pin_k : hot_k) + row_el;
+                            device const half* vp = ((pslot >= 0) ? pin_v : hot_v) + row_el;
+                            float dot_local = 0.0f;
+                            for (uint c = 0; c < bph; ++c) {
+                                dot_local = fma(q_raw[c], float(kp[c * 32u + tiisg]), dot_local);
+                            }
+                            const float score = simd_sum(dot_local);
+                            const float m_new = max(m_i, score);
+                            const float alpha = fast::exp2((m_i - m_new) * kLog2E);
+                            const float w_s   = fast::exp2((score - m_new) * kLog2E);
+                            l_i = fma(l_i, alpha, w_s);
+                            m_i = m_new;
+                            for (uint c = 0; c < bph; ++c) {
+                                acc_raw[c] = fma(acc_raw[c], alpha, w_s * float(vp[c * 32u + tiisg]));
+                                acc_rot[c] *= alpha;
+                            }
+                        } else if (keep_z2) {
+                            const ulong base_blk = (ulong(pos) * ulong(p.n_kv_heads) + ulong(kv_h)) * ulong(bph);
+                            float dot_local = 0.0f;
+                            for (uint c = 0; c < bph; ++c) {
+                                dot_local = fma(q_rot[c], turbo3_unpack_elem(kl + (base_blk + ulong(c)) * 14ul, tiisg), dot_local);
+                            }
+                            const float score = simd_sum(dot_local);
+                            const float m_new = max(m_i, score);
+                            const float alpha = fast::exp2((m_i - m_new) * kLog2E);
+                            const float w_s   = fast::exp2((score - m_new) * kLog2E);
+                            l_i = fma(l_i, alpha, w_s);
+                            m_i = m_new;
+                            for (uint c = 0; c < bph; ++c) {
+                                acc_raw[c] *= alpha;
+                                acc_rot[c] = fma(acc_rot[c], alpha, w_s * turbo3_unpack_elem(vl + (base_blk + ulong(c)) * 14ul, tiisg));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Tail [far_limit, causal_len): pure Zone-1 hot window (no Quest check!)
+        for (uint pos = far_limit + sgitg; pos < causal_len; pos += 8u) {
+            const short pslot = pin_map[pos];
             const ulong row_el = (pslot >= 0)
                 ? ((ulong(uint(pslot)) * ulong(p.n_kv_heads) + ulong(kv_h)) * ulong(hd))
                 : ((ulong(pos % p.hot_ring_cap) * ulong(p.n_kv_heads) + ulong(kv_h)) * ulong(hd));
@@ -1493,31 +1652,54 @@ kernel void prt_gqa_2zone_attn(
             const float score = simd_sum(dot_local);
             const float m_new = max(m_i, score);
             const float alpha = fast::exp2((m_i - m_new) * kLog2E);
-            const float w     = fast::exp2((score - m_new) * kLog2E);
-            l_i = fma(l_i, alpha, w);
+            const float w_s   = fast::exp2((score - m_new) * kLog2E);
+            l_i = fma(l_i, alpha, w_s);
             m_i = m_new;
             for (uint c = 0; c < bph; ++c) {
-                acc_raw[c] = fma(acc_raw[c], alpha, w * float(vp[c * 32u + tiisg]));
+                acc_raw[c] = fma(acc_raw[c], alpha, w_s * float(vp[c * 32u + tiisg]));
                 acc_rot[c] *= alpha;
             }
-        } else {
-            if (use_quest_mask && ((pg_valid_bits[pos >> 9] & (1u << ((pos >> 4) & 31u))) == 0u)) {
-                continue;
-            }
-            const ulong base_blk = (ulong(pos) * ulong(p.n_kv_heads) + ulong(kv_h)) * ulong(bph);
-            float dot_local = 0.0f;
-            for (uint c = 0; c < bph; ++c) {
-                dot_local = fma(q_rot[c], turbo3_unpack_elem(kl + (base_blk + ulong(c)) * 14ul, tiisg), dot_local);
-            }
-            const float score = simd_sum(dot_local);
-            const float m_new = max(m_i, score);
-            const float alpha = fast::exp2((m_i - m_new) * kLog2E);
-            const float w     = fast::exp2((score - m_new) * kLog2E);
-            l_i = fma(l_i, alpha, w);
-            m_i = m_new;
-            for (uint c = 0; c < bph; ++c) {
-                acc_raw[c] *= alpha;
-                acc_rot[c] = fma(acc_rot[c], alpha, w * turbo3_unpack_elem(vl + (base_blk + ulong(c)) * 14ul, tiisg));
+        }
+    } else {
+        for (uint pos = sgitg; pos < causal_len; pos += 8u) {
+            const short pslot = pin_map[pos];
+            const bool in_z1  = (pslot >= 0) || (pos >= hot_start && pos < p.hot_max_written_end);
+            if (in_z1) {
+                const ulong row_el = (pslot >= 0)
+                    ? ((ulong(uint(pslot)) * ulong(p.n_kv_heads) + ulong(kv_h)) * ulong(hd))
+                    : ((ulong(pos % p.hot_ring_cap) * ulong(p.n_kv_heads) + ulong(kv_h)) * ulong(hd));
+                device const half* kp = ((pslot >= 0) ? pin_k : hot_k) + row_el;
+                device const half* vp = ((pslot >= 0) ? pin_v : hot_v) + row_el;
+                float dot_local = 0.0f;
+                for (uint c = 0; c < bph; ++c) {
+                    dot_local = fma(q_raw[c], float(kp[c * 32u + tiisg]), dot_local);
+                }
+                const float score = simd_sum(dot_local);
+                const float m_new = max(m_i, score);
+                const float alpha = fast::exp2((m_i - m_new) * kLog2E);
+                const float w     = fast::exp2((score - m_new) * kLog2E);
+                l_i = fma(l_i, alpha, w);
+                m_i = m_new;
+                for (uint c = 0; c < bph; ++c) {
+                    acc_raw[c] = fma(acc_raw[c], alpha, w * float(vp[c * 32u + tiisg]));
+                    acc_rot[c] *= alpha;
+                }
+            } else {
+                const ulong base_blk = (ulong(pos) * ulong(p.n_kv_heads) + ulong(kv_h)) * ulong(bph);
+                float dot_local = 0.0f;
+                for (uint c = 0; c < bph; ++c) {
+                    dot_local = fma(q_rot[c], turbo3_unpack_elem(kl + (base_blk + ulong(c)) * 14ul, tiisg), dot_local);
+                }
+                const float score = simd_sum(dot_local);
+                const float m_new = max(m_i, score);
+                const float alpha = fast::exp2((m_i - m_new) * kLog2E);
+                const float w     = fast::exp2((score - m_new) * kLog2E);
+                l_i = fma(l_i, alpha, w);
+                m_i = m_new;
+                for (uint c = 0; c < bph; ++c) {
+                    acc_raw[c] *= alpha;
+                    acc_rot[c] = fma(acc_rot[c], alpha, w * turbo3_unpack_elem(vl + (base_blk + ulong(c)) * 14ul, tiisg));
+                }
             }
         }
     }
