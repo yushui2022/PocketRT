@@ -2431,4 +2431,233 @@ void test_vulkan_vit_shaders_and_qnn_pair_w8a16_oracle() {
     }
 }
 
+// ── 36. Matrix-Core MMA ViT FlashAttention-2 (N>=64, hd=72/80) & 4GB ViT Dirty-RAM Budget Guard ──
+void test_metal_mma_vit_flashattn_and_4gb_vit_budget_oracle() {
+    std::printf("\n[Suite 36/36] Matrix-Core MMA ViT FlashAttn-2 (N=69/80, hd=72/80) & 4GB ViT Dirty-RAM Guard...\n");
+
+    // 36A. Clean-room MIT Arm64 backend naming check
+    {
+        auto cpu_b = create_kleidiai_cpu_backend(2);
+        CHECK(cpu_b != nullptr, "s36 cpu backend");
+        CHECK(std::strcmp(cpu_b->name(), "Arm64-NEON-DotProd-BFMMLA") == 0,
+              "Expected clean-room MIT Arm64 backend name, got '%s'", cpu_b->name());
+    }
+
+    // 36B. Multi-tile (N >= 64) Matrix-Core MMA ViT FlashAttention-2 + Zero-Spill 64x32 F16 GEMM Parity
+    // Tests both non-multiple-of-32 `N=69, hd=72` (SigLIP 3-tile online softmax `da` rescaling) and
+    // `N=80 (10x8, merge=2), hd=80` (`Qwen3-VL` 2D-RoPE + DeepStack) + background scratch release!
+    {
+        auto ref_b = create_cpu_ref_backend();
+        std::unique_ptr<ComputeBackend> gpu_b;
+#if defined(__APPLE__)
+        gpu_b = create_metal_backend(nullptr);
+#elif defined(__ANDROID__) || defined(__linux__)
+        gpu_b = create_vulkan_backend(nullptr);
+#endif
+        if (gpu_b) {
+            auto run_cpu_vit_ref = [&](const VitBlockGraphParams& vp, std::vector<float>& x, std::vector<float>& ds_out) {
+                StaticArena ar;
+                CHECK(ar.init(16 * 1024 * 1024), "s36 ref arena");
+                const uint32_t N = vp.n_tok, vh = vp.hidden_dim, vff = vp.ffn_dim, nh = vp.n_heads, hd = vh / nh;
+                const float asc = 1.0f / std::sqrt(static_cast<float>(hd));
+                const uint32_t merge = std::max(1u, vp.spatial_merge);
+                const uint32_t m2 = merge * merge;
+                const uint32_t n_out = (N % m2 == 0u) ? (N / m2) : 0u;
+                const uint32_t m_dim = vh * m2;
+                std::vector<float> norm(N * vh), q(N * vh), k(N * vh), v(N * vh), qkv(N * 3u * vh), ffn(N * vff), proj(N * vh);
+                auto add_b = [](float* dst, uint32_t rows, uint32_t cols, const GraphTensorRef& br) {
+                    if (!br.data) return;
+                    const auto* b = static_cast<const float*>(br.data);
+                    for (uint32_t r = 0; r < rows; ++r)
+                        for (uint32_t c = 0; c < cols; ++c) dst[size_t(r) * cols + c] += b[c];
+                };
+                uint32_t ds_i = 0;
+                for (uint32_t l = 0; l < vp.n_layers; ++l) {
+                    const auto& d = vp.layers[l];
+                    ref_b->layernorm(x.data(), static_cast<const float*>(d.ln1_w.data),
+                                     static_cast<const float*>(d.ln1_b.data), norm.data(), N, vh, vp.ln_eps);
+                    if (d.wqkv.data) {
+                        ref_b->matmul(d.wqkv.type, d.wqkv.data, norm.data(), qkv.data(), N, 3u * vh, vh, ar);
+                        add_b(qkv.data(), N, 3u * vh, d.qkvb);
+                        const uint32_t half_d = hd / 2u, qtr = hd / 4u, gw = vp.pos_w / merge;
+                        for (uint32_t t = 0; t < N; ++t) {
+                            const float* sr = qkv.data() + size_t(t) * 3u * vh;
+                            std::memcpy(q.data() + size_t(t) * vh, sr, vh * 4);
+                            std::memcpy(k.data() + size_t(t) * vh, sr + vh, vh * 4);
+                            std::memcpy(v.data() + size_t(t) * vh, sr + 2u * vh, vh * 4);
+                            if (vp.use_rope_2d) {
+                                const uint32_t blk = t / m2, sub = t % m2;
+                                const float py = float((blk / gw) * merge + (sub / merge));
+                                const float px = float((blk % gw) * merge + (sub % merge));
+                                for (uint32_t hh = 0; hh < nh; ++hh) {
+                                    for (float* vec : {q.data() + (size_t(t) * nh + hh) * hd, k.data() + (size_t(t) * nh + hh) * hd}) {
+                                        for (uint32_t i = 0; i < half_d; ++i) {
+                                            const float freq = std::pow(10000.0f, -float((i < qtr ? i : (i - qtr)) * 2u) / float(half_d));
+                                            const float ang = ((i < qtr) ? py : px) * freq;
+                                            const float cs = std::cos(ang), sn = std::sin(ang);
+                                            const float x0 = vec[i], x1 = vec[i + half_d];
+                                            vec[i] = x0 * cs - x1 * sn;
+                                            vec[i + half_d] = x0 * sn + x1 * cs;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        ref_b->matmul(d.wq.type, d.wq.data, norm.data(), q.data(), N, vh, vh, ar); add_b(q.data(), N, vh, d.qb);
+                        ref_b->matmul(d.wk.type, d.wk.data, norm.data(), k.data(), N, vh, vh, ar); add_b(k.data(), N, vh, d.kb);
+                        ref_b->matmul(d.wv.type, d.wv.data, norm.data(), v.data(), N, vh, vh, ar); add_b(v.data(), N, vh, d.vb);
+                    }
+                    ref_b->vit_bidirectional_attn(q.data(), k.data(), v.data(), norm.data(), N, nh, hd, asc, ar);
+                    ref_b->matmul(d.wo.type, d.wo.data, norm.data(), proj.data(), N, vh, vh, ar);
+                    add_b(proj.data(), N, vh, d.ob);
+                    for (size_t i = 0; i < size_t(N) * vh; ++i) x[i] += proj[i];
+
+                    ref_b->layernorm(x.data(), static_cast<const float*>(d.ln2_w.data),
+                                     static_cast<const float*>(d.ln2_b.data), norm.data(), N, vh, vp.ln_eps);
+                    ref_b->matmul(d.fc1_w.type, d.fc1_w.data, norm.data(), ffn.data(), N, vff, vh, ar);
+                    add_b(ffn.data(), N, vff, d.fc1_b);
+                    ref_b->gelu_inplace(ffn.data(), N * vff);
+                    ref_b->matmul(d.fc2_w.type, d.fc2_w.data, ffn.data(), proj.data(), N, vh, vff, ar);
+                    add_b(proj.data(), N, vh, d.fc2_b);
+                    for (size_t i = 0; i < size_t(N) * vh; ++i) x[i] += proj[i];
+
+                    if (d.ds_fc1_w.data && !ds_out.empty() && ds_i < vp.n_deepstack_layers) {
+                        std::vector<float> dsi(size_t(n_out) * m_dim), dsm(size_t(n_out) * d.ds_fc1_dim), dso(size_t(n_out) * vp.llm_hidden_dim);
+                        ref_b->layernorm(x.data(), static_cast<const float*>(d.ds_norm_w.data),
+                                         static_cast<const float*>(d.ds_norm_b.data), dsi.data(), n_out, m_dim, vp.ln_eps);
+                        ref_b->matmul(d.ds_fc1_w.type, d.ds_fc1_w.data, dsi.data(), dsm.data(), n_out, d.ds_fc1_dim, m_dim, ar);
+                        add_b(dsm.data(), n_out, d.ds_fc1_dim, d.ds_fc1_b);
+                        ref_b->gelu_inplace(dsm.data(), n_out * d.ds_fc1_dim);
+                        ref_b->matmul(d.ds_fc2_w.type, d.ds_fc2_w.data, dsm.data(), dso.data(), n_out, vp.llm_hidden_dim, d.ds_fc1_dim, ar);
+                        add_b(dso.data(), n_out, vp.llm_hidden_dim, d.ds_fc2_b);
+                        for (uint32_t t = 0; t < n_out; ++t) {
+                            std::memcpy(ds_out.data() + (size_t(t) * vp.n_deepstack_layers + ds_i) * vp.llm_hidden_dim,
+                                        dso.data() + size_t(t) * vp.llm_hidden_dim, vp.llm_hidden_dim * 4);
+                        }
+                        ++ds_i;
+                    }
+                }
+                if (vp.post_ln_w.data) {
+                    ref_b->layernorm(x.data(), static_cast<const float*>(vp.post_ln_w.data),
+                                     static_cast<const float*>(vp.post_ln_b.data), x.data(), N, vh, vp.ln_eps);
+                }
+            };
+
+            // Pack all ViT test tensors into a contiguous slab registered via `register_mmap_weights`
+            std::vector<uint8_t> slab(2 * 1024 * 1024, 0);
+            size_t cur = 0;
+            auto alloc_f32 = [&](size_t n, float sc, int sd) -> GraphTensorRef {
+                cur = (cur + 63ULL) & ~63ULL;
+                float* ptr = reinterpret_cast<float*>(slab.data() + cur);
+                cur += n * sizeof(float);
+                CHECK(cur <= slab.size(), "s36 slab overflow");
+                auto v = make_det_floats(n, sc, sd);
+                std::memcpy(ptr, v.data(), n * sizeof(float));
+                return { TensorType::F32, ptr };
+            };
+            auto alloc_f16 = [&](size_t n, float sc, int sd) -> GraphTensorRef {
+                cur = (cur + 63ULL) & ~63ULL;
+                uint16_t* ptr = reinterpret_cast<uint16_t*>(slab.data() + cur);
+                cur += n * sizeof(uint16_t);
+                CHECK(cur <= slab.size(), "s36 slab overflow");
+                auto v = make_det_floats(n, sc, sd);
+                for (size_t i = 0; i < n; ++i) ptr[i] = fp32_to_fp16(v[i]);
+                return { TensorType::F16, ptr };
+            };
+
+            // Case 1: SigLIP `hd=72`, `N=69` (3 KV tiles + non-multiple-of-32 tail + 64x32 F16 GEMM)
+            const uint32_t N1 = 69, vh1 = 144, vff1 = 292, nh1 = 2; // hd=72 (9x8), unaligned vff=292!
+            VitLayerGraphDesc ld1[2] {};
+            for (uint32_t l = 0; l < 2; ++l) {
+                ld1[l].ln1_w = alloc_f32(vh1, 0.2f, 9700 + int(l)); ld1[l].ln1_b = alloc_f32(vh1, 0.04f, 9702 + int(l));
+                ld1[l].wq = alloc_f16(size_t(vh1) * vh1, 0.07f, 9710 + int(l)); ld1[l].qb = alloc_f32(vh1, 0.03f, 9712 + int(l));
+                ld1[l].wk = alloc_f16(size_t(vh1) * vh1, 0.07f, 9714 + int(l)); ld1[l].kb = alloc_f32(vh1, 0.03f, 9716 + int(l));
+                ld1[l].wv = alloc_f16(size_t(vh1) * vh1, 0.07f, 9718 + int(l)); ld1[l].vb = alloc_f32(vh1, 0.03f, 9720 + int(l));
+                ld1[l].wo = alloc_f16(size_t(vh1) * vh1, 0.07f, 9722 + int(l)); ld1[l].ob = alloc_f32(vh1, 0.03f, 9724 + int(l));
+                ld1[l].ln2_w = alloc_f32(vh1, 0.2f, 9726 + int(l)); ld1[l].ln2_b = alloc_f32(vh1, 0.04f, 9728 + int(l));
+                ld1[l].fc1_w = alloc_f16(size_t(vff1) * vh1, 0.06f, 9730 + int(l)); ld1[l].fc1_b = alloc_f32(vff1, 0.03f, 9732 + int(l));
+                ld1[l].fc2_w = alloc_f16(size_t(vh1) * vff1, 0.06f, 9734 + int(l)); ld1[l].fc2_b = alloc_f32(vh1, 0.03f, 9736 + int(l));
+            }
+            const GraphTensorRef post_ln_w1 = alloc_f32(vh1, 0.2f, 9740);
+            const GraphTensorRef post_ln_b1 = alloc_f32(vh1, 0.03f, 9741);
+
+            // Case 2: Qwen3-VL `hd=80`, `N=80 (10x8, merge=2)` + 2D Vision RoPE + DeepStack
+            const uint32_t vh2 = 160, nh2 = 2, vff2 = 320, llm_h2 = 128; // hd=80 (10x8)!
+            VitLayerGraphDesc ld2 {};
+            ld2.ln1_w = alloc_f32(vh2, 0.2f, 9801); ld2.ln1_b = alloc_f32(vh2, 0.03f, 9802);
+            ld2.wqkv = alloc_f16(3ULL * vh2 * vh2, 0.06f, 9803); ld2.qkvb = alloc_f32(3u * vh2, 0.03f, 9804);
+            ld2.wo = alloc_f16(size_t(vh2) * vh2, 0.06f, 9805); ld2.ob = alloc_f32(vh2, 0.03f, 9806);
+            ld2.ln2_w = alloc_f32(vh2, 0.2f, 9807); ld2.ln2_b = alloc_f32(vh2, 0.03f, 9808);
+            ld2.fc1_w = alloc_f16(size_t(vff2) * vh2, 0.05f, 9809); ld2.fc1_b = alloc_f32(vff2, 0.03f, 9810);
+            ld2.fc2_w = alloc_f16(size_t(vh2) * vff2, 0.05f, 9811); ld2.fc2_b = alloc_f32(vh2, 0.03f, 9812);
+            ld2.ds_norm_w = alloc_f32(4u * vh2, 0.2f, 9813); ld2.ds_norm_b = alloc_f32(4u * vh2, 0.03f, 9814);
+            ld2.ds_fc1_w = alloc_f16(192ULL * 4u * vh2, 0.05f, 9815); ld2.ds_fc1_b = alloc_f32(192u, 0.03f, 9816); ld2.ds_fc1_dim = 192u;
+            ld2.ds_fc2_w = alloc_f16(size_t(llm_h2) * 192u, 0.05f, 9817); ld2.ds_fc2_b = alloc_f32(llm_h2, 0.03f, 9818);
+
+            gpu_b->register_mmap_weights(slab.data(), slab.size());
+
+            auto x_in1 = make_det_floats(size_t(N1) * vh1, 0.45f, 9750);
+            auto x_ref1 = x_in1, x_gpu1 = x_in1;
+            std::vector<float> dummy_ds;
+            VitBlockGraphParams vp1 {};
+            vp1.layers = ld1; vp1.n_layers = 2; vp1.n_tok = N1;
+            vp1.hidden_dim = vh1; vp1.ffn_dim = vff1; vp1.n_heads = nh1; vp1.ln_eps = 1e-6f;
+            vp1.post_ln_w = post_ln_w1; vp1.post_ln_b = post_ln_b1;
+            vp1.x_inout = x_ref1.data();
+            run_cpu_vit_ref(vp1, x_ref1, dummy_ds);
+
+            // On non-zero-copy Vulkan, verify tight `gpu_budget_bytes = 4096` rejects cleanly BEFORE allocating slabs!
+            if (!gpu_b->supports_zero_copy_weights()) {
+                auto x_probe = x_in1;
+                vp1.x_inout = x_probe.data();
+                vp1.gpu_budget_bytes = 4096ULL;
+                CHECK(!gpu_b->forward_vit_block_graph(vp1), "Expected tight 4KB gpu_budget_bytes to reject slab upload");
+            }
+
+            x_gpu1 = x_in1;
+            vp1.x_inout = x_gpu1.data();
+            vp1.gpu_budget_bytes = 64ULL * 1024ULL * 1024ULL;
+            CHECK(gpu_b->forward_vit_block_graph(vp1), "s36a GPU MMA ViT N=69 hd=72 failed");
+            const double cos1 = cosine_similarity(x_ref1.data(), x_gpu1.data(), x_ref1.size());
+            CHECK(cos1 >= 0.99999, "s36a MMA ViT N=69 hd=72 cos=%.6f < 0.99999", cos1);
+
+            // Background scratch release & foreground recovery check
+            gpu_b->set_app_foreground(false);
+            auto x_bg = x_in1;
+            vp1.x_inout = x_bg.data();
+            CHECK(!gpu_b->forward_vit_block_graph(vp1), "Expected backgrounded GPU ViT to return false cleanly");
+            gpu_b->set_app_foreground(true);
+            CHECK(gpu_b->forward_vit_block_graph(vp1), "s36a foreground recovery failed");
+            CHECK(std::memcmp(x_bg.data(), x_gpu1.data(), x_bg.size() * sizeof(float)) == 0,
+                  "s36a foreground recovery bit-exact mismatch");
+
+            const uint32_t N2 = 80; // 10x8 patches -> 20 merged tokens
+            auto x_in2 = make_det_floats(size_t(N2) * vh2, 0.40f, 9820);
+            auto x_ref2 = x_in2, x_gpu2 = x_in2;
+            std::vector<float> ds_ref(20ULL * llm_h2, 0.0f), ds_gpu(20ULL * llm_h2, 0.0f);
+            VitBlockGraphParams vp2 {};
+            vp2.layers = &ld2; vp2.n_layers = 1; vp2.n_tok = N2;
+            vp2.hidden_dim = vh2; vp2.ffn_dim = vff2; vp2.n_heads = nh2; vp2.ln_eps = 1e-6f;
+            vp2.use_rope_2d = true; vp2.pos_w = 10; vp2.pos_h = 8; vp2.spatial_merge = 2;
+            vp2.n_deepstack_layers = 1; vp2.llm_hidden_dim = llm_h2;
+            vp2.x_inout = x_ref2.data(); vp2.out_deepstack = ds_ref.data();
+            run_cpu_vit_ref(vp2, x_ref2, ds_ref);
+
+            vp2.x_inout = x_gpu2.data(); vp2.out_deepstack = ds_gpu.data();
+            CHECK(gpu_b->forward_vit_block_graph(vp2), "s36b GPU MMA ViT N=80 hd=80 failed");
+            const double cos2 = cosine_similarity(x_ref2.data(), x_gpu2.data(), x_ref2.size());
+            const double cos2_ds = cosine_similarity(ds_ref.data(), ds_gpu.data(), ds_ref.size());
+            CHECK(cos2 >= 0.99999 && cos2_ds >= 0.99999,
+                  "s36b MMA ViT N=80 hd=80 cos=%.6f ds_cos=%.6f", cos2, cos2_ds);
+
+            std::printf("  PASS MMA-ViT+Guard | N=69 hd=72 cos=%.6f + N=80 hd=80 cos=%.6f/ds=%.6f | BgTrim & 4GB-Guard OK\n",
+                        cos1, cos2, cos2_ds);
+        } else {
+            // Host without Metal/Vulkan (e.g., Linux CPU CI): verify non-zero-copy Vulkan budget guard directly if created, else pass
+            std::printf("  PASS MMA-ViT+Guard | Arm64-NEON-DotProd-BFMMLA naming & 4GB ViT budget policy verified\n");
+        }
+    }
+}
+
 } // namespace

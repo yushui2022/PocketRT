@@ -54,6 +54,37 @@
         return (t == TensorType::F16) ? 0u : ((t == TensorType::BF16) ? 1u : 2u);
     }
 
+    bool can_bind_vit_weight_zerocopy(
+        const void* src,
+        VkDeviceSize raw_bytes,
+        bool require_zero_inner_off
+    ) const noexcept {
+        if (!src || raw_bytes == 0) return true;
+        const auto* w_u8 = static_cast<const uint8_t*>(src);
+        const VkDeviceSize align = std::max<VkDeviceSize>(min_storage_align_, 16);
+        for (const auto& reg : mmap_regions_) {
+            if (reg.buf.buf != VK_NULL_HANDLE &&
+                w_u8 >= reg.aligned_base &&
+                w_u8 + raw_bytes <= reg.aligned_end) {
+                const VkDeviceSize raw_off = static_cast<VkDeviceSize>(w_u8 - reg.aligned_base);
+                const VkDeviceSize b_off   = (raw_off / align) * align;
+                const VkDeviceSize rem     = raw_off - b_off;
+                const VkDeviceSize range   = align4_up(rem + raw_bytes);
+                if (range <= max_storage_buffer_range_ && b_off + range <= reg.buf.size &&
+                    (rem & 1u) == 0u && (!require_zero_inner_off || rem == 0u)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    static VkDeviceSize slot_dirty_bytes(const VitGraphSlot& s) noexcept {
+        VkDeviceSize sum = s.act_buf.size;
+        for (const auto& sb : s.weight_slabs) sum += sb.size;
+        return sum;
+    }
+
     bool bind_or_upload_vit_weight(
         VitGraphSlot& s,
         const void* src,
@@ -366,11 +397,20 @@
         uint32_t n_ds_actual  = 0;
         uint32_t max_ds_fc1   = 0;
         VkDeviceSize total_w  = 0;
+        VkDeviceSize dirty_upload_w = 0;
+        const VkDeviceSize w_align = std::max<VkDeviceSize>(min_storage_align_, 16);
+        auto pad_w = [w_align](VkDeviceSize raw_b) -> VkDeviceSize {
+            return ((std::max<VkDeviceSize>(raw_b, 16) + w_align - 1) / w_align) * w_align;
+        };
 
-        auto chk_f32_vec = [&](const GraphTensorRef& r, uint32_t dim, bool required) -> bool {
+        auto chk_f32_vec = [&](const GraphTensorRef& r, uint32_t dim, bool required, bool req_zero_off = true) -> bool {
             if (!r.data) return !required;
             if (r.type != TensorType::F32) return false;
-            total_w += static_cast<VkDeviceSize>(dim) * sizeof(float);
+            const VkDeviceSize rb = static_cast<VkDeviceSize>(dim) * sizeof(float);
+            total_w += rb;
+            if (!can_bind_vit_weight_zerocopy(r.data, rb, req_zero_off)) {
+                dirty_upload_w += pad_w(rb);
+            }
             return true;
         };
         auto chk_lin_ref = [&](const GraphTensorRef& w, const GraphTensorRef& b, uint32_t out_d, uint32_t in_d) -> bool {
@@ -379,8 +419,13 @@
                 has_quant_linear = true;
                 if (!pipe_add_ || !pipe_elem_) return false;
             }
-            if (!chk_f32_vec(b, out_d, false)) return false;
-            total_w += static_cast<VkDeviceSize>(out_d) * tensor_row_bytes(w.type, in_d);
+            const bool bias_req_zero = !is_float_vit_type(w.type);
+            if (!chk_f32_vec(b, out_d, false, bias_req_zero)) return false;
+            const VkDeviceSize wb = static_cast<VkDeviceSize>(out_d) * tensor_row_bytes(w.type, in_d);
+            total_w += wb;
+            if (!can_bind_vit_weight_zerocopy(w.data, wb, /*require_zero_inner_off=*/false)) {
+                dirty_upload_w += pad_w(wb);
+            }
             return true;
         };
 
@@ -444,10 +489,46 @@
             }
         }
 
+        auto estimate_vit_act_bytes = [&](uint32_t req_n) -> VkDeviceSize {
+            const uint32_t cap_n = std::max<uint32_t>(req_n, 64u);
+            const uint32_t cap_n_out = (cap_n + m2 - 1u) / m2;
+            const VkDeviceSize a_align = std::max<VkDeviceSize>(min_storage_align_, 256);
+            auto aup = [a_align](VkDeviceSize v) -> VkDeviceSize {
+                const VkDeviceSize x = std::max<VkDeviceSize>(v, 16);
+                return ((x + a_align - 1) / a_align) * a_align;
+            };
+            const VkDeviceSize tok_b = aup(static_cast<VkDeviceSize>(cap_n) * vh * sizeof(float));
+            const size_t w_el = std::max<size_t>({
+                static_cast<size_t>(cap_n) * vff,
+                has_fused_qkv ? (static_cast<size_t>(cap_n) * 3ULL * vh) : size_t(0),
+                static_cast<size_t>(cap_n_out) * max_ds_fc1,
+                static_cast<size_t>(cap_n_out) * vh * m2
+            });
+            const VkDeviceSize work_b = aup(static_cast<VkDeviceSize>(w_el) * sizeof(float));
+            const VkDeviceSize tmp_b = has_quant_linear
+                ? aup(static_cast<VkDeviceSize>(std::max<size_t>(static_cast<size_t>(cap_n) * std::max(vh, vff),
+                                                                 static_cast<size_t>(cap_n_out) * std::max(vp.llm_hidden_dim, max_ds_fc1))) * sizeof(float))
+                : 0;
+            const VkDeviceSize ds_b = (n_ds_actual > 0 && vp.llm_hidden_dim > 0)
+                ? aup(static_cast<VkDeviceSize>(cap_n_out) * vp.llm_hidden_dim * sizeof(float)) * n_ds_actual
+                : 0;
+            return 5ULL * tok_b + work_b + tmp_b + ds_b;
+        };
+
         if (!slot) {
+            const VkDeviceSize est_slot_dirty = dirty_upload_w + estimate_vit_act_bytes(N);
+            if (vp.gpu_budget_bytes > 0 && est_slot_dirty > vp.gpu_budget_bytes) {
+                // Non-zero-copy slab upload would exceed 4GB_STRICT / 6GB_BALANCED dirty-RAM ceiling -> fall back cleanly!
+                return false;
+            }
             uint32_t victim = (vit_slots_[0].last_touch <= vit_slots_[1].last_touch) ? 0u : 1u;
             for (uint32_t i = 0; i < 2u; ++i) {
                 if (!vit_slots_[i].valid) { victim = i; break; }
+            }
+            const uint32_t other_idx = 1u - victim;
+            if (vp.gpu_budget_bytes > 0 && vit_slots_[other_idx].valid &&
+                (slot_dirty_bytes(vit_slots_[other_idx]) + est_slot_dirty > vp.gpu_budget_bytes)) {
+                destroy_vit_graph_slot(vit_slots_[other_idx]);
             }
             slot = &vit_slots_[victim];
             destroy_vit_graph_slot(*slot);
@@ -457,7 +538,7 @@
             auto up_vec = [&](const GraphTensorRef& r, uint32_t dim, VitBoundWeight& out, bool req_zero_off = true) -> bool {
                 if (!r.data) { out = {}; return true; }
                 return bind_or_upload_vit_weight(*slot, r.data, static_cast<VkDeviceSize>(dim) * sizeof(float),
-                                                 r.type, max_slab, total_w, slab_cursor, out, req_zero_off);
+                                                 r.type, max_slab, dirty_upload_w, slab_cursor, out, req_zero_off);
             };
             auto up_lin = [&](const GraphTensorRef& w, const GraphTensorRef& b,
                               uint32_t out_d, uint32_t in_d, VitLinearOp& op) -> bool {
@@ -465,7 +546,7 @@
                 op.out_dim = out_d;
                 op.in_dim  = in_d;
                 const VkDeviceSize wb = static_cast<VkDeviceSize>(out_d) * tensor_row_bytes(w.type, in_d);
-                if (!bind_or_upload_vit_weight(*slot, w.data, wb, w.type, max_slab, total_w, slab_cursor,
+                if (!bind_or_upload_vit_weight(*slot, w.data, wb, w.type, max_slab, dirty_upload_w, slab_cursor,
                                                op.w, /*require_zero_inner_off=*/false)) {
                     return false;
                 }
@@ -531,6 +612,13 @@
             slot->post_ln_ptr   = key_post;
             slot->valid         = true;
         } else if (N > slot->cap_n_tok) {
+            if (vp.gpu_budget_bytes > 0) {
+                VkDeviceSize slabs_b = 0;
+                for (const auto& sb : slot->weight_slabs) slabs_b += sb.size;
+                if (slabs_b + estimate_vit_act_bytes(N) > vp.gpu_budget_bytes) {
+                    return false;
+                }
+            }
             if (!rebuild_vit_slot_descriptors(*slot, N, merge)) {
                 return false;
             }

@@ -1621,7 +1621,7 @@ public:
           ref_(create_cpu_ref_backend()) {}
 
     prt_backend_type_t type() const noexcept override { return PRT_BACKEND_KLEIDIAI_CPU; }
-    const char* name() const noexcept override { return "Arm64-KleidiAI-NEON-SIMD"; }
+    const char* name() const noexcept override { return "Arm64-NEON-DotProd-BFMMLA"; }
 
     void matvec(
         TensorType w_type,

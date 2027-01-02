@@ -13,7 +13,7 @@
   <a href="https://github.com/yushui2022/PocketRT/releases/latest"><img src="https://img.shields.io/badge/Releases-v0.3.1_(APK_%7C_IPA_%7C_SDK_%7C_Whl)-2563eb?style=flat-square" alt="Releases"></a>
   <a href="BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/iOS_arm64_增量-+577.4_KB-b04322?style=flat-square" alt="iOS 增量"></a>
   <a href="BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/Android_APK_增量-~522_KB-0d9488?style=flat-square" alt="Android APK 增量"></a>
-  <img src="https://img.shields.io/badge/验证门禁-35%2F35_差分套件_%2B_真模型CI-16a34a?style=flat-square" alt="35/35 差分套件 + 真模型CI">
+  <img src="https://img.shields.io/badge/验证门禁-36%2F36_差分套件_%2B_真模型CI-16a34a?style=flat-square" alt="36/36 差分套件 + 真模型CI">
   <img src="https://img.shields.io/badge/平台-iOS_16%2B_%7C_Android_8%2B_%7C_macOS_%7C_Linux_%7C_Python-475569?style=flat-square" alt="支持平台">
 </p>
 
@@ -80,8 +80,8 @@
 *\*`llama.cpp` 同规格 Q8_0 KV 识图解码为 `252.8 tok/s`（FP16 KV 为 `290.7 tok/s`，占 `1,391 MB`）；PocketRT Q4_0 KV 达 `291.7 tok/s`，仅占 `285.6 MB`。*
 
 **坦诚取舍（各自适合的场景）：**
-- **适合选 PocketRT 的场景**：把 0.5B–2B 视觉或 JSON 提取（乃至 35B-A3B 稀疏 MoE）直接嵌入对包体与内存敏感的商业 App——iOS 二进制小 `20×`（全特性含原生 `LastKV`、异步 LES/LRU、MFlashKV 紧凑 QSA、全 GPU 双区 Quest 与高通 HTP v2.1 MoE 桥接仅 `+577.4 KB`），`MAP_SHARED` 零脏页 Metal 让多模态脏内存低 `3×–8×`（4GB iPhone 13 能全 GPU 稳跑 2B VLM 而 `llama.cpp` 直接 `SIGKILL`），Apple Silicon Metal 解码在 iPhone 13 与 M5 Max 上全线领先 `1.12×–1.50×`（`Qwen4-35B-A3B` 开启原生 `blk.40` MTP 达 **`149.9 tok/s`，快过 `llama.cpp` `+53.3%`**），四家族整图 Metal ViT 达 `78–146 ms`（较 CPU AMX 提速 `2.0×–2.94×`），强约束 JSON 提取快 `3.9×–8.4×`，异步 16 核 ANE 冷加载仅 `105–219 ms`，支持 128K 按需分页、QSA 稀疏长上下文、自动滚动压缩且 decode 严格 0 堆分配。
-- **适合选 `llama.cpp` 的场景**：桌面级超快 Metal GPU 视觉编码（M5 Max 上 `9–27 ms` vs PocketRT ANE `45–97 ms` / 整图 Metal ViT `78–146 ms`）、超长 `M > 200` 图像 token 序列 Prefill（`LFM2.5-VL`/`Qwen3-VL-2B`），或需要覆盖 100+ 模型架构与服务端并发。
+- **适合选 PocketRT 的场景**：把 0.5B–2B 视觉或 JSON 提取（乃至 35B-A3B 稀疏 MoE）直接嵌入对包体与内存敏感的商业 App——iOS 二进制小 `20×`（全特性含原生 `LastKV`、异步 LES/LRU、MFlashKV 紧凑 QSA、全 GPU 双区 Quest 与高通 HTP v2.1 MoE 桥接仅 `+577.4 KB`），`MAP_SHARED` 零脏页 Metal 让多模态脏内存低 `3×–8×`（4GB iPhone 13 能全 GPU 稳跑 2B VLM 而 `llama.cpp` 直接 `SIGKILL`），Apple Silicon Metal 解码在 iPhone 13 与 M5 Max 上全线领先 `1.12×–1.50×`（`Qwen4-35B-A3B` 开启原生 `blk.40` MTP 达 **`149.9 tok/s`，快过 `llama.cpp` `+53.3%`**），四家族整图矩阵核 MMA Metal ViT 达 **`25.7–65.9 ms`**（较 CPU AMX 提速 **`5.6×–6.1×`**，在 M5 Max 上全面超越 16 核 ANE 的 `45–97 ms`），强约束 JSON 提取快 `3.9×–8.4×`，异步 16 核 ANE 冷加载仅 `105–219 ms`，支持 128K 按需分页、QSA 稀疏长上下文、自动滚动压缩且 decode 严格 0 堆分配。
+- **适合选 `llama.cpp` 的场景**：桌面级极限 Metal GPU 视觉编码（M5 Max 上 `9–27 ms` vs PocketRT 矩阵核 MMA Metal ViT `25.7–65.9 ms` / ANE `45–97 ms`）、超长 `M > 200` 图像 token 序列 Prefill（`LFM2.5-VL`/`Qwen3-VL-2B`），或需要覆盖 100+ 模型架构与服务端并发。
 
 > Apple M5 Max 同场对比、四家族整图 Metal ViT 矩阵、Qwen4 `blk.40` MTP（`149.9 tok/s`）+ 32K QSA 长上下文大海捞针（`3K/6.7K/12.8K`）、**荣耀 WIN RT 骁龙 8 Elite（`SM8750` / Adreno 830 / Hexagon HTP v79，Android 17）真机实测**：**32/32 Oracle 全绿**、免闭源头文件 `libpocketrt_qnn.so`（`298 KB`）实测 **Hexagon HTP v79 FP16 HMX `0.204 ms`（`17,110×` 提速，`cos=1.000000`）**、Adreno 830 `65.74 GB/s` 硬件带宽与 `0.520 ms` 1080p NV12 预处理、4 组官方模型 CPU/Vulkan/HTP 全矩阵（`LFM2.5-VL` `95.1 tok/s` / `173.6 eff tok/s` JSON、修复 Adreno 830 `Q4_K/Q6_K` 溢出后 `Qwen3-VL-2B` Vulkan 达 `22.4 tok/s` / `38.6 eff tok/s`）与 15 分钟拔线热衰减/功耗实测（`6.29 W`、`40.0/74.3°C`、`55.4 MB` 脏内存）、以及**红米 K70（`SM8550` 16GB）35B-A3B `Q2_K`（`7.49–9.40 tok/s`）**详见 [BENCHMARK_REPORT.md](BENCHMARK_REPORT.md)。本地可用 [`scripts/bench_vs_llamacpp.sh`](../scripts/bench_vs_llamacpp.sh) 一键复现。
 
@@ -168,10 +168,10 @@ python3 tools/repack_moe_gguf.py --in Qwen3.5-35B-A3B-Q2_K.gguf --out Qwen3.5-35
 
 为方便研发团队客观做技术评估与选型，明确以下工程边界：
 
-- **差分算子套件 vs. 真实模型与目标真机验收**：`tests/oracle/` 中的 `34/34` C++ 套件主要基于确定性微型合成 GGUF 与 QNN 仿真 Provider，用于在每次提交时锁死跨后端算子数值等价（`CpuRef == ARM_NEON == Metal/Vulkan`）、状态回滚、畸形 GGUF 防崩溃与 Decode `0` 堆分配；真实官方权重输出质量由 CI 中的 [`scripts/run_real_model_e2e_ci.py`](../scripts/run_real_model_e2e_ci.py)（`Qwen2.5-0.5B-Instruct Q4_0`）持续回归。[BENCHMARK_REPORT.md](BENCHMARK_REPORT.md) 中的真机成绩为项目组实测报告——商业上线前，建议固定 Release 标签或具体 Commit，并在目标机型上用自有业务模型哈希做端到端准确率、P95 延迟与 15 分钟热稳态验收。
+- **差分算子套件 vs. 真实模型与目标真机验收**：`tests/oracle/` 中的 `36/36` C++ 套件主要基于确定性微型合成 GGUF 与 QNN 仿真 Provider，用于在每次提交时锁死跨后端算子数值等价（`CpuRef == ARM_NEON == Metal/Vulkan`）、状态回滚、畸形 GGUF 防崩溃与 Decode `0` 堆分配；真实官方权重输出质量由 CI 中的 [`scripts/run_real_model_e2e_ci.py`](../scripts/run_real_model_e2e_ci.py)（`Qwen2.5-0.5B-Instruct Q4_0`）持续回归。[BENCHMARK_REPORT.md](BENCHMARK_REPORT.md) 中的真机成绩为项目组实测报告——商业上线前，建议固定 Release 标签或具体 Commit，并在目标机型上用自有业务模型哈希做端到端准确率、P95 延迟与 15 分钟热稳态验收。
 - **零依赖运行时 SDK vs. 离线导出工具链**：核心 `libpocketrt`、`PocketRT.xcframework`、`PocketRT-arm64-v8a.aar` 以及 Python SDK（`sdk-python/pocketrt.py`）均**零第三方包依赖、零网络调用**。仅在开发机上运行 `tools/` 下的离线模型导出脚本（CoreML ANE / LastKV 叠加 / QNN 导出）时才需安装 `numpy`、`torch`、`coremltools`、`safetensors`（详见 [`tools/requirements-export.txt`](../tools/requirements-export.txt)）。
 - **自研 Arm64 NEON 命名与骁龙 QNN 设备侧运行时**：`PRT_BACKEND_ARM_NEON`（保留 `PRT_BACKEND_KLEIDIAI_CPU` 兼容别名）是仓库内完全自研的 MIT 协议 Armv8.2/v8.6/v9 NEON（`SDOT`/`BFMMLA`）微内核，**并非链接 Arm 官方 KleidiAI 库**。同理，`libpocketrt_qnn.so` 编译期仅需标准 Android NDK（零专有头文件），但在骁龙手机真机上开启 Hexagon NPU 加速时，仍需加载对应的 Qualcomm QNN HTP 运行时库（`libQnnHtp.so` / `libQnnHtpV*Skel.so`）与系统 FastRPC 库（`libcdsprpc.so`）。
-- **Apple Silicon 架构切片与 `0.x` C ABI 约定**：预编译 `PocketRT.xcframework` 包含 `ios-arm64`、`ios-arm64-simulator` 与 `macos-arm64` 三个 Apple Silicon 切片（Intel `x86_64` Mac 请通过 CMake 源码编译）。在 `1.0.0` 正式冻结二进制 ABI 前（当前 `v0.3.0`），公开配置结构体首字段已内置 `struct_size` 长度协商与 `prt_abi_version()` 校验，动态链接建议保持头文件与动态库同版本配套升级。
+- **Apple Silicon 架构切片与 `0.x` C ABI 约定**：预编译 `PocketRT.xcframework` 包含 `ios-arm64`、`ios-arm64-simulator` 与 `macos-arm64` 三个 Apple Silicon 切片（Intel `x86_64` Mac 请通过 CMake 源码编译）。在 `1.0.0` 正式冻结二进制 ABI 前（当前 `v0.3.x`），公开配置结构体首字段已内置 `struct_size` 长度协商与 `prt_abi_version()` 校验，动态链接建议保持头文件与动态库同版本配套升级。
 - **MIT 代码协议 vs. 模型权重协议**：本仓库的 [MIT 协议](../LICENSE) 仅覆盖 PocketRT 源码、着色器、SDK 与工具脚本；用户自行下载的第三方 GGUF 模型权重仍遵循各自上游模型的原始许可证。
 
-更多信息见 [MODELS.md](MODELS.md)（官方模型清单）、[BENCHMARK_REPORT.md](BENCHMARK_REPORT.md)（完整报告）、[../plan.md](../plan.md)（架构设计）与 [../CONTRIBUTING.md](../CONTRIBUTING.md)（协作规范）。
+更多信息见 [MODELS.md](MODELS.md)（官方模型清单）、[BENCHMARK_REPORT.md](BENCHMARK_REPORT.md)（完整报告）、[ARCHITECTURE.md](ARCHITECTURE.md)（系统架构设计）与 [../CONTRIBUTING.md](../CONTRIBUTING.md)（协作规范）。

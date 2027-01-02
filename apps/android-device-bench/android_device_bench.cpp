@@ -282,7 +282,7 @@ int main(int argc, char** argv) {
         for (int i = 0; i < kIters; ++i) neon_b->matvec(TensorType::Q4_0, raw_q4, bx.data(), by.data(), bod, bid, arena);
         double neon_ms = ms_between(t0, Clock::now()) / kIters;
         double neon_gbps = (double(q4_bytes) / (1024.0 * 1024.0 * 1024.0)) / (neon_ms / 1000.0);
-        std::printf("  Arm64-KleidiAI-NEON (M=1 decode)    : %6.3f ms | %6.2f GB/s\n", neon_ms, neon_gbps);
+        std::printf("  Arm64-NEON-DotProd (M=1 decode)     : %6.3f ms | %6.2f GB/s\n", neon_ms, neon_gbps);
 
         if (vk_b) {
             double vk_dev_ms = 0.0;
@@ -322,7 +322,7 @@ int main(int argc, char** argv) {
                 prt_engine_get_memory_stats(eng, &ms);
                 if (ms.decode_heap_alloc_count != 0 || ms.os_phys_footprint_bytes >= ms.budget_limit_bytes) all_pass = false;
                 std::printf("  Active Backend  : %d (%s)\n", int(prt_engine_active_backend(eng)),
-                            prt_engine_active_backend(eng) == PRT_BACKEND_VULKAN ? "Vulkan+KleidiAI Hybrid" : "KleidiAI-NEON");
+                            prt_engine_active_backend(eng) == PRT_BACKEND_VULKAN ? "Vulkan+Arm64-NEON Hybrid" : "Arm64-NEON-DotProd");
                 std::printf("  JSON Output     : %s (%s)\n", j_jmp, ok ? "VALID" : "INVALID");
                 std::printf("  Steps Reduction : %u -> %u (%.2fx fewer weight reads, %.1f eff tok/s)\n",
                             m_std.model_forward_steps, m_jmp.model_forward_steps,

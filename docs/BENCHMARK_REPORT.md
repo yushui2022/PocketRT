@@ -96,7 +96,7 @@ Each entry ran in a fresh isolated macOS process (`n_ctx=2048`), with explicit `
   4. **Mobile vision & cold load via Async 16-Core ANE**: `105–219 ms` non-blocking cold load (`20.4×` faster than `llama.cpp` `3,367 ms` on `MiniCPM-V-4.7`), with warm 16-Core ANE vision `2.0×–6.6×` faster on iPhone 13 (`112 ms` vs `228 ms` on `LFM2.5-VL`; `152 ms` vs `1,006 ms` on `MiniCPM-V-4.7`).
   5. **Structured JSON extraction**: **`3.94×` faster** on iPhone 13 (`95.4` vs `24.2 tok/s`) and **`8.41×` faster** on M5 Max (`871.6` vs `103.6 tok/s`) via Jump-Ahead FSM + Sparse GPU LM-Head, with strictly `0` decode heap allocations.
 - **Where `llama.cpp` wins**:
-  1. **Desktop GPU Vision Encode & Very Long `M > 200` VLM Prefill**: On 40-core M5 Max, `llama.cpp`'s whole-graph Metal `libmtmd` ViT runs in `9–27 ms` (vs PocketRT's `45–97 ms` ANE / `104–213 ms` per-op Metal ViT), and `M=220` VLM prefill is ~`1.3×–1.5×` faster on `LFM2.5-VL` and `Qwen3-VL-2B`.
+  1. **Desktop GPU Vision Encode & Very Long `M > 200` VLM Prefill**: On 40-core M5 Max, `llama.cpp`'s whole-graph Metal `libmtmd` ViT runs in `9–27 ms` (vs PocketRT's `25.7–65.9 ms` Matrix-Core MMA Metal ViT / `45–97 ms` ANE), and `M=220` VLM prefill is ~`1.3×–1.5×` faster on `LFM2.5-VL` and `Qwen3-VL-2B`.
   2. **Cold first-install ANE warmup**: While PocketRT's async CoreML loader never blocks `prt_engine_create()` (`<220 ms`), the first frame right after a fresh install uses CPU AMX ViT fallback while `aned` compiles on a background `UTILITY` queue (~1–8 s once per install, cached thereafter).
   3. **Breadth of ecosystem**: `llama.cpp` supports 100+ model architectures, desktop/server continuous batching, and audio/video; PocketRT intentionally scopes to 4 embedded mobile VLM/LLM families.
 
@@ -398,16 +398,16 @@ Measured live on `Qwen4-35B-A3B-Q4_0.gguf` (`32.17 GB`, `416–551 ms` cold load
 - `6,738` prompt tokens: **`FOUND!`** · Prefill **`662.4 tok/s`** · Dirty RAM **`436.5 MB`** · `Allocs = 0`
 - `12,858` prompt tokens: **`FOUND!`** · Prefill **`642.2 tok/s`** · Dirty RAM **`467.5 MB`** · `Allocs = 0`
 
-### 7C. Whole-Graph Single-CmdBuf Metal Vision Encoder (`forward_vit_block_graph`) Across All 4 VLM Families (PR #38, Apple M5 Max)
+### 7C. Whole-Graph Single-CmdBuf Matrix-Core MMA Metal Vision Encoder (`forward_vit_block_graph`) Across All 4 VLM Families (Apple M5 Max)
 
-Transient `@autoreleasepool` scratch buffer (0 MB persistent dirty RAM after ViT return), tiled FP32 FlashAttention (`hd <= 128`, supporting both `hd=64` and MiniCPM-V `hd=72`), fused bias+residual/GELU epilogues, 2D Vision RoPE + 3 DeepStack mergers (`test_receipt.png` `448×448`, `0` decode allocs):
+4-simdgroup Matrix-Core Bidirectional FlashAttention-2 (`prt_vit_bidir_attn_mma`, `BQ=32, BKV=32`, specialized via `ATTN_HD` for zero stack spill across `hd=64/72/80`), zero-spill `64×32` `F16` GEMM with 4-barrier coalesced fused `+bias`/`+residual`/`GELU` epilogues, reusable multi-slice scratch buffer (auto-released on iOS backgrounding), and 2D Vision RoPE + 3 DeepStack mergers (`448×448` / `512×512`, `0` decode allocs, `+0.0 KB` iOS Mach-O delta):
 
-| VLM Family (`test_receipt.png`) | CPU AMX ViT (warm / cold) | **Metal Whole-Graph ViT (warm / cold)** | Speedup | Prefill / Decode (Metal) | Greedy Output Parity |
+| VLM Family (`448×448` / `512×512`) | CPU AMX ViT (warm) | Prior Scalar-Attn Metal ViT | **Matrix-Core MMA Metal ViT (warm)** | Speedup vs. CPU AMX (vs. Prior Metal) | Prefill / Decode (Metal) |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **`LFM2.5-VL-450M`** | `158.7 / 279.0 ms` | **`80.0 / 100.3 ms`** | **`1.98×`** (`2.78×` cold) | `13,533 / 1,010.1 tok/s` | **Bit-Exact** |
-| **`SmolVLM2-500M`** | `156.7 / 327.4 ms` | **`78.3 / 95.5 ms`** | **`2.00×`** (`3.43×` cold) | `9,463 / 606.8 tok/s` | **Bit-Exact** |
-| **`MiniCPM-V-4.7-1B`** (`hd=72`) | `321.2 / 1,147.9 ms` | **`109.2 / 145.5 ms`** | **`2.94×`** (`7.89×` cold) | `4,944 / 502.0 tok/s` | **Bit-Exact** |
-| **`Qwen3-VL-2B`** (2D RoPE + DeepStack) | `369.4 / 940.0 ms` | **`146.3 / 178.4 ms`** | **`2.52×`** (`5.27×` cold) | `3,322 / 288.8 tok/s` | **Bit-Exact** |
+| **`LFM2.5-VL-450M`** (`512×512`, `256` vtok) | `158.7 ms` | `80.0 ms` | **`26.0 ms`** | **`6.10×`** (`3.08×` faster) | `13,533 / 1,010.1 tok/s` |
+| **`SmolVLM2-500M`** (`512×512`, `64` vtok) | `156.7 ms` | `78.3 ms` | **`25.7 ms`** | **`6.10×`** (`3.05×` faster) | `9,463 / 606.8 tok/s` |
+| **`MiniCPM-V-4.7-1B`** (`448×448`, `hd=72`) | `321.2 ms` | `109.2 ms` | **`56.8 ms`** | **`5.65×`** (`1.92×` faster) | `4,944 / 502.0 tok/s` |
+| **`Qwen3-VL-2B`** (`448×448`, `hd=80` + DeepStack) | `369.4 ms` | `146.3 ms` | **`65.9 ms`** | **`5.61×`** (`2.22×` faster) | `3,322 / 288.8 tok/s` |
 
 ### 7D. Optional Standalone `tools/pocketrt-serve` (PR #39)
 

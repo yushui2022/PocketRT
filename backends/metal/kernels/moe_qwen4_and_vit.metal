@@ -1216,3 +1216,175 @@ kernel void prt_vit_bidir_attn(
         }
     }
 }
+
+// 4-Simdgroup (128 thr) Matrix-Core Bidirectional FlashAttention-2 (`BQ=32, BKV=32`, `hd <= 128`, `hd % 8 == 0`)
+// Specialized via `ATTN_HD` (`function_constant(1)`) so `q_reg`/`o_reg` stay 100% in registers with 0 stack spill!
+kernel void prt_vit_bidir_attn_mma(
+    device const float* q     [[buffer(0)]],
+    device const float* k     [[buffer(1)]],
+    device const float* v     [[buffer(2)]],
+    device float* out         [[buffer(3)]],
+    constant VitAttnParams& p [[buffer(4)]],
+    uint3 tgid                [[threadgroup_position_in_grid]],
+    uint tid                  [[thread_index_in_threadgroup]],
+    uint tiisg                [[thread_index_in_simdgroup]],
+    uint sgitg                [[simdgroup_index_in_threadgroup]]
+) {
+    const uint h  = tgid.x;
+    const uint q0 = tgid.y * 32u;
+    if (h >= p.n_heads || q0 >= p.n_tok) return;
+
+    const uint hd    = p.head_dim;
+    const uint nhd   = ATTN_HD >> 3;
+    const ulong vh   = ulong(p.n_heads) * ulong(hd);
+    const ulong hoff = ulong(h) * ulong(hd);
+
+    threadgroup half  skv[32 * 132];
+    threadgroup float ss[4 * 8 * 32];
+    threadgroup half  sp[4 * 8 * 36];
+
+    for (uint idx = tid; idx < 32u * hd; idx += 128u) {
+        const uint r = idx / hd;
+        const uint d = idx - r * hd;
+        skv[r * 132u + d] = ((q0 + r) < p.n_tok) ? half(q[ulong(q0 + r) * vh + hoff + d]) : half(0.0h);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    simdgroup_half8x8 q_reg[16];
+    simdgroup_float8x8 o_reg[16];
+    #pragma clang loop unroll(full)
+    for (uint c = 0; c < 16u; ++c) {
+        if (c < nhd) {
+            simdgroup_load(q_reg[c], skv + (sgitg * 8u) * 132u + c * 8u, 132, ulong2(0), false);
+            o_reg[c] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    threadgroup float* ss_sg = ss + sgitg * 256u;
+    threadgroup half*  sp_sg = sp + sgitg * 288u;
+    const uint row8 = tiisg >> 2;
+    const uint ln4  = tiisg & 3u;
+    const uint c8   = ln4 * 8u;
+    const uint sg_q = q0 + sgitg * 8u;
+
+    float m_row = -3.402823e38f;
+    float l_row = 0.0f;
+
+    for (uint k0 = 0; k0 < p.n_tok; k0 += 32u) {
+        for (uint idx = tid; idx < 32u * hd; idx += 128u) {
+            const uint r = idx / hd;
+            const uint d = idx - r * hd;
+            skv[r * 132u + d] = ((k0 + r) < p.n_tok) ? half(k[ulong(k0 + r) * vh + hoff + d]) : half(0.0h);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_float8x8 s0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 s1 = s0, s2 = s0, s3 = s0;
+        #pragma clang loop unroll(full)
+        for (uint c = 0; c < 16u; ++c) {
+            if (c < nhd) {
+                simdgroup_half8x8 k0t, k1t, k2t, k3t;
+                simdgroup_load(k0t, skv + 0u  * 132u + c * 8u, 132, ulong2(0), true);
+                simdgroup_load(k1t, skv + 8u  * 132u + c * 8u, 132, ulong2(0), true);
+                simdgroup_load(k2t, skv + 16u * 132u + c * 8u, 132, ulong2(0), true);
+                simdgroup_load(k3t, skv + 24u * 132u + c * 8u, 132, ulong2(0), true);
+                simdgroup_multiply_accumulate(s0, q_reg[c], k0t, s0);
+                simdgroup_multiply_accumulate(s1, q_reg[c], k1t, s1);
+                simdgroup_multiply_accumulate(s2, q_reg[c], k2t, s2);
+                simdgroup_multiply_accumulate(s3, q_reg[c], k3t, s3);
+            }
+        }
+        simdgroup_store(s0, ss_sg + 0u,  32);
+        simdgroup_store(s1, ss_sg + 8u,  32);
+        simdgroup_store(s2, ss_sg + 16u, 32);
+        simdgroup_store(s3, ss_sg + 24u, 32);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        float sv[8];
+        float m_loc = -3.402823e38f;
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < 8u; ++j) {
+            const uint gk = k0 + c8 + j;
+            const float val = (gk < p.n_tok) ? (ss_sg[row8 * 32u + c8 + j] * p.scale) : -3.402823e38f;
+            sv[j] = val;
+            m_loc = max(m_loc, val);
+        }
+        m_loc = max(m_loc, simd_shuffle_xor(m_loc, 1u));
+        m_loc = max(m_loc, simd_shuffle_xor(m_loc, 2u));
+
+        const float new_m = (k0 > 0u) ? max(m_row, m_loc) : m_loc;
+        const float alpha = (k0 > 0u) ? exp(m_row - new_m) : 0.0f;
+
+        float l_loc = 0.0f;
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < 8u; ++j) {
+            const uint gk = k0 + c8 + j;
+            const float w = (gk < p.n_tok) ? exp(sv[j] - new_m) : 0.0f;
+            l_loc += w;
+            sp_sg[row8 * 36u + c8 + j] = half(w);
+        }
+        l_loc += simd_shuffle_xor(l_loc, 1u);
+        l_loc += simd_shuffle_xor(l_loc, 2u);
+        m_row = new_m;
+        l_row = l_row * alpha + l_loc;
+
+        if (k0 > 0u) {
+            if (ln4 == 0u) {
+                #pragma clang loop unroll(full)
+                for (uint j = 0; j < 8u; ++j) ss_sg[row8 * 8u + j] = (row8 == j) ? alpha : 0.0f;
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            simdgroup_float8x8 da;
+            simdgroup_load(da, ss_sg, 8, ulong2(0), false);
+            #pragma clang loop unroll(full)
+            for (uint c = 0; c < 16u; ++c) {
+                if (c < nhd) simdgroup_multiply(o_reg[c], da, o_reg[c]);
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint idx = tid; idx < 32u * hd; idx += 128u) {
+            const uint r = idx / hd;
+            const uint d = idx - r * hd;
+            skv[r * 132u + d] = ((k0 + r) < p.n_tok) ? half(v[ulong(k0 + r) * vh + hoff + d]) : half(0.0h);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_half8x8 p0, p1, p2, p3;
+        simdgroup_load(p0, sp_sg + 0u,  36, ulong2(0), false);
+        simdgroup_load(p1, sp_sg + 8u,  36, ulong2(0), false);
+        simdgroup_load(p2, sp_sg + 16u, 36, ulong2(0), false);
+        simdgroup_load(p3, sp_sg + 24u, 36, ulong2(0), false);
+        #pragma clang loop unroll(full)
+        for (uint c = 0; c < 16u; ++c) {
+            if (c < nhd) {
+                simdgroup_half8x8 v0, v1, v2, v3;
+                simdgroup_load(v0, skv + 0u  * 132u + c * 8u, 132, ulong2(0), false);
+                simdgroup_load(v1, skv + 8u  * 132u + c * 8u, 132, ulong2(0), false);
+                simdgroup_load(v2, skv + 16u * 132u + c * 8u, 132, ulong2(0), false);
+                simdgroup_load(v3, skv + 24u * 132u + c * 8u, 132, ulong2(0), false);
+                simdgroup_multiply_accumulate(o_reg[c], p0, v0, o_reg[c]);
+                simdgroup_multiply_accumulate(o_reg[c], p1, v1, o_reg[c]);
+                simdgroup_multiply_accumulate(o_reg[c], p2, v2, o_reg[c]);
+                simdgroup_multiply_accumulate(o_reg[c], p3, v3, o_reg[c]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const float inv_l = (l_row > 0.0f) ? (1.0f / l_row) : 0.0f;
+    #pragma clang loop unroll(full)
+    for (uint c = 0; c < 16u; ++c) {
+        if (c < nhd) {
+            simdgroup_store(o_reg[c], ss_sg, 8);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            if (ln4 == 0u && (sg_q + row8) < p.n_tok) {
+                device float* op = out + ulong(sg_q + row8) * vh + hoff + c * 8u;
+                #pragma clang loop unroll(full)
+                for (uint j = 0; j < 8u; ++j) op[j] = ss_sg[row8 * 8u + j] * inv_l;
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}

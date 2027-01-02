@@ -2120,7 +2120,7 @@ public final class MainActivity extends Activity {
         if (activeBe == 4) {
             return probedHasQnn ? "Vulkan + Hexagon NPU" : "Vulkan GPU";
         }
-        String simd = probedHasI8mm ? "KleidiAI BFMMLA" : (probedHasDotProd ? "KleidiAI SDOT" : "Arm64 NEON");
+        String simd = probedHasI8mm ? "Arm64 BFMMLA" : (probedHasDotProd ? "Arm64 SDOT" : "Arm64 NEON");
         return probedHasQnn ? (simd + " + QNN NPU") : simd;
     }
 
@@ -2129,7 +2129,7 @@ public final class MainActivity extends Activity {
         if (activeBe == 4) {
             return (usedVision && probedHasQnn) ? "CPU + Vulkan GPU + Hexagon NPU" : "CPU + Vulkan Compute GPU";
         }
-        String cpuPart = probedHasI8mm ? "CPU (BFMMLA/SDOT)" : "CPU (KleidiAI NEON)";
+        String cpuPart = probedHasI8mm ? "CPU (Arm64 BFMMLA/SDOT)" : "CPU (Arm64 NEON)";
         if (usedVision && probedHasQnn) return cpuPart + " + Hexagon HTP NPU";
         if (usedVision && probedHasVulkan) return cpuPart + " + Vulkan 预处理";
         return cpuPart;

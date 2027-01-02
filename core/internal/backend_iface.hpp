@@ -259,6 +259,8 @@ struct VitBlockGraphParams {
     uint32_t n_deepstack_layers = 0;
     uint32_t llm_hidden_dim = 0;
     float* out_deepstack = nullptr;
+    // Optional dirty-RAM upload budget (0 = explicit GPU mode / unbounded; >0 = enforce non-zero-copy ceiling)
+    uint64_t gpu_budget_bytes = 0;
 };
 
 // Pluggable Hardware Execution Interface (Metal / Vulkan / Arm KleidiAI-NEON / FP32 Reference)
