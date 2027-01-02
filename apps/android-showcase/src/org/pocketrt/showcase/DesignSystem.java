@@ -18,6 +18,7 @@ import android.os.Build;
 import android.text.SpannableStringBuilder;
 import android.text.Spanned;
 import android.text.style.BackgroundColorSpan;
+import android.text.style.ForegroundColorSpan;
 import android.text.style.StyleSpan;
 import android.text.style.TypefaceSpan;
 import android.util.TypedValue;
@@ -255,6 +256,17 @@ public final class DesignSystem {
                     sb.append(s, i + 1, end);
                     sb.setSpan(new TypefaceSpan("monospace"), start, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
                     sb.setSpan(new BackgroundColorSpan(AppColors.SURFACE_HIGH), start, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                    i = end + 1;
+                    continue;
+                }
+            }
+            if (s.charAt(i) == '*' && (i + 1 >= n || s.charAt(i + 1) != '*')) {
+                int end = s.indexOf('*', i + 1);
+                if (end > i + 1) {
+                    int start = sb.length();
+                    sb.append(s, i + 1, end);
+                    sb.setSpan(new StyleSpan(Typeface.ITALIC), start, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                    sb.setSpan(new ForegroundColorSpan(AppColors.ON_SURFACE_VARIANT), start, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
                     i = end + 1;
                     continue;
                 }
@@ -1054,6 +1066,19 @@ public final class DesignSystem {
                 canvas.drawPath(path, p);
                 canvas.drawLine(ox + 7.5f * s, oy + 9.2f * s, ox + 16.5f * s, oy + 9.2f * s, p);
                 canvas.drawLine(ox + 7.5f * s, oy + 12.6f * s, ox + 13.5f * s, oy + 12.6f * s, p);
+            } else if (kind == 3) {
+                // Tavern open story book / theater crest
+                path.moveTo(ox + 12f * s, oy + 5.5f * s);
+                path.lineTo(ox + 12f * s, oy + 19.0f * s);
+                path.moveTo(ox + 12f * s, oy + 5.5f * s);
+                path.cubicTo(ox + 9f * s, oy + 4.2f * s, ox + 5.5f * s, oy + 4.5f * s, ox + 3.5f * s, oy + 5.8f * s);
+                path.lineTo(ox + 3.5f * s, oy + 18.2f * s);
+                path.cubicTo(ox + 5.5f * s, oy + 17.0f * s, ox + 9f * s, oy + 17.0f * s, ox + 12f * s, oy + 19.0f * s);
+                path.moveTo(ox + 12f * s, oy + 5.5f * s);
+                path.cubicTo(ox + 15f * s, oy + 4.2f * s, ox + 18.5f * s, oy + 4.5f * s, ox + 20.5f * s, oy + 5.8f * s);
+                path.lineTo(ox + 20.5f * s, oy + 18.2f * s);
+                path.cubicTo(ox + 18.5f * s, oy + 17.0f * s, ox + 15f * s, oy + 17.0f * s, ox + 12f * s, oy + 19.0f * s);
+                canvas.drawPath(path, p);
             } else {
                 // Structured extraction document
                 android.graphics.RectF r = new android.graphics.RectF(ox + 5f * s, oy + 3.5f * s, ox + 19f * s, oy + 20.5f * s);

@@ -753,6 +753,85 @@ final class EngineManager: ObservableObject {
         return res
     }
 
+    func pinSystemPrefix(_ prefix: String) {
+        let trimmed = prefix.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let holder = native
+        worker.async {
+            guard let sess = holder.sessionPtr else { return }
+            _ = trimmed.withCString { cStr in
+                prt_session_pin_system_prefix(sess, cStr)
+            }
+        }
+    }
+
+    func routeOfflineToolCall(
+        query: String,
+        toolsJSON: String
+    ) async -> (json: String, telemetry: RunTelemetry) {
+        guard let model = selectedModel else {
+            statusLine = "No GGUF model selected"
+            return ("", RunTelemetry())
+        }
+        isRunning = true
+        guard await ensureLoaded(model) else {
+            isRunning = false
+            return ("", RunTelemetry())
+        }
+        let holder = native
+        let usedANE = native.loadedWithANE
+        statusLine = "Routing offline tool call..."
+
+        let res: (String, RunTelemetry, prt_status_t) = await withCheckedContinuation { cont in
+            worker.async {
+                guard let sess = holder.sessionPtr, let eng = holder.enginePtr else {
+                    cont.resume(returning: ("", RunTelemetry(), PRT_ERR_INTERNAL))
+                    return
+                }
+                prt_session_clear_cancel(sess)
+                prt_session_reset(sess, false)
+                var outBuf = [CChar](repeating: 0, count: 16384)
+                var outLen: Int = 0
+                var cMet = prt_perf_metrics_t()
+                let st = query.withCString { qC in
+                    toolsJSON.withCString { tC in
+                        prt_route_tool_call(sess, qC, nil, tC, &outBuf, outBuf.count, &outLen, &cMet)
+                    }
+                }
+                var memSt = prt_memory_stats_t()
+                prt_engine_get_memory_stats(eng, &memSt)
+                let txt = String(cString: outBuf)
+                var tel = RunTelemetry()
+                tel.prefillMs = cMet.prefill_ms
+                tel.decodeMs = cMet.decode_ms
+                tel.ttftMs = cMet.prefill_ms
+                tel.promptTokens = cMet.prompt_tokens
+                tel.generatedTokens = cMet.generated_tokens_total
+                tel.jumpAheadTokens = cMet.jump_ahead_tokens_fast
+                tel.forwardSteps = cMet.model_forward_steps
+                tel.effectiveTokPerSec = cMet.effective_tokens_per_sec
+                tel.singleStepTokPerSec = cMet.single_step_tokens_per_sec
+                tel.dirtyRamMB = Double(memSt.os_phys_footprint_bytes) / (1024.0 * 1024.0)
+                tel.contextUsedTokens = prt_session_current_context_tokens(sess)
+                tel.contextMaxTokens = prt_session_max_context_tokens(sess)
+                tel.decodeAllocs = memSt.decode_heap_alloc_count
+                tel.usedANE = usedANE
+                tel.isValidJSON = (st == PRT_OK)
+                cont.resume(returning: (txt, tel, st))
+            }
+        }
+        isRunning = false
+        refreshMemory()
+        lastTelemetry = res.1
+        if res.2 == PRT_OK {
+            statusLine = String(format: "Tool routed · %.1f eff tok/s · Jump-Ahead %u tok",
+                                res.1.effectiveTokPerSec, res.1.jumpAheadTokens)
+        } else {
+            statusLine = "Tool route error: \(String(cString: prt_status_message(res.2)))"
+        }
+        return (res.0, res.1)
+    }
+
     func runInference(
         image: UIImage?,
         images: [UIImage] = [],

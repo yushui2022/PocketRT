@@ -592,7 +592,18 @@ struct AppChatBubbleShape: Shape {
 struct AppThinkDisclosure: View {
     let thought: String
     let isStreaming: Bool
+    var durationSec: Double = 0
     @State private var expanded: Bool = false
+
+    private var headerTitle: String {
+        if isStreaming {
+            return "深度思考中..."
+        }
+        if durationSec > 0.05 {
+            return String(format: "已深度思考（用时 %.1f 秒）", durationSec)
+        }
+        return "已深度思考"
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: AppSpacing.s8) {
@@ -602,17 +613,17 @@ struct AppThinkDisclosure: View {
                 HStack(spacing: AppSpacing.s8) {
                     Image(systemName: "sparkles")
                         .font(.system(size: 11, weight: .medium))
-                        .foregroundColor(AppColors.onSurfaceVariant)
-                    Text(isStreaming ? "Reasoning..." : "Thought process")
+                        .foregroundColor(AppColors.primary)
+                    Text(headerTitle)
                         .font(AppType.caption)
-                        .foregroundColor(AppColors.onSurfaceVariant)
+                        .foregroundColor(AppColors.onSurface)
                     Spacer()
-                    Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                    Image(systemName: expanded || isStreaming ? "chevron.up" : "chevron.down")
                         .font(.system(size: 10, weight: .medium))
                         .foregroundColor(AppColors.onSurfaceVariant)
                 }
             }
-            if expanded {
+            if expanded || isStreaming {
                 Text(thought)
                     .font(AppType.caption)
                     .foregroundColor(AppColors.onSurfaceVariant)
@@ -626,6 +637,126 @@ struct AppThinkDisclosure: View {
         .overlay(
             RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
                 .stroke(AppColors.outline, lineWidth: 1)
+        )
+    }
+}
+
+/// Structured In-Chat Card for Doubao-style Offline Tool Calling & Jump-Ahead Receipt JSON Extraction.
+struct AppStructuredSkillCard: View {
+    let kind: String // "tool" or "receipt"
+    let rawJSON: String
+    let jumpAheadTokens: UInt32
+    let forwardSteps: UInt32
+    @State private var executed: Bool = false
+
+    private var parsedDict: [String: Any]? {
+        guard let d = rawJSON.data(using: .utf8) else { return nil }
+        return (try? JSONSerialization.jsonObject(with: d)) as? [String: Any]
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: AppSpacing.s12) {
+            HStack(spacing: AppSpacing.s8) {
+                Image(systemName: kind == "tool" ? "bolt.horizontal.circle" : "doc.text.viewfinder")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundColor(AppColors.primary)
+                Text(kind == "tool" ? "离线指令路由卡 (Function Calling)" : "强约束票据提取卡 (Jump-Ahead FSM)")
+                    .font(AppType.label)
+                    .foregroundColor(AppColors.onSurface)
+                Spacer()
+                if jumpAheadTokens > 0 {
+                    AppTag(
+                        text: "跳步 +\(jumpAheadTokens) tok",
+                        fg: AppColors.success,
+                        bg: AppColors.successContainer
+                    )
+                }
+            }
+
+            AppDivider()
+
+            if let dict = parsedDict {
+                if kind == "tool" {
+                    let toolName = (dict["tool"] as? String) ?? (dict["name"] as? String) ?? "offline_action"
+                    HStack {
+                        Text("调用函数")
+                            .font(AppType.caption)
+                            .foregroundColor(AppColors.onSurfaceVariant)
+                        Spacer()
+                        Text(toolName)
+                            .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                            .foregroundColor(AppColors.primary)
+                    }
+                    if let args = dict["arguments"] as? [String: Any] {
+                        ForEach(args.keys.sorted(), id: \.self) { k in
+                            HStack(alignment: .firstTextBaseline) {
+                                Text(k)
+                                    .font(AppType.caption)
+                                    .foregroundColor(AppColors.onSurfaceVariant)
+                                Spacer()
+                                Text("\(String(describing: args[k] ?? ""))")
+                                    .font(AppType.label)
+                                    .foregroundColor(AppColors.onSurface)
+                            }
+                        }
+                    }
+                } else {
+                    let merchant = (dict["merchant"] as? String) ?? "未知商户"
+                    let category = (dict["category"] as? String) ?? "消费"
+                    let currency = (dict["currency"] as? String) ?? "CNY"
+                    let totalVal = (dict["total"] as? NSNumber)?.doubleValue ?? 0.0
+                    let summary = (dict["summary"] as? String) ?? ""
+                    HStack(alignment: .firstTextBaseline) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(merchant)
+                                .font(AppType.title)
+                                .foregroundColor(AppColors.onSurface)
+                            Text(summary.isEmpty ? category : "\(category) · \(summary)")
+                                .font(AppType.caption)
+                                .foregroundColor(AppColors.onSurfaceVariant)
+                        }
+                        Spacer()
+                        Text(String(format: "%@ %.2f", currency, totalVal))
+                            .font(AppType.numeric)
+                            .foregroundColor(AppColors.primary)
+                    }
+                }
+            } else {
+                Text(rawJSON)
+                    .font(.system(size: 12, weight: .regular, design: .monospaced))
+                    .foregroundColor(AppColors.onSurface)
+            }
+
+            HStack(spacing: AppSpacing.s8) {
+                Button {
+                    executed = true
+                } label: {
+                    HStack(spacing: AppSpacing.s4) {
+                        Image(systemName: executed ? "checkmark.circle.fill" : "play.circle")
+                            .font(.system(size: 12, weight: .medium))
+                        Text(executed ? "已在本地确认执行" : (kind == "tool" ? "确认执行指令" : "记入本地账本"))
+                            .font(AppType.caption)
+                    }
+                    .foregroundColor(executed ? AppColors.success : AppColors.primary)
+                    .padding(.horizontal, AppSpacing.s12)
+                    .frame(height: 30)
+                    .background(executed ? AppColors.successContainer : AppColors.primaryContainer)
+                    .clipShape(RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous))
+                }
+                Spacer()
+                if forwardSteps > 0 {
+                    Text("仅 \(forwardSteps) 次前向算子")
+                        .font(Font.system(size: 11, weight: .regular).monospacedDigit())
+                        .foregroundColor(AppColors.onSurfaceVariant)
+                }
+            }
+        }
+        .padding(AppSpacing.s12)
+        .background(AppColors.bg)
+        .clipShape(RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
+                .stroke(AppColors.outlineStrong, lineWidth: 1)
         )
     }
 }

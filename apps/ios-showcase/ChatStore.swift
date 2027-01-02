@@ -19,6 +19,12 @@ struct PersistedChatMessage: Codable, Identifiable, Equatable {
     var peakMemoryMB: Double = 0
     var contextUsedTokens: UInt32 = 0
     var contextMaxTokens: UInt32 = 0
+    var variants: [String] = []
+    var activeVariantIndex: Int = 0
+    var thinkDurationSec: Double = 0
+    var jumpAheadTokens: UInt32 = 0
+    var skillCardKind: String = ""
+    var matchedLoreTitles: [String] = []
 
     init(
         id: UUID,
@@ -38,7 +44,13 @@ struct PersistedChatMessage: Codable, Identifiable, Equatable {
         visionEncodeMs: Double = 0,
         peakMemoryMB: Double = 0,
         contextUsedTokens: UInt32 = 0,
-        contextMaxTokens: UInt32 = 0
+        contextMaxTokens: UInt32 = 0,
+        variants: [String] = [],
+        activeVariantIndex: Int = 0,
+        thinkDurationSec: Double = 0,
+        jumpAheadTokens: UInt32 = 0,
+        skillCardKind: String = "",
+        matchedLoreTitles: [String] = []
     ) {
         self.id = id
         self.isUser = isUser
@@ -58,6 +70,12 @@ struct PersistedChatMessage: Codable, Identifiable, Equatable {
         self.peakMemoryMB = peakMemoryMB
         self.contextUsedTokens = contextUsedTokens
         self.contextMaxTokens = contextMaxTokens
+        self.variants = variants
+        self.activeVariantIndex = activeVariantIndex
+        self.thinkDurationSec = thinkDurationSec
+        self.jumpAheadTokens = jumpAheadTokens
+        self.skillCardKind = skillCardKind
+        self.matchedLoreTitles = matchedLoreTitles
     }
 
     init(from decoder: Decoder) throws {
@@ -80,6 +98,12 @@ struct PersistedChatMessage: Codable, Identifiable, Equatable {
         peakMemoryMB = try c.decodeIfPresent(Double.self, forKey: .peakMemoryMB) ?? 0
         contextUsedTokens = try c.decodeIfPresent(UInt32.self, forKey: .contextUsedTokens) ?? 0
         contextMaxTokens = try c.decodeIfPresent(UInt32.self, forKey: .contextMaxTokens) ?? 0
+        variants = try c.decodeIfPresent([String].self, forKey: .variants) ?? []
+        activeVariantIndex = try c.decodeIfPresent(Int.self, forKey: .activeVariantIndex) ?? 0
+        thinkDurationSec = try c.decodeIfPresent(Double.self, forKey: .thinkDurationSec) ?? 0
+        jumpAheadTokens = try c.decodeIfPresent(UInt32.self, forKey: .jumpAheadTokens) ?? 0
+        skillCardKind = try c.decodeIfPresent(String.self, forKey: .skillCardKind) ?? ""
+        matchedLoreTitles = try c.decodeIfPresent([String].self, forKey: .matchedLoreTitles) ?? []
     }
 }
 
@@ -91,6 +115,7 @@ struct ChatSessionRecord: Codable, Identifiable, Equatable {
     var messages: [PersistedChatMessage]
     var compactedSummary: String? = nil
     var compactedMessageCount: Int? = nil
+    var tavernCardID: UUID? = nil
 }
 
 /// Atomic local JSON persistence for multi-session offline chat history (zero external deps).
@@ -142,8 +167,10 @@ final class ChatStore: ObservableObject {
     }
 
     func createNewSession(modelName: String) -> ChatSessionRecord {
-        // Reuse current session if it is already empty
-        if let cur = sessions.first(where: { $0.id == activeSessionID }), cur.messages.isEmpty {
+        // Reuse current session if it is already empty and not bound to a Tavern character
+        if let cur = sessions.first(where: { $0.id == activeSessionID }),
+           cur.messages.isEmpty,
+           cur.tavernCardID == nil {
             return cur
         }
         let fresh = ChatSessionRecord(
@@ -151,7 +178,47 @@ final class ChatStore: ObservableObject {
             title: "New Chat",
             updatedAt: Date().timeIntervalSince1970,
             modelName: modelName,
-            messages: []
+            messages: [],
+            tavernCardID: nil
+        )
+        sessions.insert(fresh, at: 0)
+        if sessions.count > 40 {
+            let evicted = sessions.removeLast()
+            try? FileManager.default.removeItem(at: snapshotURL(for: evicted.id))
+        }
+        activeSessionID = fresh.id
+        persist()
+        return fresh
+    }
+
+    func createTavernSession(
+        card: TavernCharacterCard,
+        userName: String,
+        modelName: String
+    ) -> ChatSessionRecord {
+        let greetings = card.allGreetings.map {
+            TavernStore.expandMacros($0, charName: card.name, userName: userName)
+        }
+        let firstGreeting = greetings.first ?? "你好。"
+        let openingMsg = PersistedChatMessage(
+            id: UUID(),
+            isUser: false,
+            text: firstGreeting,
+            modelName: card.name,
+            tokPerSec: 0,
+            generatedTokens: 0,
+            ttftMs: 0,
+            wasCancelled: false,
+            variants: greetings,
+            activeVariantIndex: 0
+        )
+        let fresh = ChatSessionRecord(
+            id: UUID(),
+            title: "酒馆 · \(card.name)",
+            updatedAt: Date().timeIntervalSince1970,
+            modelName: modelName,
+            messages: [openingMsg],
+            tavernCardID: card.id
         )
         sessions.insert(fresh, at: 0)
         if sessions.count > 40 {
@@ -218,7 +285,7 @@ final class ChatStore: ObservableObject {
             sessions[idx].compactedSummary = cs.isEmpty ? nil : cs
             sessions[idx].compactedMessageCount = cs.isEmpty ? nil : compactedMessageCount
         }
-        if let firstUser = messages.first(where: { $0.isUser }) {
+        if sessions[idx].tavernCardID == nil, let firstUser = messages.first(where: { $0.isUser }) {
             let clean = firstUser.text
                 .replacingOccurrences(of: "\n", with: " ")
                 .trimmingCharacters(in: .whitespacesAndNewlines)

@@ -38,6 +38,12 @@ public final class ChatStore {
         public int genTokens;
         public double ttftMs;
         public boolean cancelled;
+        public double thinkDurationSec;
+        public int jumpAheadTokens;
+        public String skillCardKind = "";
+        public final List<String> variants = new ArrayList<>();
+        public int activeVariantIndex = 0;
+        public final List<String> matchedLoreTitles = new ArrayList<>();
 
         public StoredMessage(boolean isUser, String text, String modelName) {
             this.isUser = isUser;
@@ -53,6 +59,7 @@ public final class ChatStore {
         public String modelName;
         public String compactedSummary = "";
         public int compactedMsgCount = 0;
+        public String tavernCardId = "";
         public final List<StoredMessage> messages = new ArrayList<>();
 
         public Session(String id, String title, long updatedAtMs, String modelName) {
@@ -109,8 +116,31 @@ public final class ChatStore {
 
     public Session createNewSession(String modelName) {
         Session cur = getActiveSession();
-        if (cur.messages.isEmpty()) return cur;
+        if (cur.messages.isEmpty() && (cur.tavernCardId == null || cur.tavernCardId.isEmpty())) return cur;
         Session fresh = new Session(UUID.randomUUID().toString(), "New Chat", System.currentTimeMillis(), modelName);
+        sessions.add(0, fresh);
+        while (sessions.size() > 40) {
+            Session evicted = sessions.remove(sessions.size() - 1);
+            snapshotFile(evicted.id).delete();
+        }
+        activeId = fresh.id;
+        saveToDisk();
+        return fresh;
+    }
+
+    public Session createTavernSession(TavernStore.CharacterCard card, String userName, String modelName) {
+        Session fresh = new Session(UUID.randomUUID().toString(), "酒馆 · " + card.name, System.currentTimeMillis(), modelName);
+        fresh.tavernCardId = card.id;
+        List<String> greets = card.allGreetings();
+        List<String> expanded = new ArrayList<>();
+        for (String g : greets) {
+            expanded.add(TavernStore.expandMacros(g, card.name, userName));
+        }
+        String first = expanded.isEmpty() ? "你好。" : expanded.get(0);
+        StoredMessage opening = new StoredMessage(false, first, card.name);
+        opening.variants.addAll(expanded);
+        opening.activeVariantIndex = 0;
+        fresh.messages.add(opening);
         sessions.add(0, fresh);
         while (sessions.size() > 40) {
             Session evicted = sessions.remove(sessions.size() - 1);
@@ -177,12 +207,14 @@ public final class ChatStore {
             target.compactedSummary = compactedSummary;
             target.compactedMsgCount = Math.max(0, compactedMsgCount);
         }
-        for (StoredMessage m : msgs) {
-            if (m.isUser && m.text != null) {
-                String clean = m.text.replace('\n', ' ').trim();
-                if (!clean.isEmpty()) {
-                    target.title = clean.length() > 36 ? clean.substring(0, 36) + "…" : clean;
-                    break;
+        if (target.tavernCardId == null || target.tavernCardId.isEmpty()) {
+            for (StoredMessage m : msgs) {
+                if (m.isUser && m.text != null) {
+                    String clean = m.text.replace('\n', ' ').trim();
+                    if (!clean.isEmpty()) {
+                        target.title = clean.length() > 36 ? clean.substring(0, 36) + "…" : clean;
+                        break;
+                    }
                 }
             }
         }
@@ -211,6 +243,7 @@ public final class ChatStore {
                         o.optString("modelName", ""));
                 s.compactedSummary = o.optString("compactedSummary", "");
                 s.compactedMsgCount = o.optInt("compactedMsgCount", 0);
+                s.tavernCardId = o.optString("tavernCardId", "");
                 JSONArray mArr = o.optJSONArray("messages");
                 if (mArr != null) {
                     for (int j = 0; j < mArr.length(); ++j) {
@@ -234,6 +267,18 @@ public final class ChatStore {
                         sm.genTokens = mo.optInt("genTokens", 0);
                         sm.ttftMs = mo.optDouble("ttftMs", 0);
                         sm.cancelled = mo.optBoolean("cancelled", false);
+                        sm.thinkDurationSec = mo.optDouble("thinkDurationSec", 0);
+                        sm.jumpAheadTokens = mo.optInt("jumpAheadTokens", 0);
+                        sm.skillCardKind = mo.optString("skillCardKind", "");
+                        sm.activeVariantIndex = mo.optInt("activeVariantIndex", 0);
+                        JSONArray va = mo.optJSONArray("variants");
+                        if (va != null) {
+                            for (int k = 0; k < va.length(); ++k) sm.variants.add(va.optString(k, ""));
+                        }
+                        JSONArray la = mo.optJSONArray("matchedLoreTitles");
+                        if (la != null) {
+                            for (int k = 0; k < la.length(); ++k) sm.matchedLoreTitles.add(la.optString(k, ""));
+                        }
                         s.messages.add(sm);
                     }
                 }
@@ -251,6 +296,9 @@ public final class ChatStore {
                 o.put("title", s.title);
                 o.put("updatedAtMs", s.updatedAtMs);
                 o.put("modelName", s.modelName);
+                if (s.tavernCardId != null && !s.tavernCardId.isEmpty()) {
+                    o.put("tavernCardId", s.tavernCardId);
+                }
                 if (s.compactedSummary != null && !s.compactedSummary.isEmpty()) {
                     o.put("compactedSummary", s.compactedSummary);
                     o.put("compactedMsgCount", s.compactedMsgCount);
@@ -275,6 +323,12 @@ public final class ChatStore {
                     mo.put("genTokens", m.genTokens);
                     mo.put("ttftMs", m.ttftMs);
                     mo.put("cancelled", m.cancelled);
+                    mo.put("thinkDurationSec", m.thinkDurationSec);
+                    mo.put("jumpAheadTokens", m.jumpAheadTokens);
+                    mo.put("skillCardKind", m.skillCardKind != null ? m.skillCardKind : "");
+                    mo.put("activeVariantIndex", m.activeVariantIndex);
+                    if (!m.variants.isEmpty()) mo.put("variants", new JSONArray(m.variants));
+                    if (!m.matchedLoreTitles.isEmpty()) mo.put("matchedLoreTitles", new JSONArray(m.matchedLoreTitles));
                     mArr.put(mo);
                 }
                 o.put("messages", mArr);

@@ -2,6 +2,7 @@ package org.pocketrt.showcase;
 
 import android.app.Activity;
 import android.app.Dialog;
+import android.content.ClipData;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.database.Cursor;
@@ -19,6 +20,7 @@ import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.os.PowerManager;
 import android.provider.OpenableColumns;
+import android.speech.RecognizerIntent;
 import android.text.SpannableStringBuilder;
 import android.text.Spanned;
 import android.text.style.ForegroundColorSpan;
@@ -32,6 +34,7 @@ import android.view.WindowInsetsController;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -47,6 +50,7 @@ import org.pocketrt.showcase.DesignSystem.AppType;
 import org.pocketrt.showcase.DesignSystem.ButtonVariant;
 import org.pocketrt.showcase.DesignSystem.SparklineView;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
@@ -57,6 +61,7 @@ import java.util.Comparator;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
+import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -73,10 +78,12 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 public final class MainActivity extends Activity {
 
-    private static final int REQ_PICK_IMAGE      = 1001;
-    private static final int REQ_PICK_GGUF       = 1002;
-    private static final int REQ_PICK_CHAT_IMAGE = 1003;
-    private static final int REQ_PICK_PDF        = 1004;
+    private static final int REQ_PICK_IMAGE       = 1001;
+    private static final int REQ_PICK_GGUF        = 1002;
+    private static final int REQ_PICK_CHAT_IMAGE  = 1003;
+    private static final int REQ_PICK_PDF         = 1004;
+    private static final int REQ_PICK_TAVERN_CARD = 1005;
+    private static final int REQ_VOICE_INPUT      = 1006;
 
     private static final String[] SCHEMA_PRESET_NAMES = {"General", "Invoice", "Contact", "Custom"};
     private static final String[] SCHEMA_PRESETS = {
@@ -88,21 +95,24 @@ public final class MainActivity extends Activity {
     private static final String DEFAULT_SCHEMA = SCHEMA_PRESETS[0];
 
     private static final String[] STARTER_PROMPTS = {
-            "Explain how KV cache quantization saves memory on mobile GPUs.",
-            "Write a concise lock-free ring buffer in modern C++20.",
-            "Compare Arm64 NEON dot-product and GPU GEMV bottlenecks."
+            "用通俗的话讲讲为什么手机端跑大模型最怕脏内存暴涨？",
+            "帮我记一笔今天中午瑞幸冰拿铁 26.5 元",
+            "写一个零堆内存分配的现代 C++20 环形缓冲区"
     };
 
     private static final class ChatMsg {
+        final String id = UUID.randomUUID().toString();
         final boolean isUser;
         String text;
         final String modelName;
         final Bitmap attachedImage;
+        final List<Bitmap> attachedImages = new ArrayList<>();
         double tokPerSec;
         double prefillTokPerSec;
         double totalElapsedSec;
         String backendSummary = "";
         int forwardSteps;
+        int jumpAheadTokens;
         int specDrafted;
         int specAccepted;
         double visionEncodeMs;
@@ -111,6 +121,11 @@ public final class MainActivity extends Activity {
         int ctxMax;
         int genTokens;
         double ttftMs;
+        double thinkDurationSec;
+        String skillCardKind = "";
+        final List<String> variants = new ArrayList<>();
+        int activeVariantIndex = 0;
+        final List<String> matchedLoreTitles = new ArrayList<>();
         long streamStartNs;
         boolean streaming;
         boolean cancelled;
@@ -319,18 +334,23 @@ public final class MainActivity extends Activity {
     private SweepRun lastSweepRun = null;
     private ImportedRef importedRef = null;
 
-    // Chat state
+    // Chat & Tavern state
     private ChatStore chatStore;
+    private TavernStore tavernStore;
+    private VoiceAssistant voiceAssistant;
     private LocalApiServer localApiServer;
     private final List<ChatMsg> chatMessages = new ArrayList<>();
     private boolean chatSkipThink = true;
-    private int chatMaxTokens = 256;
+    private int chatSkillMode = TavernStore.SKILL_FREE_CHAT;
+    private boolean chatShowXRay = false;
+    private int chatMaxTokens = 384;
     private float chatTemperature = 0.0f;
     private float chatMinP = 0.05f;
     private float chatTopP = 0.95f;
     private float chatRepeatPenalty = 1.10f;
     private String chatSystemPrompt = "";
     private Bitmap chatPendingBitmap = null;
+    private final List<Bitmap> chatPendingBitmaps = new ArrayList<>();
     private volatile String chatCompactedSummary = "";
     private volatile int chatCompactedMsgCount = 0;
     private volatile String kvOwnedByChatSessionId = null;
@@ -362,11 +382,12 @@ public final class MainActivity extends Activity {
     private Button btnLoad;
     private Button btnImportGguf;
 
-    // Bottom nav views
-    private final View[] navIndicators = new View[3];
-    private final DesignSystem.NavIconView[] navIcons = new DesignSystem.NavIconView[3];
-    private final TextView[] navLabels = new TextView[3];
-    private final View[] tabPanels = new View[3];
+    // Bottom nav views (0=Chat, 1=Tavern, 2=Performance, 3=Extract)
+    private final View[] navIndicators = new View[4];
+    private final DesignSystem.NavIconView[] navIcons = new DesignSystem.NavIconView[4];
+    private final TextView[] navLabels = new TextView[4];
+    private final View[] tabPanels = new View[4];
+    private LinearLayout llTavernContainer;
 
     // Performance Profiler views
     private Button btnModeKernel;
@@ -391,8 +412,17 @@ public final class MainActivity extends Activity {
     private TextView tvChatKvTag;
     private Button btnCompactKv;
     private TextView tvChatTemplateTag;
+    private TextView tvChatVoiceTag;
+    private TextView tvChatXRayTag;
     private TextView tvChatApiTag;
     private Button btnNewChat;
+    private LinearLayout llTavernActiveBanner;
+    private TextView tvTavernBannerTitle;
+    private TextView tvTavernBannerSub;
+    private Button btnTavernDirector;
+    private final Button[] btnSkillModes = new Button[4];
+    private LinearLayout llSkillBar;
+    private Button btnVoiceMic;
     private TextView tvChatChipBanner;
     private ScrollView svChat;
     private LinearLayout llChatWelcome;
@@ -434,6 +464,8 @@ public final class MainActivity extends Activity {
 
         discoverModels();
         chatStore = new ChatStore(this);
+        tavernStore = new TavernStore(this);
+        voiceAssistant = new VoiceAssistant(this);
         initLocalApiServer();
         setContentView(buildRootView());
         loadActiveChatSessionIntoUi();
@@ -485,6 +517,7 @@ public final class MainActivity extends Activity {
     protected void onDestroy() {
         super.onDestroy();
         if (localApiServer != null) localApiServer.stop();
+        if (voiceAssistant != null) voiceAssistant.shutdown();
         long s = sessionHandle;
         if (s != 0L) PocketNative.nativeCancelSession(s);
         worker.execute(this::destroyEngineLocked);
@@ -638,11 +671,12 @@ public final class MainActivity extends Activity {
         root.addView(topBar);
         root.addView(DesignSystem.divider(this));
 
-        // ── 2. Active Tab Content Host (Chat | Performance | Extract) ──
+        // ── 2. Active Tab Content Host (Chat | Tavern | Performance | Extract) ──
         FrameLayout content = new FrameLayout(this);
         tabPanels[0] = buildChatTab();
-        tabPanels[1] = buildPerformanceTab();
-        tabPanels[2] = buildExtractTab();
+        tabPanels[1] = buildTavernTab();
+        tabPanels[2] = buildPerformanceTab();
+        tabPanels[3] = buildExtractTab();
         for (View p : tabPanels) {
             content.addView(p, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -662,9 +696,9 @@ public final class MainActivity extends Activity {
             return insets;
         });
 
-        final String[] navTitles = {"Chat", "Performance", "Extract"};
-        final int[] iconKinds = {1, 0, 2};
-        for (int i = 0; i < 3; ++i) {
+        final String[] navTitles = {"对话", "酒馆", "性能", "提取"};
+        final int[] iconKinds = {1, 3, 0, 2};
+        for (int i = 0; i < 4; ++i) {
             final int idx = i;
             LinearLayout item = new LinearLayout(this);
             item.setOrientation(LinearLayout.VERTICAL);
@@ -1871,57 +1905,207 @@ public final class MainActivity extends Activity {
     }
 
     // =========================================================================
-    // TAB 0: CONVERSATIONAL LOCAL CHAT (Real Bubbles + Live Streaming + <think> Fold)
+    // TAB 1: ON-DEVICE SILLYTAVERN V2 ROLEPLAY & LOREBOOK HUB
+    // =========================================================================
+    private View buildTavernTab() {
+        ScrollView sv = new ScrollView(this);
+        sv.setFillViewport(true);
+        sv.setBackgroundColor(AppColors.BG);
+        llTavernContainer = new LinearLayout(this);
+        llTavernContainer.setOrientation(LinearLayout.VERTICAL);
+        llTavernContainer.setPadding(dp(AppSpacing.S16), dp(AppSpacing.S16), dp(AppSpacing.S16), dp(AppSpacing.S32));
+        refreshTavernTab();
+        sv.addView(llTavernContainer);
+        return sv;
+    }
+
+    private void refreshTavernTab() {
+        if (llTavernContainer == null || tavernStore == null) return;
+        TavernPanelBuilder.populateTavernTab(this, llTavernContainer, tavernStore, new TavernPanelBuilder.HostCallbacks() {
+            @Override
+            public void onStartRoleplay(TavernStore.CharacterCard card) {
+                startTavernRoleplaySession(card);
+            }
+
+            @Override
+            public void onRequestImportCardFile() {
+                Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                intent.addCategory(Intent.CATEGORY_OPENABLE);
+                intent.setType("*/*");
+                startActivityForResult(intent, REQ_PICK_TAVERN_CARD);
+            }
+
+            @Override
+            public void onCardsUpdated() {
+                refreshActiveTavernBanner();
+            }
+        });
+    }
+
+    private TavernStore.CharacterCard getActiveTavernCard() {
+        if (chatStore == null || tavernStore == null) return null;
+        ChatStore.Session s = chatStore.getActiveSession();
+        if (s == null || s.tavernCardId == null || s.tavernCardId.isEmpty()) return null;
+        for (TavernStore.CharacterCard c : tavernStore.getCards()) {
+            if (s.tavernCardId.equals(c.id)) return c;
+        }
+        return null;
+    }
+
+    private void startTavernRoleplaySession(TavernStore.CharacterCard card) {
+        if (busy.get() || chatStore == null || tavernStore == null) return;
+        if (voiceAssistant != null) voiceAssistant.stopSpeaking();
+        tavernStore.setActiveCardId(card.id);
+        chatTemperature = card.recommendedTemp;
+        if (btnChatParams != null) btnChatParams.setText(formatChatParamsChip());
+        ChatStore.Session fresh = chatStore.createTavernSession(card, tavernStore.getUserName(), currentModelTitle());
+        kvOwnedByChatSessionId = fresh.id;
+        loadActiveChatSessionIntoUi();
+        refreshTavernTab();
+        final String baseSys = tavernStore.buildRoleplaySystemPrompt(card, "");
+        worker.execute(() -> {
+            if (sessionHandle != 0L) {
+                PocketNative.nativeResetSession(sessionHandle, false);
+                PocketNative.nativePinSystemPrefix(sessionHandle, baseSys);
+                int max = PocketNative.nativeMaxContextTokens(sessionHandle);
+                ui.post(() -> updateChatKvTag(0, max));
+            }
+        });
+        selectTab(0);
+    }
+
+    private void refreshActiveTavernBanner() {
+        if (llTavernActiveBanner == null) return;
+        TavernStore.CharacterCard card = getActiveTavernCard();
+        if (card == null) {
+            llTavernActiveBanner.setVisibility(View.GONE);
+            if (llSkillBar != null) llSkillBar.setVisibility(View.VISIBLE);
+            if (etPrompt != null) etPrompt.setHint(TavernStore.skillHint(chatSkillMode));
+        } else {
+            llTavernActiveBanner.setVisibility(View.VISIBLE);
+            tvTavernBannerTitle.setText("酒馆演绎 · " + card.name);
+            tvTavernBannerSub.setText("世界书 " + card.lorebook.size() + " 条就绪 · 玩家：" + tavernStore.getUserName());
+            if (btnTavernDirector != null) {
+                btnTavernDirector.setText((card.authorNote != null && !card.authorNote.isEmpty()) ? "导演指令 ✓" : "导演指令");
+            }
+            if (llSkillBar != null) llSkillBar.setVisibility(View.GONE);
+            if (etPrompt != null) etPrompt.setHint("输入台词或用 *星号描写动作*...");
+        }
+    }
+
+    // =========================================================================
+    // TAB 0: DOUBAO-STYLE MULTIMODAL CHAT + SILLYTAVERN ROLEPLAY STAGE
     // =========================================================================
     private View buildChatTab() {
         LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL);
         col.setBackgroundColor(AppColors.BG);
 
-        // Session Strip: History + live KV tag + Local API badge + New
+        // Session Strip: 历史 + KV + 播报 (Auto-TTS) + 透视 (X-Ray) + API + 新对话
         LinearLayout strip = new LinearLayout(this);
         strip.setOrientation(LinearLayout.HORIZONTAL);
         strip.setGravity(Gravity.CENTER_VERTICAL);
         strip.setBackgroundColor(AppColors.SURFACE);
-        strip.setPadding(dp(AppSpacing.S16), dp(AppSpacing.S4), dp(AppSpacing.S12), dp(AppSpacing.S4));
+        strip.setPadding(dp(AppSpacing.S12), dp(AppSpacing.S4), dp(AppSpacing.S12), dp(AppSpacing.S4));
 
-        btnChatHistory = makeToggleChip("History", false);
+        btnChatHistory = makeToggleChip("历史", false);
         btnChatHistory.setTextColor(AppColors.ON_SURFACE);
         btnChatHistory.setOnClickListener(v -> openSessionsDialog());
 
         tvChatKvTag = DesignSystem.tag(this, "KV 0", AppColors.ON_SURFACE_VARIANT, AppColors.SURFACE_HIGH);
         tvChatKvTag.setVisibility(View.GONE);
 
-        btnCompactKv = makeToggleChip("Compact", true);
+        btnCompactKv = makeToggleChip("压缩", true);
         btnCompactKv.setVisibility(View.GONE);
         btnCompactKv.setOnClickListener(v -> compactChatSessionAsync());
 
         tvChatTemplateTag = DesignSystem.tag(this, "ChatML", AppColors.ON_SURFACE_VARIANT, AppColors.SURFACE_HIGH);
         tvChatTemplateTag.setVisibility(View.GONE);
 
-        tvChatApiTag = DesignSystem.tag(this, "Local API", AppColors.ON_SURFACE_VARIANT, AppColors.BG);
+        tvChatVoiceTag = DesignSystem.tag(this, "播报", AppColors.ON_SURFACE_VARIANT, AppColors.BG);
+        tvChatVoiceTag.setOnClickListener(v -> {
+            if (voiceAssistant == null) return;
+            boolean next = !voiceAssistant.isAutoSpeak();
+            voiceAssistant.setAutoSpeak(next);
+            tvChatVoiceTag.setText(next ? "播报开" : "播报");
+            tvChatVoiceTag.setTextColor(next ? AppColors.PRIMARY : AppColors.ON_SURFACE_VARIANT);
+            tvChatVoiceTag.setBackground(DesignSystem.box(this,
+                    next ? AppColors.PRIMARY_CONTAINER : AppColors.BG, AppColors.OUTLINE, AppRadius.TAG));
+        });
+
+        tvChatXRayTag = DesignSystem.tag(this, "透视", AppColors.ON_SURFACE_VARIANT, AppColors.BG);
+        tvChatXRayTag.setOnClickListener(v -> {
+            chatShowXRay = !chatShowXRay;
+            tvChatXRayTag.setText(chatShowXRay ? "透视开" : "透视");
+            tvChatXRayTag.setTextColor(chatShowXRay ? AppColors.SUCCESS : AppColors.ON_SURFACE_VARIANT);
+            tvChatXRayTag.setBackground(DesignSystem.box(this,
+                    chatShowXRay ? AppColors.SUCCESS_CONTAINER : AppColors.BG, AppColors.OUTLINE, AppRadius.TAG));
+            renderChatMessages();
+        });
+
+        tvChatApiTag = DesignSystem.tag(this, "API", AppColors.ON_SURFACE_VARIANT, AppColors.BG);
         tvChatApiTag.setOnClickListener(v -> openLocalApiDialog());
 
-        btnNewChat = DesignSystem.button(this, "New", ButtonVariant.TEXT);
+        btnNewChat = DesignSystem.button(this, "新对话", ButtonVariant.TEXT);
+        btnNewChat.setTextColor(AppColors.PRIMARY);
         btnNewChat.setOnClickListener(v -> startNewChat());
 
-        strip.addView(btnChatHistory, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)));
+        strip.addView(btnChatHistory, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(30)));
         LinearLayout.LayoutParams lpKv = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lpKv.setMargins(dp(AppSpacing.S8), 0, 0, 0);
+        lpKv.setMargins(dp(AppSpacing.S4), 0, 0, 0);
         strip.addView(tvChatKvTag, lpKv);
         LinearLayout.LayoutParams lpCmpKv = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(28));
         lpCmpKv.setMargins(dp(AppSpacing.S4), 0, 0, 0);
         strip.addView(btnCompactKv, lpCmpKv);
-        LinearLayout.LayoutParams lpTmpl = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lpTmpl.setMargins(dp(AppSpacing.S4), 0, 0, 0);
-        strip.addView(tvChatTemplateTag, lpTmpl);
         strip.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
+        LinearLayout.LayoutParams lpTagGap = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lpTagGap.setMargins(0, 0, dp(AppSpacing.S4), 0);
+        strip.addView(tvChatVoiceTag, lpTagGap);
+        LinearLayout.LayoutParams lpTagGap2 = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lpTagGap2.setMargins(0, 0, dp(AppSpacing.S4), 0);
+        strip.addView(tvChatXRayTag, lpTagGap2);
         LinearLayout.LayoutParams lpApi = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lpApi.setMargins(0, 0, dp(AppSpacing.S4), 0);
         strip.addView(tvChatApiTag, lpApi);
         strip.addView(btnNewChat);
         col.addView(strip);
         col.addView(DesignSystem.divider(this));
+
+        // Active Tavern Roleplay Banner
+        llTavernActiveBanner = new LinearLayout(this);
+        llTavernActiveBanner.setOrientation(LinearLayout.HORIZONTAL);
+        llTavernActiveBanner.setGravity(Gravity.CENTER_VERTICAL);
+        llTavernActiveBanner.setBackgroundColor(AppColors.SURFACE);
+        llTavernActiveBanner.setPadding(dp(AppSpacing.S16), dp(AppSpacing.S8), dp(AppSpacing.S16), dp(AppSpacing.S8));
+        llTavernActiveBanner.setVisibility(View.GONE);
+
+        LinearLayout tbInfo = new LinearLayout(this);
+        tbInfo.setOrientation(LinearLayout.VERTICAL);
+        tvTavernBannerTitle = DesignSystem.text(this, "", AppType.LABEL, AppType.W_SEMIBOLD, AppColors.ON_SURFACE, false);
+        tvTavernBannerSub = DesignSystem.text(this, "", AppType.CAPTION, AppType.W_REGULAR, AppColors.ON_SURFACE_VARIANT, false);
+        tbInfo.addView(tvTavernBannerTitle);
+        tbInfo.addView(tvTavernBannerSub);
+        llTavernActiveBanner.addView(tbInfo, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        btnTavernDirector = makeToggleChip("导演指令", true);
+        btnTavernDirector.setOnClickListener(v -> {
+            TavernStore.CharacterCard card = getActiveTavernCard();
+            if (card == null) return;
+            TavernPanelBuilder.showTextEditDialog(this, card.name + " · 导演指令", card.authorNote,
+                    "每轮对话末尾隐式提醒角色的剧情与文风指引...", updated -> {
+                        card.authorNote = updated;
+                        tavernStore.upsertCard(card);
+                        refreshActiveTavernBanner();
+                        refreshTavernTab();
+                    });
+        });
+        Button btnSwitchChar = makeToggleChip("换角色", false);
+        btnSwitchChar.setOnClickListener(v -> selectTab(1));
+        LinearLayout.LayoutParams lpDir = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(30));
+        lpDir.setMargins(0, 0, dp(AppSpacing.S8), 0);
+        llTavernActiveBanner.addView(btnTavernDirector, lpDir);
+        llTavernActiveBanner.addView(btnSwitchChar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(30)));
+        col.addView(llTavernActiveBanner);
 
         // Conversational Message Canvas
         svChat = new ScrollView(this);
@@ -1932,7 +2116,6 @@ public final class MainActivity extends Activity {
         canvas.setOrientation(LinearLayout.VERTICAL);
         canvas.setPadding(dp(AppSpacing.S16), dp(AppSpacing.S12), dp(AppSpacing.S16), dp(AppSpacing.S16));
 
-        // Centered Hardware Chip / Accelerator / KV Inference Mode Banner
         tvChatChipBanner = DesignSystem.text(this, "", AppType.CAPTION, AppType.W_MEDIUM, AppColors.ON_SURFACE_VARIANT, false);
         tvChatChipBanner.setGravity(Gravity.CENTER);
         tvChatChipBanner.setSingleLine(true);
@@ -1940,43 +2123,73 @@ public final class MainActivity extends Activity {
         canvas.addView(tvChatChipBanner, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         refreshChatChipBanner();
 
-        // Clean Welcome View (Kangaroo mark + 3 tappable starter cards)
+        // Doubao-style Clean Welcome View + Tavern Entry Card + Tagged Starter Prompts
         llChatWelcome = new LinearLayout(this);
         llChatWelcome.setOrientation(LinearLayout.VERTICAL);
         llChatWelcome.setGravity(Gravity.CENTER_HORIZONTAL);
-        llChatWelcome.setPadding(0, dp(AppSpacing.S24), 0, dp(AppSpacing.S24));
+        llChatWelcome.setPadding(0, dp(AppSpacing.S16), 0, dp(AppSpacing.S16));
 
         DesignSystem.BrandLogoView bigLogo = new DesignSystem.BrandLogoView(this);
         bigLogo.setBackground(DesignSystem.box(this, AppColors.SURFACE, AppColors.OUTLINE, AppRadius.CONTROL));
         llChatWelcome.addView(bigLogo, new LinearLayout.LayoutParams(dp(48), dp(48)));
 
-        TextView wTitle = DesignSystem.text(this, "Local Offline Chat", AppType.HEADLINE, AppType.W_SEMIBOLD, AppColors.ON_SURFACE, false);
+        TextView wTitle = DesignSystem.text(this, "PocketRT 端侧智能助手", AppType.HEADLINE, AppType.W_SEMIBOLD, AppColors.ON_SURFACE, false);
         wTitle.setPadding(0, dp(AppSpacing.S12), 0, dp(AppSpacing.S4));
         llChatWelcome.addView(wTitle);
 
         tvChatWelcomeSub = DesignSystem.text(this, "", AppType.BODY, AppType.W_REGULAR, AppColors.ON_SURFACE_VARIANT, false);
         tvChatWelcomeSub.setGravity(Gravity.CENTER);
-        tvChatWelcomeSub.setPadding(dp(AppSpacing.S16), 0, dp(AppSpacing.S16), dp(AppSpacing.S24));
+        tvChatWelcomeSub.setPadding(dp(AppSpacing.S12), 0, dp(AppSpacing.S12), dp(AppSpacing.S16));
         llChatWelcome.addView(tvChatWelcomeSub);
+
+        // Tavern Quick-Jump Card inside Welcome View
+        LinearLayout tavernJump = DesignSystem.card(this);
+        LinearLayout tjRow = new LinearLayout(this);
+        tjRow.setOrientation(LinearLayout.HORIZONTAL);
+        tjRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout tjLeft = new LinearLayout(this);
+        tjLeft.setOrientation(LinearLayout.VERTICAL);
+        tjLeft.addView(DesignSystem.text(this, "端侧离线酒馆 (SillyTavern V2)", AppType.LABEL, AppType.W_SEMIBOLD, AppColors.ON_SURFACE, false));
+        tjLeft.addView(DesignSystem.text(this, "支持导入 PNG/JSON 角色卡、世界书关键词触发与多分支重Roll",
+                AppType.CAPTION, AppType.W_REGULAR, AppColors.ON_SURFACE_VARIANT, false));
+        tjRow.addView(tjLeft, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        Button btnGoTavern = DesignSystem.button(this, "进酒馆", ButtonVariant.TONAL);
+        btnGoTavern.setTextColor(AppColors.PRIMARY);
+        btnGoTavern.setOnClickListener(v -> selectTab(1));
+        tjRow.addView(btnGoTavern, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(38)));
+        tavernJump.addView(tjRow);
+        LinearLayout.LayoutParams lpTj = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lpTj.setMargins(0, 0, 0, dp(AppSpacing.S16));
+        llChatWelcome.addView(tavernJump, lpTj);
 
         llChatStarters = new LinearLayout(this);
         llChatStarters.setOrientation(LinearLayout.VERTICAL);
-        TextView sHdr = DesignSystem.text(this, "Suggested prompts", AppType.CAPTION, AppType.W_MEDIUM, AppColors.ON_SURFACE_VARIANT, false);
+        TextView sHdr = DesignSystem.text(this, "试试这些能力", AppType.CAPTION, AppType.W_MEDIUM, AppColors.ON_SURFACE_VARIANT, false);
         sHdr.setPadding(dp(AppSpacing.S4), 0, 0, dp(AppSpacing.S8));
         llChatStarters.addView(sHdr);
-        for (String starter : STARTER_PROMPTS) {
+        final String[] starterTags = {"技术解析", "一句话指令", "代码生成"};
+        for (int sIdx = 0; sIdx < STARTER_PROMPTS.length; ++sIdx) {
+            final String starter = STARTER_PROMPTS[sIdx];
+            final int stMode = (sIdx == 1) ? TavernStore.SKILL_QUICK_COMMAND : TavernStore.SKILL_FREE_CHAT;
             LinearLayout card = new LinearLayout(this);
             card.setOrientation(LinearLayout.HORIZONTAL);
             card.setGravity(Gravity.CENTER_VERTICAL);
             card.setBackground(DesignSystem.box(this, AppColors.SURFACE, AppColors.OUTLINE, AppRadius.CONTROL));
             card.setPadding(dp(AppSpacing.S12), dp(AppSpacing.S12), dp(AppSpacing.S12), dp(AppSpacing.S12));
+            TextView badge = DesignSystem.tag(this, starterTags[sIdx], AppColors.PRIMARY, AppColors.PRIMARY_CONTAINER);
+            LinearLayout.LayoutParams lpB = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lpB.setMargins(0, 0, dp(AppSpacing.S8), 0);
+            card.addView(badge, lpB);
             card.addView(DesignSystem.text(this, starter, AppType.LABEL, AppType.W_MEDIUM, AppColors.ON_SURFACE, false),
                     new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
             TextView arr = DesignSystem.text(this, "↗", AppType.LABEL, AppType.W_MEDIUM, AppColors.ON_SURFACE_VARIANT, false);
             arr.setPadding(dp(AppSpacing.S8), 0, 0, 0);
             card.addView(arr);
             DesignSystem.attachPressFeedback(card);
-            card.setOnClickListener(v -> sendChatPrompt(starter));
+            card.setOnClickListener(v -> {
+                selectSkillMode(stMode);
+                sendChatPrompt(starter);
+            });
             LinearLayout.LayoutParams lpS = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             lpS.setMargins(0, 0, 0, dp(AppSpacing.S8));
             llChatStarters.addView(card, lpS);
@@ -1999,7 +2212,7 @@ public final class MainActivity extends Activity {
         dock.setBackgroundColor(AppColors.SURFACE);
         dock.setPadding(dp(AppSpacing.S16), dp(AppSpacing.S12), dp(AppSpacing.S16), dp(AppSpacing.S12));
 
-        // Pending image preview strip
+        // Pending multi-image preview strip (1..3 images)
         llChatAttachStrip = new LinearLayout(this);
         llChatAttachStrip.setOrientation(LinearLayout.HORIZONTAL);
         llChatAttachStrip.setGravity(Gravity.CENTER_VERTICAL);
@@ -2014,42 +2227,51 @@ public final class MainActivity extends Activity {
         lpTh.setMargins(0, 0, dp(AppSpacing.S12), 0);
         llChatAttachStrip.addView(ivChatAttachThumb, lpTh);
 
-        LinearLayout attInfo = new LinearLayout(this);
-        attInfo.setOrientation(LinearLayout.VERTICAL);
-        attInfo.addView(DesignSystem.text(this, "Image attached", AppType.LABEL, AppType.W_MEDIUM, AppColors.ON_SURFACE, false));
-        attInfo.addView(DesignSystem.text(this, "Sent with next prompt to VLM", AppType.CAPTION, AppType.W_REGULAR, AppColors.ON_SURFACE_VARIANT, false));
-        llChatAttachStrip.addView(attInfo, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        final TextView tvAttCount = DesignSystem.text(this, "已添加图片（将随下一条消息送入多模态引擎）",
+                AppType.CAPTION, AppType.W_MEDIUM, AppColors.ON_SURFACE, false);
+        tvAttCount.setTag("att_label");
+        llChatAttachStrip.addView(tvAttCount, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        Button btnRemAtt = DesignSystem.button(this, "Remove", ButtonVariant.TEXT);
-        btnRemAtt.setOnClickListener(v -> {
-            chatPendingBitmap = null;
-            ivChatAttachThumb.setImageDrawable(null);
-            llChatAttachStrip.setVisibility(View.GONE);
-            styleToggleChip(btnChatAttach, false);
-        });
+        Button btnRemAtt = DesignSystem.button(this, "清空", ButtonVariant.TEXT);
+        btnRemAtt.setOnClickListener(v -> clearPendingChatImages());
         llChatAttachStrip.addView(btnRemAtt);
         LinearLayout.LayoutParams lpStrip = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lpStrip.setMargins(0, 0, 0, dp(AppSpacing.S8));
         dock.addView(llChatAttachStrip, lpStrip);
 
-        // Compact composer controls row (+ Image | Fast/Reasoning | 256 max)
+        // Doubao-style Horizontal Rectangular Skill Bar (+ 多图 | 自由对话 | 深度思考 | 一句话指令 | 单据秒提卡 | 参数)
+        HorizontalScrollView hsvSkills = new HorizontalScrollView(this);
+        hsvSkills.setHorizontalScrollBarEnabled(false);
         LinearLayout optRow = new LinearLayout(this);
         optRow.setOrientation(LinearLayout.HORIZONTAL);
         optRow.setGravity(Gravity.CENTER_VERTICAL);
 
-        btnChatAttach = makeToggleChip("+ Image", false);
+        btnChatAttach = makeToggleChip("+ 多图", false);
         btnChatAttach.setOnClickListener(v -> {
             Intent intent = new Intent(Intent.ACTION_GET_CONTENT);
             intent.setType("image/*");
-            startActivityForResult(Intent.createChooser(intent, "Attach Image"), REQ_PICK_CHAT_IMAGE);
+            intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+            startActivityForResult(Intent.createChooser(intent, "选择 1~3 张图片"), REQ_PICK_CHAT_IMAGE);
         });
+        LinearLayout.LayoutParams lpC1 = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(30));
+        lpC1.setMargins(0, 0, dp(AppSpacing.S8), 0);
+        optRow.addView(btnChatAttach, lpC1);
+
+        llSkillBar = new LinearLayout(this);
+        llSkillBar.setOrientation(LinearLayout.HORIZONTAL);
+        for (int sm = 0; sm < 4; ++sm) {
+            final int modeIdx = sm;
+            Button b = makeToggleChip(TavernStore.skillLabel(sm), sm == chatSkillMode);
+            b.setOnClickListener(v -> selectSkillMode(modeIdx));
+            btnSkillModes[sm] = b;
+            LinearLayout.LayoutParams lpSm = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(30));
+            lpSm.setMargins(0, 0, dp(AppSpacing.S8), 0);
+            llSkillBar.addView(b, lpSm);
+        }
+        optRow.addView(llSkillBar);
 
         btnToggleThink = makeToggleChip("Fast", false);
-        btnToggleThink.setOnClickListener(v -> {
-            chatSkipThink = !chatSkipThink;
-            btnToggleThink.setText(chatSkipThink ? "Fast" : "Reasoning");
-            styleToggleChip(btnToggleThink, !chatSkipThink);
-        });
+        btnToggleThink.setVisibility(View.GONE);
 
         btnChatParams = makeToggleChip(formatChatParamsChip(), false);
         btnChatParams.setOnClickListener(v -> DesignSystem.showChatParamsDialog(
@@ -2064,24 +2286,28 @@ public final class MainActivity extends Activity {
                     btnChatParams.setText(formatChatParamsChip());
                     styleToggleChip(btnChatParams, !chatSystemPrompt.isEmpty());
                 }));
+        optRow.addView(btnChatParams, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(30)));
+        hsvSkills.addView(optRow);
+        dock.addView(hsvSkills);
 
-        LinearLayout.LayoutParams lpC1 = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32));
-        lpC1.setMargins(0, 0, dp(AppSpacing.S8), 0);
-        LinearLayout.LayoutParams lpC2 = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32));
-        lpC2.setMargins(0, 0, dp(AppSpacing.S8), 0);
-        optRow.addView(btnChatAttach, lpC1);
-        optRow.addView(btnToggleThink, lpC2);
-        optRow.addView(btnChatParams, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)));
-        dock.addView(optRow);
-
-        // Input + Send / Stop row
+        // Microphone Voice Button + Input + Send / Stop row
         LinearLayout inRow = new LinearLayout(this);
         inRow.setOrientation(LinearLayout.HORIZONTAL);
         inRow.setGravity(Gravity.BOTTOM);
         inRow.setPadding(0, dp(AppSpacing.S8), 0, 0);
 
+        btnVoiceMic = DesignSystem.button(this, "语音", ButtonVariant.OUTLINED);
+        btnVoiceMic.setOnClickListener(v -> {
+            if (voiceAssistant != null && !voiceAssistant.launchVoiceInput(this, REQ_VOICE_INPUT)) {
+                tvStatus.setText("当前系统未安装离线语音识别服务");
+            }
+        });
+        LinearLayout.LayoutParams lpMic = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(48));
+        lpMic.setMargins(0, 0, dp(AppSpacing.S8), 0);
+        inRow.addView(btnVoiceMic, lpMic);
+
         etPrompt = new EditText(this);
-        etPrompt.setHint("Message PocketRT...");
+        etPrompt.setHint(TavernStore.skillHint(chatSkillMode));
         etPrompt.setTextColor(AppColors.ON_SURFACE);
         etPrompt.setHintTextColor(AppColors.ON_SURFACE_VARIANT);
         etPrompt.setTextSize(TypedValue.COMPLEX_UNIT_SP, AppType.BODY);
@@ -2091,13 +2317,16 @@ public final class MainActivity extends Activity {
         etPrompt.setMinHeight(dp(48));
         etPrompt.setMaxLines(4);
 
-        btnSend = DesignSystem.button(this, "Send", ButtonVariant.FILLED);
+        btnSend = DesignSystem.button(this, "发送", ButtonVariant.FILLED);
         btnSend.setOnClickListener(v -> sendChatPrompt(etPrompt.getText().toString()));
 
-        btnStopChat = DesignSystem.button(this, "Stop", ButtonVariant.OUTLINED);
+        btnStopChat = DesignSystem.button(this, "停止", ButtonVariant.OUTLINED);
         btnStopChat.setTextColor(AppColors.ERROR);
         btnStopChat.setVisibility(View.GONE);
-        btnStopChat.setOnClickListener(v -> cancelActive());
+        btnStopChat.setOnClickListener(v -> {
+            if (voiceAssistant != null) voiceAssistant.stopSpeaking();
+            cancelActive();
+        });
 
         LinearLayout.LayoutParams lpEt = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         lpEt.setMargins(0, 0, dp(AppSpacing.S8), 0);
@@ -2109,6 +2338,28 @@ public final class MainActivity extends Activity {
         col.addView(dock);
         refreshChatHeader();
         return col;
+    }
+
+    private void selectSkillMode(int mode) {
+        chatSkillMode = mode;
+        chatSkipThink = (mode != TavernStore.SKILL_DEEP_THINK);
+        for (int i = 0; i < 4; ++i) {
+            if (btnSkillModes[i] != null) styleToggleChip(btnSkillModes[i], i == mode);
+        }
+        if (etPrompt != null && getActiveTavernCard() == null) {
+            etPrompt.setHint(TavernStore.skillHint(mode));
+        }
+    }
+
+    private void clearPendingChatImages() {
+        chatPendingBitmap = null;
+        chatPendingBitmaps.clear();
+        if (ivChatAttachThumb != null) ivChatAttachThumb.setImageDrawable(null);
+        if (llChatAttachStrip != null) llChatAttachStrip.setVisibility(View.GONE);
+        if (btnChatAttach != null) {
+            btnChatAttach.setText("+ 多图");
+            styleToggleChip(btnChatAttach, false);
+        }
     }
 
     private String formatChatParamsChip() {
@@ -2164,10 +2415,11 @@ public final class MainActivity extends Activity {
 
     private void refreshChatHeader() {
         refreshChatChipBanner();
+        refreshActiveTavernBanner();
         if (tvChatWelcomeSub != null) {
             tvChatWelcomeSub.setText(models.isEmpty()
-                    ? "Import a local .gguf model from the top bar to start chatting on-device."
-                    : "Running " + currentModelTitle() + " on-device with Markdown, saved history, and optional local OpenAI API.");
+                    ? "点击顶部模型栏导入本地 .gguf 模型即可开始离线推理。"
+                    : "已就绪：" + currentModelTitle() + " · 全程断网本地运行，支持深度思考、多图对比、语音对讲、一句话指令与酒馆演绎。");
         }
         if (llChatStarters != null) {
             llChatStarters.setVisibility(models.isEmpty() ? View.GONE : View.VISIBLE);
@@ -2176,17 +2428,24 @@ public final class MainActivity extends Activity {
 
     private void loadActiveChatSessionIntoUi() {
         if (chatStore == null) return;
+        if (voiceAssistant != null) voiceAssistant.stopSpeaking();
         chatMessages.clear();
         ChatStore.Session s = chatStore.getActiveSession();
+        if (tavernStore != null) {
+            tavernStore.setActiveCardId((s.tavernCardId != null && !s.tavernCardId.isEmpty()) ? s.tavernCardId : null);
+        }
         chatCompactedSummary = (s.compactedSummary != null) ? s.compactedSummary : "";
         chatCompactedMsgCount = s.compactedMsgCount;
         for (ChatStore.StoredMessage sm : s.messages) {
-            ChatMsg cm = new ChatMsg(sm.isUser, sm.text, sm.modelName, null, false);
+            List<String> vars = sm.variants.isEmpty() ? Collections.singletonList(sm.text) : sm.variants;
+            int vIdx = Math.min(Math.max(0, sm.activeVariantIndex), Math.max(0, vars.size() - 1));
+            ChatMsg cm = new ChatMsg(sm.isUser, vars.get(vIdx), sm.modelName, null, false);
             cm.tokPerSec = sm.tokPerSec;
             cm.prefillTokPerSec = sm.prefillTokPerSec;
             cm.totalElapsedSec = sm.totalElapsedSec;
             cm.backendSummary = sm.backendSummary != null ? sm.backendSummary : "";
             cm.forwardSteps = sm.forwardSteps;
+            cm.jumpAheadTokens = sm.jumpAheadTokens;
             cm.specDrafted = sm.specDrafted;
             cm.specAccepted = sm.specAccepted;
             cm.visionEncodeMs = sm.visionEncodeMs;
@@ -2195,9 +2454,15 @@ public final class MainActivity extends Activity {
             cm.ctxMax = sm.ctxMax;
             cm.genTokens = sm.genTokens;
             cm.ttftMs = sm.ttftMs;
+            cm.thinkDurationSec = sm.thinkDurationSec;
+            cm.skillCardKind = sm.skillCardKind != null ? sm.skillCardKind : "";
+            cm.variants.addAll(vars);
+            cm.activeVariantIndex = vIdx;
+            cm.matchedLoreTitles.addAll(sm.matchedLoreTitles);
             cm.cancelled = sm.cancelled;
             chatMessages.add(cm);
         }
+        refreshActiveTavernBanner();
         renderChatMessages();
     }
 
@@ -2211,6 +2476,7 @@ public final class MainActivity extends Activity {
             sm.totalElapsedSec = cm.totalElapsedSec;
             sm.backendSummary = cm.backendSummary;
             sm.forwardSteps = cm.forwardSteps;
+            sm.jumpAheadTokens = cm.jumpAheadTokens;
             sm.specDrafted = cm.specDrafted;
             sm.specAccepted = cm.specAccepted;
             sm.visionEncodeMs = cm.visionEncodeMs;
@@ -2219,6 +2485,11 @@ public final class MainActivity extends Activity {
             sm.ctxMax = cm.ctxMax;
             sm.genTokens = cm.genTokens;
             sm.ttftMs = cm.ttftMs;
+            sm.thinkDurationSec = cm.thinkDurationSec;
+            sm.skillCardKind = cm.skillCardKind;
+            sm.variants.addAll(cm.variants.isEmpty() ? Collections.singletonList(cm.text) : cm.variants);
+            sm.activeVariantIndex = cm.activeVariantIndex;
+            sm.matchedLoreTitles.addAll(cm.matchedLoreTitles);
             sm.cancelled = cm.cancelled;
             out.add(sm);
         }
@@ -2599,19 +2870,20 @@ public final class MainActivity extends Activity {
 
     private void startNewChat() {
         if (busy.get()) return;
+        if (voiceAssistant != null) voiceAssistant.stopSpeaking();
+        if (tavernStore != null) tavernStore.setActiveCardId(null);
         String newId = null;
         if (chatStore != null) {
             newId = chatStore.createNewSession(currentModelTitle()).id;
         }
         final String ownerId = newId;
         chatMessages.clear();
-        chatPendingBitmap = null;
+        clearPendingChatImages();
         chatCompactedSummary = "";
         chatCompactedMsgCount = 0;
         kvOwnedByChatSessionId = ownerId;
-        if (ivChatAttachThumb != null) ivChatAttachThumb.setImageDrawable(null);
-        if (llChatAttachStrip != null) llChatAttachStrip.setVisibility(View.GONE);
-        if (btnChatAttach != null) styleToggleChip(btnChatAttach, false);
+        refreshActiveTavernBanner();
+        refreshTavernTab();
         llChatMessages.removeAllViews();
         llChatMessages.setVisibility(View.GONE);
         llChatWelcome.setVisibility(View.VISIBLE);
@@ -2638,7 +2910,7 @@ public final class MainActivity extends Activity {
 
     private void renderChatMessages() {
         llChatMessages.removeAllViews();
-        if (chatMessages.isEmpty()) {
+        if (chatMessages.isEmpty() && getActiveTavernCard() == null) {
             llChatMessages.setVisibility(View.GONE);
             llChatWelcome.setVisibility(View.VISIBLE);
             return;
@@ -2646,35 +2918,78 @@ public final class MainActivity extends Activity {
         llChatWelcome.setVisibility(View.GONE);
         llChatMessages.setVisibility(View.VISIBLE);
 
-        for (ChatMsg msg : chatMessages) {
+        for (int i = 0; i < chatMessages.size(); ++i) {
+            ChatMsg msg = chatMessages.get(i);
             if (msg.isUser) {
-                llChatMessages.addView(buildUserBubbleRow(msg));
+                llChatMessages.addView(buildUserBubbleRow(msg, i));
             } else {
-                llChatMessages.addView(buildAssistantBubbleRow(msg));
+                llChatMessages.addView(buildAssistantBubbleRow(msg, i));
+            }
+        }
+        if (!chatMessages.isEmpty()) {
+            ChatMsg last = chatMessages.get(chatMessages.size() - 1);
+            if (!last.isUser && !last.streaming && getActiveTavernCard() == null) {
+                llChatMessages.addView(buildFollowUpSuggestionsRow());
             }
         }
         svChat.post(() -> svChat.fullScroll(View.FOCUS_DOWN));
     }
 
-    private View buildUserBubbleRow(ChatMsg msg) {
+    private View buildFollowUpSuggestionsRow() {
+        final String[] sugs;
+        if (chatSkillMode == TavernStore.SKILL_QUICK_COMMAND) {
+            sugs = new String[]{"明早 8:30 提醒我带合同", "保存备忘：周末整理移动端压测表"};
+        } else if (chatSkillMode == TavernStore.SKILL_RECEIPT_CARD) {
+            sugs = new String[]{"城市便利店 矿泉水与三明治 共 18.5 元", "打车去虹桥火车站 64 元"};
+        } else {
+            sugs = new String[]{"展开讲讲关键细节", "给我一个可直接落地的总结清单"};
+        }
+        HorizontalScrollView hsv = new HorizontalScrollView(this);
+        hsv.setHorizontalScrollBarEnabled(false);
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setPadding(0, 0, 0, dp(AppSpacing.S8));
+        for (String p : sugs) {
+            Button b = makeToggleChip(p + " ↵", false);
+            b.setTextColor(AppColors.ON_SURFACE);
+            b.setBackground(DesignSystem.box(this, AppColors.SURFACE, AppColors.OUTLINE_STRONG, AppRadius.TAG));
+            b.setOnClickListener(v -> sendChatPrompt(p));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(30));
+            lp.setMargins(0, 0, dp(AppSpacing.S8), 0);
+            row.addView(b, lp);
+        }
+        hsv.addView(row);
+        return hsv;
+    }
+
+    private View buildUserBubbleRow(final ChatMsg msg, final int msgIndex) {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.END);
-        row.setPadding(dp(48), 0, 0, dp(AppSpacing.S16));
+        row.setPadding(dp(44), 0, 0, dp(AppSpacing.S16));
 
         LinearLayout bubble = new LinearLayout(this);
         bubble.setOrientation(LinearLayout.VERTICAL);
         bubble.setBackground(DesignSystem.bubbleBox(this, AppColors.SURFACE_HIGH, AppColors.OUTLINE, 16, 16, 4, 16));
         bubble.setPadding(dp(AppSpacing.S16), dp(AppSpacing.S12), dp(AppSpacing.S16), dp(AppSpacing.S12));
 
-        if (msg.attachedImage != null) {
-            ImageView iv = new ImageView(this);
-            iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
-            iv.setImageBitmap(msg.attachedImage);
-            iv.setBackground(DesignSystem.box(this, AppColors.SURFACE, AppColors.OUTLINE, AppRadius.CONTROL));
-            LinearLayout.LayoutParams lpIv = new LinearLayout.LayoutParams(dp(160), dp(120));
-            lpIv.setMargins(0, 0, 0, dp(AppSpacing.S8));
-            bubble.addView(iv, lpIv);
+        List<Bitmap> imgs = !msg.attachedImages.isEmpty() ? msg.attachedImages
+                : (msg.attachedImage != null ? Collections.singletonList(msg.attachedImage) : Collections.emptyList());
+        if (!imgs.isEmpty()) {
+            LinearLayout imgRow = new LinearLayout(this);
+            imgRow.setOrientation(LinearLayout.HORIZONTAL);
+            int wDp = imgs.size() > 1 ? 92 : 156;
+            int hDp = imgs.size() > 1 ? 92 : 116;
+            for (int k = 0; k < imgs.size(); ++k) {
+                ImageView iv = new ImageView(this);
+                iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                iv.setImageBitmap(imgs.get(k));
+                iv.setBackground(DesignSystem.box(this, AppColors.SURFACE, AppColors.OUTLINE, AppRadius.CONTROL));
+                LinearLayout.LayoutParams lpIv = new LinearLayout.LayoutParams(dp(wDp), dp(hDp));
+                lpIv.setMargins(0, 0, k < imgs.size() - 1 ? dp(AppSpacing.S8) : 0, dp(AppSpacing.S8));
+                imgRow.addView(iv, lpIv);
+            }
+            bubble.addView(imgRow);
         }
 
         TextView tv = DesignSystem.text(this, msg.text, AppType.BODY, AppType.W_REGULAR, AppColors.ON_SURFACE, false);
@@ -2682,32 +2997,55 @@ public final class MainActivity extends Activity {
         tv.setTextIsSelectable(true);
         bubble.addView(tv);
 
+        if (!busy.get()) {
+            TextView tvEdit = DesignSystem.text(this, "编辑", AppType.CAPTION, AppType.W_MEDIUM, AppColors.ON_SURFACE_VARIANT, false);
+            tvEdit.setGravity(Gravity.END);
+            tvEdit.setPadding(0, dp(AppSpacing.S4), 0, 0);
+            tvEdit.setOnClickListener(v -> TavernPanelBuilder.showTextEditDialog(
+                    this, "编辑消息内容", msg.text, "修改消息...", updated -> applyEditedMessageAt(msgIndex, updated)));
+            bubble.addView(tvEdit);
+        }
+
         row.addView(bubble, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         return row;
     }
 
-    private View buildAssistantBubbleRow(ChatMsg msg) {
+    private View buildAssistantBubbleRow(final ChatMsg msg, final int msgIndex) {
         LinearLayout wrap = new LinearLayout(this);
         wrap.setOrientation(LinearLayout.VERTICAL);
-        wrap.setPadding(0, 0, dp(AppSpacing.S16), dp(AppSpacing.S16));
+        wrap.setPadding(0, 0, dp(AppSpacing.S12), dp(AppSpacing.S16));
 
         String[] parts = splitThinkAndAnswer(msg.text);
         final String thought = parts[0];
         final String answer = parts[1];
+        final TavernStore.CharacterCard rpCard = getActiveTavernCard();
 
-        // Speaker header: 20dp Kangaroo + Model Name (Quant, Backend)
+        // Speaker header
         LinearLayout hdr = new LinearLayout(this);
         hdr.setOrientation(LinearLayout.HORIZONTAL);
         hdr.setGravity(Gravity.CENTER_VERTICAL);
         hdr.setPadding(0, 0, 0, dp(AppSpacing.S8));
 
-        DesignSystem.BrandLogoView miniLogo = new DesignSystem.BrandLogoView(this);
-        LinearLayout.LayoutParams lpMl = new LinearLayout.LayoutParams(dp(20), dp(20));
-        lpMl.setMargins(0, 0, dp(AppSpacing.S8), 0);
-        hdr.addView(miniLogo, lpMl);
+        if (rpCard != null) {
+            TextView av = DesignSystem.text(this, rpCard.monogram, 10f, AppType.W_SEMIBOLD, AppColors.PRIMARY, false);
+            av.setGravity(Gravity.CENTER);
+            av.setBackground(DesignSystem.box(this, AppColors.PRIMARY_CONTAINER, AppColors.OUTLINE, AppRadius.TAG));
+            LinearLayout.LayoutParams lpAv = new LinearLayout.LayoutParams(dp(22), dp(22));
+            lpAv.setMargins(0, 0, dp(AppSpacing.S8), 0);
+            hdr.addView(av, lpAv);
+        } else {
+            DesignSystem.BrandLogoView miniLogo = new DesignSystem.BrandLogoView(this);
+            LinearLayout.LayoutParams lpMl = new LinearLayout.LayoutParams(dp(20), dp(20));
+            lpMl.setMargins(0, 0, dp(AppSpacing.S8), 0);
+            hdr.addView(miniLogo, lpMl);
+        }
         TextView tvSpeaker = DesignSystem.text(this, msg.modelName, AppType.CAPTION, AppType.W_MEDIUM, AppColors.ON_SURFACE_VARIANT, false);
         tvSpeaker.setSingleLine(true);
         hdr.addView(tvSpeaker, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        if (!msg.matchedLoreTitles.isEmpty()) {
+            hdr.addView(DesignSystem.tag(this, "世界书 " + msg.matchedLoreTitles.size() + " 条",
+                    AppColors.PRIMARY, AppColors.PRIMARY_CONTAINER));
+        }
         wrap.addView(hdr);
 
         // Pure-white asymmetric Assistant card
@@ -2716,34 +3054,45 @@ public final class MainActivity extends Activity {
         card.setBackground(DesignSystem.bubbleBox(this, AppColors.SURFACE, AppColors.OUTLINE, 4, 16, 16, 16));
         card.setPadding(dp(AppSpacing.S16), dp(AppSpacing.S16), dp(AppSpacing.S16), dp(AppSpacing.S16));
 
-        // Optional collapsible <think> reasoning block
+        // Doubao/DeepSeek-style Timed Collapsible <think> Block
         if (!thought.isEmpty()) {
             LinearLayout thinkBox = new LinearLayout(this);
             thinkBox.setOrientation(LinearLayout.VERTICAL);
             thinkBox.setBackground(DesignSystem.box(this, AppColors.BG, AppColors.OUTLINE, AppRadius.CONTROL));
             thinkBox.setPadding(dp(AppSpacing.S12), dp(AppSpacing.S8), dp(AppSpacing.S12), dp(AppSpacing.S8));
 
+            final boolean activelyThinking = (msg.streaming && answer.isEmpty());
+            final String closedLabel = msg.thinkDurationSec > 0.05
+                    ? String.format(Locale.US, "✦ 已深度思考（用时 %.1f 秒） ▾", msg.thinkDurationSec)
+                    : "✦ 已深度思考 ▾";
+            final String openLabel = msg.thinkDurationSec > 0.05
+                    ? String.format(Locale.US, "✦ 已深度思考（用时 %.1f 秒） ▴", msg.thinkDurationSec)
+                    : "✦ 已深度思考 ▴";
+
             TextView tvThinkHdr = DesignSystem.text(this,
-                    (msg.streaming && answer.isEmpty()) ? "Reasoning... ▾" : "Thought process ▾",
-                    AppType.CAPTION, AppType.W_MEDIUM, AppColors.ON_SURFACE_VARIANT, false);
+                    activelyThinking ? "✦ 深度思考中..." : closedLabel,
+                    AppType.CAPTION, AppType.W_MEDIUM, AppColors.ON_SURFACE, false);
             TextView tvThinkBody = DesignSystem.text(this, thought, AppType.CAPTION, AppType.W_REGULAR, AppColors.ON_SURFACE_VARIANT, false);
             tvThinkBody.setLineSpacing(0f, 1.2f);
             tvThinkBody.setPadding(0, dp(AppSpacing.S8), 0, 0);
-            tvThinkBody.setVisibility(View.GONE);
+            tvThinkBody.setVisibility(activelyThinking ? View.VISIBLE : View.GONE);
             thinkBox.addView(tvThinkHdr);
             thinkBox.addView(tvThinkBody);
             thinkBox.setOnClickListener(v -> {
                 boolean show = tvThinkBody.getVisibility() != View.VISIBLE;
                 tvThinkBody.setVisibility(show ? View.VISIBLE : View.GONE);
-                tvThinkHdr.setText(show ? "Thought process ▴" : "Thought process ▾");
+                tvThinkHdr.setText(show ? openLabel : closedLabel);
             });
             LinearLayout.LayoutParams lpTb = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             lpTb.setMargins(0, 0, 0, !answer.isEmpty() ? dp(AppSpacing.S12) : 0);
             card.addView(thinkBox, lpTb);
         }
 
-        if (msg.streaming && answer.isEmpty() && thought.isEmpty()) {
-            card.addView(DesignSystem.text(this, "Generating response...", AppType.LABEL, AppType.W_REGULAR, AppColors.ON_SURFACE_VARIANT, false));
+        if (!msg.streaming && msg.skillCardKind != null && !msg.skillCardKind.isEmpty()) {
+            card.addView(TavernPanelBuilder.buildStructuredSkillCard(
+                    this, msg.skillCardKind, answer, msg.jumpAheadTokens, msg.forwardSteps));
+        } else if (msg.streaming && answer.isEmpty() && thought.isEmpty()) {
+            card.addView(DesignSystem.text(this, "正在思考与组织回复...", AppType.LABEL, AppType.W_REGULAR, AppColors.ON_SURFACE_VARIANT, false));
         } else if (!answer.isEmpty()) {
             if (msg.streaming) {
                 TextView tvAns = DesignSystem.text(this, answer + " ▍",
@@ -2756,94 +3105,155 @@ public final class MainActivity extends Activity {
         }
         wrap.addView(card, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        // Live streaming progress OR 3-line telemetry footer + Copy/Share action bar
+        // Action Bar & Compact / X-Ray Telemetry
         if (msg.streaming) {
             double liveSec = Math.max(0.0, (System.nanoTime() - msg.streamStartNs) / 1e9);
             String liveCtx = lastKnownCtxMax > 0
                     ? " · 上下文 " + formatContextUsage(lastKnownCtxUsed, lastKnownCtxMax)
                     : "";
             TextView tvLive = DesignSystem.text(this,
-                    String.format(Locale.US, "正在本地推理 · 已用 %.1fs%s", liveSec, liveCtx),
+                    String.format(Locale.US, "正在端侧流式生成 · %.1fs%s", liveSec, liveCtx),
                     AppType.CAPTION, AppType.W_REGULAR, AppColors.ON_SURFACE_VARIANT, true);
             tvLive.setPadding(dp(AppSpacing.S4), dp(AppSpacing.S8), 0, 0);
             wrap.addView(tvLive);
-        } else if (msg.genTokens > 0) {
-            LinearLayout tele = new LinearLayout(this);
-            tele.setOrientation(LinearLayout.VERTICAL);
-            tele.setPadding(dp(AppSpacing.S4), dp(AppSpacing.S8), 0, 0);
+        } else {
+            LinearLayout foot = new LinearLayout(this);
+            foot.setOrientation(LinearLayout.VERTICAL);
+            foot.setPadding(dp(AppSpacing.S4), dp(AppSpacing.S8), 0, 0);
 
-            String line1;
-            if (msg.cancelled) {
-                line1 = String.format(Locale.US, "已终止 · Decode %.1f tok/s · 已生成 %d tok", msg.tokPerSec, msg.genTokens);
-            } else if (msg.prefillTokPerSec > 0 || msg.totalElapsedSec > 0) {
-                String prePart = msg.prefillTokPerSec > 0
-                        ? String.format(Locale.US, "Prefill %.1f tok/s · ", msg.prefillTokPerSec) : "";
-                String totPart = msg.totalElapsedSec > 0
-                        ? String.format(Locale.US, " · 总耗时 %.1fs", msg.totalElapsedSec) : "";
-                line1 = prePart + String.format(Locale.US, "Decode %.1f tok/s", msg.tokPerSec) + totPart;
-            } else {
-                line1 = String.format(Locale.US, "Decode %.1f tok/s · %d tok · 首字 %.0f ms", msg.tokPerSec, msg.genTokens, msg.ttftMs);
+            LinearLayout actRow = new LinearLayout(this);
+            actRow.setOrientation(LinearLayout.HORIZONTAL);
+            actRow.setGravity(Gravity.CENTER_VERTICAL);
+
+            // Variant / Alternate Greeting Switcher (< 1/N >)
+            if (msg.variants.size() > 1) {
+                TextView tvPrev = DesignSystem.text(this, "◀ ", AppType.CAPTION, AppType.W_SEMIBOLD,
+                        msg.activeVariantIndex > 0 ? AppColors.PRIMARY : AppColors.ON_SURFACE_VARIANT, false);
+                tvPrev.setOnClickListener(v -> switchVariantAt(msgIndex, -1));
+                String prefix = (msgIndex == 0 && rpCard != null) ? "开场 " : "";
+                TextView tvIdx = DesignSystem.text(this, prefix + (msg.activeVariantIndex + 1) + "/" + msg.variants.size(),
+                        AppType.CAPTION, AppType.W_MEDIUM, AppColors.PRIMARY, true);
+                TextView tvNext = DesignSystem.text(this, " ▶", AppType.CAPTION, AppType.W_SEMIBOLD,
+                        msg.activeVariantIndex + 1 < msg.variants.size() ? AppColors.PRIMARY : AppColors.ON_SURFACE_VARIANT, false);
+                tvNext.setPadding(0, 0, dp(AppSpacing.S12), 0);
+                tvNext.setOnClickListener(v -> switchVariantAt(msgIndex, 1));
+                actRow.addView(tvPrev);
+                actRow.addView(tvIdx);
+                actRow.addView(tvNext);
             }
 
-            String beSum = (msg.backendSummary != null && !msg.backendSummary.isEmpty())
-                    ? msg.backendSummary : activeExecutionSummary(false);
-            int steps = msg.forwardSteps > 0 ? msg.forwardSteps : msg.genTokens;
-            String line2 = beSum + " · 成功执行 " + steps + " 步算子";
-            if (msg.specAccepted > 0 && msg.specDrafted > 0) {
-                line2 += " · 投机 " + msg.specAccepted + "/" + msg.specDrafted;
-            }
-            if (msg.visionEncodeMs > 0.5) {
-                line2 += String.format(Locale.US, " · 视觉 %.0fms", msg.visionEncodeMs);
+            boolean isLastAssistant = (msgIndex == chatMessages.size() - 1);
+            boolean isSkill = (msg.skillCardKind != null && !msg.skillCardKind.isEmpty());
+            if (isLastAssistant && msgIndex > 0 && !isSkill) {
+                TextView tvReroll = DesignSystem.text(this, rpCard != null ? "↻ 重Roll" : "↻ 重新生成",
+                        AppType.CAPTION, AppType.W_MEDIUM, AppColors.PRIMARY, false);
+                tvReroll.setPadding(0, dp(AppSpacing.S4), dp(AppSpacing.S12), dp(AppSpacing.S4));
+                tvReroll.setOnClickListener(v -> rerollChatAt(msgIndex));
+                actRow.addView(tvReroll);
             }
 
-            double memMb = msg.peakMemoryMb > 0 ? msg.peakMemoryMb : lastKnownDirtyMb;
-            int uCtx = msg.ctxUsed > 0 ? msg.ctxUsed : lastKnownCtxUsed;
-            int mCtx = msg.ctxMax > 0 ? msg.ctxMax : lastKnownCtxMax;
-            String line3 = "峰值内存 " + formatMemoryFootprint(memMb)
-                    + (mCtx > 0 ? (" · 上下文 " + formatContextUsage(uCtx, mCtx)) : (" · 生成 " + msg.genTokens + " tok"));
-
-            TextView tvL1 = DesignSystem.text(this, line1, AppType.CAPTION, AppType.W_REGULAR, AppColors.ON_SURFACE_VARIANT, true);
-            TextView tvL2 = DesignSystem.text(this, line2, AppType.CAPTION, AppType.W_REGULAR, AppColors.ON_SURFACE_VARIANT, true);
-            TextView tvL3 = DesignSystem.text(this, line3, AppType.CAPTION, AppType.W_REGULAR, AppColors.ON_SURFACE_VARIANT, true);
-            tvL2.setPadding(0, dp(2), 0, dp(2));
-            tele.addView(tvL1);
-            tele.addView(tvL2);
-            tele.addView(tvL3);
+            if (!answer.isEmpty() && !isSkill && voiceAssistant != null) {
+                boolean speaking = voiceAssistant.isSpeakingTag(msg.id);
+                TextView tvSpeak = DesignSystem.text(this, speaking ? "■ 停止" : "🔊 朗读",
+                        AppType.CAPTION, AppType.W_MEDIUM, speaking ? AppColors.WARNING : AppColors.PRIMARY, false);
+                tvSpeak.setPadding(0, dp(AppSpacing.S4), dp(AppSpacing.S12), dp(AppSpacing.S4));
+                tvSpeak.setOnClickListener(v -> {
+                    voiceAssistant.toggleSpeakMessage(msg.id, answer, rpCard != null);
+                    renderChatMessages();
+                });
+                actRow.addView(tvSpeak);
+            }
 
             if (!answer.isEmpty()) {
-                LinearLayout actRow = new LinearLayout(this);
-                actRow.setOrientation(LinearLayout.HORIZONTAL);
-                actRow.setGravity(Gravity.CENTER_VERTICAL);
-                actRow.setPadding(0, dp(AppSpacing.S8), 0, 0);
+                TextView tvEdit = DesignSystem.text(this, "编辑", AppType.CAPTION, AppType.W_MEDIUM, AppColors.ON_SURFACE_VARIANT, false);
+                tvEdit.setPadding(0, dp(AppSpacing.S4), dp(AppSpacing.S12), dp(AppSpacing.S4));
+                tvEdit.setOnClickListener(v -> TavernPanelBuilder.showTextEditDialog(
+                        this, "编辑回复内容", msg.text, "修改内容...", updated -> applyEditedMessageAt(msgIndex, updated)));
+                actRow.addView(tvEdit);
 
-                TextView tvCopy = DesignSystem.text(this, "⧉ 复制回复", AppType.CAPTION, AppType.W_MEDIUM, AppColors.PRIMARY, false);
-                tvCopy.setPadding(0, dp(AppSpacing.S4), dp(AppSpacing.S16), dp(AppSpacing.S4));
+                TextView tvCopy = DesignSystem.text(this, "复制", AppType.CAPTION, AppType.W_MEDIUM, AppColors.ON_SURFACE_VARIANT, false);
+                tvCopy.setPadding(0, dp(AppSpacing.S4), dp(AppSpacing.S12), dp(AppSpacing.S4));
                 tvCopy.setOnClickListener(v -> {
                     DesignSystem.copyToClipboard(this, "PocketRT Reply", answer);
-                    tvCopy.setText("✓ 已复制");
+                    tvCopy.setText("已复制");
                     tvCopy.setTextColor(AppColors.SUCCESS);
                     ui.postDelayed(() -> {
-                        tvCopy.setText("⧉ 复制回复");
-                        tvCopy.setTextColor(AppColors.PRIMARY);
+                        tvCopy.setText("复制");
+                        tvCopy.setTextColor(AppColors.ON_SURFACE_VARIANT);
                     }, 1400);
                 });
-
-                TextView tvShare = DesignSystem.text(this, "↗ 分享", AppType.CAPTION, AppType.W_MEDIUM, AppColors.PRIMARY, false);
-                tvShare.setPadding(0, dp(AppSpacing.S4), dp(AppSpacing.S8), dp(AppSpacing.S4));
-                tvShare.setOnClickListener(v -> {
-                    Intent sendIntent = new Intent(Intent.ACTION_SEND);
-                    sendIntent.setType("text/plain");
-                    sendIntent.putExtra(Intent.EXTRA_TEXT, answer);
-                    startActivity(Intent.createChooser(sendIntent, "分享回复"));
-                });
-
                 actRow.addView(tvCopy);
-                actRow.addView(tvShare);
-                tele.addView(actRow);
             }
-            wrap.addView(tele);
+            foot.addView(actRow);
+
+            if (msg.genTokens > 0) {
+                double memMb = msg.peakMemoryMb > 0 ? msg.peakMemoryMb : lastKnownDirtyMb;
+                if (!chatShowXRay) {
+                    TextView tvCompact = DesignSystem.text(this,
+                            String.format(Locale.US, "%.1f tok/s · 首字 %.0fms · 脏内存 %s",
+                                    msg.tokPerSec, msg.ttftMs, formatMemoryFootprint(memMb)),
+                            AppType.CAPTION, AppType.W_REGULAR, AppColors.ON_SURFACE_VARIANT, true);
+                    tvCompact.setPadding(0, dp(2), 0, 0);
+                    foot.addView(tvCompact);
+                } else {
+                    String prePart = msg.prefillTokPerSec > 0
+                            ? String.format(Locale.US, "Prefill %.1f tok/s · ", msg.prefillTokPerSec) : "";
+                    String totPart = msg.totalElapsedSec > 0
+                            ? String.format(Locale.US, " · 耗时 %.1fs", msg.totalElapsedSec) : "";
+                    String line1 = prePart + String.format(Locale.US, "Decode %.1f tok/s · 首字 %.0fms", msg.tokPerSec, msg.ttftMs) + totPart;
+                    String beSum = (msg.backendSummary != null && !msg.backendSummary.isEmpty())
+                            ? msg.backendSummary : activeExecutionSummary(false);
+                    int steps = msg.forwardSteps > 0 ? msg.forwardSteps : msg.genTokens;
+                    String line2 = beSum + " · 前向 " + steps + " 步"
+                            + (msg.jumpAheadTokens > 0 ? (" · 跳步 +" + msg.jumpAheadTokens + " tok") : "")
+                            + ((msg.specAccepted > 0 && msg.specDrafted > 0) ? (" · 投机 " + msg.specAccepted + "/" + msg.specDrafted) : "")
+                            + (msg.visionEncodeMs > 0.5 ? String.format(Locale.US, " · 视觉 %.0fms", msg.visionEncodeMs) : "")
+                            + " · 0 堆分配";
+                    int uCtx = msg.ctxUsed > 0 ? msg.ctxUsed : lastKnownCtxUsed;
+                    int mCtx = msg.ctxMax > 0 ? msg.ctxMax : lastKnownCtxMax;
+                    String line3 = "脏内存 " + formatMemoryFootprint(memMb)
+                            + (mCtx > 0 ? (" · 上下文 " + formatContextUsage(uCtx, mCtx)) : "");
+
+                    foot.addView(DesignSystem.text(this, line1, AppType.CAPTION, AppType.W_REGULAR, AppColors.ON_SURFACE_VARIANT, true));
+                    foot.addView(DesignSystem.text(this, line2, AppType.CAPTION, AppType.W_REGULAR, AppColors.ON_SURFACE_VARIANT, true));
+                    foot.addView(DesignSystem.text(this, line3, AppType.CAPTION, AppType.W_REGULAR, AppColors.ON_SURFACE_VARIANT, true));
+                }
+            }
+            wrap.addView(foot);
         }
         return wrap;
+    }
+
+    private void switchVariantAt(int index, int delta) {
+        if (busy.get() || index < 0 || index >= chatMessages.size()) return;
+        ChatMsg m = chatMessages.get(index);
+        int next = m.activeVariantIndex + delta;
+        if (next < 0 || next >= m.variants.size()) return;
+        m.activeVariantIndex = next;
+        m.text = m.variants.get(next);
+        kvOwnedByChatSessionId = null;
+        if (chatStore != null) {
+            persistChatSession(chatStore.getActiveId(), currentModelTitle(), chatCompactedSummary, chatCompactedMsgCount);
+        }
+        renderChatMessages();
+    }
+
+    private void applyEditedMessageAt(int index, String newText) {
+        if (busy.get() || newText == null || newText.isEmpty() || index < 0 || index >= chatMessages.size()) return;
+        ChatMsg m = chatMessages.get(index);
+        m.text = newText;
+        if (!m.variants.isEmpty() && m.activeVariantIndex < m.variants.size()) {
+            m.variants.set(m.activeVariantIndex, newText);
+        } else {
+            m.variants.clear();
+            m.variants.add(newText);
+            m.activeVariantIndex = 0;
+        }
+        kvOwnedByChatSessionId = null;
+        if (chatStore != null) {
+            persistChatSession(chatStore.getActiveId(), currentModelTitle(), chatCompactedSummary, chatCompactedMsgCount);
+        }
+        renderChatMessages();
     }
 
     private Button makeToggleChip(String title, boolean active) {
@@ -3190,7 +3600,7 @@ public final class MainActivity extends Activity {
     // =========================================================================
     private void selectTab(int idx) {
         activeTab = idx;
-        for (int i = 0; i < 3; ++i) {
+        for (int i = 0; i < 4; ++i) {
             boolean sel = (i == idx);
             tabPanels[i].setVisibility(sel ? View.VISIBLE : View.GONE);
             navIndicators[i].setBackgroundColor(sel ? AppColors.PRIMARY : AppColors.TRANSPARENT);
@@ -3417,46 +3827,109 @@ public final class MainActivity extends Activity {
         });
     }
 
+    private void rerollChatAt(int index) {
+        if (models.isEmpty() || index <= 0 || index != chatMessages.size() - 1) return;
+        if (!busy.compareAndSet(false, true)) return;
+        final ChatMsg assistantMsg = chatMessages.get(index);
+        final List<String> existingVariants = new ArrayList<>(
+                assistantMsg.variants.isEmpty() ? Collections.singletonList(assistantMsg.text) : assistantMsg.variants);
+        String lastUser = "继续";
+        for (int i = index - 1; i >= 0; --i) {
+            if (chatMessages.get(i).isUser) { lastUser = chatMessages.get(i).text; break; }
+        }
+        assistantMsg.text = "";
+        assistantMsg.thinkDurationSec = 0;
+        assistantMsg.streamStartNs = System.nanoTime();
+        assistantMsg.streaming = true;
+        if (voiceAssistant != null) voiceAssistant.resetStreaming(assistantMsg.id);
+        renderChatMessages();
+
+        final List<ChatMsg> priorSnapshot = new ArrayList<>(chatMessages.subList(0, index - 1));
+        executeChatInferenceWorker(
+                assistantMsg,
+                lastUser,
+                Collections.emptyList(),
+                priorSnapshot,
+                existingVariants,
+                Math.max(0.65f, chatTemperature),
+                true
+        );
+    }
+
     private void sendChatPrompt(String rawInput) {
         if (models.isEmpty()) {
-            tvStatus.setText("Import a local .gguf model first");
+            tvStatus.setText("请先导入本地 .gguf 模型");
             return;
         }
         String trimmed = rawInput == null ? "" : rawInput.trim();
-        if (trimmed.isEmpty() && chatPendingBitmap == null) return;
+        final List<Bitmap> pendingImgs = new ArrayList<>(chatPendingBitmaps);
+        if (pendingImgs.isEmpty() && chatPendingBitmap != null) pendingImgs.add(chatPendingBitmap);
+        if (trimmed.isEmpty() && pendingImgs.isEmpty()) return;
         if (!busy.compareAndSet(false, true)) return;
 
         final ModelEntry entry = models.get(selectedModelIdx);
-        final int be = selectedBackendCode();
-        final int kvQ = profKvQuant;
-        final Bitmap bmp = (entry.hasVision && chatPendingBitmap != null) ? chatPendingBitmap : null;
-        final Bitmap attachedThumb = chatPendingBitmap;
-        final String userText = trimmed.isEmpty() ? "Describe this image." : trimmed;
+        final TavernStore.CharacterCard rpCard = getActiveTavernCard();
+        final String userText;
+        if (!trimmed.isEmpty()) {
+            userText = trimmed;
+        } else if (pendingImgs.size() > 1) {
+            userText = "请详细对比这 " + pendingImgs.size() + " 张图片的异同与关键细节。";
+        } else if (chatSkillMode == TavernStore.SKILL_RECEIPT_CARD) {
+            userText = "提取这张单据的商户、类别、总金额与摘要。";
+        } else {
+            userText = "请详细描述这张图片的内容。";
+        }
         final int preSendCount = chatMessages.size();
-        final boolean reuseTurnHistory = preSendCount > 0 && bmp == null;
-        final boolean skipThink = chatSkipThink;
-        final int maxToks = chatMaxTokens;
-        final float temp = chatTemperature;
-        final float minP = chatMinP;
-        final float topP = chatTopP;
-        final float repPen = chatRepeatPenalty;
-        final String sysPrompt = chatSystemPrompt != null ? chatSystemPrompt.trim() : "";
-        final String targetSessionId = (chatStore != null) ? chatStore.getActiveId() : "";
-        final String initCompactedSum = chatCompactedSummary;
-        final int initCompactedCnt = chatCompactedMsgCount;
         final List<ChatMsg> historySnapshot = new ArrayList<>(chatMessages.subList(0, preSendCount));
 
         etPrompt.setText("");
-        chatPendingBitmap = null;
-        ivChatAttachThumb.setImageDrawable(null);
-        llChatAttachStrip.setVisibility(View.GONE);
-        styleToggleChip(btnChatAttach, false);
+        clearPendingChatImages();
 
-        ChatMsg userMsg = new ChatMsg(true, userText, "You", attachedThumb, false);
-        final ChatMsg assistantMsg = new ChatMsg(false, "", formattedSpeakerTitle(entry), null, true);
+        String uName = rpCard != null ? tavernStore.getUserName() : "You";
+        String aName = rpCard != null ? rpCard.name : formattedSpeakerTitle(entry);
+        ChatMsg userMsg = new ChatMsg(true, userText, uName, pendingImgs.isEmpty() ? null : pendingImgs.get(0), false);
+        userMsg.attachedImages.addAll(pendingImgs);
+        final ChatMsg assistantMsg = new ChatMsg(false, "", aName, null, true);
+        if (voiceAssistant != null) voiceAssistant.resetStreaming(assistantMsg.id);
         chatMessages.add(userMsg);
         chatMessages.add(assistantMsg);
         renderChatMessages();
+
+        executeChatInferenceWorker(
+                assistantMsg,
+                userText,
+                pendingImgs,
+                historySnapshot,
+                Collections.emptyList(),
+                chatTemperature,
+                false
+        );
+    }
+
+    private void executeChatInferenceWorker(
+            final ChatMsg assistantMsg,
+            final String userText,
+            final List<Bitmap> attachedImgs,
+            final List<ChatMsg> historySnapshot,
+            final List<String> existingVariants,
+            final float effectiveTemp,
+            final boolean forceNoLcp
+    ) {
+        final ModelEntry entry = models.get(selectedModelIdx);
+        final int be = selectedBackendCode();
+        final int kvQ = profKvQuant;
+        final List<Bitmap> visionImgs = entry.hasVision ? attachedImgs : Collections.emptyList();
+        final TavernStore.CharacterCard rpCard = getActiveTavernCard();
+        final int activeMode = (rpCard != null) ? TavernStore.SKILL_FREE_CHAT : chatSkillMode;
+        final boolean skipThink = (activeMode == TavernStore.SKILL_DEEP_THINK) ? false : chatSkipThink;
+        final int maxToks = chatMaxTokens;
+        final float minP = chatMinP;
+        final float topP = chatTopP;
+        final float repPen = chatRepeatPenalty;
+        final String userSysPrompt = chatSystemPrompt != null ? chatSystemPrompt.trim() : "";
+        final String targetSessionId = (chatStore != null) ? chatStore.getActiveId() : "";
+        final String initCompactedSum = chatCompactedSummary;
+        final int initCompactedCnt = chatCompactedMsgCount;
 
         setButtonsRunning(true);
         btnSend.setVisibility(View.GONE);
@@ -3465,37 +3938,96 @@ public final class MainActivity extends Activity {
         worker.execute(() -> {
             final long tStart = System.nanoTime();
             final double[] ttftHolder = {0.0};
+            final double[] thinkSecHolder = {0.0};
             final StringBuilder liveAcc = new StringBuilder();
             final long[] lastUiPush = {0L};
             try {
                 if (!ensureEngineLoadedLocked(entry, be, kvQ)) {
                     ui.post(() -> {
-                        assistantMsg.text = "Failed to load " + entry.label;
+                        assistantMsg.text = "加载模型失败：" + entry.label;
                         assistantMsg.streaming = false;
                         renderChatMessages();
                     });
                     return;
                 }
+
+                // Mode A: Doubao-style Offline Function Calling Card
+                if (activeMode == TavernStore.SKILL_QUICK_COMMAND && visionImgs.isEmpty()) {
+                    PocketNative.nativeClearCancelSession(sessionHandle);
+                    PocketNative.nativeResetSession(sessionHandle, false);
+                    double[] m = new double[14];
+                    String toolOut = PocketNative.nativeRouteToolCall(
+                            engineHandle, sessionHandle, userText, TavernStore.OFFLINE_TOOLS_JSON, m);
+                    long[] ms = PocketNative.nativeGetMemoryStats(engineHandle);
+                    final double dirtyMb = ms[1] / 1048576.0;
+                    final String finalJson = (toolOut != null && !toolOut.trim().isEmpty())
+                            ? toolOut.trim() : "{\"error\":\"未匹配到离线工具\"}";
+                    final double totalSec = Math.max(0.05, (System.nanoTime() - tStart) / 1e9);
+                    ui.post(() -> finalizeChatTurnUi(
+                            assistantMsg, targetSessionId, entry, finalJson, existingVariants,
+                            "tool", Collections.emptyList(), m, dirtyMb, m[2], 0.0, totalSec, false));
+                    return;
+                }
+
+                // Mode B: Doubao-style In-Chat Jump-Ahead Receipt JSON Card
+                if (activeMode == TavernStore.SKILL_RECEIPT_CARD) {
+                    PocketNative.nativeClearCancelSession(sessionHandle);
+                    PocketNative.nativeResetSession(sessionHandle, false);
+                    double[] m = new double[14];
+                    Bitmap firstBmp = visionImgs.isEmpty() ? null
+                            : (visionImgs.get(0).getConfig() == Bitmap.Config.ARGB_8888
+                            ? visionImgs.get(0) : visionImgs.get(0).copy(Bitmap.Config.ARGB_8888, false));
+                    String jOut = PocketNative.nativeExtractJsonBitmap(
+                            engineHandle, sessionHandle, firstBmp,
+                            "Extract receipt JSON from: " + userText,
+                            TavernStore.RECEIPT_JSON_SCHEMA, m);
+                    long[] ms = PocketNative.nativeGetMemoryStats(engineHandle);
+                    final double dirtyMb = ms[1] / 1048576.0;
+                    final String finalJson = (jOut != null && !jOut.trim().isEmpty())
+                            ? jOut.trim() : "{\"merchant\":\"解析失败\",\"category\":\"其他\",\"total\":0,\"currency\":\"CNY\",\"summary\":\"请重试\"}";
+                    final double totalSec = Math.max(0.05, (System.nanoTime() - tStart) / 1e9);
+                    ui.post(() -> finalizeChatTurnUi(
+                            assistantMsg, targetSessionId, entry, finalJson, existingVariants,
+                            "receipt", Collections.emptyList(), m, dirtyMb, m[2], 0.0, totalSec, firstBmp != null));
+                    return;
+                }
+
+                // Mode C: Regular / DeepThink / Multi-Image / SillyTavern Roleplay Chat
                 final boolean kvMatchesSession = targetSessionId.equals(kvOwnedByChatSessionId);
                 String activeCompactedSum = initCompactedSum;
                 int activeCompactedCnt = initCompactedCnt;
                 int curKv = PocketNative.nativeCurrentContextTokens(sessionHandle);
                 int maxKv = PocketNative.nativeMaxContextTokens(sessionHandle);
-                // Auto-compact instead of wiping conversation memory when approaching context ceiling!
-                if (kvMatchesSession && bmp == null && curKv > 48 && maxKv > 0 && curKv + 192 >= maxKv) {
-                    ui.post(() -> tvStatus.setText("Auto-compacting KV context..."));
+                if (kvMatchesSession && visionImgs.isEmpty() && curKv > 48 && maxKv > 0 && curKv + 192 >= maxKv) {
+                    ui.post(() -> tvStatus.setText("正在自动压缩历史 KV 上下文..."));
                     double[] cm = new double[14];
                     String autoSum = PocketNative.nativeCompactContext(sessionHandle, null, 128, cm);
                     if (autoSum != null && !autoSum.trim().isEmpty()) {
                         activeCompactedSum = autoSum.trim();
-                        activeCompactedCnt = preSendCount;
+                        activeCompactedCnt = historySnapshot.size();
                     }
                     curKv = PocketNative.nativeCurrentContextTokens(sessionHandle);
                 }
                 final String finalCompactedSum = activeCompactedSum;
                 final int finalCompactedCnt = activeCompactedCnt;
 
-                boolean allowLcpReuse = kvMatchesSession && reuseTurnHistory && curKv > 0 && (maxKv <= 0 || curKv + 192 < maxKv);
+                final List<String> matchedLore = new ArrayList<>();
+                final String sysPrompt;
+                if (rpCard != null && tavernStore != null) {
+                    List<String> recent = new ArrayList<>();
+                    int rs = Math.max(0, historySnapshot.size() - 3);
+                    for (int i = rs; i < historySnapshot.size(); ++i) recent.add(historySnapshot.get(i).text);
+                    recent.add(userText);
+                    TavernStore.LoreMatchResult lr = tavernStore.evaluateLorebook(rpCard, recent);
+                    matchedLore.addAll(lr.matchedTitles);
+                    sysPrompt = tavernStore.buildRoleplaySystemPrompt(rpCard, lr.injectedBlock);
+                } else {
+                    sysPrompt = userSysPrompt;
+                }
+
+                boolean allowLcpReuse = !forceNoLcp && kvMatchesSession && !historySnapshot.isEmpty()
+                        && visionImgs.isEmpty() && curKv > 0 && (maxKv <= 0 || curKv + 192 < maxKv)
+                        && matchedLore.isEmpty();
                 if (!allowLcpReuse) {
                     PocketNative.nativeResetSession(sessionHandle, false);
                 }
@@ -3507,7 +4039,7 @@ public final class MainActivity extends Activity {
                     histRoles.add("system");
                     histContents.add(sysPrompt);
                 }
-                if (bmp == null) {
+                if (visionImgs.isEmpty()) {
                     int startIdx = 0;
                     if (!finalCompactedSum.isEmpty() && finalCompactedCnt <= historySnapshot.size()) {
                         histRoles.add("user");
@@ -3531,93 +4063,88 @@ public final class MainActivity extends Activity {
                         }
                     }
                 }
+
+                String finalUserTurn = userText;
+                if (rpCard != null && rpCard.authorNote != null && !rpCard.authorNote.trim().isEmpty()) {
+                    String expNote = TavernStore.expandMacros(rpCard.authorNote.trim(), rpCard.name, tavernStore.getUserName());
+                    finalUserTurn += "\n[剧情与演绎指引：" + expNote + "]";
+                }
+                if (!visionImgs.isEmpty()) {
+                    StringBuilder markers = new StringBuilder();
+                    for (int i = 0; i < visionImgs.size(); ++i) markers.append("<image>\n");
+                    finalUserTurn = markers + finalUserTurn;
+                }
                 histRoles.add("user");
-                histContents.add(bmp != null ? ("<image>\n" + userText) : userText);
-                final String[] rolesArr = histRoles.toArray(new String[0]);
-                final String[] contentsArr = histContents.toArray(new String[0]);
+                histContents.add(finalUserTurn);
 
                 PocketNative.nativeClearCancelSession(sessionHandle);
                 double[] m = new double[14];
                 String formatted = PocketNative.nativeFormatChatPrompt(
-                        engineHandle, 0, rolesArr, contentsArr, true, !skipThink);
-                if (formatted == null || formatted.isEmpty()) {
-                    formatted = userText;
-                }
+                        engineHandle, 0,
+                        histRoles.toArray(new String[0]),
+                        histContents.toArray(new String[0]),
+                        true, !skipThink);
+                if (formatted == null || formatted.isEmpty()) formatted = finalUserTurn;
 
+                final boolean stripActions = (rpCard != null);
                 PocketNative.TokenCallback streamCb = piece -> {
                     long now = System.nanoTime();
                     if (ttftHolder[0] == 0.0) ttftHolder[0] = (now - tStart) / 1e6;
                     liveAcc.append(piece);
-                    if (now - lastUiPush[0] >= 80_000_000L) { // smooth streaming UI updates
+                    if (thinkSecHolder[0] == 0.0 && liveAcc.indexOf("</think>") >= 0) {
+                        thinkSecHolder[0] = Math.max(0.1, (now - tStart) / 1e9);
+                    }
+                    if (now - lastUiPush[0] >= 80_000_000L) {
                         lastUiPush[0] = now;
                         final String snap = liveAcc.toString();
+                        final double thSec = thinkSecHolder[0];
                         ui.post(() -> {
                             assistantMsg.text = snap;
+                            assistantMsg.thinkDurationSec = thSec;
+                            if (voiceAssistant != null) {
+                                voiceAssistant.feedStreamingText(snap, assistantMsg.id, stripActions, false);
+                            }
                             renderChatMessages();
                         });
                     }
                     return true;
                 };
 
-                Bitmap[] bmpArr = (bmp != null)
-                        ? new Bitmap[]{bmp.getConfig() == Bitmap.Config.ARGB_8888 ? bmp : bmp.copy(Bitmap.Config.ARGB_8888, false)}
-                        : null;
+                Bitmap[] bmpArr = null;
+                if (!visionImgs.isEmpty()) {
+                    bmpArr = new Bitmap[visionImgs.size()];
+                    for (int i = 0; i < visionImgs.size(); ++i) {
+                        Bitmap b = visionImgs.get(i);
+                        bmpArr[i] = (b.getConfig() == Bitmap.Config.ARGB_8888) ? b : b.copy(Bitmap.Config.ARGB_8888, false);
+                    }
+                }
                 String reply = PocketNative.nativeGenerateBitmapsEx(
                         engineHandle, sessionHandle, bmpArr, formatted, maxToks,
-                        temp, 40, topP, minP, repPen, 64,
+                        effectiveTemp, 40, topP, minP, repPen, 64,
                         false, streamCb, m);
                 long[] ms = PocketNative.nativeGetMemoryStats(engineHandle);
-                double dirtyMb = ms[1] / 1048576.0;
+                final double dirtyMb = ms[1] / 1048576.0;
                 int ctxUsed = PocketNative.nativeCurrentContextTokens(sessionHandle);
-                int ctxMax = PocketNative.nativeMaxContextTokens(sessionHandle);
                 if (chatStore != null && ctxUsed > 0 && !targetSessionId.isEmpty()) {
                     java.io.File snap = chatStore.snapshotFile(targetSessionId);
                     PocketNative.nativeSaveKvSnapshot(sessionHandle, snap.getAbsolutePath());
                 }
 
-                String finalOut = (reply != null && !reply.trim().isEmpty())
+                final String finalOut = (reply != null && !reply.trim().isEmpty())
                         ? reply.trim()
                         : (liveAcc.length() > 0 ? liveAcc.toString().trim() : "(empty)");
-                double ttft = ttftHolder[0] > 0 ? ttftHolder[0] : m[2];
-                double prefillMs = m[2];
-                double decodeMs = m[3];
-                double visMs = m[0] + m[1];
-                double promptToks = m[13];
-                final double prefillTps = (prefillMs > 0.0 && promptToks > 0.0)
-                        ? (promptToks / (prefillMs / 1000.0)) : 0.0;
-                double measuredSec = (visMs + prefillMs + decodeMs) / 1000.0;
+                final double ttft = ttftHolder[0] > 0 ? ttftHolder[0] : m[2];
+                double measuredSec = (m[0] + m[1] + m[2] + m[3]) / 1000.0;
                 double wallSec = Math.max(0.05, (System.nanoTime() - tStart) / 1e9);
                 final double totalSec = measuredSec > 0.01 ? measuredSec : wallSec;
-                final String execSum = activeExecutionSummary(bmp != null);
-                final int fwdSteps = (int) m[8];
-                final int spDraft = (int) m[11];
-                final int spAcc = (int) m[12];
-                lastKnownDirtyMb = dirtyMb;
-                ui.post(() -> {
-                    assistantMsg.text = finalOut;
-                    assistantMsg.tokPerSec = m[6];
-                    assistantMsg.prefillTokPerSec = prefillTps;
-                    assistantMsg.totalElapsedSec = totalSec;
-                    assistantMsg.backendSummary = execSum;
-                    assistantMsg.forwardSteps = fwdSteps;
-                    assistantMsg.specDrafted = spDraft;
-                    assistantMsg.specAccepted = spAcc;
-                    assistantMsg.visionEncodeMs = visMs;
-                    assistantMsg.peakMemoryMb = dirtyMb;
-                    assistantMsg.ctxUsed = ctxUsed;
-                    assistantMsg.ctxMax = ctxMax;
-                    assistantMsg.genTokens = (int) m[4];
-                    assistantMsg.ttftMs = ttft;
-                    assistantMsg.streaming = false;
-                    tvMemTag.setText(String.format(Locale.US, "%.1f MB", dirtyMb));
-                    updateChatKvTag(ctxUsed, ctxMax);
-                    if (chatStore != null && targetSessionId.equals(chatStore.getActiveId())) {
-                        chatCompactedSummary = finalCompactedSum;
-                        chatCompactedMsgCount = finalCompactedCnt;
-                        persistChatSession(targetSessionId, entry.label, finalCompactedSum, finalCompactedCnt);
-                    }
-                    renderChatMessages();
-                });
+                final double finalThinkSec = (thinkSecHolder[0] > 0)
+                        ? thinkSecHolder[0]
+                        : (finalOut.contains("<think>") ? Math.max(0.2, totalSec * 0.45) : 0.0);
+                chatCompactedSummary = finalCompactedSum;
+                chatCompactedMsgCount = finalCompactedCnt;
+                ui.post(() -> finalizeChatTurnUi(
+                        assistantMsg, targetSessionId, entry, finalOut, existingVariants,
+                        "", matchedLore, m, dirtyMb, ttft, finalThinkSec, totalSec, !visionImgs.isEmpty()));
             } finally {
                 busy.set(false);
                 ui.post(() -> {
@@ -3629,6 +4156,64 @@ public final class MainActivity extends Activity {
                 });
             }
         });
+    }
+
+    private void finalizeChatTurnUi(
+            ChatMsg assistantMsg,
+            String targetSessionId,
+            ModelEntry entry,
+            String finalOut,
+            List<String> existingVariants,
+            String skillKind,
+            List<String> matchedLore,
+            double[] m,
+            double dirtyMb,
+            double ttft,
+            double thinkSec,
+            double totalSec,
+            boolean usedVision
+    ) {
+        double prefillMs = m[2];
+        double promptToks = m[13];
+        double prefillTps = (prefillMs > 0.0 && promptToks > 0.0) ? (promptToks / (prefillMs / 1000.0)) : 0.0;
+        int ctxUsed = (sessionHandle != 0L) ? PocketNative.nativeCurrentContextTokens(sessionHandle) : 0;
+        int ctxMax = (sessionHandle != 0L) ? PocketNative.nativeMaxContextTokens(sessionHandle) : 0;
+
+        assistantMsg.text = finalOut;
+        assistantMsg.variants.clear();
+        assistantMsg.variants.addAll(existingVariants);
+        assistantMsg.variants.add(finalOut);
+        assistantMsg.activeVariantIndex = assistantMsg.variants.size() - 1;
+        assistantMsg.skillCardKind = skillKind;
+        assistantMsg.matchedLoreTitles.clear();
+        assistantMsg.matchedLoreTitles.addAll(matchedLore);
+        assistantMsg.tokPerSec = m[6];
+        assistantMsg.prefillTokPerSec = prefillTps;
+        assistantMsg.totalElapsedSec = totalSec;
+        assistantMsg.backendSummary = activeExecutionSummary(usedVision);
+        assistantMsg.forwardSteps = (int) m[8];
+        assistantMsg.jumpAheadTokens = (int) m[7];
+        assistantMsg.specDrafted = (int) m[11];
+        assistantMsg.specAccepted = (int) m[12];
+        assistantMsg.visionEncodeMs = m[0] + m[1];
+        assistantMsg.peakMemoryMb = dirtyMb;
+        assistantMsg.ctxUsed = ctxUsed;
+        assistantMsg.ctxMax = ctxMax;
+        assistantMsg.genTokens = Math.max(1, (int) m[4]);
+        assistantMsg.ttftMs = ttft;
+        assistantMsg.thinkDurationSec = thinkSec;
+        assistantMsg.streaming = false;
+        lastKnownDirtyMb = dirtyMb;
+
+        if (skillKind.isEmpty() && voiceAssistant != null) {
+            voiceAssistant.feedStreamingText(finalOut, assistantMsg.id, getActiveTavernCard() != null, true);
+        }
+        tvMemTag.setText(String.format(Locale.US, "%.1f MB", dirtyMb));
+        updateChatKvTag(ctxUsed, ctxMax);
+        if (chatStore != null && targetSessionId.equals(chatStore.getActiveId())) {
+            persistChatSession(targetSessionId, entry.label, chatCompactedSummary, chatCompactedMsgCount);
+        }
+        renderChatMessages();
     }
 
     private void runExtractAsync() {
@@ -3924,9 +4509,61 @@ public final class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if (resultCode != RESULT_OK || data == null || data.getData() == null) return;
+        if (resultCode != RESULT_OK || data == null) return;
+        if (requestCode == REQ_VOICE_INPUT) {
+            ArrayList<String> matches = data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS);
+            if (matches != null && !matches.isEmpty() && etPrompt != null) {
+                etPrompt.setText(matches.get(0));
+                etPrompt.setSelection(etPrompt.getText().length());
+            }
+            return;
+        }
+        if (requestCode == REQ_PICK_CHAT_IMAGE) {
+            ClipData clip = data.getClipData();
+            if (clip != null && clip.getItemCount() > 0) {
+                for (int i = 0; i < clip.getItemCount() && chatPendingBitmaps.size() < 3; ++i) {
+                    Uri u = clip.getItemAt(i).getUri();
+                    if (u != null) {
+                        Bitmap b = decodeSampledUriBitmap(u, 4096);
+                        if (b != null) chatPendingBitmaps.add(b);
+                    }
+                }
+            } else if (data.getData() != null && chatPendingBitmaps.size() < 3) {
+                Bitmap b = decodeSampledUriBitmap(data.getData(), 4096);
+                if (b != null) chatPendingBitmaps.add(b);
+            }
+            if (!chatPendingBitmaps.isEmpty()) {
+                chatPendingBitmap = chatPendingBitmaps.get(0);
+                ivChatAttachThumb.setImageBitmap(chatPendingBitmap);
+                View lbl = llChatAttachStrip.findViewWithTag("att_label");
+                if (lbl instanceof TextView) {
+                    ((TextView) lbl).setText("已附 " + chatPendingBitmaps.size() + "/3 张图（支持多图对比问答）");
+                }
+                llChatAttachStrip.setVisibility(View.VISIBLE);
+                btnChatAttach.setText("图(" + chatPendingBitmaps.size() + "/3)");
+                styleToggleChip(btnChatAttach, true);
+            }
+            return;
+        }
+        if (data.getData() == null) return;
         Uri uri = data.getData();
-        if (requestCode == REQ_PICK_IMAGE) {
+        if (requestCode == REQ_PICK_TAVERN_CARD) {
+            try (InputStream is = getContentResolver().openInputStream(uri)) {
+                if (is != null && tavernStore != null) {
+                    ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                    byte[] buf = new byte[16384];
+                    int r;
+                    while ((r = is.read(buf)) > 0) bos.write(buf, 0, r);
+                    TavernStore.CharacterCard imported = tavernStore.importCardBytes(bos.toByteArray());
+                    refreshTavernTab();
+                    if (imported != null) {
+                        tvStatus.setText(tavernStore.getLastImportStatus());
+                    }
+                }
+            } catch (Throwable t) {
+                tvStatus.setText("导入角色卡失败: " + t.getMessage());
+            }
+        } else if (requestCode == REQ_PICK_IMAGE) {
             Bitmap bmp = decodeSampledUriBitmap(uri, 4096);
             if (bmp != null) {
                 selectedPdfPages.clear();
@@ -3941,14 +4578,6 @@ public final class MainActivity extends Activity {
             }
         } else if (requestCode == REQ_PICK_PDF) {
             rasterizePdfFromUriAsync(uri);
-        } else if (requestCode == REQ_PICK_CHAT_IMAGE) {
-            Bitmap bmp = decodeSampledUriBitmap(uri, 4096);
-            if (bmp != null) {
-                chatPendingBitmap = bmp;
-                ivChatAttachThumb.setImageBitmap(bmp);
-                llChatAttachStrip.setVisibility(View.VISIBLE);
-                styleToggleChip(btnChatAttach, true);
-            }
         } else if (requestCode == REQ_PICK_GGUF) {
             importGgufFromUriAsync(uri);
         }

@@ -95,6 +95,9 @@ javac -source 11 -target 11 -cp "$PLATFORM_JAR" -d "$OUT_DIR/classes" \
   "$APP_DIR/src/org/pocketrt/PocketNative.java" \
   "$APP_DIR/src/org/pocketrt/showcase/DesignSystem.java" \
   "$APP_DIR/src/org/pocketrt/showcase/ChatStore.java" \
+  "$APP_DIR/src/org/pocketrt/showcase/TavernStore.java" \
+  "$APP_DIR/src/org/pocketrt/showcase/VoiceAssistant.java" \
+  "$APP_DIR/src/org/pocketrt/showcase/TavernPanelBuilder.java" \
   "$APP_DIR/src/org/pocketrt/showcase/LocalApiServer.java" \
   "$APP_DIR/src/org/pocketrt/showcase/MainActivity.java" \
   "$OUT_DIR/gen/org/pocketrt/showcase/R.java"

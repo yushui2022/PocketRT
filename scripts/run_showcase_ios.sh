@@ -43,7 +43,10 @@ xcrun swiftc -target arm64-apple-ios16.4 -sdk "${IOS_SDK}" -O \
     "${ROOT_DIR}/apps/ios-showcase/DesignSystem.swift" \
     "${ROOT_DIR}/apps/ios-showcase/ModelCatalog.swift" \
     "${ROOT_DIR}/apps/ios-showcase/ChatStore.swift" \
+    "${ROOT_DIR}/apps/ios-showcase/TavernStore.swift" \
+    "${ROOT_DIR}/apps/ios-showcase/VoiceAssistant.swift" \
     "${ROOT_DIR}/apps/ios-showcase/LocalApiServer.swift" \
+    "${ROOT_DIR}/apps/ios-showcase/TavernView.swift" \
     "${ROOT_DIR}/apps/ios-showcase/ChatView.swift" \
     "${ROOT_DIR}/apps/ios-showcase/CameraHUDView.swift" \
     "${ROOT_DIR}/apps/ios-showcase/ReceiptExtractorView.swift" \
@@ -53,7 +56,7 @@ xcrun swiftc -target arm64-apple-ios16.4 -sdk "${IOS_SDK}" -O \
     "${OUT_ROOT}/ios-arm64/libpocketrt.a" \
     -lc++ -lz -Xlinker -dead_strip \
     -framework SwiftUI -framework UIKit -framework Foundation -framework Combine \
-    -framework AVFoundation -framework PhotosUI -framework UniformTypeIdentifiers -framework Network \
+    -framework AVFoundation -framework Speech -framework PhotosUI -framework UniformTypeIdentifiers -framework Network \
     -framework CoreGraphics -framework CoreVideo -framework Metal -framework CoreML -framework Accelerate \
     -o "${APP_DIR}/PocketRTShowcase"
 
@@ -126,6 +129,10 @@ cat > "${APP_DIR}/Info.plist" <<EOF
     <string>PocketRT runs offline on-device vision inference directly on live camera frames with zero network access.</string>
     <key>NSPhotoLibraryUsageDescription</key>
     <string>Select receipts or documents to extract structured JSON completely offline.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>PocketRT uses on-device speech recognition for offline voice input with zero cloud upload.</string>
+    <key>NSSpeechRecognitionUsageDescription</key>
+    <string>Transcribe spoken messages locally on-device for hands-free offline chat and roleplay.</string>
 </dict>
 </plist>
 EOF

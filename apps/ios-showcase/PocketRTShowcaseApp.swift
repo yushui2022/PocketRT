@@ -5,10 +5,13 @@ import UniformTypeIdentifiers
 struct PocketRTShowcaseApp: App {
     @StateObject private var engine = EngineManager()
     @StateObject private var chatStore = ChatStore()
+    @StateObject private var tavernStore = TavernStore()
+    @StateObject private var voiceAssistant = VoiceAssistant()
     @StateObject private var apiServer = LocalApiServer()
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @State private var showModelsSheet = false
+    @State private var selectedTab: Int = 0
 
     var body: some Scene {
         WindowGroup {
@@ -61,15 +64,22 @@ struct PocketRTShowcaseApp: App {
 
                 AppDivider()
 
-                TabView {
-                    ChatView()
-                        .tabItem { Label("Chat", systemImage: "bubble.left.and.bubble.right") }
+                TabView(selection: $selectedTab) {
+                    ChatView(selectedAppTab: $selectedTab)
+                        .tabItem { Label("对话", systemImage: "bubble.left.and.bubble.right") }
+                        .tag(0)
+                    TavernView(selectedAppTab: $selectedTab)
+                        .tabItem { Label("酒馆", systemImage: "theatermasks") }
+                        .tag(1)
                     RooflineBenchView()
-                        .tabItem { Label("Performance", systemImage: "gauge.medium") }
+                        .tabItem { Label("性能", systemImage: "gauge.medium") }
+                        .tag(2)
                     ReceiptExtractorView()
-                        .tabItem { Label("Extract", systemImage: "doc.text") }
+                        .tabItem { Label("提取", systemImage: "doc.text") }
+                        .tag(3)
                     CameraHUDView()
-                        .tabItem { Label("Camera", systemImage: "camera") }
+                        .tabItem { Label("视觉", systemImage: "camera") }
+                        .tag(4)
                 }
                 .tint(AppColors.primary)
             }
@@ -77,6 +87,8 @@ struct PocketRTShowcaseApp: App {
             .preferredColorScheme(.light)
             .environmentObject(engine)
             .environmentObject(chatStore)
+            .environmentObject(tavernStore)
+            .environmentObject(voiceAssistant)
             .environmentObject(apiServer)
             .onAppear {
                 apiServer.attach(engine: engine)

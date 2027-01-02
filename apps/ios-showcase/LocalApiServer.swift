@@ -18,7 +18,7 @@ final class LocalApiServer: ObservableObject {
     private var listener: NWListener?
     private let queue = DispatchQueue(label: "org.pocketrt.localapi", qos: .userInitiated)
     private let activeConnLock = NSLock()
-    private var activeConnections: Int = 0
+    nonisolated(unsafe) private var activeConnections: Int = 0
     private weak var engine: EngineManager?
 
     func attach(engine: EngineManager) {
