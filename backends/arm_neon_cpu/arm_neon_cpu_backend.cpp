@@ -3924,6 +3924,8 @@ public:
             if (scores && q_rot) {
                 for (uint32_t m = 0; m < batch_m; ++m) {
                     const uint32_t causal_len = start_pos + m + 1;
+                    const uint32_t kv_start = (attn_sliding_window_ > 0 && causal_len > attn_sliding_window_)
+                        ? (causal_len - attn_sliding_window_) : 0u;
                     for (uint32_t h = 0; h < n_heads; ++h) {
                         const uint32_t kvh = h / group_ratio;
                         const float* qh = q + (static_cast<size_t>(m) * n_heads + h) * head_dim;
@@ -3933,13 +3935,13 @@ public:
                         float max_s = -1e30f;
                         if (use_dotprod_ && q_q8_t3 && q_d_t3) {
                             quantize_row_q8_0_neon(q_rot, q_q8_t3, q_d_t3, head_dim);
-                            for (uint32_t t = 0; t < causal_len; ++t) {
+                            for (uint32_t t = kv_start; t < causal_len; ++t) {
                                 const float dot = dot_turbo3_q8_0_1r_dp(kv_cache.k_blocks_turbo3(layer_idx, t, kvh), q_q8_t3, q_d_t3, nb);
                                 scores[t] = dot * scale;
                                 if (scores[t] > max_s) max_s = scores[t];
                             }
                         } else {
-                            for (uint32_t t = 0; t < causal_len; ++t) {
+                            for (uint32_t t = kv_start; t < causal_len; ++t) {
                                 const float dot = dot_fp32_turbo3(q_rot, kv_cache.k_blocks_turbo3(layer_idx, t, kvh), nb);
                                 scores[t] = dot * scale;
                                 if (scores[t] > max_s) max_s = scores[t];
@@ -3947,7 +3949,7 @@ public:
                         }
 
                         float sum = 0.0f;
-                        for (uint32_t t = 0; t < causal_len; ++t) {
+                        for (uint32_t t = kv_start; t < causal_len; ++t) {
                             scores[t] = std::exp(scores[t] - max_s);
                             sum += scores[t];
                         }
@@ -3955,7 +3957,7 @@ public:
 
                         float* out_h = attn_out + (static_cast<size_t>(m) * n_heads + h) * head_dim;
                         std::memset(out_h, 0, head_dim * sizeof(float));
-                        for (uint32_t t = 0; t < causal_len; ++t) {
+                        for (uint32_t t = kv_start; t < causal_len; ++t) {
                             const float w = scores[t] * inv_sum;
                             const BlockTurbo3* vb = kv_cache.v_blocks_turbo3(layer_idx, t, kvh);
                             for (uint32_t b = 0; b < nb; ++b) {
@@ -3996,6 +3998,8 @@ public:
             const int8x16_t off_m8 = vdupq_n_s8(-8);
             for (uint32_t m = 0; m < batch_m; ++m) {
                 const uint32_t causal_len = start_pos + m + 1;
+                const uint32_t kv_start = (attn_sliding_window_ > 0 && causal_len > attn_sliding_window_)
+                    ? (causal_len - attn_sliding_window_) : 0u;
                 for (uint32_t h = 0; h < n_heads; ++h) {
                     const uint32_t kvh = h / group_ratio;
                     const float* qh = q + (static_cast<size_t>(m) * n_heads + h) * head_dim;
@@ -4003,7 +4007,7 @@ public:
 
                     float max_s = -1e30f;
                     if (is_q4) {
-                        for (uint32_t t = 0; t < causal_len; ++t) {
+                        for (uint32_t t = kv_start; t < causal_len; ++t) {
                             const float dot = use_dotprod_
                                 ? dot_q4_0_q8_0_1r_dp(kv_cache.k_blocks_q4(layer_idx, t, kvh), q_q8, q_d, nb)
                                 : dot_q4_0_q8_0_neon(kv_cache.k_blocks_q4(layer_idx, t, kvh), q_q8, q_d, nb);
@@ -4011,7 +4015,7 @@ public:
                             if (scores[t] > max_s) max_s = scores[t];
                         }
                     } else {
-                        for (uint32_t t = 0; t < causal_len; ++t) {
+                        for (uint32_t t = kv_start; t < causal_len; ++t) {
                             const float dot = use_dotprod_
                                 ? dot_q8_0_q8_0_1r_dp(kv_cache.k_blocks(layer_idx, t, kvh), q_q8, q_d, nb)
                                 : dot_q8_0_q8_0_neon(kv_cache.k_blocks(layer_idx, t, kvh), q_q8, q_d, nb);
@@ -4021,7 +4025,7 @@ public:
                     }
 
                     float sum = 0.0f;
-                    for (uint32_t t = 0; t < causal_len; ++t) {
+                    for (uint32_t t = kv_start; t < causal_len; ++t) {
                         scores[t] = std::exp(scores[t] - max_s);
                         sum += scores[t];
                     }
@@ -4030,7 +4034,7 @@ public:
                     float* out_h = attn_out + (static_cast<size_t>(m) * n_heads + h) * head_dim;
                     std::memset(out_h, 0, head_dim * sizeof(float));
                     if (is_k8v3) {
-                        for (uint32_t t = 0; t < causal_len; ++t) {
+                        for (uint32_t t = kv_start; t < causal_len; ++t) {
                             const float w = scores[t] * inv_sum;
                             const BlockTurbo3* vb = kv_cache.v_blocks_turbo3(layer_idx, t, kvh);
                             for (uint32_t b = 0; b < nb; ++b) {
@@ -4056,7 +4060,7 @@ public:
                         }
                         turbo3_rht_inverse_inplace(out_h, head_dim);
                     } else if (is_q4) {
-                        for (uint32_t t = 0; t < causal_len; ++t) {
+                        for (uint32_t t = kv_start; t < causal_len; ++t) {
                             const float32x4_t vw = vdupq_n_f32(scores[t] * inv_sum);
                             const BlockQ4_0* vb = kv_cache.v_blocks_q4(layer_idx, t, kvh);
                             for (uint32_t b = 0; b < nb; ++b) {
@@ -4080,7 +4084,7 @@ public:
                             }
                         }
                     } else {
-                        for (uint32_t t = 0; t < causal_len; ++t) {
+                        for (uint32_t t = kv_start; t < causal_len; ++t) {
                             const float w = scores[t] * inv_sum;
                             const float32x4_t vw = vdupq_n_f32(w);
                             const BlockQ8_0* vb = kv_cache.v_blocks(layer_idx, t, kvh);

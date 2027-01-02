@@ -404,6 +404,8 @@ public:
 
         for (uint32_t m = 0; m < batch_m; ++m) {
             const uint32_t causal_len = start_pos + m + 1;
+            const uint32_t kv_start = (attn_sliding_window_ > 0 && causal_len > attn_sliding_window_)
+                ? (causal_len - attn_sliding_window_) : 0u;
             for (uint32_t h = 0; h < n_heads; ++h) {
                 const uint32_t kvh = h / group_ratio;
                 const float* qh = q + (static_cast<size_t>(m) * n_heads + h) * head_dim;
@@ -414,7 +416,7 @@ public:
                 }
                 float max_s = -1e30f;
 
-                for (uint32_t t = 0; t < causal_len; ++t) {
+                for (uint32_t t = kv_start; t < causal_len; ++t) {
                     if (is_turbo3)  dequantize_row_turbo3(kv_cache.k_blocks_turbo3(layer_idx, t, kvh), kv_tmp, head_dim);
                     else if (is_q4) dequantize_row_q4_0(kv_cache.k_blocks_q4(layer_idx, t, kvh), kv_tmp, head_dim);
                     else            dequantize_row_q8_0(kv_cache.k_blocks(layer_idx, t, kvh), kv_tmp, head_dim);
@@ -425,7 +427,7 @@ public:
                 }
 
                 float sum = 0.0f;
-                for (uint32_t t = 0; t < causal_len; ++t) {
+                for (uint32_t t = kv_start; t < causal_len; ++t) {
                     scores[t] = std::exp(scores[t] - max_s);
                     sum += scores[t];
                 }
@@ -433,7 +435,7 @@ public:
 
                 float* out_h = attn_out + (static_cast<size_t>(m) * n_heads + h) * head_dim;
                 std::memset(out_h, 0, head_dim * sizeof(float));
-                for (uint32_t t = 0; t < causal_len; ++t) {
+                for (uint32_t t = kv_start; t < causal_len; ++t) {
                     const float w = scores[t] * inv_sum;
                     if (v_turbo3)   dequantize_row_turbo3(kv_cache.v_blocks_turbo3(layer_idx, t, kvh), kv_tmp, head_dim);
                     else if (is_q4) dequantize_row_q4_0(kv_cache.v_blocks_q4(layer_idx, t, kvh), kv_tmp, head_dim);

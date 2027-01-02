@@ -39,6 +39,7 @@ struct LlmLayerGraphDesc {
     GraphTensorRef post_attn_norm;
     GraphTensorRef post_ffn_norm;
     float rope_theta = 0.0f; // optional per-layer RoPE theta override (Gemma-3 local/global layers)
+    uint32_t sliding_window = 0; // optional per-layer local causal window (0 = full causal; >0 = Gemma-2/3, Mistral)
     GraphTensorRef ssm_qkv;
     GraphTensorRef ssm_z;
     GraphTensorRef ssm_qkv_gate;
@@ -668,6 +669,10 @@ public:
         float scale,
         StaticArena& scratch
     );
+
+    // Optional per-layer local causal sliding-window override (0 = full causal; >0 = Gemma-2/3 / Mistral SWA)
+    uint32_t attn_sliding_window_ = 0;
+    void set_attention_sliding_window(uint32_t window) noexcept { attn_sliding_window_ = window; }
 
     // Causal Grouped-Query Attention reading directly from Q8_0 QuantizedKVCache.
     // Appends the new [batch_m, n_kv_heads, head_dim] K/V slices at start_pos..start_pos+batch_m-1.

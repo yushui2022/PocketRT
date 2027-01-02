@@ -201,6 +201,7 @@ struct LLMLayerWeights {
     const TensorView* post_attn_norm = nullptr; // post-attention (Gemma-2/3) or pre-FFN (Qwen3.5) RMSNorm
     const TensorView* post_ffn_norm = nullptr;  // Gemma-2/3 post-FFN RMSNorm ("post_ffw_norm")
     float rope_theta = 0.0f;                    // optional per-layer RoPE freq_base (Gemma-3 local/global)
+    uint32_t sliding_window = 0;                // optional per-layer local causal window (0 = full causal)
     const TensorView* ssm_qkv = nullptr;        // attn_qkv  [n_embd -> 2*key_dim + value_dim]
     const TensorView* ssm_z = nullptr;          // attn_gate [n_embd -> value_dim]
     const TensorView* ssm_qkv_gate = nullptr;   // merged attn_qkv_gate [n_embd -> 2*key_dim + 2*value_dim]

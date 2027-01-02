@@ -1270,7 +1270,8 @@ public:
                                               bool qsa_need_sparse = false,
                                               float layer_rope_theta = 0.0f,
                                               const LlmLayerGraphDesc* lkv_lw = nullptr,
-                                              bool lkv_donor_qsa = false) {
+                                              bool lkv_donor_qsa = false,
+                                              uint32_t swa_window = 0u) {
                 const bool is_lkv_cons = (lkv_lw != nullptr && lkv_lw->lkv_consumer_slot >= 0);
                 const uint64_t kl_off = uint64_t(kv_slot) * kv_layer_stride;
                 const uint64_t vl_off = kv_half_bytes + uint64_t(kv_slot) * kv_v_layer_stride;
@@ -1553,7 +1554,8 @@ public:
                     [enc dispatchThreadgroups:MTLSizeMake(nh, M, 1)
                         threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 } else {
-                    GqaParamsHost gqp { kl_off, vl_off, M, rp.start_pos, nh, nkv, hd, kv_mode, attn_scale };
+                    const uint32_t kv_mode_packed = kv_mode | (swa_window << 8);
+                    GqaParamsHost gqp { kl_off, vl_off, M, rp.start_pos, nh, nkv, hd, kv_mode_packed, attn_scale };
                     if (M >= 16u && gqa_flash_pso != nil) {
                         [enc setComputePipelineState:gqa_flash_pso];
                         [enc setBuffer:graph_scratch_ offset:q_dst_off    atIndex:0];
@@ -1860,7 +1862,8 @@ public:
 
                     enc_qk_rope_kv_and_gqa(lw.slot, L.big, L.big, L.kbuf, L.vbuf, L.mid1,
                                            lw.q_norm, lw.k_norm, false, nullptr, false, lw.rope_theta,
-                                           (gd.has_lastkv && lw.lkv_consumer_slot >= 0) ? &lw : nullptr);
+                                           (gd.has_lastkv && lw.lkv_consumer_slot >= 0) ? &lw : nullptr,
+                                           false, lw.sliding_window);
 
                     if (lw.post_attn_norm.data) {
                         enc_linear(lw.wo, L.mid1, L.xn, M, h, q_dim, 0u, 1.0f);
@@ -3400,7 +3403,9 @@ public:
     void gqa_attention_q8kv(uint32_t layer_idx, const float* q, const float* k_new, const float* v_new, float* attn_out,
                             uint32_t batch_m, uint32_t start_pos, uint32_t n_heads, uint32_t n_kv_heads, uint32_t head_dim,
                             float scale, QuantizedKVCache& kv_cache, StaticArena& scratch) override {
+        fallback_->set_attention_sliding_window(attn_sliding_window_);
         fallback_->gqa_attention_q8kv(layer_idx, q, k_new, v_new, attn_out, batch_m, start_pos, n_heads, n_kv_heads, head_dim, scale, kv_cache, scratch);
+        fallback_->set_attention_sliding_window(0u);
     }
 
     void preprocess_image_fused(

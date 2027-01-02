@@ -349,9 +349,13 @@ prt_status_t EngineImpl::parse_hyperparams_and_bind_weights() {
     } else {
     const uint32_t q_dim  = hp_.n_heads * hp_.head_dim;
     const uint32_t kv_dim = hp_.n_kv_heads * hp_.head_dim;
+    const uint32_t swa_window_meta = static_cast<uint32_t>(gguf_.get_u64(key("attention.sliding_window"), 0));
     const bool gemma3_swa = (arch == "gemma3") &&
-                            (gguf_.get_u64(key("attention.sliding_window"), 0) > 0 ||
+                            (swa_window_meta > 0 ||
                              gguf_.has_meta(key("rope.freq_base_swa")));
+    const bool gemma2_swa = (arch == "gemma2") && (swa_window_meta > 0);
+    const bool full_swa = (arch == "mistral" || arch == "ministral" || arch == "llama") &&
+                          (swa_window_meta > 0 && (hp_.n_ctx_train == 0 || swa_window_meta < hp_.n_ctx_train));
     const float gemma3_swa_theta = gguf_.get_f32(key("rope.freq_base_swa"), 10000.0f);
 
     llm_layers_.resize(hp_.n_layers);
@@ -405,7 +409,13 @@ prt_status_t EngineImpl::parse_hyperparams_and_bind_weights() {
         lw.w_down    = gguf_.find_tensor(p + "ffn_down.weight");
 
         if (gemma3_swa) {
-            lw.rope_theta = (((l + 1u) % 6u) == 0u) ? hp_.rope_theta : gemma3_swa_theta;
+            const bool is_global = (((l + 1u) % 6u) == 0u);
+            lw.rope_theta = is_global ? hp_.rope_theta : gemma3_swa_theta;
+            lw.sliding_window = is_global ? 0u : swa_window_meta;
+        } else if (gemma2_swa) {
+            lw.sliding_window = ((l % 2u) == 1u) ? 0u : swa_window_meta;
+        } else if (full_swa) {
+            lw.sliding_window = swa_window_meta;
         }
 
         if (!lw.attn_norm || !lw.wq || !lw.wk || !lw.wv || !lw.wo ||

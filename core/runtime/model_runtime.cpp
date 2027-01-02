@@ -372,6 +372,7 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
             gl[l].post_attn_norm = ref(lw.post_attn_norm);
             gl[l].post_ffn_norm  = ref(lw.post_ffn_norm);
             gl[l].rope_theta     = lw.rope_theta;
+            gl[l].sliding_window = lw.sliding_window;
             gl[l].ssm_qkv        = ref(lw.ssm_qkv);
             gl[l].ssm_z          = ref(lw.ssm_z);
             gl[l].ssm_qkv_gate   = ref(lw.ssm_qkv_gate);
@@ -980,11 +981,13 @@ prt_status_t EngineImpl::forward_llm_embeddings(
             );
         } else {
             const uint32_t kv_slot = hp_.has_lastkv ? hp_.lastkv_donor_slot : l;
+            backend_->set_attention_sliding_window(lw.sliding_window);
             backend_->gqa_attention_q8kv(
                 kv_slot, q_buf, k_buf, v_buf, attn_out,
                 batch_m, start_pos, hp_.n_heads, hp_.n_kv_heads, hp_.head_dim,
                 attn_scale, kv_cache, arena
             );
+            backend_->set_attention_sliding_window(0u);
         }
 
         linear_op(lw.wo, attn_out, proj_out, h, q_dim);

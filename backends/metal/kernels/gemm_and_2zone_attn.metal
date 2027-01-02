@@ -846,7 +846,7 @@ struct GqaParams {
     uint  n_heads;
     uint  n_kv_heads;
     uint  head_dim;
-    uint  kv_mode; // 0: Q8_0, 1: Q4_0, 2: Turbo3, 3: K8V3 (K=Q8_0, V=Turbo3)
+    uint  kv_mode; // low 8b: 0=Q8_0, 1=Q4_0, 2=Turbo3, 3=K8V3; high 24b: sliding_window (0 = full causal)
     float scale;
 };
 kernel void prt_gqa_attn(
@@ -863,10 +863,13 @@ kernel void prt_gqa_attn(
     const uint m = tgid.y;
     if (h >= p.n_heads || m >= p.batch_m) return;
 
-    const uint kv_len = p.start_pos + m + 1u;
-    const uint kv_h   = h / (p.n_heads / p.n_kv_heads);
-    const uint hd     = (ATTN_HD > 0u) ? ATTN_HD : p.head_dim;
-    const uint bph    = hd >> 5;
+    const uint kv_mode  = p.kv_mode & 0xFFu;
+    const uint swa_win  = p.kv_mode >> 8;
+    const uint kv_len   = p.start_pos + m + 1u;
+    const uint kv_start = (swa_win > 0u && kv_len > swa_win) ? (kv_len - swa_win) : 0u;
+    const uint kv_h     = h / (p.n_heads / p.n_kv_heads);
+    const uint hd       = (ATTN_HD > 0u) ? ATTN_HD : p.head_dim;
+    const uint bph      = hd >> 5;
     constexpr float kLog2E = 1.4426950408889634f;
 
     device const float* qh = q_buf + (ulong(m) * ulong(p.n_heads) + ulong(h)) * ulong(hd);
@@ -882,8 +885,8 @@ kernel void prt_gqa_attn(
     float m_i = -1e30f;
     float l_i = 0.0f;
 
-    if (p.kv_mode == 3u) {
-        for (uint pos = sgitg; pos < kv_len; pos += 8u) {
+    if (kv_mode == 3u) {
+        for (uint pos = kv_start + sgitg; pos < kv_len; pos += 8u) {
             const ulong base_blk = (ulong(pos) * ulong(p.n_kv_heads) + ulong(kv_h)) * ulong(bph);
             float dot_local = 0.0f;
             for (uint c = 0; c < bph; ++c) {
@@ -902,8 +905,8 @@ kernel void prt_gqa_attn(
                 acc[c] = fma(acc[c], alpha, w * turbo3_unpack_elem(vb, tiisg));
             }
         }
-    } else if (p.kv_mode == 2u) {
-        for (uint pos = sgitg; pos < kv_len; pos += 8u) {
+    } else if (kv_mode == 2u) {
+        for (uint pos = kv_start + sgitg; pos < kv_len; pos += 8u) {
             const ulong base_blk = (ulong(pos) * ulong(p.n_kv_heads) + ulong(kv_h)) * ulong(bph);
             float dot_local = 0.0f;
             for (uint c = 0; c < bph; ++c) {
@@ -921,10 +924,10 @@ kernel void prt_gqa_attn(
                 acc[c] = fma(acc[c], alpha, w * turbo3_unpack_elem(vb, tiisg));
             }
         }
-    } else if (p.kv_mode == 1u) {
+    } else if (kv_mode == 1u) {
         const uint q_idx = 2u + (tiisg & 15u);
         const bool is_lo = (tiisg < 16u);
-        for (uint pos = sgitg; pos < kv_len; pos += 8u) {
+        for (uint pos = kv_start + sgitg; pos < kv_len; pos += 8u) {
             const ulong base_blk = (ulong(pos) * ulong(p.n_kv_heads) + ulong(kv_h)) * ulong(bph);
             float dot_local = 0.0f;
             for (uint c = 0; c < bph; ++c) {
@@ -947,7 +950,7 @@ kernel void prt_gqa_attn(
             }
         }
     } else {
-        for (uint pos = sgitg; pos < kv_len; pos += 8u) {
+        for (uint pos = kv_start + sgitg; pos < kv_len; pos += 8u) {
             const ulong base_blk = (ulong(pos) * ulong(p.n_kv_heads) + ulong(kv_h)) * ulong(bph);
             float dot_local = 0.0f;
             for (uint c = 0; c < bph; ++c) {
@@ -993,7 +996,7 @@ kernel void prt_gqa_attn(
             for (uint k = 0u; k < 8u; ++k) sum_v = fma(w_sg[k], sg_acc[k * hd + idx], sum_v);
             out_reg[c] = sum_v * inv_l;
         }
-        if (p.kv_mode == 2u || p.kv_mode == 3u) {
+        if (kv_mode == 2u || kv_mode == 3u) {
             turbo3_rht_regs_32(out_reg, bph, hd, true, tiisg);
         }
         for (uint c = 0; c < bph; ++c) {
@@ -1030,7 +1033,13 @@ kernel void prt_gqa_flash_prefill(
     const uint max_kv    = p.start_pos + min(m0 + 16u, p.batch_m);
     const uint my_kv_a   = p.start_pos + ma + 1u;
     const uint my_kv_b   = p.start_pos + mb + 1u;
-    const uint kv_mode   = p.kv_mode;
+    const uint kv_mode   = p.kv_mode & 0xFFu;
+    const uint swa_win   = p.kv_mode >> 8;
+    const uint min_kv_a  = (swa_win > 0u && my_kv_a > swa_win) ? (my_kv_a - swa_win) : 0u;
+    const uint min_kv_b  = (swa_win > 0u && my_kv_b > swa_win) ? (my_kv_b - swa_win) : 0u;
+    const uint min_kv_tg = (m_valid_a && m_valid_b) ? min(min_kv_a, min_kv_b)
+                         : (m_valid_a ? min_kv_a : min_kv_b);
+    const uint k0_start  = (min_kv_tg & ~7u);
     constexpr float kLog2E = 1.4426950408889634f;
 
     float q_a[8], q_b[8];
@@ -1063,7 +1072,7 @@ kernel void prt_gqa_flash_prefill(
     const uint q4_idx = 2u + (tiisg & 15u);
     const bool is_lo  = (tiisg < 16u);
 
-    for (uint k0 = 0; k0 < max_kv; k0 += 8u) {
+    for (uint k0 = k0_start; k0 < max_kv; k0 += 8u) {
         const uint kpos = k0 + sgitg;
         if (kpos < max_kv) {
             const ulong bb = (ulong(kpos) * ulong(p.n_kv_heads) + ulong(kv_h)) * ulong(bph);
@@ -1104,8 +1113,8 @@ kernel void prt_gqa_flash_prefill(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // Full causal interior fast path: both queries attend to all 8 keys in tile (no per-key branches!)
-        if (m_valid_a && m_valid_b && (k0 + 8u) <= my_kv_a) {
+        // Full causal & window interior fast path: both queries attend to all 8 keys in tile (no per-key branches!)
+        if (m_valid_a && m_valid_b && k0 >= max(min_kv_a, min_kv_b) && (k0 + 8u) <= my_kv_a) {
             for (uint j = 0; j < 8u; ++j) {
                 threadgroup const float* kj = sk + j * hd;
                 threadgroup const float* vj = sv + j * hd;
@@ -1135,8 +1144,9 @@ kernel void prt_gqa_flash_prefill(
             }
         } else {
             if (m_valid_a) {
+                const uint jbeg = (k0 < min_kv_a) ? (min_kv_a - k0) : 0u;
                 const uint kenda = min(8u, (k0 < my_kv_a) ? (my_kv_a - k0) : 0u);
-                for (uint j = 0; j < kenda; ++j) {
+                for (uint j = jbeg; j < kenda; ++j) {
                     threadgroup const float* kj = sk + j * hd;
                     float dl = 0.0f;
                     for (uint c = 0; c < bph; ++c) dl = fma(q_a[c], kj[c * 32u + tiisg], dl);
@@ -1151,8 +1161,9 @@ kernel void prt_gqa_flash_prefill(
                 }
             }
             if (m_valid_b) {
+                const uint jbeg = (k0 < min_kv_b) ? (min_kv_b - k0) : 0u;
                 const uint kendb = min(8u, (k0 < my_kv_b) ? (my_kv_b - k0) : 0u);
-                for (uint j = 0; j < kendb; ++j) {
+                for (uint j = jbeg; j < kendb; ++j) {
                     threadgroup const float* kj = sk + j * hd;
                     float dl = 0.0f;
                     for (uint c = 0; c < bph; ++c) dl = fma(q_b[c], kj[c * 32u + tiisg], dl);
