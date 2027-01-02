@@ -404,30 +404,49 @@ kernel void prt_gemm_sg64x32(
     const uint col8 = sl * 8u;
     const ulong rs  = type_rstride(p.in_dim);
 
+    const bool full_mn = ((m0 + 64u) <= p.batch_m) && ((n0 + 32u) <= p.out_dim);
+
     for (uint k0 = 0; k0 < p.in_dim; k0 += 32u) {
-        for (uint pass = 0; pass < 2u; ++pass) {
-            const uint ar = pass * 32u + r32;
-            threadgroup half* sad = sa + ar * 36u + col8;
-            if ((m0 + ar) < p.batch_m && (k0 + col8 + 7u) < p.in_dim) {
+        if (W_TYPE == 1u && full_mn && (k0 + 32u) <= p.in_dim) {
+            #pragma clang loop unroll(full)
+            for (uint pass = 0; pass < 2u; ++pass) {
+                const uint ar = pass * 32u + r32;
                 device const float* xp = x + ulong(m0 + ar) * ulong(p.in_dim) + k0 + col8;
-                *reinterpret_cast<threadgroup half4*>(sad)      = half4(clamp(*reinterpret_cast<device const packed_float4*>(xp), -65504.0f, 65504.0f));
-                *reinterpret_cast<threadgroup half4*>(sad + 4u) = half4(clamp(*reinterpret_cast<device const packed_float4*>(xp + 4u), -65504.0f, 65504.0f));
-            } else {
-                device const float* xp = ((m0 + ar) < p.batch_m) ? (x + ulong(m0 + ar) * ulong(p.in_dim)) : nullptr;
-                for (uint j = 0; j < 8u; ++j)
-                    sad[j] = (xp && (k0 + col8 + j) < p.in_dim) ? half(clamp(xp[k0 + col8 + j], -65504.0f, 65504.0f)) : half(0.0h);
+                threadgroup half* sad = sa + ar * 36u + col8;
+                *reinterpret_cast<threadgroup half4*>(sad)      = half4(*reinterpret_cast<device const packed_float4*>(xp));
+                *reinterpret_cast<threadgroup half4*>(sad + 4u) = half4(*reinterpret_cast<device const packed_float4*>(xp + 4u));
             }
-        }
-        // Single-pass 32-row x 4-lane weight dequantization reused across all 64 M rows!
-        threadgroup half* sbd = sb + r32 * 36u;
-        if ((n0 + r32) < p.out_dim) {
-            dequant_row32_4lanes(w_raw + p.w_off + ulong(n0 + r32) * rs, k0, p.in_dim, sl, sbd);
+            device const half* wp = reinterpret_cast<device const half*>(w_raw + p.w_off) + ulong(n0 + r32) * ulong(p.in_dim) + k0 + col8;
+            threadgroup half* sbd = sb + r32 * 36u + col8;
+            *reinterpret_cast<threadgroup half4*>(sbd)      = *reinterpret_cast<device const packed_half4*>(wp);
+            *reinterpret_cast<threadgroup half4*>(sbd + 4u) = *reinterpret_cast<device const packed_half4*>(wp + 4u);
         } else {
-            *reinterpret_cast<threadgroup half4*>(sbd + col8)      = half4(0.0h);
-            *reinterpret_cast<threadgroup half4*>(sbd + col8 + 4u) = half4(0.0h);
+            #pragma clang loop unroll(full)
+            for (uint pass = 0; pass < 2u; ++pass) {
+                const uint ar = pass * 32u + r32;
+                threadgroup half* sad = sa + ar * 36u + col8;
+                if ((m0 + ar) < p.batch_m && (k0 + col8 + 7u) < p.in_dim) {
+                    device const float* xp = x + ulong(m0 + ar) * ulong(p.in_dim) + k0 + col8;
+                    *reinterpret_cast<threadgroup half4*>(sad)      = half4(clamp(*reinterpret_cast<device const packed_float4*>(xp), -65504.0f, 65504.0f));
+                    *reinterpret_cast<threadgroup half4*>(sad + 4u) = half4(clamp(*reinterpret_cast<device const packed_float4*>(xp + 4u), -65504.0f, 65504.0f));
+                } else {
+                    device const float* xp = ((m0 + ar) < p.batch_m) ? (x + ulong(m0 + ar) * ulong(p.in_dim)) : nullptr;
+                    for (uint j = 0; j < 8u; ++j)
+                        sad[j] = (xp && (k0 + col8 + j) < p.in_dim) ? half(clamp(xp[k0 + col8 + j], -65504.0f, 65504.0f)) : half(0.0h);
+                }
+            }
+            // Single-pass 32-row x 4-lane weight dequantization reused across all 64 M rows!
+            threadgroup half* sbd = sb + r32 * 36u;
+            if ((n0 + r32) < p.out_dim) {
+                dequant_row32_4lanes(w_raw + p.w_off + ulong(n0 + r32) * rs, k0, p.in_dim, sl, sbd);
+            } else {
+                *reinterpret_cast<threadgroup half4*>(sbd + col8)      = half4(0.0h);
+                *reinterpret_cast<threadgroup half4*>(sbd + col8 + 4u) = half4(0.0h);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
+        #pragma clang loop unroll(full)
         for (uint kk = 0; kk < 32u; kk += 8u) {
             simdgroup_half8x8 a0, a1, b0, b1, b2, b3;
             simdgroup_load(a0, sa + (sg_m + 0u) * 36u + kk, 36, ulong2(0), false);
@@ -448,7 +467,7 @@ kernel void prt_gemm_sg64x32(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    if (p.mode == 0u && p.scale == 1.0f && (m0 + 64u) <= p.batch_m && (n0 + 32u) <= p.out_dim) {
+    if (p.mode == 0u && p.scale == 1.0f && full_mn) {
         simdgroup_store(c00, y + ulong(m0 + sg_m + 0u) * ulong(p.out_dim) + ulong(n0 + 0u),  p.out_dim);
         simdgroup_store(c01, y + ulong(m0 + sg_m + 0u) * ulong(p.out_dim) + ulong(n0 + 8u),  p.out_dim);
         simdgroup_store(c02, y + ulong(m0 + sg_m + 0u) * ulong(p.out_dim) + ulong(n0 + 16u), p.out_dim);
@@ -458,18 +477,35 @@ kernel void prt_gemm_sg64x32(
         simdgroup_store(c12, y + ulong(m0 + sg_m + 8u) * ulong(p.out_dim) + ulong(n0 + 16u), p.out_dim);
         simdgroup_store(c13, y + ulong(m0 + sg_m + 8u) * ulong(p.out_dim) + ulong(n0 + 24u), p.out_dim);
     } else {
-        threadgroup float* sc_sg = reinterpret_cast<threadgroup float*>(sa) + sgitg * 64u;
-        simdgroup_float8x8 cs[8] = { c00, c01, c02, c03, c10, c11, c12, c13 };
-        for (uint t = 0; t < 8u; ++t) {
-            simdgroup_store(cs[t], sc_sg, 8);
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint idx = tiisg; idx < 64u; idx += 32u) {
-                const uint gm = m0 + sg_m + (t >> 2) * 8u + (idx >> 3);
-                const uint gn = n0 + (t & 3u) * 8u + (idx & 7u);
-                if (gm < p.batch_m && gn < p.out_dim) store_mv_out(y, w_raw, p, gm, gn, sc_sg[idx]);
+        // Zero-spill 32-lane coalesced epilogue (4 barriers instead of 16, 0 dynamic matrix array indexing!)
+        threadgroup float* sc_sg = reinterpret_cast<threadgroup float*>(sa) + sgitg * 256u;
+        const uint gn = n0 + tiisg;
+        simdgroup_store(c00, sc_sg + 0u,  32);
+        simdgroup_store(c01, sc_sg + 8u,  32);
+        simdgroup_store(c02, sc_sg + 16u, 32);
+        simdgroup_store(c03, sc_sg + 24u, 32);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        if (gn < p.out_dim) {
+            #pragma clang loop unroll(full)
+            for (uint u = 0; u < 8u; ++u) {
+                const uint gm = m0 + sg_m + u;
+                if (gm < p.batch_m) store_mv_out(y, w_raw, p, gm, gn, sc_sg[u * 32u + tiisg]);
             }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
         }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_store(c10, sc_sg + 0u,  32);
+        simdgroup_store(c11, sc_sg + 8u,  32);
+        simdgroup_store(c12, sc_sg + 16u, 32);
+        simdgroup_store(c13, sc_sg + 24u, 32);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        if (gn < p.out_dim) {
+            #pragma clang loop unroll(full)
+            for (uint u = 0; u < 8u; ++u) {
+                const uint gm = m0 + sg_m + 8u + u;
+                if (gm < p.batch_m) store_mv_out(y, w_raw, p, gm, gn, sc_sg[u * 32u + tiisg]);
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 

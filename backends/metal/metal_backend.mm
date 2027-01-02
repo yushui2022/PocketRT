@@ -264,9 +264,15 @@ public:
 
     prt_backend_type_t type() const noexcept override { return PRT_BACKEND_METAL; }
     const char* name() const noexcept override { return "Apple-Metal-UnifiedMemory-Simdgroup"; }
+    bool supports_zero_copy_weights() const noexcept override { return !mmap_regions_.empty(); }
 
     void set_app_foreground(bool fg) noexcept override {
         is_foreground_.store(fg, std::memory_order_relaxed);
+        if (!fg) {
+            std::lock_guard<std::mutex> lk(gpu_mu_);
+            vit_scratch_buf_ = nil;
+            vit_scratch_cap_ = 0;
+        }
     }
 
     void register_mmap_weights(const void* base_ptr, size_t byte_len) override {
@@ -2655,10 +2661,11 @@ public:
             }
         }
 
-        if (!pso_layernorm_)      pso_layernorm_      = make_pso(@"prt_layernorm");
-        if (!pso_vit_bidir_attn_) pso_vit_bidir_attn_ = make_pso(@"prt_vit_bidir_attn");
+        if (!pso_layernorm_) pso_layernorm_ = make_pso(@"prt_layernorm");
+        id<MTLComputePipelineState> pso_attn_mma = (N >= 16u && (hd & 7u) == 0u && hd <= 128u) ? get_vit_attn_mma_pso(hd) : nil;
+        if (!pso_attn_mma && !pso_vit_bidir_attn_) pso_vit_bidir_attn_ = make_pso(@"prt_vit_bidir_attn");
         if (has_fused_qkv && !pso_vit_qkv_rope2d_) pso_vit_qkv_rope2d_ = make_pso(@"prt_vit_qkv_split_rope2d");
-        if (!pso_layernorm_ || !pso_vit_bidir_attn_ || (has_fused_qkv && !pso_vit_qkv_rope2d_)) {
+        if (!pso_layernorm_ || (!pso_attn_mma && !pso_vit_bidir_attn_) || (has_fused_qkv && !pso_vit_qkv_rope2d_)) {
             return false;
         }
 
@@ -2700,9 +2707,15 @@ public:
         };
 
         @autoreleasepool {
-            // Transient ViT scratch buffer: allocated inside @autoreleasepool -> freed immediately on return!
-            id<MTLBuffer> scratch = [device_ newBufferWithLength:off options:MTLResourceStorageModeShared];
-            if (!scratch) return false;
+            // Reusable ViT scratch buffer across multi-slice tiles (freed on iOS backgrounding or teardown!)
+            if (!vit_scratch_buf_ || vit_scratch_cap_ < off) {
+                const size_t alloc_cap = (off + 65535ULL) & ~65535ULL;
+                id<MTLBuffer> nb = [device_ newBufferWithLength:alloc_cap options:MTLResourceStorageModeShared];
+                if (!nb) return false;
+                vit_scratch_buf_ = nb;
+                vit_scratch_cap_ = alloc_cap;
+            }
+            id<MTLBuffer> scratch = vit_scratch_buf_;
             auto* sb = static_cast<uint8_t*>([scratch contents]);
             std::memcpy(sb + off_x, vp.x_inout, size_t(N) * vh * sizeof(float));
 
@@ -2792,15 +2805,25 @@ public:
                     barrier();
                 }
 
-                // 3. Tiled Bidirectional FlashAttention -> off_norm
+                // 3. Tiled Bidirectional FlashAttention (4-simdgroup Matrix-Core MMA when hd%8==0 & N>=16) -> off_norm
                 VitAttnParamsHost ap { N, nh, hd, attn_scale };
-                [enc setComputePipelineState:pso_vit_bidir_attn_];
-                [enc setBuffer:scratch offset:off_q    atIndex:0];
-                [enc setBuffer:scratch offset:off_k    atIndex:1];
-                [enc setBuffer:scratch offset:off_v    atIndex:2];
-                [enc setBuffer:scratch offset:off_norm atIndex:3];
-                [enc setBytes:&ap length:sizeof(ap) atIndex:4];
-                [enc dispatchThreadgroups:MTLSizeMake(nh, (N + 7u) / 8u, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                if (pso_attn_mma) {
+                    [enc setComputePipelineState:pso_attn_mma];
+                    [enc setBuffer:scratch offset:off_q    atIndex:0];
+                    [enc setBuffer:scratch offset:off_k    atIndex:1];
+                    [enc setBuffer:scratch offset:off_v    atIndex:2];
+                    [enc setBuffer:scratch offset:off_norm atIndex:3];
+                    [enc setBytes:&ap length:sizeof(ap) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake(nh, (N + 31u) / 32u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                } else {
+                    [enc setComputePipelineState:pso_vit_bidir_attn_];
+                    [enc setBuffer:scratch offset:off_q    atIndex:0];
+                    [enc setBuffer:scratch offset:off_k    atIndex:1];
+                    [enc setBuffer:scratch offset:off_v    atIndex:2];
+                    [enc setBuffer:scratch offset:off_norm atIndex:3];
+                    [enc setBytes:&ap length:sizeof(ap) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake(nh, (N + 7u) / 8u, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
                 barrier();
 
                 // 4. Output Projection + Fused Bias + Residual Add directly into off_x
@@ -3449,6 +3472,12 @@ private:
         if (!pso_gqa_2zone_spec_[s]) pso_gqa_2zone_spec_[s] = make_pso_fc(@"prt_gqa_2zone_attn", fc_hd, 1);
         return pso_gqa_2zone_spec_[s];
     }
+    id<MTLComputePipelineState> get_vit_attn_mma_pso(uint32_t hd) {
+        if (hd == 0u || hd > 128u || (hd & 7u) != 0u) return nil;
+        const uint32_t b = hd >> 3;
+        if (!pso_vit_bidir_attn_mma_[b]) pso_vit_bidir_attn_mma_[b] = make_pso_fc(@"prt_vit_bidir_attn_mma", hd, 1);
+        return pso_vit_bidir_attn_mma_[b];
+    }
 
     bool ensure_io_buffers(size_t req_bytes) {
         if (req_bytes <= io_cap_bytes_ && in_buf_ && out_buf_) return true;
@@ -3597,8 +3626,12 @@ private:
     id<MTLComputePipelineState> pso_layernorm_        = nil;
     id<MTLComputePipelineState> pso_vit_qkv_rope2d_   = nil;
     id<MTLComputePipelineState> pso_vit_bidir_attn_   = nil;
+    id<MTLComputePipelineState> pso_vit_bidir_attn_mma_[17] = { nil };
     id<MTLComputePipelineState> pso_argmax_s2_        = nil;
     id<MTLComputePipelineState> pso_img_              = nil;
+
+    size_t vit_scratch_cap_ = 0;
+    id<MTLBuffer> vit_scratch_buf_ = nil;
 
     size_t io_cap_bytes_ = 0;
     id<MTLBuffer> in_buf_  = nil;

@@ -327,6 +327,21 @@ static GraphTensorRef make_vit_ref(const TensorView* tv) noexcept {
     return tv ? GraphTensorRef{tv->type, tv->data} : GraphTensorRef{};
 }
 
+static uint64_t compute_vit_gpu_budget_bytes(
+    const prt_engine_config_t& cfg,
+    prt_memory_tier_t tier,
+    uint64_t max_dirty_ram_bytes
+) noexcept {
+    // Explicit GPU modes always allow resident ViT graph upload.
+    if (cfg.backend == PRT_BACKEND_VULKAN || cfg.backend == PRT_BACKEND_METAL) return 0ULL;
+    // In PRT_BACKEND_AUTO: 8GB+ devices allocate up to 1.4 GB (1/5 RAM), whereas 4GB_STRICT / 6GB_BALANCED
+    // enforce <= 55% of their dirty-RAM budget whenever `VK_EXT_external_memory_host` zero-copy is absent.
+    if (tier == PRT_MEM_TIER_8GB_PRO) {
+        return std::min<uint64_t>(1400ULL * 1024ULL * 1024ULL, query_total_physical_ram_bytes() / 5ULL);
+    }
+    return (max_dirty_ram_bytes > 0) ? ((max_dirty_ram_bytes * 55ULL) / 100ULL) : 0ULL;
+}
+
 static bool try_run_vit_gpu_graph(
     ComputeBackend& backend,
     const std::vector<VisionLayerWeights>& layers,
@@ -338,6 +353,7 @@ static bool try_run_vit_gpu_graph(
     uint32_t nh,
     float eps,
     float* x_inout,
+    uint64_t gpu_budget_bytes = 0,
     const TensorView* post_ln_w = nullptr,
     const TensorView* post_ln_b = nullptr,
     bool use_rope_2d = false,
@@ -388,6 +404,7 @@ static bool try_run_vit_gpu_graph(
     vp.n_deepstack_layers = n_ds;
     vp.llm_hidden_dim     = llm_h;
     vp.out_deepstack      = out_deepstack;
+    vp.gpu_budget_bytes   = gpu_budget_bytes;
     return backend.forward_vit_block_graph(vp);
 }
 
@@ -461,7 +478,8 @@ void EngineImpl::encode_single_slice_vit(
 
     // 2. ViT Bidirectional Encoder Layers (whole-graph single-CmdBuf GPU fast-path -> CPU fallback)
     if (!try_run_vit_gpu_graph(*backend_, vis_layers_, 0, hp_.vis_n_layers, n_patches, vh, hp_.vis_ffn_dim,
-                               std::max(1u, hp_.vis_n_heads), hp_.vis_ln_eps, x)) {
+                               std::max(1u, hp_.vis_n_heads), hp_.vis_ln_eps, x,
+                               compute_vit_gpu_budget_bytes(config_, mem_policy_.tier, mem_policy_.max_dirty_ram_bytes))) {
         float* norm_buf = arena.alloc_array<float>(static_cast<size_t>(n_patches) * vh);
         float* q_buf    = arena.alloc_array<float>(static_cast<size_t>(n_patches) * vh);
         float* k_buf    = arena.alloc_array<float>(static_cast<size_t>(n_patches) * vh);
@@ -621,8 +639,9 @@ prt_status_t EngineImpl::encode_minicpmv47_tile(
     }
 
     // Scoped ViT layer runner (whole-graph single-CmdBuf GPU fast-path -> CPU AMX/GCD fallback)
+    const uint64_t vit_gpu_budget = compute_vit_gpu_budget_bytes(config_, mem_policy_.tier, mem_policy_.max_dirty_ram_bytes);
     auto run_vit_layers = [&](uint32_t n_tok, uint32_t l_begin, uint32_t l_end) -> prt_status_t {
-        if (try_run_vit_gpu_graph(*backend_, vis_layers_, l_begin, l_end, n_tok, vh, vff, nh, eps, x)) {
+        if (try_run_vit_gpu_graph(*backend_, vis_layers_, l_begin, l_end, n_tok, vh, vff, nh, eps, x, vit_gpu_budget)) {
             return PRT_OK;
         }
         StaticArena::Scope l_scope(arena);
@@ -1156,6 +1175,7 @@ prt_status_t EngineImpl::encode_image_siglip_projector(
 
     // Scoped ViT encoder blocks + post_ln (whole-graph single-CmdBuf GPU fast-path -> CPU AMX/GCD fallback)
     if (!try_run_vit_gpu_graph(*backend_, vis_layers_, 0, hp_.vis_n_layers, n_pos, vh, vff, nh, eps, x,
+                               compute_vit_gpu_budget_bytes(config_, mem_policy_.tier, mem_policy_.max_dirty_ram_bytes),
                                vis_post_ln_w_, vis_post_ln_b_)) {
         {
             StaticArena::Scope l_scope(vision_arena);
@@ -1394,6 +1414,7 @@ prt_status_t EngineImpl::encode_image_qwen3vl(
     // 2. 24-Layer Qwen3-VL ViT with fused QKV + 2D Vision RoPE + intermediate DeepStack mergers + post_ln
     //    (whole-graph single-CmdBuf GPU fast-path -> CPU AMX/GCD fallback)
     if (!try_run_vit_gpu_graph(*backend_, vis_layers_, 0, hp_.vis_n_layers, n_pos, vh, vff, nh, eps, x,
+                               compute_vit_gpu_budget_bytes(config_, mem_policy_.tier, mem_policy_.max_dirty_ram_bytes),
                                vis_post_ln_w_, vis_post_ln_b_,
                                /*use_rope_2d=*/true, pos_w, pos_h, merge,
                                n_ds, hp_.hidden_dim,
