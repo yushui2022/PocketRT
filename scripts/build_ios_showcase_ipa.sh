@@ -38,6 +38,7 @@ env -u SDKROOT xcrun swiftc -target arm64-apple-ios16.4 -sdk "${IOS_SDK}" -O \
     "${ROOT_DIR}/apps/ios-showcase/MSComponents.swift" \
     "${ROOT_DIR}/apps/ios-showcase/ModelCatalog.swift" \
     "${ROOT_DIR}/apps/ios-showcase/ChatStore.swift" \
+    "${ROOT_DIR}/apps/ios-showcase/KnowledgeBaseStore.swift" \
     "${ROOT_DIR}/apps/ios-showcase/TavernStore.swift" \
     "${ROOT_DIR}/apps/ios-showcase/VoiceAssistant.swift" \
     "${ROOT_DIR}/apps/ios-showcase/LocalApiServer.swift" \

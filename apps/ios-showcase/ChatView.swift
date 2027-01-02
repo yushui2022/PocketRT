@@ -1,5 +1,6 @@
 import SwiftUI
 import PhotosUI
+import UniformTypeIdentifiers
 import UIKit
 
 private struct ChatMessageItem: Identifiable, Equatable {
@@ -28,6 +29,8 @@ private struct ChatMessageItem: Identifiable, Equatable {
     var variants: [String] = []
     var activeVariantIndex: Int = 0
     var matchedLoreTitles: [String] = []
+    var ragHits: [KBSearchHit] = []
+    var ragMs: Double = 0
     var isStreaming: Bool = false
     var wasCancelled: Bool = false
 
@@ -59,6 +62,7 @@ struct ChatView: View {
     @EnvironmentObject var engine: EngineManager
     @EnvironmentObject var store: ChatStore
     @EnvironmentObject var tavern: TavernStore
+    @EnvironmentObject var kb: KnowledgeBaseStore
     @EnvironmentObject var voice: VoiceAssistant
     @EnvironmentObject var apiServer: LocalApiServer
     @Binding var selectedAppTab: Int
@@ -77,6 +81,9 @@ struct ChatView: View {
     @State private var showParamsSheet = false
     @State private var showApiSheet = false
     @State private var showDirectorSheet = false
+    @State private var showKBSheet = false
+    @State private var inspectLoreTitles: [String]? = nil
+    @State private var hideKVRestoreBanner = false
     @State private var editingTarget: EditingMessageTarget? = nil
     @FocusState private var composerFocused: Bool
 
@@ -113,6 +120,31 @@ struct ChatView: View {
                                 MSBadge(text: engine.activeAcceleratorShortLabel, tone: .accent, icon: "cpu")
                                 MSBadge(text: engine.activeKVLabel == "AUTO" ? "AUTO KV" : "\(engine.activeKVLabel) KV", tone: .neutral)
                                 Spacer()
+                            }
+
+                            if !hideKVRestoreBanner &&
+                                engine.lastKVRestoreTokens > 0 &&
+                                engine.lastKVRestoreSessionID == store.activeSessionID {
+                                MSPanel(contentPadding: 10) {
+                                    HStack(spacing: 8) {
+                                        MSExecutionTrace(steps: [
+                                            MSExecutionStep(
+                                                title: "已从 .kvsnap 热恢复 \(EngineManager.formatTokCount(engine.lastKVRestoreTokens)) 上下文",
+                                                detail: "免重算 Prefill，续聊零冷启动等待",
+                                                status: .done,
+                                                trailing: String(format: "%.0f ms", engine.lastKVRestoreMs)
+                                            )
+                                        ])
+                                        Button {
+                                            withAnimation(.easeOut(duration: 0.14)) { hideKVRestoreBanner = true }
+                                        } label: {
+                                            Image(systemName: "xmark")
+                                                .font(.system(size: 10, weight: .semibold))
+                                                .foregroundColor(AppColors.muted)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
                             }
                             ForEach(Array(messages.enumerated()), id: \.element.id) { idx, msg in
                                 messageRow(msg, index: idx)
@@ -171,6 +203,7 @@ struct ChatView: View {
         }
         .onChange(of: store.activeSessionID) { _ in
             voice.stopSpeaking()
+            hideKVRestoreBanner = false
             loadActiveSessionIntoUI()
         }
         .onChange(of: engine.selectedModel?.id) { _ in
@@ -237,6 +270,25 @@ struct ChatView: View {
                 applyEditedMessage(id: target.id, newText: updated)
             }
         }
+        .sheet(isPresented: $showKBSheet) {
+            KnowledgeBaseSheet(kb: kb, engine: engine)
+        }
+        .sheet(isPresented: Binding(
+            get: { inspectLoreTitles != nil },
+            set: { if !$0 { inspectLoreTitles = nil } }
+        )) {
+            if let titles = inspectLoreTitles {
+                LoreMatchInspectSheet(
+                    card: activeTavernCard,
+                    matchedTitles: titles
+                )
+            }
+        }
+        .onAppear {
+            if ProcessInfo.processInfo.arguments.contains("--open-kb") {
+                showKBSheet = true
+            }
+        }
     }
 
     private var chatSessionStrip: some View {
@@ -250,9 +302,19 @@ struct ChatView: View {
                 showSessionsSheet = true
             }
 
+            MSButton(
+                title: kb.isEnabledInChat && !kb.documents.isEmpty ? "知识库 \(kb.documents.count)" : "知识库",
+                icon: "books.vertical",
+                variant: (kb.isEnabledInChat && !kb.documents.isEmpty) ? .primary : .secondary,
+                size: .xs,
+                disabled: engine.isRunning
+            ) {
+                showKBSheet = true
+            }
+
             if engine.maxContextTokens > 0 {
                 MSBadge(
-                    text: "KV \(EngineManager.formatTokCount(engine.currentContextTokens)) / \(EngineManager.formatTokCount(engine.maxContextTokens))",
+                    text: "KV \(EngineManager.formatTokCount(engine.currentContextTokens))",
                     tone: kvTone
                 )
             }
@@ -451,6 +513,21 @@ struct ChatView: View {
             // Quick Capability Shortcuts (reuses MSPanel + MSDataRow)
             MSPanel(title: "核心能力工作台", icon: "square.grid.2x2", contentPadding: 0) {
                 VStack(spacing: 0) {
+                    Button { showKBSheet = true } label: {
+                        MSDataRow(
+                            icon: "books.vertical",
+                            iconTone: .ok,
+                            title: "端侧离线 RAG 知识库",
+                            subtitle: kb.documents.isEmpty
+                                ? "导入 PDF / TXT 或一键加载示例资料，本地向量 Top-3 召回"
+                                : "已索引 \(kb.documents.count) 篇文档 · \(kb.totalChunks) 段向量（\(kb.embeddingDim)D）",
+                            showDivider: true
+                        ) {
+                            MSBadge(text: kb.isEnabledInChat ? "已挂载" : "打开", tone: kb.isEnabledInChat ? .ok : .accent)
+                        }
+                    }
+                    .buttonStyle(.plain)
+
                     Button { selectedAppTab = 2 } label: {
                         MSDataRow(
                             icon: "checkmark.shield",
@@ -589,16 +666,21 @@ struct ChatView: View {
                         .lineLimit(1)
 
                     if !msg.matchedLoreTitles.isEmpty {
-                        AppTag(
-                            text: "世界书 \(msg.matchedLoreTitles.count) 条",
-                            fg: AppColors.primary,
-                            bg: AppColors.primaryContainer
-                        )
+                        Button {
+                            inspectLoreTitles = msg.matchedLoreTitles
+                        } label: {
+                            MSBadge(text: "世界书 \(msg.matchedLoreTitles.count) 条", tone: .accent, icon: "book.pages")
+                        }
+                        .buttonStyle(.plain)
                     }
                     Spacer()
                 }
 
                 VStack(alignment: .leading, spacing: AppSpacing.s12) {
+                    if !msg.ragHits.isEmpty {
+                        MSRAGCitationDisclosure(hits: msg.ragHits, elapsedMs: msg.ragMs)
+                    }
+
                     if !parsed.thought.isEmpty {
                         AppThinkDisclosure(
                             thought: parsed.thought,
@@ -631,7 +713,7 @@ struct ChatView: View {
                                 .lineSpacing(4)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         } else {
-                            AppMarkdownView(text: parsed.answer)
+                            AppMarkdownView(text: parsed.answer, roleplayStyling: activeTavernCard != nil)
                         }
                     }
                 }
@@ -826,12 +908,17 @@ struct ChatView: View {
 
             // Moltskin Side-Agent Multi-Layer Composer (Context Chips Top + Input Middle + Controls Bottom)
             VStack(alignment: .leading, spacing: 0) {
-                // Top context chips row (like Moltskin `[#1 TikTok ×]` + reasoning depth indicator)
-                if !pendingImages.isEmpty || activeTavernCard != nil || skillMode != .freeChat {
+                // Top context chips row (like Moltskin `[#1 TikTok ×]` + active offline RAG + persona)
+                if !pendingImages.isEmpty || activeTavernCard != nil || skillMode != .freeChat || (kb.isEnabledInChat && !kb.documents.isEmpty) {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 6) {
                             if let card = activeTavernCard {
                                 MSContextChip(icon: "person.fill", label: card.name, tone: .accent)
+                            }
+                            if kb.isEnabledInChat && !kb.documents.isEmpty {
+                                MSContextChip(icon: "books.vertical", label: "离线 RAG · \(kb.documents.count) 篇", tone: .ok) {
+                                    kb.isEnabledInChat = false
+                                }
                             }
                             if skillMode != .freeChat && activeTavernCard == nil {
                                 MSContextChip(icon: "bolt.fill", label: skillMode.rawValue, tone: .accent) {
@@ -888,6 +975,23 @@ struct ChatView: View {
                             selection: $skillMode,
                             compact: true
                         )
+
+                        Button {
+                            engine.skipThinking.toggle()
+                        } label: {
+                            Image(systemName: "brain")
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundColor(!engine.skipThinking ? AppColors.onPrimary : AppColors.onSurfaceVariant)
+                                .frame(width: 28, height: 28)
+                                .background(!engine.skipThinking ? AppColors.primary : AppColors.surfaceSubtle)
+                                .clipShape(RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous)
+                                        .stroke(!engine.skipThinking ? AppColors.primary : AppColors.outlineSoft, lineWidth: 1)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(engine.skipThinking ? "开启深度思考" : "关闭深度思考")
                     } else {
                         MSButton(
                             title: engine.skipThinking ? "直出" : "思考",
@@ -1279,7 +1383,9 @@ struct ChatView: View {
             }
 
             var matchedLoreTitles: [String] = []
-            let resolvedSystemPrompt: String
+            var ragHits: [KBSearchHit] = []
+            var ragMs: Double = 0
+            var resolvedSystemPrompt: String
             if let card = rpCard {
                 let recentTexts = priorMessages.suffix(4).map { $0.text }
                 let lore = tavern.evaluateLorebook(for: card, recentMessages: recentTexts)
@@ -1287,11 +1393,26 @@ struct ChatView: View {
                 resolvedSystemPrompt = tavern.buildRoleplaySystemPrompt(for: card, matchedLoreBlock: lore.block)
             } else {
                 resolvedSystemPrompt = engine.systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+                if kb.isEnabledInChat && !kb.chunks.isEmpty && attachedImages.isEmpty {
+                    let r = await kb.retrieve(query: userText, using: engine, topK: 3)
+                    ragHits = r.hits
+                    ragMs = r.elapsedMs
+                    if !ragHits.isEmpty {
+                        let ragCtx = KnowledgeBaseStore.formatContextBlock(hits: ragHits)
+                        resolvedSystemPrompt = resolvedSystemPrompt.isEmpty
+                            ? ragCtx
+                            : (resolvedSystemPrompt + "\n\n" + ragCtx)
+                        if let mIdx = messages.firstIndex(where: { $0.id == assistantID }) {
+                            messages[mIdx].ragHits = ragHits
+                            messages[mIdx].ragMs = ragMs
+                        }
+                    }
+                }
             }
 
             let stillNearLimit = engine.maxContextTokens > 0 && engine.currentContextTokens + 192 >= engine.maxContextTokens
             let reusePrefix = !forceNoPrefixReuse && kvMatchesChat && preCount > 0 && attachedImages.isEmpty &&
-                engine.currentContextTokens > 0 && !stillNearLimit && matchedLoreTitles.isEmpty
+                engine.currentContextTokens > 0 && !stillNearLimit && matchedLoreTitles.isEmpty && ragHits.isEmpty
 
             var turnHistory: [(role: String, content: String)] = []
             if !resolvedSystemPrompt.isEmpty {
@@ -1538,9 +1659,11 @@ private struct SessionsSheet: View {
                                         AppTag(text: "酒馆", fg: AppColors.primary, bg: AppColors.primaryContainer)
                                     }
                                 }
+                                let snapBytes = (try? FileManager.default.attributesOfItem(atPath: store.snapshotURL(for: sess.id).path)[.size] as? NSNumber)?.doubleValue ?? 0
+                                let snapLabel = snapBytes > 0 ? String(format: " · .kvsnap %.1f MB", snapBytes / 1_048_576.0) : ""
                                 Text("\(sess.messages.count) 条消息"
                                      + (sess.modelName.isEmpty ? "" : " · \(sess.modelName)")
-                                     + (store.hasSnapshot(for: sess.id) ? " · KV快照" : ""))
+                                     + snapLabel)
                                     .font(AppType.caption)
                                     .foregroundColor(AppColors.onSurfaceVariant)
                             }
@@ -1750,6 +1873,267 @@ private struct LocalApiSheet: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }
                         .foregroundColor(AppColors.primary)
+                }
+            }
+        }
+        .preferredColorScheme(.light)
+    }
+}
+
+private struct KnowledgeBaseSheet: View {
+    @ObservedObject var kb: KnowledgeBaseStore
+    @ObservedObject var engine: EngineManager
+    @Environment(\.dismiss) private var dismiss
+    @State private var showDocImporter = false
+    @State private var showNoteEditor = false
+    @State private var noteTitle = ""
+    @State private var noteBody = ""
+    @State private var errorMsg: String? = nil
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: AppSpacing.s16) {
+                    MSQuotaBarCard(items: [
+                        MSQuotaItem(
+                            label: "离线文档数",
+                            value: "\(kb.documents.count)",
+                            denominator: "篇",
+                            meta: kb.isEnabledInChat ? "对话已挂载" : "未挂载",
+                            ratio: min(1.0, Double(kb.documents.count) / 6.0),
+                            tone: kb.isEnabledInChat ? .ok : .neutral
+                        ),
+                        MSQuotaItem(
+                            label: "本地向量片段",
+                            value: "\(kb.totalChunks)",
+                            denominator: "段",
+                            meta: kb.embeddingDim > 0 ? "\(kb.embeddingDim)D L2" : "待索引",
+                            tone: .accent
+                        )
+                    ], columns: 2)
+
+                    if let err = errorMsg {
+                        MSBadge(text: err, tone: .danger, icon: "exclamationmark.triangle")
+                    } else if !kb.statusNote.isEmpty {
+                        MSBadge(text: kb.statusNote, tone: .ok, dot: true)
+                    }
+
+                    MSPanel(
+                        title: "对话中启用离线 RAG 召回",
+                        subtitle: "提问时先本地计算查询向量，取 Top-3 片段注入上下文",
+                        icon: "books.vertical",
+                        iconTone: kb.isEnabledInChat ? .ok : .neutral,
+                        contentPadding: 12
+                    ) {
+                        Toggle("", isOn: $kb.isEnabledInChat)
+                            .labelsHidden()
+                            .tint(AppColors.primary)
+                            .disabled(kb.documents.isEmpty || kb.isIndexing)
+                    } content: {
+                        HStack(spacing: 8) {
+                            MSButton(
+                                title: "导入 PDF / TXT",
+                                icon: "doc.badge.plus",
+                                variant: .secondary,
+                                size: .sm,
+                                disabled: kb.isIndexing || engine.selectedModel == nil,
+                                fullWidth: true
+                            ) {
+                                showDocImporter = true
+                            }
+
+                            MSButton(
+                                title: "新建笔记",
+                                icon: "square.and.pencil",
+                                variant: .secondary,
+                                size: .sm,
+                                disabled: kb.isIndexing || engine.selectedModel == nil,
+                                fullWidth: true
+                            ) {
+                                withAnimation(.easeOut(duration: 0.14)) { showNoteEditor.toggle() }
+                            }
+                        }
+                    }
+
+                    if showNoteEditor {
+                        MSPanel(title: "添加纯文本知识片段", icon: "note.text", contentPadding: 12) {
+                            VStack(alignment: .leading, spacing: 10) {
+                                TextField("文档标题（例如：产品规格说明）", text: $noteTitle)
+                                    .font(AppType.label)
+                                    .padding(10)
+                                    .background(AppColors.surfaceSubtle)
+                                    .clipShape(RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
+                                            .stroke(AppColors.outline, lineWidth: 1)
+                                    )
+
+                                TextField("粘贴文档正文，将自动分块并调用 prt_session_embed 建立本地向量...", text: $noteBody, axis: .vertical)
+                                    .font(AppType.body)
+                                    .lineLimit(4...8)
+                                    .padding(10)
+                                    .background(AppColors.surfaceSubtle)
+                                    .clipShape(RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
+                                            .stroke(AppColors.outline, lineWidth: 1)
+                                    )
+
+                                HStack(spacing: 8) {
+                                    MSButton(
+                                        title: kb.isIndexing ? "正在计算向量..." : "索引并加入资料库",
+                                        icon: "sparkles",
+                                        variant: .primary,
+                                        size: .sm,
+                                        isLoading: kb.isIndexing,
+                                        disabled: noteTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || noteBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                                        fullWidth: true
+                                    ) {
+                                        let t = noteTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+                                        let b = noteBody.trimmingCharacters(in: .whitespacesAndNewlines)
+                                        Task {
+                                            errorMsg = await kb.addTextDocument(title: t, text: b, sourceKind: "note", using: engine)
+                                            if errorMsg == nil {
+                                                noteTitle = ""
+                                                noteBody = ""
+                                                showNoteEditor = false
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    MSPanel(
+                        title: "已索引本地文档",
+                        subtitle: kb.needsReindex(for: engine.selectedModel) ? "当前模型与索引向量模型不一致，提问或点击重建将自动更新" : "全部向量存储在设备本地，0 网络上传",
+                        icon: "folder",
+                        contentPadding: 0
+                    ) {
+                        HStack(spacing: 6) {
+                            if kb.needsReindex(for: engine.selectedModel) {
+                                MSButton(title: "重建向量", icon: "arrow.clockwise", variant: .secondary, size: .xs, isLoading: kb.isIndexing) {
+                                    Task { errorMsg = await kb.reindexAll(using: engine) }
+                                }
+                            }
+                            MSButton(
+                                title: "加载示例资料",
+                                icon: "bolt.fill",
+                                variant: kb.documents.isEmpty ? .primary : .secondary,
+                                size: .xs,
+                                isLoading: kb.isIndexing,
+                                disabled: engine.selectedModel == nil
+                            ) {
+                                Task { errorMsg = await kb.seedBuiltInSampleCorpus(using: engine) }
+                            }
+                        }
+                    } content: {
+                        if kb.documents.isEmpty {
+                            MSEmptyState(
+                                icon: "books.vertical",
+                                title: "本地离线资料库为空",
+                                message: "点击右上角「加载示例资料」即可立刻调用 prt_session_embed 在端侧实算 2 篇文档的向量，或从「文件」导入自己的 PDF / TXT。"
+                            )
+                        } else {
+                            VStack(spacing: 0) {
+                                ForEach(Array(kb.documents.enumerated()), id: \.element.id) { idx, doc in
+                                    MSDataRow(
+                                        icon: doc.sourceKind == "pdf" ? "doc.richtext" : "doc.text",
+                                        iconTone: .accent,
+                                        title: doc.title,
+                                        subtitle: "\(doc.chunkCount) 段向量 · \(doc.charCount) 字符",
+                                        badges: [(doc.sourceKind.uppercased(), .neutral)],
+                                        showDivider: idx < kb.documents.count - 1
+                                    ) {
+                                        MSButton(title: "移除", variant: .ghost, size: .xs, disabled: kb.isIndexing) {
+                                            kb.deleteDocument(doc.id)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(AppSpacing.s16)
+            }
+            .background(AppColors.bg.ignoresSafeArea())
+            .navigationTitle("离线 RAG 资料库")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                        .foregroundColor(AppColors.onSurface)
+                }
+            }
+            .onAppear {
+                if ProcessInfo.processInfo.arguments.contains("--seed-kb") && kb.documents.isEmpty && !kb.isIndexing {
+                    Task { errorMsg = await kb.seedBuiltInSampleCorpus(using: engine) }
+                }
+            }
+            .fileImporter(isPresented: $showDocImporter, allowedContentTypes: [.pdf, .plainText, .utf8PlainText, .text]) { res in
+                if case let .success(url) = res {
+                    let scoped = url.startAccessingSecurityScopedResource()
+                    Task {
+                        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                        errorMsg = await kb.importDocument(from: url, using: engine)
+                    }
+                }
+            }
+        }
+        .preferredColorScheme(.light)
+    }
+}
+
+private struct LoreMatchInspectSheet: View {
+    let card: TavernCharacterCard?
+    let matchedTitles: [String]
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    MSPanel(
+                        title: "本轮命中的世界书条目",
+                        subtitle: "关键词触发自动注入 System Prompt，退出话题自动卸载省 KV",
+                        icon: "book.pages",
+                        iconTone: .accent,
+                        contentPadding: 0
+                    ) {
+                        VStack(spacing: 0) {
+                            ForEach(Array(matchedTitles.enumerated()), id: \.offset) { idx, title in
+                                let entry = card?.lorebook.first(where: { $0.title == title })
+                                let rawKeys = entry?.keys ?? ""
+                                let kwList: [String] = rawKeys
+                                    .replacingOccurrences(of: "，", with: ",")
+                                    .split(separator: ",")
+                                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                                    .filter { !$0.isEmpty }
+                                    .prefix(3)
+                                    .map { String($0) }
+                                let kwBadges: [(String, MSTone)] = kwList.map { ($0, MSTone.neutral) }
+                                MSDataRow(
+                                    icon: "bookmark.fill",
+                                    iconTone: .accent,
+                                    title: title,
+                                    subtitle: entry?.content ?? "已作为本轮世界观上下文注入模型。",
+                                    badges: kwBadges,
+                                    showDivider: idx < matchedTitles.count - 1
+                                )
+                            }
+                        }
+                    }
+                }
+                .padding(AppSpacing.s16)
+            }
+            .background(AppColors.bg.ignoresSafeArea())
+            .navigationTitle("世界书命中详情")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("关闭") { dismiss() }
+                        .foregroundColor(AppColors.onSurface)
                 }
             }
         }

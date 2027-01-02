@@ -91,13 +91,41 @@ private struct FailClosedCheckResult: Equatable {
     let detail: String
 }
 
+private enum BatchJobStatus: Equatable {
+    case pending
+    case running
+    case done
+    case failed
+}
+
+private struct BatchReceiptJob: Identifiable {
+    let id = UUID()
+    let label: String
+    let image: UIImage
+    var status: BatchJobStatus = .pending
+    var rawJSON: String = ""
+    var merchant: String = ""
+    var total: Double? = nil
+    var currency: String = "CNY"
+    var paid: Bool? = nil
+    var coupon: String = "null"
+    var decodeMs: Double = 0
+    var forwardSteps: UInt32 = 0
+    var jumpAheadTokens: UInt32 = 0
+    var dirtyRamMB: Double = 0
+    var decodeAllocs: UInt64 = 0
+    var isValidJSON: Bool = false
+}
+
 struct ReceiptExtractorView: View {
     @EnvironmentObject var engine: EngineManager
-    @State private var selectedItem: PhotosPickerItem?
+    @State private var selectedItems: [PhotosPickerItem] = []
     @State private var activeImage: UIImage?
     @State private var pdfPages: [UIImage] = []
     @State private var pdfFileName: String = ""
     @State private var showPdfImporter: Bool = false
+    @State private var batchJobs: [BatchReceiptJob] = []
+    @State private var isRunningBatch: Bool = false
     @State private var instructionText: String = SchemaPreset.receipt.samplePrompt
     @State private var preset: SchemaPreset = .receipt
     @State private var schemaText: String = SchemaPreset.receipt.schema
@@ -112,9 +140,56 @@ struct ReceiptExtractorView: View {
     @State private var copiedJSON: Bool = false
 
     private var canRun: Bool {
-        !engine.isRunning && !engine.isLoadingModel && !isComparingJumpAhead &&
+        !engine.isRunning && !engine.isLoadingModel && !isComparingJumpAhead && !isRunningBatch &&
         engine.selectedModel != nil &&
-        (activeImage != nil || !pdfPages.isEmpty || !instructionText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        (!batchJobs.isEmpty || activeImage != nil || !pdfPages.isEmpty || !instructionText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+    }
+
+    private var batchDoneCount: Int {
+        batchJobs.filter { $0.status == .done || $0.status == .failed }.count
+    }
+
+    private var batchValidCount: Int {
+        batchJobs.filter { $0.status == .done && $0.isValidJSON }.count
+    }
+
+    private var batchTotalAmount: Double {
+        batchJobs.compactMap(\.total).reduce(0, +)
+    }
+
+    private var batchPeakDirtyMB: Double {
+        max(engine.dirtyRamMB, batchJobs.map(\.dirtyRamMB).max() ?? 0)
+    }
+
+    private var batchTotalAllocs: UInt64 {
+        batchJobs.reduce(0) { $0 + $1.decodeAllocs }
+    }
+
+    private var batchCSVReport: String {
+        var lines = ["序号,来源,商户,实付总额,币种,支付状态,优惠券,耗时ms,前向步数,跳步tok,合法JSON"]
+        func csvCell(_ s: String) -> String {
+            let escaped = s.replacingOccurrences(of: "\"", with: "\"\"")
+            return "\"\(escaped)\""
+        }
+        for (idx, job) in batchJobs.enumerated() {
+            let totalStr = job.total.map { String(format: "%.2f", $0) } ?? ""
+            let paidStr = job.paid.map { $0 ? "已支付" : "未支付" } ?? ""
+            let row = [
+                "\(idx + 1)",
+                csvCell(job.label),
+                csvCell(job.merchant),
+                totalStr,
+                csvCell(job.currency),
+                csvCell(paidStr),
+                csvCell(job.coupon),
+                String(format: "%.1f", job.decodeMs),
+                "\(job.forwardSteps)",
+                "\(job.jumpAheadTokens)",
+                job.isValidJSON ? "YES" : "NO"
+            ].joined(separator: ",")
+            lines.append(row)
+        }
+        return "\u{FEFF}" + lines.joined(separator: "\n")
     }
 
     var body: some View {
@@ -169,46 +244,51 @@ struct ReceiptExtractorView: View {
                             }
                         } content: {
                             VStack(alignment: .leading, spacing: 0) {
-                                // Integrated Source Bar
-                                HStack(spacing: 8) {
-                                    PhotosPicker(selection: $selectedItem, matching: .images) {
-                                        HStack(spacing: 4) {
-                                            Image(systemName: "photo").font(.system(size: 11, weight: .medium))
-                                            Text("图片").font(Font.system(size: 11.5, weight: .medium))
+                                // Integrated Source Bar (multi-photo up to 10 + PDF + 3-receipt offline batch)
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 8) {
+                                        PhotosPicker(selection: $selectedItems, maxSelectionCount: 10, matching: .images) {
+                                            HStack(spacing: 4) {
+                                                Image(systemName: "photo.on.rectangle").font(.system(size: 11, weight: .medium))
+                                                Text("多选图片").font(Font.system(size: 11.5, weight: .medium))
+                                            }
+                                            .foregroundColor(AppColors.onSurface)
+                                            .padding(.horizontal, 9)
+                                            .frame(height: 28)
+                                            .background(AppColors.surface)
+                                            .clipShape(RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous))
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
+                                                    .stroke(AppColors.outline, lineWidth: 1)
+                                            )
                                         }
-                                        .foregroundColor(AppColors.onSurface)
-                                        .padding(.horizontal, 9)
-                                        .frame(height: 28)
-                                        .background(AppColors.surface)
-                                        .clipShape(RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous))
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
-                                                .stroke(AppColors.outline, lineWidth: 1)
-                                        )
-                                    }
 
-                                    MSButton(title: "PDF", icon: "doc", variant: .secondary, size: .xs) {
-                                        showPdfImporter = true
-                                    }
+                                        MSButton(title: "PDF", icon: "doc", variant: .secondary, size: .xs) {
+                                            showPdfImporter = true
+                                        }
 
-                                    MSButton(title: "测试票据图", icon: "doc.viewfinder", variant: .secondary, size: .xs) {
-                                        pdfPages.removeAll()
-                                        pdfFileName = ""
-                                        activeImage = AppOfflineSampleImage.cafeReceipt.render()
-                                        preset = .receipt
-                                        schemaText = SchemaPreset.receipt.schema
-                                        instructionText = "读取图中的消费小票，按 JSON Schema 提取商户名、总额、币种、支付状态和优惠券（无优惠券填 null）。"
-                                    }
+                                        MSButton(title: "批量 3 张票据", icon: "rectangle.stack", variant: .secondary, size: .xs) {
+                                            loadOfflineBatchReceipts()
+                                        }
 
-                                    Spacer()
+                                        MSButton(title: "单张小票", icon: "doc.viewfinder", variant: .secondary, size: .xs) {
+                                            batchJobs.removeAll()
+                                            pdfPages.removeAll()
+                                            pdfFileName = ""
+                                            activeImage = AppOfflineSampleImage.cafeReceipt.render()
+                                            preset = .receipt
+                                            schemaText = SchemaPreset.receipt.schema
+                                            instructionText = "读取图中的消费小票，按 JSON Schema 提取商户名、总额、币种、支付状态和优惠券（无优惠券填 null）。"
+                                        }
+                                    }
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 9)
                                 }
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 9)
                                 .background(AppColors.surfaceSubtle)
 
                                 MSDivider()
 
-                                if let img = pdfPages.first ?? activeImage {
+                                if batchJobs.isEmpty, let img = pdfPages.first ?? activeImage {
                                     VStack(alignment: .leading, spacing: 8) {
                                         ZStack(alignment: .topTrailing) {
                                             Image(uiImage: img)
@@ -249,20 +329,27 @@ struct ReceiptExtractorView: View {
                                 VStack(spacing: 8) {
                                     HStack(spacing: 8) {
                                         MSButton(
-                                            title: engine.isLoadingModel ? "模型加载中..." : (engine.isRunning && !isComparingJumpAhead ? "提取中..." : "提取结构化 JSON"),
-                                            icon: "sparkles",
+                                            title: !batchJobs.isEmpty
+                                                ? (isRunningBatch ? "批量提取中 (\(batchDoneCount)/\(batchJobs.count))..." : "开始批量提取 (\(batchJobs.count) 张)")
+                                                : (engine.isLoadingModel ? "模型加载中..." : (engine.isRunning && !isComparingJumpAhead ? "提取中..." : "提取结构化 JSON")),
+                                            icon: !batchJobs.isEmpty ? "rectangle.stack.fill" : "sparkles",
                                             variant: .primary,
                                             size: .md,
-                                            isLoading: engine.isLoadingModel || (engine.isRunning && !isComparingJumpAhead),
+                                            isLoading: engine.isLoadingModel || isRunningBatch || (engine.isRunning && !isComparingJumpAhead),
                                             disabled: !canRun,
                                             fullWidth: true
                                         ) {
-                                            runSingleExtraction()
+                                            if !batchJobs.isEmpty {
+                                                runBatchQueueExtraction()
+                                            } else {
+                                                runSingleExtraction()
+                                            }
                                         }
 
-                                        if engine.isRunning {
+                                        if engine.isRunning || isRunningBatch {
                                             MSButton(title: "取消", variant: .danger, size: .md) {
                                                 engine.cancelActive()
+                                                isRunningBatch = false
                                             }
                                         }
                                     }
@@ -274,7 +361,7 @@ struct ReceiptExtractorView: View {
                                             variant: .secondary,
                                             size: .sm,
                                             isLoading: isComparingJumpAhead,
-                                            disabled: !canRun || pdfPages.count > 1,
+                                            disabled: !canRun || pdfPages.count > 1 || !batchJobs.isEmpty,
                                             fullWidth: true
                                         ) {
                                             runJumpAheadAblation()
@@ -296,6 +383,12 @@ struct ReceiptExtractorView: View {
                                 .padding(12)
                                 .background(AppColors.surfaceSubtle.opacity(0.65))
                             }
+                        }
+
+                        // Batch Receipt / Multi-Page PDF Queue + Live CSV Export (reuses MSQuotaBarCard + MSPanel + MSDataRow)
+                        if !batchJobs.isEmpty {
+                            batchQueueSection
+                                .id("batch_queue_card")
                         }
 
                         // Native Swift Charts Jump-Ahead Ablation Panel (reuses MSPanel + MSCompareBarChart + MSBreakdownGrid)
@@ -473,13 +566,19 @@ struct ReceiptExtractorView: View {
                 }
                 .onChange(of: jsonResult) { val in
                     if !val.isEmpty && ablationResult == nil {
-                        withAnimation(.easeOut(duration: 0.25)) { proxy.scrollTo("extracted_output_card", anchor: .top) }
+                        withAnimation(.easeOut(duration: 0.25)) {
+                            proxy.scrollTo(batchJobs.isEmpty ? "extracted_output_card" : "batch_queue_card", anchor: .top)
+                        }
                     }
                 }
             }
             .toolbar(.hidden, for: .navigationBar)
             .onAppear {
-                if ProcessInfo.processInfo.arguments.contains("--autorun-ablation") && ablationResult == nil && !isComparingJumpAhead {
+                let args = ProcessInfo.processInfo.arguments
+                if args.contains("--autorun-batch") && batchJobs.isEmpty && !isRunningBatch {
+                    loadOfflineBatchReceipts()
+                    runBatchQueueExtraction()
+                } else if args.contains("--autorun-ablation") && ablationResult == nil && !isComparingJumpAhead {
                     preset = .utf8Order
                     schemaText = SchemaPreset.utf8Order.schema
                     instructionText = SchemaPreset.utf8Order.samplePrompt
@@ -487,13 +586,29 @@ struct ReceiptExtractorView: View {
                     runFailClosedCheck()
                 }
             }
-            .onChange(of: selectedItem) { item in
+            .onChange(of: selectedItems) { items in
+                guard !items.isEmpty else { return }
                 Task {
-                    if let data = try? await item?.loadTransferable(type: Data.self),
-                       let img = UIImage(data: data) {
-                        pdfPages.removeAll()
-                        pdfFileName = ""
-                        activeImage = img
+                    var loaded: [(String, UIImage)] = []
+                    for (idx, item) in items.enumerated() {
+                        if let data = try? await item.loadTransferable(type: Data.self),
+                           let img = UIImage(data: data) {
+                            loaded.append(("相册票据 #\(idx + 1)", img))
+                        }
+                    }
+                    selectedItems.removeAll()
+                    guard !loaded.isEmpty else { return }
+                    pdfPages.removeAll()
+                    pdfFileName = ""
+                    if loaded.count == 1 {
+                        batchJobs.removeAll()
+                        activeImage = loaded[0].1
+                    } else {
+                        activeImage = nil
+                        preset = .receipt
+                        schemaText = SchemaPreset.receipt.schema
+                        instructionText = "读取图中的消费票据，按 JSON Schema 提取商户名、实付总额、币种、支付状态和优惠券（无优惠券填 null）。"
+                        batchJobs = loaded.map { BatchReceiptJob(label: $0.0, image: $0.1) }
                     }
                 }
             }
@@ -503,10 +618,252 @@ struct ReceiptExtractorView: View {
                     if !rendered.isEmpty {
                         pdfPages = rendered
                         pdfFileName = url.lastPathComponent
-                        activeImage = rendered.first
+                        if rendered.count > 1 {
+                            activeImage = nil
+                            batchJobs = rendered.enumerated().map { idx, img in
+                                BatchReceiptJob(label: "\(url.lastPathComponent) · 第 \(idx + 1) 页", image: img)
+                            }
+                        } else {
+                            batchJobs.removeAll()
+                            activeImage = rendered.first
+                        }
                     }
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private var batchQueueSection: some View {
+        let totalCount = max(1, batchJobs.count)
+        let doneRatio = Double(batchDoneCount) / Double(totalCount)
+        let dirtyRatio = min(1.0, batchPeakDirtyMB / max(1.0, engine.budgetMB))
+
+        VStack(alignment: .leading, spacing: 12) {
+            MSQuotaBarCard(items: [
+                MSQuotaItem(
+                    label: "批量提取进度",
+                    value: "\(batchDoneCount)",
+                    denominator: "/ \(batchJobs.count) 张",
+                    meta: batchValidCount > 0 ? "\(batchValidCount) 合法" : "待执行",
+                    ratio: doneRatio,
+                    tone: batchDoneCount == batchJobs.count ? .ok : .accent
+                ),
+                MSQuotaItem(
+                    label: "累计报销金额",
+                    value: batchTotalAmount > 0 ? String(format: "%.2f", batchTotalAmount) : "—",
+                    denominator: batchTotalAmount > 0 ? "CNY" : nil,
+                    meta: "Allocs \(batchTotalAllocs)",
+                    tone: .ok
+                ),
+                MSQuotaItem(
+                    label: "峰值脏内存",
+                    value: String(format: "%.0f", batchPeakDirtyMB),
+                    denominator: String(format: "/ %.0f MB", engine.budgetMB),
+                    meta: String(format: "%.0f%%", min(100, dirtyRatio * 100)),
+                    ratio: dirtyRatio,
+                    tone: batchPeakDirtyMB < engine.budgetMB ? .ok : .danger
+                ),
+                MSQuotaItem(
+                    label: "核心库网络",
+                    value: "0",
+                    denominator: "请求",
+                    meta: "100% 离线",
+                    tone: .neutral
+                )
+            ], columns: 2)
+
+            MSPanel(
+                title: "票据批量处理队列",
+                subtitle: (engine.selectedModel?.isMultimodal ?? false)
+                    ? "顺序调用本地 VLM + Jump-Ahead 状态机，稳定不涨脏内存"
+                    : "提示：当前模型为纯文本，请切换多模态模型（如 LFM2.5-VL）以识图提取",
+                icon: "rectangle.stack",
+                iconTone: .accent,
+                contentPadding: 0
+            ) {
+                HStack(spacing: 6) {
+                    if batchDoneCount > 0 {
+                        ShareLink(item: batchCSVReport) {
+                            HStack(spacing: 4) {
+                                Image(systemName: "tablecells")
+                                    .font(.system(size: 11, weight: .medium))
+                                Text("导出 CSV")
+                                    .font(Font.system(size: 11.5, weight: .medium))
+                            }
+                            .foregroundColor(AppColors.onSurface)
+                            .padding(.horizontal, 9)
+                            .frame(height: 28)
+                            .background(AppColors.surfaceSubtle)
+                            .clipShape(RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
+                                    .stroke(AppColors.outline, lineWidth: 1)
+                            )
+                        }
+                    }
+                    MSButton(title: "清空", variant: .ghost, size: .xs, disabled: isRunningBatch) {
+                        batchJobs.removeAll()
+                    }
+                }
+            } content: {
+                VStack(spacing: 0) {
+                    ForEach(Array(batchJobs.enumerated()), id: \.element.id) { idx, job in
+                        HStack(spacing: 10) {
+                            Image(uiImage: job.image)
+                                .resizable()
+                                .scaledToFill()
+                                .frame(width: 40, height: 48)
+                                .clipShape(RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous)
+                                        .stroke(AppColors.outline, lineWidth: 1)
+                                )
+
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 6) {
+                                    Text(job.merchant.isEmpty ? job.label : job.merchant)
+                                        .font(Font.system(size: 13.5, weight: .semibold))
+                                        .foregroundColor(AppColors.onSurface)
+                                        .lineLimit(1)
+                                    batchStatusBadge(job)
+                                }
+                                if job.status == .done {
+                                    Text(String(format: "%@ · %.0f ms · %u 步 · 跳步 +%u · 优惠券 %@",
+                                                job.label, job.decodeMs, job.forwardSteps, job.jumpAheadTokens, job.coupon))
+                                        .font(AppType.micro)
+                                        .foregroundColor(AppColors.muted)
+                                        .lineLimit(1)
+                                } else {
+                                    Text(job.status == .running ? "正在离线 ViT 编码与 Jump-Ahead 提取..." : "等待进入队列 · Jump-Ahead JSON")
+                                        .font(AppType.caption)
+                                        .foregroundColor(AppColors.muted)
+                                        .lineLimit(1)
+                                }
+                            }
+
+                            Spacer(minLength: 6)
+
+                            if let amt = job.total {
+                                Text(String(format: "%@ %.2f", job.currency, amt))
+                                    .font(AppType.numeric)
+                                    .foregroundColor(AppColors.onSurface)
+                            } else if job.status == .running {
+                                ProgressView().controlSize(.small)
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .overlay(alignment: .bottom) {
+                            if idx < batchJobs.count - 1 { MSDivider() }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func batchStatusBadge(_ job: BatchReceiptJob) -> some View {
+        switch job.status {
+        case .pending:
+            return MSBadge(text: "排队中", tone: .neutral)
+        case .running:
+            return MSBadge(text: "提取中", tone: .accent, dot: true)
+        case .done:
+            return MSBadge(text: job.isValidJSON ? "合法 JSON" : "已提取", tone: job.isValidJSON ? .ok : .warn, dot: true)
+        case .failed:
+            return MSBadge(text: "失败", tone: .danger, dot: true)
+        }
+    }
+
+    private func loadOfflineBatchReceipts() {
+        pdfPages.removeAll()
+        pdfFileName = ""
+        activeImage = nil
+        preset = .receipt
+        schemaText = SchemaPreset.receipt.schema
+        instructionText = "读取图中的消费票据，按 JSON Schema 提取商户名、实付总额、币种、支付状态和优惠券（无优惠券填 null）。"
+        batchJobs = AppOfflineSampleImage.batchReceipts.map { sample in
+            BatchReceiptJob(label: sample.fileLabel, image: sample.render())
+        }
+    }
+
+    private func runBatchQueueExtraction() {
+        guard !batchJobs.isEmpty, !isRunningBatch else { return }
+        isRunningBatch = true
+        let prompt = instructionText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effective = prompt.isEmpty ? "按 JSON Schema 提取票据商户、总额、币种与支付状态。" : prompt
+
+        Task {
+            var jsonArrayItems: [String] = []
+            var agg = RunTelemetry()
+            var allValid = true
+            for idx in batchJobs.indices {
+                guard isRunningBatch else { break }
+                batchJobs[idx].status = .running
+                let res = await engine.runInference(
+                    image: batchJobs[idx].image,
+                    prompt: effective,
+                    jsonSchema: schemaText,
+                    maxTokens: 160,
+                    streamToUI: false
+                )
+                if engine.statusLine.contains("Cancelled") {
+                    batchJobs[idx].status = .pending
+                    break
+                }
+                let raw = res.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                batchJobs[idx].rawJSON = raw
+                batchJobs[idx].decodeMs = res.telemetry.decodeMs
+                batchJobs[idx].forwardSteps = res.telemetry.forwardSteps
+                batchJobs[idx].jumpAheadTokens = res.telemetry.jumpAheadTokens
+                batchJobs[idx].dirtyRamMB = max(res.telemetry.dirtyRamMB, engine.dirtyRamMB)
+                batchJobs[idx].decodeAllocs = res.telemetry.decodeAllocs
+                batchJobs[idx].isValidJSON = res.telemetry.isValidJSON
+
+                agg.visionEncodeMs += res.telemetry.visionEncodeMs
+                agg.prefillMs += res.telemetry.prefillMs
+                agg.decodeMs += res.telemetry.decodeMs
+                agg.generatedTokens += res.telemetry.generatedTokens
+                agg.forwardSteps += res.telemetry.forwardSteps
+                agg.jumpAheadTokens += res.telemetry.jumpAheadTokens
+                agg.dirtyRamMB = max(agg.dirtyRamMB, batchJobs[idx].dirtyRamMB)
+                agg.decodeAllocs += res.telemetry.decodeAllocs
+                agg.usedANE = res.telemetry.usedANE
+                if !res.telemetry.isValidJSON { allValid = false }
+
+                if let d = raw.data(using: .utf8),
+                   let obj = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] {
+                    batchJobs[idx].merchant = (obj["merchant"] as? String) ?? (obj["shop"] as? String) ?? batchJobs[idx].label
+                    if let n = obj["total"] as? NSNumber {
+                        batchJobs[idx].total = n.doubleValue
+                    } else if let n = obj["amount"] as? NSNumber {
+                        batchJobs[idx].total = n.doubleValue
+                    }
+                    if let cur = obj["currency"] as? String, !cur.isEmpty {
+                        batchJobs[idx].currency = cur
+                    }
+                    if let paid = obj["paid"] as? Bool {
+                        batchJobs[idx].paid = paid
+                    }
+                    if let c = obj["coupon"] as? String {
+                        batchJobs[idx].coupon = c
+                    } else {
+                        batchJobs[idx].coupon = "null"
+                    }
+                    batchJobs[idx].status = .done
+                    jsonArrayItems.append(raw)
+                } else {
+                    allValid = false
+                    batchJobs[idx].status = raw.isEmpty ? .failed : .done
+                }
+            }
+            if !jsonArrayItems.isEmpty {
+                agg.isValidJSON = allValid
+                telemetry = agg
+                jsonResult = "[\n" + jsonArrayItems.joined(separator: ",\n") + "\n]"
+            }
+            isRunningBatch = false
         }
     }
 

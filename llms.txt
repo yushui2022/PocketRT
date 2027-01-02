@@ -1,22 +1,33 @@
 # PocketRT
 
-> Small, MIT-licensed C++20 embedded multimodal & structured-JSON inference runtime for iOS, macOS, Android, and Linux behind one C header (`core/include/pocket_rt.h`). Independent implementation (not forked from `llama.cpp`). Pre-1.0 (`v0.3.x`).
+> Minimal, zero-dependency, MIT-licensed C++20 on-device multimodal & structured-JSON LLM runtime for iOS, Android, macOS, Linux, and Python — engineered like "SQLite for mobile inference".
 
-## Key Facts (Verified & Scoped)
-- Linked iOS `arm64` Mach-O delta: `+609.9 KB` (CI gate `< 800 KB` in `scripts/audit_binary_size.sh`).
-- Android standalone zero-dep Prefab-v2 AAR: `1.48 MB` (`1,511.1 KB`, `libpocketrt_jni.so = 1,816.7 KB` stripped, `PocketLiteEngine` + `PocketNative`, 16KB aligned). Full Kotlin `PocketEngine` lives in `sdk-android/` Gradle module.
-- Core libraries (`core/`, `backends/`) contain `0` network symbols; `libvulkan.so` and QNN plugins load via `dlopen`.
-- Read-only `MAP_SHARED` weights stay clean and outside iOS `phys_footprint` on Metal `newBufferWithBytesNoCopy`.
-- Allocation tracking: `prt_memory_stats_t.decode_heap_alloc_count` counts `StaticArena` overflows inside `DecodeNoMallocGuard`; Suite 38D interposes global `operator new` to assert `fwd=0, fsm_select=0` across both forward decode steps and JSON FSM candidate selection.
-- Constrained JSON Schema subset (fail-closed): supports `type` (`object`/`array`/`string`/`integer`/`number`/`boolean` plus nullable primitive unions `["<primitive>","null"]`), `properties` (genuine optional non-`required` fields), `items`, `maxItems` (`0..32`, default `8`), `maxLength` (`1..1024` Unicode codepoints, default `128`, streaming cross-BPE UTF-8 for CJK & 4-byte Emoji), `minimum`, `maximum`, string/nullable `enum`, `required` (subset of `properties`), `additionalProperties: false`. Unsupported keywords (`$ref`, `anyOf`/`oneOf`/`allOf`, non-null or composite unions like `["string","number"]`/`["object","null"]`, bare `"null"`, `pattern`, `uniqueItems`, `minItems > 0`, `minLength > 0`) return `PRT_ERR_SCHEMA_INVALID (-8)`.
+- Repository: https://github.com/yushui2022/PocketRT
+- License: MIT
+- Version: v0.3.2 (pre-1.0, C ABI negotiated via `struct_size`)
+- Core Library Binary Size: `+609.9 KB` iOS arm64 link delta (`< 800 KB` CI gate), `~1.48 MB` Android Prefab v2 AAR, **0 network symbols** in core library.
+- Key Architectural Properties:
+  - Read-only `O_RDONLY + MAP_SHARED` GGUF weight mapping (clean file pages, zero `phys_footprint` dirty RAM bloat — keeps 4GB iPhone 13 alive under iOS Jetsam).
+  - Pre-allocated `StaticArena` with **0 decode heap allocations** (verified by global `operator new` instrumentation in Suite 38D).
+  - Jump-Ahead deterministic JSON Schema FSM (fast-forwards syntax literals, cross-BPE streaming RFC 3629 UTF-8, nullable unions `["string","null"]`, optional fields, **Fail-Closed** `PRT_ERR_SCHEMA_INVALID` `-8` on unsupported keywords, `PRT_ERR_BUFFER_TOO_SMALL` `-10` on truncation).
+  - On-device RAG embeddings (`prt_session_embed`), `.kvsnap` instant KV snapshot save/restore, 4 VLM families (LFM2.5-VL, SmolVLM2, MiniCPM-V 4.7, Qwen3-VL), and 16KB demand-paged KV cache (`Q8_0`, `K8V3`, `TURBO3`).
 
-## Where to Look
-- [AI_QUICKSTART.md](AI_QUICKSTART.md): 60-second machine-readable integration snippets & hard contracts for coding agents.
-- [README.md](README.md): Overview, benchmarks vs `llama.cpp` (with explicit caveats), quickstarts, research references.
-- [docs/SUPPORT_MATRIX.md](docs/SUPPORT_MATRIX.md): Tier-1 CI-gated vs Tier-2 experimental model × backend policy.
-- [docs/DECISION_LOG.md](docs/DECISION_LOG.md): Human director interventions, bug escapes, root causes, and governance decisions.
-- [docs/EXTERNAL_REPRO.md](docs/EXTERNAL_REPRO.md): 3-command third-party reproduction & `v1.0.0` readiness checklist.
-- [docs/EXPERIMENT_REPORT.md](docs/EXPERIMENT_REPORT.md) ([中文](docs/EXPERIMENT_REPORT.zh-CN.md)): Evidence-backed report on building & verifying PocketRT with coding agents, including raw receipts.
-- [docs/MODELS.md](docs/MODELS.md): Verified GGUF model links and mirrors.
-- [docs/BENCHMARK_REPORT.md](docs/BENCHMARK_REPORT.md): Detailed measurements and archived raw-log links.
-- [skills/pocketrt/SKILL.md](skills/pocketrt/SKILL.md): Concise integration & verification instructions for coding agents.
+## Quick Install & Integration
+- iOS (Swift Package Manager, zero `unsafeFlags`): `https://github.com/yushui2022/PocketRT.git` (`PocketRT` library product wrapping `PocketRT.xcframework` / `Package.swift`).
+- Android (AAR Prefab v2 + 16KB ELF page aligned): download `PocketRT-v0.3.2-android-arm64.aar` from GitHub Releases or include `sdk-android/`.
+- Python (zero-dependency `ctypes` wrapper): `sdk-python/pocketrt.py`.
+- Single C ABI header: `core/include/pocket_rt.h`.
+
+## Documentation Index
+- [README.md](README.md): Overview, verified benchmarks, quickstart snippets (Swift / Kotlin / Python / C).
+- [docs/README.zh-CN.md](docs/README.zh-CN.md): Chinese README.
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): Memory layout, Metal/Vulkan/NEON backends, Jump-Ahead FSM, KV compression.
+- [docs/SUPPORT_MATRIX.md](docs/SUPPORT_MATRIX.md): Tiered model/backend support matrix and honest failure boundaries (e.g., use `Q8_0` or `K8V3` on Qwen3; do NOT use `TURBO3_2ZONE` on Qwen3).
+- [docs/MODELS.md](docs/MODELS.md): Verified GGUF download links and mobile RAM budgets.
+- [docs/BENCHMARK_REPORT.md](docs/BENCHMARK_REPORT.md): Reproducible head-to-head numbers vs `llama.cpp` with raw logs under `docs/benchmarks/raw/`.
+- [skills/pocketrt/SKILL.md](skills/pocketrt/SKILL.md): Installable AI agent skill for integrating PocketRT into mobile and desktop apps.
+
+## Honest Scope & Caveats
+- Focused on ~15 mainstream mobile LLM/VLM families (`Qwen2.5/3/3.5/4`, `Qwen3-VL`, `MiniCPM-V 4.7/5`, `LFM2.5/VL`, `SmolVLM2`, `Llama-3.2`, `Gemma-2/3/4`, `Ministral-3`, `Granite-4.2`, `Phi-3.5/4`, `DeepSeek-R1-Distill`). For 100+ architectures or high-concurrency server batching, use `llama.cpp`.
+- JSON Schema FSM supports a strict mobile-friendly subset (`object`, `array` `maxItems` 0..32, `string` codepoint `maxLength` 1..1024, `number`/`integer` with bounds, `boolean`, `enum`, nullable primitive unions `["<primitive>","null"]`, optional non-`required` properties). Unsupported keywords like `$ref` / `oneOf` / `pattern` fail closed with `-8`.
+- `prt_session_chat` / `format_chat_messages_str` may pre-open `<think>\n` in the prompt when `enable_thinking=true`; UI parsers should handle both paired `<think>...</think>` and lone closing `</think>`.

@@ -285,19 +285,38 @@ struct AppBrandLogo: View {
 /// Programmatic high-DPI vector test image renderer for offline Simulator / no-camera VLM workbenches.
 enum AppOfflineSampleImage {
     case cafeReceipt
+    case airportRailReceipt
+    case stationeryReceipt
     case hardwareSpec
+
+    static var batchReceipts: [AppOfflineSampleImage] {
+        [.cafeReceipt, .airportRailReceipt, .stationeryReceipt]
+    }
 
     var title: String {
         switch self {
-        case .cafeReceipt:  return "消费小票"
-        case .hardwareSpec: return "芯片规格卡"
+        case .cafeReceipt:        return "消费小票"
+        case .airportRailReceipt: return "机场快线票"
+        case .stationeryReceipt:  return "办公采购单"
+        case .hardwareSpec:       return "芯片规格卡"
+        }
+    }
+
+    var fileLabel: String {
+        switch self {
+        case .cafeReceipt:        return "金龍茶室_静安店.png"
+        case .airportRailReceipt: return "虹桥机场快线_车票.png"
+        case .stationeryReceipt:  return "海蓝文具书社_采购单.png"
+        case .hardwareSpec:       return "移动端芯片参数卡.png"
         }
     }
 
     var defaultQuestion: String {
         switch self {
-        case .cafeReceipt:  return "识别这张小票的商户名称、日期、消费明细和实付总金额。"
-        case .hardwareSpec: return "对比图中两款移动端芯片的内存带宽和推荐量化方案，用两句话总结。"
+        case .cafeReceipt:        return "识别这张小票的商户名称、日期、消费明细和实付总金额。"
+        case .airportRailReceipt: return "识别这张交通票据的出发到达站、日期和实付总金额。"
+        case .stationeryReceipt:  return "识别这张办公采购小票的商户名、清单条目与实付总额。"
+        case .hardwareSpec:       return "对比图中两款移动端芯片的内存带宽和推荐量化方案，用两句话总结。"
         }
     }
 
@@ -357,6 +376,39 @@ enum AppOfflineSampleImage {
                 drawRule(y: 596)
                 ("支付方式: 线下扫码已付 (PAID)" as NSString).draw(at: CGPoint(x: 44, y: 626), withAttributes: accentAttrs)
                 ("感谢惠顾 · 请保留小票作为报销凭证" as NSString).draw(at: CGPoint(x: 44, y: 678), withAttributes: subAttrs)
+
+            case .airportRailReceipt:
+                ("虹桥机场快线 · 交通凭证" as NSString).draw(at: CGPoint(x: 44, y: 48), withAttributes: titleAttrs)
+                ("HONGQIAO EXPRESS · 离线差旅样本" as NSString).draw(at: CGPoint(x: 44, y: 98), withAttributes: subAttrs)
+                drawRule(y: 146)
+                ("日期 Date:   2027-01-02 09:10" as NSString).draw(at: CGPoint(x: 44, y: 170), withAttributes: bodyAttrs)
+                ("车次 Trip:   HQ-0910-A2" as NSString).draw(at: CGPoint(x: 44, y: 210), withAttributes: bodyAttrs)
+                drawRule(y: 262)
+                ("1. 静安寺 → 虹桥T2     CNY 50.00" as NSString).draw(at: CGPoint(x: 44, y: 290), withAttributes: bodyAttrs)
+                ("2. 快速安检通道券 x1   CNY 14.00" as NSString).draw(at: CGPoint(x: 44, y: 342), withAttributes: bodyAttrs)
+                drawRule(y: 414)
+                ("优惠券 Coupon:         无 (null)" as NSString).draw(at: CGPoint(x: 44, y: 444), withAttributes: subAttrs)
+                ("实付总额 TOTAL:        CNY 64.00" as NSString).draw(at: CGPoint(x: 44, y: 496), withAttributes: boldBodyAttrs)
+                drawRule(y: 558)
+                ("支付方式: 交通卡已扣款 (PAID)" as NSString).draw(at: CGPoint(x: 44, y: 590), withAttributes: accentAttrs)
+                ("电子报销专用 · 仅作差旅核销凭证" as NSString).draw(at: CGPoint(x: 44, y: 642), withAttributes: subAttrs)
+
+            case .stationeryReceipt:
+                ("海蓝文具书社 · 采购单" as NSString).draw(at: CGPoint(x: 44, y: 48), withAttributes: titleAttrs)
+                ("OCEAN BLUE STATIONERY · 办公耗材" as NSString).draw(at: CGPoint(x: 44, y: 98), withAttributes: subAttrs)
+                drawRule(y: 146)
+                ("日期 Date:   2027-01-02 16:40" as NSString).draw(at: CGPoint(x: 44, y: 170), withAttributes: bodyAttrs)
+                ("流水 Order:  OB-20270102-331" as NSString).draw(at: CGPoint(x: 44, y: 210), withAttributes: bodyAttrs)
+                drawRule(y: 262)
+                ("1. A4 工程绘图纸 x2    CNY 56.00" as NSString).draw(at: CGPoint(x: 44, y: 290), withAttributes: bodyAttrs)
+                ("2. 0.5mm 针管笔盒装    CNY 48.00" as NSString).draw(at: CGPoint(x: 44, y: 342), withAttributes: bodyAttrs)
+                ("3. 活页索引夹 x2       CNY 24.00" as NSString).draw(at: CGPoint(x: 44, y: 394), withAttributes: bodyAttrs)
+                drawRule(y: 454)
+                ("优惠券 Coupon:         VIP10" as NSString).draw(at: CGPoint(x: 44, y: 482), withAttributes: subAttrs)
+                ("实付总额 TOTAL:        CNY 128.00" as NSString).draw(at: CGPoint(x: 44, y: 534), withAttributes: boldBodyAttrs)
+                drawRule(y: 596)
+                ("支付方式: 企业微信已付 (PAID)" as NSString).draw(at: CGPoint(x: 44, y: 626), withAttributes: accentAttrs)
+                ("办公物资采购凭据 · 7日内可换货" as NSString).draw(at: CGPoint(x: 44, y: 678), withAttributes: subAttrs)
 
             case .hardwareSpec:
                 ("端侧推理芯片参数对比卡" as NSString).draw(at: CGPoint(x: 44, y: 48), withAttributes: titleAttrs)

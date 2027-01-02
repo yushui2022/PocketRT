@@ -1622,8 +1622,68 @@ struct AppStructuredSkillCard: View {
     }
 }
 
+/// Collapsible Offline RAG Vector Retrieval Citation Trace (reuses Moltskin disclosure + MSExecutionTrace).
+struct MSRAGCitationDisclosure: View {
+    let hits: [KBSearchHit]
+    let elapsedMs: Double
+    @State private var expanded: Bool = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                withAnimation(.easeOut(duration: 0.14)) { expanded.toggle() }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "books.vertical")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(AppColors.success)
+                    Text(String(format: "离线 RAG 命中 %d 段（%.0f ms）", hits.count, elapsedMs))
+                        .font(AppType.caption)
+                        .foregroundColor(AppColors.successText)
+                    Spacer()
+                    Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundColor(AppColors.muted)
+                }
+            }
+            .buttonStyle(.plain)
+
+            if expanded {
+                MSDivider()
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(hits) { h in
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack {
+                                Text("\(h.docTitle) · #\(h.chunkIndex)")
+                                    .font(Font.system(size: 11.5, weight: .semibold))
+                                    .foregroundColor(AppColors.onSurface)
+                                    .lineLimit(1)
+                                Spacer()
+                                MSBadge(text: String(format: "cos %.3f", h.score), tone: .ok)
+                            }
+                            Text(h.text)
+                                .font(Font.system(size: 11.5, weight: .regular))
+                                .foregroundColor(AppColors.muted)
+                                .lineLimit(3)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(AppColors.successContainer.opacity(0.65))
+        .clipShape(RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
+                .stroke(AppColors.successBorder, lineWidth: 1)
+        )
+    }
+}
+
 struct AppMarkdownView: View {
     let text: String
+    var roleplayStyling: Bool = false
 
     private enum Segment: Identifiable {
         case prose(id: Int, text: String)
@@ -1736,10 +1796,41 @@ struct AppMarkdownView: View {
     }
 
     private func inlineText(_ s: String) -> Text {
+        if roleplayStyling && s.contains("*") {
+            return roleplayStyledText(s)
+        }
         if let attr = try? AttributedString(markdown: s, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)) {
             return Text(attr)
         }
         return Text(s)
+    }
+
+    /// Tavern RP typography: renders `*action descriptions*` in muted italic while keeping spoken dialogue crisp.
+    private func roleplayStyledText(_ line: String) -> Text {
+        var result = Text("")
+        var current = ""
+        var inAction = false
+        for ch in line {
+            if ch == "*" {
+                if !current.isEmpty {
+                    let piece = inAction
+                        ? Text(current).italic().foregroundColor(AppColors.onSurfaceVariant)
+                        : Text(current).foregroundColor(AppColors.onSurface)
+                    result = result + piece
+                    current = ""
+                }
+                inAction.toggle()
+            } else {
+                current.append(ch)
+            }
+        }
+        if !current.isEmpty {
+            let piece = inAction
+                ? Text(current).italic().foregroundColor(AppColors.onSurfaceVariant)
+                : Text(current).foregroundColor(AppColors.onSurface)
+            result = result + piece
+        }
+        return result
     }
 }
 

@@ -70,6 +70,9 @@ final class EngineManager: ObservableObject {
     @Published var mmapWeightMB: Double = 0
     @Published var maxContextTokens: UInt32 = 0
     @Published var currentContextTokens: UInt32 = 0
+    @Published var lastKVRestoreTokens: UInt32 = 0
+    @Published var lastKVRestoreMs: Double = 0
+    @Published var lastKVRestoreSessionID: UUID? = nil
     @Published var activeKVLabel: String = "AUTO"
     @Published var activeTemplateLabel: String = "ChatML"
     @Published var decodeAllocs: UInt64 = 0
@@ -396,8 +399,10 @@ final class EngineManager: ObservableObject {
             guard let s = holder.sessionPtr else { return }
             holder.pendingSnapshotPath = nil
             holder.pendingSnapshotSessionID = nil
+            let t0 = CFAbsoluteTimeGetCurrent()
             let ok = FileManager.default.fileExists(atPath: path) &&
                 (path.withCString { prt_session_load_kv_snapshot(s, $0) } == PRT_OK)
+            let elapsedMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
             if !ok {
                 prt_session_reset(s, false)
             }
@@ -405,9 +410,12 @@ final class EngineManager: ObservableObject {
             Task { @MainActor [weak self] in
                 self?.streamedText = ""
                 self?.kvOwnedByChatSessionID = (ok && restoredToks > 0) ? ownerChatSessionID : nil
+                self?.lastKVRestoreTokens = (ok && restoredToks > 0) ? restoredToks : 0
+                self?.lastKVRestoreMs = (ok && restoredToks > 0) ? elapsedMs : 0
+                self?.lastKVRestoreSessionID = (ok && restoredToks > 0) ? ownerChatSessionID : nil
                 self?.refreshMemory()
                 if ok && restoredToks > 0 {
-                    self?.statusLine = "Restored \(restoredToks) KV tokens from snapshot"
+                    self?.statusLine = String(format: "从 .kvsnap 恢复 %u tokens (%.0f ms)", restoredToks, elapsedMs)
                 } else {
                     self?.statusLine = "Session ready"
                 }
@@ -1248,6 +1256,220 @@ final class EngineManager: ObservableObject {
         fmt.opaque = false
         return UIGraphicsImageRenderer(size: outSize, format: fmt).image { _ in
             img.draw(in: CGRect(origin: .zero, size: outSize))
+        }
+    }
+}
+
+// MARK: - App-Layer Curated Model Download Center (Strictly isolated in Swift UI App; C++ core keeps 0 network symbols)
+
+struct CuratedModelDownloadItem: Identifiable, Equatable {
+    struct FileSpec: Equatable {
+        let filename: String
+        let urlString: String
+    }
+    let id: String
+    let displayName: String
+    let deviceTier: String    // "4GB+ 推荐", "6–8GB 推荐", "8GB+ 旗舰"
+    let summary: String
+    let approxSizeText: String
+    let isMultimodal: Bool
+    let files: [FileSpec]
+
+    static let catalog: [CuratedModelDownloadItem] = [
+        CuratedModelDownloadItem(
+            id: "lfm25-vl-450m",
+            displayName: "LFM2.5-VL-450M",
+            deviceTier: "4GB+ 推荐",
+            summary: "轻量视觉 + 票据 OCR + 跳步 JSON（含 mmproj）",
+            approxSizeText: "~480 MB",
+            isMultimodal: true,
+            files: [
+                FileSpec(filename: "LFM2.5-VL-450M-Q4_0.gguf", urlString: "https://huggingface.co/LiquidAI/LFM2.5-VL-450M-GGUF/resolve/main/LFM2.5-VL-450M-Q4_0.gguf"),
+                FileSpec(filename: "mmproj-LFM2.5-VL-450m-F16.gguf", urlString: "https://huggingface.co/LiquidAI/LFM2.5-VL-450M-GGUF/resolve/main/mmproj-LFM2.5-VL-450m-F16.gguf")
+            ]
+        ),
+        CuratedModelDownloadItem(
+            id: "qwen25-05b",
+            displayName: "Qwen2.5-0.5B-Instruct",
+            deviceTier: "4GB+ 推荐",
+            summary: "超小入门文本模型 · 极速跳步 JSON 与端侧 RAG",
+            approxSizeText: "~398 MB",
+            isMultimodal: false,
+            files: [
+                FileSpec(filename: "qwen2.5-0.5b-instruct-q4_0.gguf", urlString: "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_0.gguf")
+            ]
+        ),
+        CuratedModelDownloadItem(
+            id: "qwen3-17b",
+            displayName: "Qwen3-1.7B",
+            deviceTier: "6–8GB 推荐",
+            summary: "中文推理与酒馆演绎主力 · K8V3 捞针 15/15",
+            approxSizeText: "~1.1 GB",
+            isMultimodal: false,
+            files: [
+                FileSpec(filename: "Qwen_Qwen3-1.7B-Q4_K_M.gguf", urlString: "https://huggingface.co/bartowski/Qwen_Qwen3-1.7B-GGUF/resolve/main/Qwen_Qwen3-1.7B-Q4_K_M.gguf")
+            ]
+        ),
+        CuratedModelDownloadItem(
+            id: "qwen3vl-2b",
+            displayName: "Qwen3-VL-2B-Instruct",
+            deviceTier: "6–8GB 推荐",
+            summary: "4GB iPhone 13 实测 114MB 脏内存稳跑的多模态 OCR",
+            approxSizeText: "~1.9 GB",
+            isMultimodal: true,
+            files: [
+                FileSpec(filename: "Qwen3VL-2B-Instruct-Q4_K_M.gguf", urlString: "https://huggingface.co/Qwen/Qwen3-VL-2B-Instruct-GGUF/resolve/main/Qwen3VL-2B-Instruct-Q4_K_M.gguf"),
+                FileSpec(filename: "mmproj-Qwen3VL-2B-Instruct-F16.gguf", urlString: "https://huggingface.co/Qwen/Qwen3-VL-2B-Instruct-GGUF/resolve/main/mmproj-Qwen3VL-2B-Instruct-F16.gguf")
+            ]
+        ),
+        CuratedModelDownloadItem(
+            id: "qwen35-2b",
+            displayName: "Qwen3.5-2B",
+            deviceTier: "8GB+ 旗舰",
+            summary: "自建 90 题端侧实用集 94.4% · 32K 长文稳健",
+            approxSizeText: "~1.2 GB",
+            isMultimodal: false,
+            files: [
+                FileSpec(filename: "Qwen_Qwen3.5-2B-Q4_K_M.gguf", urlString: "https://huggingface.co/bartowski/Qwen_Qwen3.5-2B-GGUF/resolve/main/Qwen_Qwen3.5-2B-Q4_K_M.gguf")
+            ]
+        )
+    ]
+}
+
+@MainActor
+final class ModelDownloadManager: NSObject, ObservableObject {
+    @Published var activeItemID: String? = nil
+    @Published var progress: Double = 0
+    @Published var statusText: String = ""
+    @Published var errorMessage: String? = nil
+
+    private var currentTask: URLSessionDownloadTask? = nil
+    private var downloadSession: URLSession? = nil
+    private var pendingContinuation: CheckedContinuation<URL, Error>? = nil
+
+    private var docsURL: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSTemporaryDirectory())
+    }
+
+    func isInstalled(_ item: CuratedModelDownloadItem) -> Bool {
+        let fm = FileManager.default
+        return item.files.allSatisfy { fm.fileExists(atPath: docsURL.appendingPathComponent($0.filename).path) }
+    }
+
+    func cancelDownload() {
+        currentTask?.cancel()
+        currentTask = nil
+        activeItemID = nil
+        progress = 0
+        statusText = "已取消下载"
+    }
+
+    func download(_ item: CuratedModelDownloadItem, engine: EngineManager) {
+        guard activeItemID == nil else { return }
+        activeItemID = item.id
+        progress = 0
+        errorMessage = nil
+
+        if downloadSession == nil {
+            let cfg = URLSessionConfiguration.default
+            cfg.waitsForConnectivity = true
+            downloadSession = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
+        }
+
+        Task {
+            let fm = FileManager.default
+            let totalFiles = item.files.count
+            for (idx, f) in item.files.enumerated() {
+                let dest = docsURL.appendingPathComponent(f.filename)
+                if fm.fileExists(atPath: dest.path) {
+                    progress = Double(idx + 1) / Double(totalFiles)
+                    continue
+                }
+                guard let url = URL(string: f.urlString) else {
+                    errorMessage = "无效下载地址：\(f.filename)"
+                    activeItemID = nil
+                    return
+                }
+                statusText = "正在下载 \(f.filename) (\(idx + 1)/\(totalFiles))..."
+                do {
+                    let tmp = try await runSingleFileDownload(url: url, fileIndex: idx, totalFiles: totalFiles)
+                    if fm.fileExists(atPath: dest.path) { try? fm.removeItem(at: dest) }
+                    try fm.moveItem(at: tmp, to: dest)
+                } catch {
+                    if (error as NSError).code != NSURLErrorCancelled {
+                        errorMessage = "下载失败：\(error.localizedDescription)"
+                    }
+                    activeItemID = nil
+                    currentTask = nil
+                    return
+                }
+            }
+            activeItemID = nil
+            currentTask = nil
+            progress = 1.0
+            statusText = "已完成 \(item.displayName) 下载并加载到模型库"
+            engine.refreshModels()
+            if let match = engine.models.first(where: { $0.modelURL.lastPathComponent == item.files.first?.filename }) {
+                engine.selectedModel = match
+            }
+        }
+    }
+
+    private func runSingleFileDownload(url: URL, fileIndex: Int, totalFiles: Int) async throws -> URL {
+        try await withCheckedThrowingContinuation { cont in
+            self.pendingContinuation = cont
+            let task = downloadSession?.downloadTask(with: url)
+            self.currentTask = task
+            task?.taskDescription = "\(fileIndex):\(totalFiles)"
+            task?.resume()
+        }
+    }
+}
+
+extension ModelDownloadManager: URLSessionDownloadDelegate {
+    nonisolated func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64, totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
+        let parts = (downloadTask.taskDescription ?? "0:1").split(separator: ":")
+        let idx = Double(parts.first ?? "0") ?? 0
+        let total = max(1.0, Double(parts.last ?? "1") ?? 1)
+        let frac = totalBytesExpectedToWrite > 0 ? Double(totalBytesWritten) / Double(totalBytesExpectedToWrite) : 0
+        let overall = (idx + frac) / total
+        let mbDone = Double(totalBytesWritten) / 1_048_576.0
+        let mbAll = totalBytesExpectedToWrite > 0 ? Double(totalBytesExpectedToWrite) / 1_048_576.0 : 0
+        Task { @MainActor in
+            self.progress = overall
+            if mbAll > 0 {
+                self.statusText = String(format: "已下载 %.1f / %.0f MB (%.0f%%)", mbDone, mbAll, overall * 100)
+            } else {
+                self.statusText = String(format: "已下载 %.1f MB...", mbDone)
+            }
+        }
+    }
+
+    nonisolated func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+        let tmpCopy = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent(UUID().uuidString + ".gguf.part")
+        do {
+            if FileManager.default.fileExists(atPath: tmpCopy.path) {
+                try? FileManager.default.removeItem(at: tmpCopy)
+            }
+            try FileManager.default.copyItem(at: location, to: tmpCopy)
+            Task { @MainActor in
+                self.pendingContinuation?.resume(returning: tmpCopy)
+                self.pendingContinuation = nil
+            }
+        } catch {
+            Task { @MainActor in
+                self.pendingContinuation?.resume(throwing: error)
+                self.pendingContinuation = nil
+            }
+        }
+    }
+
+    nonisolated func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        guard let error else { return }
+        Task { @MainActor in
+            self.pendingContinuation?.resume(throwing: error)
+            self.pendingContinuation = nil
         }
     }
 }

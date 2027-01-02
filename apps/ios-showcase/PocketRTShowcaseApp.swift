@@ -6,6 +6,8 @@ struct PocketRTShowcaseApp: App {
     @StateObject private var engine = EngineManager()
     @StateObject private var chatStore = ChatStore()
     @StateObject private var tavernStore = TavernStore()
+    @StateObject private var kbStore = KnowledgeBaseStore()
+    @StateObject private var downloader = ModelDownloadManager()
     @StateObject private var voiceAssistant = VoiceAssistant()
     @StateObject private var apiServer = LocalApiServer()
     @StateObject private var theme = MSThemeStore()
@@ -105,15 +107,21 @@ struct PocketRTShowcaseApp: App {
             .environmentObject(engine)
             .environmentObject(chatStore)
             .environmentObject(tavernStore)
+            .environmentObject(kbStore)
+            .environmentObject(downloader)
             .environmentObject(voiceAssistant)
             .environmentObject(apiServer)
             .environmentObject(theme)
             .onAppear {
                 apiServer.attach(engine: engine)
+                if ProcessInfo.processInfo.arguments.contains("--open-models") {
+                    showModelsSheet = true
+                }
             }
             .sheet(isPresented: $showModelsSheet) {
                 ModelPickerSheet()
                     .environmentObject(engine)
+                    .environmentObject(downloader)
                     .environmentObject(theme)
             }
             .onChange(of: scenePhase) { phase in
@@ -129,10 +137,17 @@ private enum ModelFilterTab: String, CaseIterable {
     case text = "纯文本"
 }
 
+private enum ModelHubSection: Int, CaseIterable {
+    case local = 0
+    case download = 1
+}
+
 struct ModelPickerSheet: View {
     @EnvironmentObject var engine: EngineManager
+    @EnvironmentObject var downloader: ModelDownloadManager
     @EnvironmentObject var theme: MSThemeStore
     @Environment(\.dismiss) private var dismiss
+    @State private var hubSection: ModelHubSection = .local
     @State private var showImporter = false
     @State private var filter: ModelFilterTab = .all
     @State private var searchText: String = ""
@@ -157,80 +172,18 @@ struct ModelPickerSheet: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: AppSpacing.s16) {
-                    // Operational Model Catalog Panel (reuses MSFilterTabBar + MSSearchField + MSDataRow)
-                    MSPanel(
-                        title: "本地 GGUF 模型库",
-                        subtitle: "MAP_SHARED 只读映射，零脏页驻留",
-                        icon: "cpu",
-                        contentPadding: 0
-                    ) {
-                        MSButton(title: "导入", icon: "folder.badge.plus", variant: .secondary, size: .xs) {
-                            showImporter = true
-                        }
-                    } content: {
-                        VStack(spacing: 0) {
-                            MSFilterTabBar(
-                                items: [
-                                    MSFilterTabItem(value: .all, title: "全部", count: engine.models.count),
-                                    MSFilterTabItem(value: .vlm, title: "多模态", count: engine.models.filter(\.isMultimodal).count),
-                                    MSFilterTabItem(value: .text, title: "纯文本", count: engine.models.filter { !$0.isMultimodal }.count)
-                                ],
-                                selection: $filter
-                            )
-                            .padding(.horizontal, 14)
-                            .padding(.top, 6)
+                    MSSegmentedControl(
+                        items: [
+                            ("本地模型 (\(engine.models.count))", ModelHubSection.local),
+                            ("在线下载 (\(CuratedModelDownloadItem.catalog.count))", ModelHubSection.download)
+                        ],
+                        selection: $hubSection
+                    )
 
-                            MSSearchField(placeholder: "搜索模型名称或量化格式...", text: $searchText)
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 10)
-
-                            MSDivider()
-
-                            if filteredModels.isEmpty {
-                                MSEmptyState(
-                                    icon: "tray",
-                                    title: engine.models.isEmpty ? "尚未发现本地模型" : "没有匹配的模型",
-                                    message: engine.models.isEmpty
-                                        ? "点击右上角「导入」选择本地 .gguf 文件，即可零网络离线推理。"
-                                        : "请清空搜索关键词或切换筛选标签。",
-                                    actionTitle: engine.models.isEmpty ? "导入 .gguf 模型" : nil,
-                                    action: engine.models.isEmpty ? { showImporter = true } : nil
-                                )
-                            } else {
-                                ForEach(Array(filteredModels.enumerated()), id: \.element.id) { idx, m in
-                                    let isSelected = (engine.selectedModel?.id == m.id)
-                                    let badges: [(String, MSTone)] = {
-                                        var b: [(String, MSTone)] = [
-                                            (EngineManager.quantTag(from: m.modelURL), .neutral),
-                                            (String(format: "%.0f MB", m.sizeMB), .neutral)
-                                        ]
-                                        if m.isMultimodal { b.insert(("VLM", .accent), at: 0) }
-                                        if m.hasANE { b.append(("ANE", .ok)) }
-                                        return b
-                                    }()
-
-                                    MSDataRow(
-                                        icon: m.isMultimodal ? "eye" : "cpu",
-                                        iconTone: isSelected ? .accent : .neutral,
-                                        title: m.displayName,
-                                        subtitle: m.badge,
-                                        statusText: isSelected ? "已加载" : nil,
-                                        statusTone: .ok,
-                                        badges: badges,
-                                        showDivider: idx < filteredModels.count - 1
-                                    ) {
-                                        MSButton(
-                                            title: isSelected ? "当前" : "切换",
-                                            variant: isSelected ? .secondary : .primary,
-                                            size: .xs
-                                        ) {
-                                            engine.selectedModel = m
-                                            dismiss()
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                    if hubSection == .local {
+                        localModelsPanel
+                    } else {
+                        onlineDownloadPanel
                     }
 
                     // Moltskin-style Runtime Accent Preset Panel (exact `data-accent` parity)
@@ -293,5 +246,166 @@ struct ModelPickerSheet: View {
             }
         }
         .preferredColorScheme(.light)
+    }
+
+    private var localModelsPanel: some View {
+        MSPanel(
+            title: "本地 GGUF 模型库",
+            subtitle: "MAP_SHARED 只读映射，零脏页驻留",
+            icon: "cpu",
+            contentPadding: 0
+        ) {
+            MSButton(title: "导入", icon: "folder.badge.plus", variant: .secondary, size: .xs) {
+                showImporter = true
+            }
+        } content: {
+            VStack(spacing: 0) {
+                MSFilterTabBar(
+                    items: [
+                        MSFilterTabItem(value: .all, title: "全部", count: engine.models.count),
+                        MSFilterTabItem(value: .vlm, title: "多模态", count: engine.models.filter(\.isMultimodal).count),
+                        MSFilterTabItem(value: .text, title: "纯文本", count: engine.models.filter { !$0.isMultimodal }.count)
+                    ],
+                    selection: $filter
+                )
+                .padding(.horizontal, 14)
+                .padding(.top, 6)
+
+                MSSearchField(placeholder: "搜索模型名称或量化格式...", text: $searchText)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+
+                MSDivider()
+
+                if filteredModels.isEmpty {
+                    MSEmptyState(
+                        icon: "tray",
+                        title: engine.models.isEmpty ? "尚未发现本地模型" : "没有匹配的模型",
+                        message: engine.models.isEmpty
+                            ? "可切至「在线下载」一键拉取精选模型，或从「文件」导入本地 .gguf。"
+                            : "请清空搜索关键词或切换筛选标签。",
+                        actionTitle: engine.models.isEmpty ? "去在线下载" : nil,
+                        action: engine.models.isEmpty ? { hubSection = .download } : nil
+                    )
+                } else {
+                    ForEach(Array(filteredModels.enumerated()), id: \.element.id) { idx, m in
+                        let isSelected = (engine.selectedModel?.id == m.id)
+                        let badges: [(String, MSTone)] = {
+                            var b: [(String, MSTone)] = [
+                                (EngineManager.quantTag(from: m.modelURL), .neutral),
+                                (String(format: "%.0f MB", m.sizeMB), .neutral)
+                            ]
+                            if m.isMultimodal { b.insert(("VLM", .accent), at: 0) }
+                            if m.hasANE { b.append(("ANE", .ok)) }
+                            return b
+                        }()
+
+                        MSDataRow(
+                            icon: m.isMultimodal ? "eye" : "cpu",
+                            iconTone: isSelected ? .ok : .neutral,
+                            title: m.displayName,
+                            subtitle: m.badge,
+                            badges: badges,
+                            showDivider: idx < filteredModels.count - 1
+                        ) {
+                            if isSelected {
+                                MSBadge(text: "已加载", tone: .ok, dot: true)
+                            } else {
+                                MSButton(
+                                    title: "切换",
+                                    variant: .primary,
+                                    size: .xs
+                                ) {
+                                    engine.selectedModel = m
+                                    dismiss()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var onlineDownloadPanel: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if let activeID = downloader.activeItemID,
+               let activeItem = CuratedModelDownloadItem.catalog.first(where: { $0.id == activeID }) {
+                MSPanel(
+                    title: "正在下载 · \(activeItem.displayName)",
+                    subtitle: downloader.statusText,
+                    icon: "arrow.down.circle",
+                    iconTone: .accent,
+                    contentPadding: 14
+                ) {
+                    MSButton(title: "取消", variant: .danger, size: .xs) {
+                        downloader.cancelDownload()
+                    }
+                } content: {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ProgressView(value: downloader.progress)
+                            .tint(AppColors.chartPrimary)
+                        Text(String(format: "进度 %.0f%% · 完成后自动写入 Documents/ 并可离线运行", downloader.progress * 100))
+                            .font(AppType.micro)
+                            .foregroundColor(AppColors.muted)
+                    }
+                }
+            } else if let err = downloader.errorMessage {
+                MSBadge(text: err, tone: .danger, icon: "exclamationmark.triangle")
+            } else if !downloader.statusText.isEmpty {
+                MSBadge(text: downloader.statusText, tone: .ok, dot: true)
+            }
+
+            MSPanel(
+                title: "精选端侧模型下载中心",
+                subtitle: "仅 App 层按需拉取 HuggingFace 权重，核心 C++ 库保持 0 网络符号",
+                icon: "icloud.and.arrow.down",
+                iconTone: .accent,
+                contentPadding: 0
+            ) {
+                VStack(spacing: 0) {
+                    ForEach(Array(CuratedModelDownloadItem.catalog.enumerated()), id: \.element.id) { idx, item in
+                        let installed = downloader.isInstalled(item)
+                        let isBusy = (downloader.activeItemID == item.id)
+                        let badges: [(String, MSTone)] = [
+                            (item.deviceTier, item.deviceTier.hasPrefix("4GB") ? .ok : .accent),
+                            (item.approxSizeText, .neutral)
+                        ] + (item.isMultimodal ? [("VLM", .accent)] : [("Text", .neutral)])
+
+                        MSDataRow(
+                            icon: item.isMultimodal ? "eye" : "cpu",
+                            iconTone: installed ? .ok : .neutral,
+                            title: item.displayName,
+                            subtitle: item.summary,
+                            statusText: installed ? "已下载" : nil,
+                            statusTone: .ok,
+                            badges: badges,
+                            showDivider: idx < CuratedModelDownloadItem.catalog.count - 1
+                        ) {
+                            if installed {
+                                MSButton(title: "选用", variant: .secondary, size: .xs) {
+                                    engine.refreshModels()
+                                    if let match = engine.models.first(where: { $0.modelURL.lastPathComponent == item.files.first?.filename }) {
+                                        engine.selectedModel = match
+                                        dismiss()
+                                    }
+                                }
+                            } else {
+                                MSButton(
+                                    title: isBusy ? "下载中" : "下载",
+                                    icon: "arrow.down.to.line",
+                                    variant: .primary,
+                                    size: .xs,
+                                    isLoading: isBusy,
+                                    disabled: downloader.activeItemID != nil && !isBusy
+                                ) {
+                                    downloader.download(item, engine: engine)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

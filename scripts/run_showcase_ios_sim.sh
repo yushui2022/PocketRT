@@ -133,6 +133,7 @@ xcrun swiftc -target "${TARGET}" -sdk "${SIM_SDK}" -O \
     "${ROOT_DIR}/apps/ios-showcase/MSComponents.swift" \
     "${ROOT_DIR}/apps/ios-showcase/ModelCatalog.swift" \
     "${ROOT_DIR}/apps/ios-showcase/ChatStore.swift" \
+    "${ROOT_DIR}/apps/ios-showcase/KnowledgeBaseStore.swift" \
     "${ROOT_DIR}/apps/ios-showcase/TavernStore.swift" \
     "${ROOT_DIR}/apps/ios-showcase/VoiceAssistant.swift" \
     "${ROOT_DIR}/apps/ios-showcase/LocalApiServer.swift" \
@@ -146,7 +147,7 @@ xcrun swiftc -target "${TARGET}" -sdk "${SIM_SDK}" -O \
     "${SIM_LIB}" \
     -lc++ -lz -Xlinker -dead_strip \
     -framework SwiftUI -framework Charts -framework UIKit -framework Foundation -framework Combine \
-    -framework AVFoundation -framework Speech -framework PhotosUI -framework UniformTypeIdentifiers -framework Network \
+    -framework AVFoundation -framework Speech -framework PhotosUI -framework UniformTypeIdentifiers -framework Network -framework PDFKit \
     -framework CoreGraphics -framework CoreVideo -framework Metal -framework CoreML -framework Accelerate \
     -o "${APP_DIR}/PocketRTShowcase"
 
