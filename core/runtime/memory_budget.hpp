@@ -164,6 +164,10 @@ public:
     // back to physical RAM (iOS MADV_FREE_REUSABLE / Android MADV_DONTNEED).
     void trim_unused_pages() noexcept;
 
+    // Async mzCache-style foreground resume hint: warm active [0..cur_len_) KV & recurrent
+    // pages via MADV_WILLNEED without blocking the UI thread.
+    void prefetch_active_pages() const noexcept;
+
     // Controlled Attention Sink + Sliding Window eviction (0 mallocs, preserves pinned_spans_ intact!):
     // Keeps [0 .. keep_prefix) and all non-contiguous `pinned_spans_`, dropping up to `drop_count` unpinned tokens.
     // Preserves monotonic `rope_pos_` for exact relative positions in the active window.

@@ -18,6 +18,7 @@ enum class TensorType : uint32_t {
     Q4_0  = 2,
     Q4_1  = 3,
     Q5_0  = 6,
+    Q5_1  = 7,
     Q8_0  = 8,
     Q2_K  = 10,
     Q3_K  = 11,
@@ -33,6 +34,7 @@ enum class TensorType : uint32_t {
 constexpr uint32_t QK4_0 = 32;
 constexpr uint32_t QK4_1 = 32;
 constexpr uint32_t QK5_0 = 32;
+constexpr uint32_t QK5_1 = 32;
 constexpr uint32_t QK8_0 = 32;
 constexpr uint32_t QK_TURBO3 = 32;
 constexpr uint32_t QK_K  = 256;
@@ -58,6 +60,14 @@ struct BlockQ5_0 {
     uint8_t  qs[QK5_0 / 2]; // 32 x low 4-bit nibbles (val = (q5 - 16) * d)
 };
 static_assert(sizeof(BlockQ5_0) == 22, "BlockQ5_0 must be 22 bytes");
+
+struct BlockQ5_1 {
+    uint16_t d;             // IEEE-754 FP16 scale
+    uint16_t m;             // IEEE-754 FP16 min
+    uint8_t  qh[4];         // 32 x 5th high bits
+    uint8_t  qs[QK5_1 / 2]; // 32 x low 4-bit nibbles (val = q5 * d + m)
+};
+static_assert(sizeof(BlockQ5_1) == 24, "BlockQ5_1 must be 24 bytes");
 
 struct BlockQ8_0 {
     uint16_t d;            // IEEE-754 FP16 scale
@@ -203,6 +213,7 @@ inline size_t tensor_type_block_elements(TensorType t) noexcept {
         case TensorType::Q4_0: return QK4_0;
         case TensorType::Q4_1: return QK4_1;
         case TensorType::Q5_0: return QK5_0;
+        case TensorType::Q5_1: return QK5_1;
         case TensorType::Q8_0:   return QK8_0;
         case TensorType::IQ4_NL: return QK4_0;
         case TensorType::Q2_K:
@@ -224,6 +235,7 @@ inline size_t tensor_type_block_bytes(TensorType t) noexcept {
         case TensorType::Q4_0: return sizeof(BlockQ4_0);
         case TensorType::Q4_1: return sizeof(BlockQ4_1);
         case TensorType::Q5_0: return sizeof(BlockQ5_0);
+        case TensorType::Q5_1: return sizeof(BlockQ5_1);
         case TensorType::Q8_0: return sizeof(BlockQ8_0);
         case TensorType::Q2_K: return sizeof(BlockQ2_K);
         case TensorType::Q3_K: return sizeof(BlockQ3_K);
@@ -672,6 +684,49 @@ inline void quantize_row_q5_0(const float* src, BlockQ5_0* dst, size_t n) noexce
         for (size_t j = 0; j < QK5_0 / 2; ++j) {
             const uint8_t q0 = static_cast<uint8_t>(std::clamp(static_cast<int>(std::round(src[i * QK5_0 + j] * id)) + 16, 0, 31));
             const uint8_t q1 = static_cast<uint8_t>(std::clamp(static_cast<int>(std::round(src[i * QK5_0 + j + QK5_0 / 2] * id)) + 16, 0, 31));
+            dst[i].qs[j] = static_cast<uint8_t>((q0 & 0x0Fu) | ((q1 & 0x0Fu) << 4));
+            qh |= (static_cast<uint32_t>((q0 >> 4) & 1u) << j);
+            qh |= (static_cast<uint32_t>((q1 >> 4) & 1u) << (j + 16));
+        }
+        std::memcpy(dst[i].qh, &qh, sizeof(qh));
+    }
+}
+
+inline void dequantize_row_q5_1(const BlockQ5_1* src, float* dst, size_t n) noexcept {
+    const size_t nb = n / QK5_1;
+    for (size_t i = 0; i < nb; ++i) {
+        const float d = fp16_to_fp32(src[i].d);
+        const float m = fp16_to_fp32(src[i].m);
+        uint32_t qh = 0;
+        std::memcpy(&qh, src[i].qh, sizeof(qh));
+        for (size_t j = 0; j < QK5_1 / 2; ++j) {
+            const uint8_t xh0 = static_cast<uint8_t>(((qh >> (j +  0)) << 4) & 0x10u);
+            const uint8_t xh1 = static_cast<uint8_t>(((qh >> (j + 12))     ) & 0x10u);
+            const uint8_t x0  = static_cast<uint8_t>((src[i].qs[j] & 0x0Fu) | xh0);
+            const uint8_t x1  = static_cast<uint8_t>((src[i].qs[j] >> 4)    | xh1);
+            dst[i * QK5_1 + j]             = static_cast<float>(x0) * d + m;
+            dst[i * QK5_1 + j + QK5_1 / 2] = static_cast<float>(x1) * d + m;
+        }
+    }
+}
+
+inline void quantize_row_q5_1(const float* src, BlockQ5_1* dst, size_t n) noexcept {
+    const size_t nb = n / QK5_1;
+    for (size_t i = 0; i < nb; ++i) {
+        float vmin = src[i * QK5_1], vmax = src[i * QK5_1];
+        for (size_t j = 1; j < QK5_1; ++j) {
+            const float v = src[i * QK5_1 + j];
+            if (v < vmin) vmin = v;
+            if (v > vmax) vmax = v;
+        }
+        const float d = (vmax - vmin) / 31.0f;
+        const float id = d != 0.0f ? 1.0f / d : 0.0f;
+        dst[i].d = fp32_to_fp16(d);
+        dst[i].m = fp32_to_fp16(vmin);
+        uint32_t qh = 0;
+        for (size_t j = 0; j < QK5_1 / 2; ++j) {
+            const uint8_t q0 = static_cast<uint8_t>(std::clamp(static_cast<int>(std::round((src[i * QK5_1 + j] - vmin) * id)), 0, 31));
+            const uint8_t q1 = static_cast<uint8_t>(std::clamp(static_cast<int>(std::round((src[i * QK5_1 + j + QK5_1 / 2] - vmin) * id)), 0, 31));
             dst[i].qs[j] = static_cast<uint8_t>((q0 & 0x0Fu) | ((q1 & 0x0Fu) << 4));
             qh |= (static_cast<uint32_t>((q0 >> 4) & 1u) << j);
             qh |= (static_cast<uint32_t>((q1 >> 4) & 1u) << (j + 16));

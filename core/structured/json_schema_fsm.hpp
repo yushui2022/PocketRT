@@ -53,6 +53,7 @@ public:
 
     void reset();
     bool is_finished() const noexcept { return finished_; }
+    bool has_pending_jump_ahead() const noexcept { return pending_tok_cursor_ < pending_literal_tokens_.size(); }
     const std::string& accumulated_json() const noexcept { return emitted_json_; }
 
     // If the grammar is currently at a deterministic literal span (e.g. `{"merchant":"`),

@@ -311,6 +311,7 @@ prt_status_t GGUFModelFile::open_mmap(const char* path) {
             case TensorType::Q4_0:
             case TensorType::Q4_1:
             case TensorType::Q5_0:
+            case TensorType::Q5_1:
             case TensorType::Q8_0:
             case TensorType::Q2_K:
             case TensorType::Q3_K:

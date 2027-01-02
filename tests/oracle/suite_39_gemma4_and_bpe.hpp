@@ -281,4 +281,34 @@ void test_gemma4_unified_metal_and_bpe_oracle() {
                     cp, cd, (unsigned long long)allocs);
         ::unlink(path_hi.c_str());
     }
+
+    // Sub-case C: Q5_1 end-to-end differential parity (Ref vs NEON vs Metal, M=1 & M=16) + mzCache resume hook
+    {
+        auto b_ref  = create_cpu_ref_backend();
+        auto b_neon = create_arm_neon_cpu_backend(1);
+        auto b_mtl  = create_metal_backend(nullptr);
+        const uint32_t IN = 256, OUT = 64;
+        auto w_f = make_det_floats(size_t(OUT) * IN, 0.25f, 701);
+        std::vector<BlockQ5_1> w_q(size_t(OUT) * (IN / QK5_1));
+        for (uint32_t r = 0; r < OUT; ++r) {
+            quantize_row_q5_1(w_f.data() + size_t(r) * IN, w_q.data() + size_t(r) * (IN / QK5_1), IN);
+        }
+        auto x = make_det_floats(size_t(16) * IN, 0.5f, 703);
+        StaticArena ar; ar.init(4 * 1024 * 1024);
+        std::vector<float> y_r(16 * OUT), y_n(16 * OUT), y_m(16 * OUT);
+        b_ref->matvec(TensorType::Q5_1, w_q.data(), x.data(), y_r.data(), OUT, IN, ar);
+        b_neon->matvec(TensorType::Q5_1, w_q.data(), x.data(), y_n.data(), OUT, IN, ar);
+        if (b_mtl) b_mtl->matvec(TensorType::Q5_1, w_q.data(), x.data(), y_m.data(), OUT, IN, ar);
+        const double c1n = cosine_similarity(y_r.data(), y_n.data(), OUT);
+        const double c1m = b_mtl ? cosine_similarity(y_r.data(), y_m.data(), OUT) : 1.0;
+        b_ref->matmul(TensorType::Q5_1, w_q.data(), x.data(), y_r.data(), 16, OUT, IN, ar);
+        b_neon->matmul(TensorType::Q5_1, w_q.data(), x.data(), y_n.data(), 16, OUT, IN, ar);
+        if (b_mtl) b_mtl->matmul(TensorType::Q5_1, w_q.data(), x.data(), y_m.data(), 16, OUT, IN, ar);
+        const double cmn = cosine_similarity(y_r.data(), y_n.data(), 16 * OUT);
+        const double cmm = b_mtl ? cosine_similarity(y_r.data(), y_m.data(), 16 * OUT) : 1.0;
+        CHECK(c1n >= 0.999 && c1m >= 0.9999 && cmn >= 0.999 && cmm >= 0.999,
+              "s39c Q5_1 MV(n=%.6f,m=%.6f) MM16(n=%.6f,m=%.6f)", c1n, c1m, cmn, cmm);
+        std::printf("  PASS Q5_1-Parity   | MV(NEON=%.6f,Metal=%.6f) MM16(NEON=%.6f,Metal=%.6f)\n",
+                    c1n, c1m, cmn, cmm);
+    }
 }

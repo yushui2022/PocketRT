@@ -646,9 +646,12 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
 
     // 2. Autoregressive Decode + Jump-Ahead Micro-Prefill + Lossless Speculative Verify Loop
     const uint32_t max_new = opts.max_new_tokens > 0 ? opts.max_new_tokens : 256u;
-    const bool use_spec = (!constrained && opts.enable_speculative_decode &&
+    const bool backend_spec_ok = !engine_.backend().has_active_llm_graph_session(&kv_cache_) ||
+                                 (engine_.backend().type() == PRT_BACKEND_METAL);
+    const bool use_spec = (opts.enable_speculative_decode &&
                            !hp.is_qwen4 &&
-                           !engine_.backend().has_active_llm_graph_session(&kv_cache_) &&
+                           backend_spec_ok &&
+                           (!constrained || opts.temperature <= 1e-5f) &&
                            (!hp.hybrid_qwen35 || rec_verify_save_mmap_ != nullptr));
     const uint32_t spec_max_k = std::min<uint32_t>(
         3u, opts.speculative_draft_tokens > 0 ? opts.speculative_draft_tokens : 3u
@@ -914,7 +917,7 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
             reset(true);
             return PRT_ERR_CANCELLED;
         }
-        if (constrained && json_fsm_.is_finished()) break;
+        if (!has_pending_token && constrained && json_fsm_.is_finished()) break;
 
         uint32_t next_id = 0;
         if (has_pending_token) {
@@ -950,6 +953,7 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
                 if (st != PRT_OK) return st;
                 ++metrics.model_forward_steps;
                 sync_cached_tokens(fast_toks.data(), k);
+                if (use_spec) draft_provider_.observe_tokens(fast_toks.data(), k);
 
                 for (uint32_t i = 0; i < k; ++i) {
                     const std::string& piece = tok.decode_token(fast_toks[i]);
@@ -1203,8 +1207,8 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
             }
         }
 
-        // Lossless M=4 Speculative Verify fast path (Prompt-Lookup / N-gram Draft -> 4-M SDOT GEMM)
-        if (use_spec) {
+        // Lossless M=4 Speculative Verify fast path (Prompt-Lookup / N-gram Draft -> Metal Graph / 4-M SDOT GEMM)
+        if (use_spec && !(constrained && json_fsm_.has_pending_jump_ahead())) {
             if (spec_backoff > 0) {
                 --spec_backoff;
             } else {
@@ -1235,6 +1239,8 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
 
                     uint32_t accepted = 0;
                     uint32_t next_after_verify = 0;
+                    bool stop_gen = false;
+                    bool fsm_jumped = false;
                     prt_status_t vst = PRT_OK;
                     {
                         StaticArena::Scope step_scope(arena_);
@@ -1254,7 +1260,7 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
 
                         uint32_t verify_argmax[4] = {};
                         bool verify_am_ok = false;
-                        const bool greedy_v = (opts.temperature <= 1e-5f && !has_repeat_penalty &&
+                        const bool greedy_v = (!constrained && opts.temperature <= 1e-5f && !has_repeat_penalty &&
                                                !hp.hybrid_qwen35 && !hp.hybrid_lfm2);
                         vst = engine_.forward_llm_embeddings(
                             verify_embeds, vm, saved_len, kv_cache_, arena_, verify_logits,
@@ -1273,7 +1279,15 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
                             for (uint32_t i = 0; i < k_draft; ++i) {
                                 uint32_t target_id = 0;
                                 bool matched = false;
-                                if (verify_am_ok) {
+                                if (constrained) {
+                                    float* row = verify_logits + static_cast<size_t>(i) * hp.vocab_size;
+                                    if (!json_fsm_.select_next_value_token(row, hp.vocab_size, 0.0f, 0u, target_id)) {
+                                        all_ok = false;
+                                        stop_gen = true;
+                                        break;
+                                    }
+                                    matched = (target_id == draft_ids[i]);
+                                } else if (verify_am_ok) {
                                     target_id = verify_argmax[i];
                                     matched = (target_id == draft_ids[i]);
                                 } else {
@@ -1281,12 +1295,22 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
                                     matched = verify_draft_token(row, draft_ids[i], base_gen + i, target_id, draft_ids, i);
                                 }
                                 if (matched) {
-                                    if (tok.is_eos(draft_ids[i])) {
+                                    if (!constrained && tok.is_eos(draft_ids[i])) {
                                         all_ok = false;
                                         next_after_verify = draft_ids[i];
                                         break;
                                     }
                                     ++accepted;
+                                    if (constrained && json_fsm_.is_finished()) {
+                                        all_ok = false;
+                                        stop_gen = true;
+                                        break;
+                                    }
+                                    if (constrained && json_fsm_.has_pending_jump_ahead()) {
+                                        all_ok = false;
+                                        fsm_jumped = true;
+                                        break;
+                                    }
                                 } else {
                                     all_ok = false;
                                     next_after_verify = target_id;
@@ -1294,10 +1318,18 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
                                 }
                             }
                             if (all_ok) {
-                                next_after_verify = verify_am_ok
-                                    ? verify_argmax[k_draft]
-                                    : sample_logits_row(verify_logits + static_cast<size_t>(k_draft) * hp.vocab_size,
-                                                        base_gen + k_draft, draft_ids, k_draft);
+                                if (constrained) {
+                                    if (!json_fsm_.select_next_value_token(
+                                            verify_logits + static_cast<size_t>(k_draft) * hp.vocab_size,
+                                            hp.vocab_size, 0.0f, 0u, next_after_verify)) {
+                                        stop_gen = true;
+                                    }
+                                } else {
+                                    next_after_verify = verify_am_ok
+                                        ? verify_argmax[k_draft]
+                                        : sample_logits_row(verify_logits + static_cast<size_t>(k_draft) * hp.vocab_size,
+                                                            base_gen + k_draft, draft_ids, k_draft);
+                                }
                             }
 
                             // Rewind rejected KV & recurrent states cleanly to exact position `saved_len + accepted + 1`
@@ -1313,7 +1345,8 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
                                     std::memcpy(kv_cache_.recurrent_data(), rec_verify_save_mmap_, kv_cache_.recurrent_bytes());
                                     kv_cache_.rewind_to(saved_len, saved_rope);
                                     vst = engine_.forward_llm_embeddings(
-                                        verify_embeds, accepted + 1u, saved_len, kv_cache_, arena_, nullptr
+                                        verify_embeds, accepted + 1u, saved_len, kv_cache_, arena_, nullptr,
+                                        nullptr, nullptr, 0, nullptr, false, nullptr, nullptr, nullptr, verify_ids
                                     );
                                 } else {
                                     kv_cache_.rewind_to(saved_len + accepted + 1u, saved_rope + accepted + 1u);
@@ -1334,7 +1367,7 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
                     for (uint32_t i = 0; i < accepted; ++i) {
                         if (metrics.generated_tokens_total >= max_new) break;
                         const uint32_t did = draft_ids[i];
-                        if (tok.is_eos(did)) { hit_eos = true; break; }
+                        if (!constrained && tok.is_eos(did)) { hit_eos = true; break; }
                         const std::string& dpiece = tok.decode_token(did);
                         out_text += dpiece;
                         ++metrics.generated_tokens_total;
@@ -1345,12 +1378,14 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
                             return PRT_ERR_CANCELLED;
                         }
                     }
-                    if (hit_eos || metrics.generated_tokens_total >= max_new) break;
+                    if (hit_eos || stop_gen || metrics.generated_tokens_total >= max_new) break;
                     if (accepted == 0) {
                         spec_backoff = hp.hybrid_qwen35 ? 2u : 1u;
                     }
-                    has_pending_token = true;
-                    pending_token = next_after_verify;
+                    if (!fsm_jumped) {
+                        has_pending_token = true;
+                        pending_token = next_after_verify;
+                    }
                     continue;
                 }
             }
@@ -1369,6 +1404,7 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
                 out_text += fpiece;
                 ++metrics.generated_tokens_total;
                 if (opts.enable_jump_ahead_fsm) ++metrics.jump_ahead_tokens_fast;
+                if (use_spec) draft_provider_.observe_tokens(&fid, 1);
                 if (callback && !callback(fpiece.c_str(), fid, opts.enable_jump_ahead_fsm, user_data)) {
                     return PRT_ERR_CANCELLED;
                 }

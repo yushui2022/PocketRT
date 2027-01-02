@@ -137,6 +137,7 @@ struct LlmModelGraphDesc {
     float scale_depth_factor = 1.0f;
     float logit_scale = 1.0f;
     float attn_scale_override = 0.0f;
+    float attn_temp_scale = 0.0f;
     float final_logit_softcap = 0.0f;
     bool ffn_gelu = false;
     bool hybrid_qwen35 = false;

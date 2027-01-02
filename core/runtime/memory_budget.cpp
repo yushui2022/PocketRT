@@ -1178,6 +1178,44 @@ void QuantizedKVCache::trim_unused_pages() noexcept {
     high_water_len_ = cur_len_;
 }
 
+void QuantizedKVCache::prefetch_active_pages() const noexcept {
+#if (defined(__APPLE__) || defined(__linux__) || defined(__ANDROID__)) && defined(MADV_WILLNEED)
+    if (!k_mmap_ || !v_mmap_ || num_layers_ == 0 || cur_len_ == 0) return;
+    const size_t k_warm = std::min(layer_stride_bytes_,
+        (static_cast<size_t>(cur_len_) * token_row_bytes_ + page_size_ - 1) & ~(page_size_ - 1));
+    const size_t v_warm = std::min(v_layer_stride_bytes_,
+        (static_cast<size_t>(cur_len_) * v_token_row_bytes_ + page_size_ - 1) & ~(page_size_ - 1));
+    for (uint32_t l = 0; l < num_layers_; ++l) {
+        if (k_warm > 0) ::madvise(k_mmap_ + static_cast<size_t>(l) * layer_stride_bytes_, k_warm, MADV_WILLNEED);
+        if (v_warm > 0) ::madvise(v_mmap_ + static_cast<size_t>(l) * v_layer_stride_bytes_, v_warm, MADV_WILLNEED);
+    }
+    if (hot_mmap_ && hot_mmap_bytes_ > 0) {
+        ::madvise(hot_mmap_, hot_mmap_bytes_, MADV_WILLNEED);
+    }
+    if (rec_mmap_ && rec_mmap_bytes_ > 0) {
+        ::madvise(rec_mmap_, rec_mmap_bytes_, MADV_WILLNEED);
+    }
+    if (ple_mmap_ && ple_mmap_bytes_ > 0) {
+        ::madvise(ple_mmap_, ple_mmap_bytes_, MADV_WILLNEED);
+    }
+    if (quest_mmap_ && quest_mmap_bytes_ > 0) {
+        ::madvise(quest_mmap_, quest_mmap_bytes_, MADV_WILLNEED);
+    }
+    if (qsa_mmap_ && qsa_num_layers_ > 0 && qsa_idx_dim_ > 0 && qsa_kpool_ > 0) {
+        const size_t pool_warm = std::min(qsa_pool_layer_stride_,
+            (static_cast<size_t>(cur_len_ / qsa_kpool_ + 1u) * qsa_idx_dim_ * sizeof(uint16_t) + page_size_ - 1) & ~(page_size_ - 1));
+        for (uint32_t l = 0; l < qsa_num_layers_; ++l) {
+            if (qsa_raw_layer_stride_ > 0) {
+                ::madvise(qsa_mmap_ + static_cast<size_t>(l) * qsa_raw_layer_stride_, qsa_raw_layer_stride_, MADV_WILLNEED);
+            }
+            if (pool_warm > 0) {
+                ::madvise(qsa_mmap_ + qsa_pool_base_off_ + static_cast<size_t>(l) * qsa_pool_layer_stride_, pool_warm, MADV_WILLNEED);
+            }
+        }
+    }
+#endif
+}
+
 bool QuantizedKVCache::evict_middle(uint32_t keep_prefix, uint32_t drop_count) noexcept {
     if (!k_mmap_ || !v_mmap_ || drop_count == 0 || keep_prefix >= cur_len_) return false;
     if (num_pinned_spans_ == 0) {

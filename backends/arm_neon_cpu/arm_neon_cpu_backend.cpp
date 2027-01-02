@@ -232,6 +232,7 @@ inline void dequantize_row_any(TensorType w_type, const uint8_t* src, float* dst
         case TensorType::Q4_0: dequantize_row_q4_0_neon(reinterpret_cast<const BlockQ4_0*>(src), dst, in_dim); break;
         case TensorType::Q4_1: dequantize_row_q4_1(reinterpret_cast<const BlockQ4_1*>(src), dst, in_dim); break;
         case TensorType::Q5_0: dequantize_row_q5_0(reinterpret_cast<const BlockQ5_0*>(src), dst, in_dim); break;
+        case TensorType::Q5_1: dequantize_row_q5_1(reinterpret_cast<const BlockQ5_1*>(src), dst, in_dim); break;
         case TensorType::Q8_0: dequantize_row_q8_0_neon(reinterpret_cast<const BlockQ8_0*>(src), dst, in_dim); break;
         case TensorType::Q2_K: dequantize_row_q2_K(reinterpret_cast<const BlockQ2_K*>(src), dst, in_dim); break;
         case TensorType::Q3_K: dequantize_row_q3_K(reinterpret_cast<const BlockQ3_K*>(src), dst, in_dim); break;
@@ -305,6 +306,38 @@ inline float dot_q5_0_q8_0_neon(
         for (int j = 0; j < 16; ++j) dot += int32_t(wlo_arr[j]) * x[b].qs[j] + int32_t(whi_arr[j]) * x[b].qs[j + 16];
 #endif
         acc += fp16_to_fp32(w[b].d) * xd[b] * static_cast<float>(dot);
+    }
+    return acc;
+}
+
+inline float dot_q5_1_q8_0_neon(
+    const BlockQ5_1* __restrict w,
+    const BlockQ8_0* __restrict x,
+    const float* __restrict xd,
+    const float* __restrict xds,
+    uint32_t nb
+) noexcept {
+    float acc = 0.0f;
+    for (uint32_t b = 0; b < nb; ++b) {
+        uint32_t qh = 0;
+        std::memcpy(&qh, w[b].qh, sizeof(qh));
+        int8_t wlo_arr[16], whi_arr[16];
+        for (int j = 0; j < 16; ++j) {
+            const uint8_t xh0 = static_cast<uint8_t>(((qh >> j) << 4) & 0x10u);
+            const uint8_t xh1 = static_cast<uint8_t>((qh >> (j + 12)) & 0x10u);
+            wlo_arr[j] = static_cast<int8_t>((w[b].qs[j] & 0x0Fu) | xh0);
+            whi_arr[j] = static_cast<int8_t>((w[b].qs[j] >> 4)    | xh1);
+        }
+#if defined(__ARM_FEATURE_DOTPROD)
+        const int32x4_t isum = vdotq_s32(
+            vdotq_s32(vdupq_n_s32(0), vld1q_s8(wlo_arr), vld1q_s8(x[b].qs)),
+            vld1q_s8(whi_arr), vld1q_s8(x[b].qs + 16));
+        const int32_t dot = vaddvq_s32(isum);
+#else
+        int32_t dot = 0;
+        for (int j = 0; j < 16; ++j) dot += int32_t(wlo_arr[j]) * x[b].qs[j] + int32_t(whi_arr[j]) * x[b].qs[j + 16];
+#endif
+        acc += fp16_to_fp32(w[b].d) * xd[b] * static_cast<float>(dot) + fp16_to_fp32(w[b].m) * xds[b];
     }
     return acc;
 }
@@ -1317,7 +1350,7 @@ inline float dot_iq4_xs_q8_0_neon(
 
 inline bool is_q8_dot_supported(TensorType t, uint32_t in_dim) noexcept {
     if ((t == TensorType::Q4_0 || t == TensorType::Q4_1 ||
-         t == TensorType::Q5_0 || t == TensorType::Q8_0 ||
+         t == TensorType::Q5_0 || t == TensorType::Q5_1 || t == TensorType::Q8_0 ||
          t == TensorType::IQ4_NL) && (in_dim % QK8_0) == 0) return true;
     if ((t == TensorType::Q2_K || t == TensorType::Q3_K ||
          t == TensorType::Q4_K || t == TensorType::Q5_K ||
@@ -1335,6 +1368,7 @@ inline float dot_any_q8_row_1r(
                                              : dot_q4_0_q8_0_neon(reinterpret_cast<const BlockQ4_0*>(row), x_q8, x_d, nb);
         case TensorType::Q4_1: return dot_q4_1_q8_0_neon(reinterpret_cast<const BlockQ4_1*>(row), x_q8, x_d, x_ds, nb);
         case TensorType::Q5_0: return dot_q5_0_q8_0_neon(reinterpret_cast<const BlockQ5_0*>(row), x_q8, x_d, nb);
+        case TensorType::Q5_1: return dot_q5_1_q8_0_neon(reinterpret_cast<const BlockQ5_1*>(row), x_q8, x_d, x_ds, nb);
         case TensorType::Q8_0: return use_dp ? dot_q8_0_q8_0_1r_dp(reinterpret_cast<const BlockQ8_0*>(row), x_q8, x_d, nb)
                                              : dot_q8_0_q8_0_neon(reinterpret_cast<const BlockQ8_0*>(row), x_q8, x_d, nb);
         case TensorType::Q2_K: return use_dp ? dot_q2_k_q8_0_1r_dp(reinterpret_cast<const BlockQ2_K*>(row), x_q8, x_d, nb / 8)
@@ -1636,7 +1670,7 @@ public:
         if (is_q8_dot_supported(w_type, in_dim)) {
             StaticArena::Scope scope(scratch);
             const uint32_t nb = in_dim / QK8_0;
-            const bool need_ds = (w_type == TensorType::Q4_K || w_type == TensorType::Q5_K || w_type == TensorType::Q4_1);
+            const bool need_ds = (w_type == TensorType::Q4_K || w_type == TensorType::Q5_K || w_type == TensorType::Q4_1 || w_type == TensorType::Q5_1);
             BlockQ8_0* x_q8 = scratch.alloc_array<BlockQ8_0>(nb);
             float* x_d = scratch.alloc_array<float>(nb);
             float* x_ds = need_ds ? scratch.alloc_array<float>(nb) : nullptr;
@@ -1736,6 +1770,11 @@ public:
                         for (; r < r1; ++r) {
                             const auto* row = reinterpret_cast<const BlockQ5_0*>(c.base + static_cast<size_t>(r) * c.row_bytes);
                             c.y[r] = dot_q5_0_q8_0_neon(row, c.x_q8, c.x_d, c.nb);
+                        }
+                    } else if (c.w_type == TensorType::Q5_1) {
+                        for (; r < r1; ++r) {
+                            const auto* row = reinterpret_cast<const BlockQ5_1*>(c.base + static_cast<size_t>(r) * c.row_bytes);
+                            c.y[r] = dot_q5_1_q8_0_neon(row, c.x_q8, c.x_d, c.x_ds, c.nb);
                         }
                     } else if (c.w_type == TensorType::Q2_K) {
                         const uint32_t nb256 = c.nb / 8;
@@ -1873,7 +1912,7 @@ public:
         if (is_q8_dot_supported(w_type, in_dim)) {
             StaticArena::Scope scope(scratch);
             const uint32_t nb = in_dim / QK8_0;
-            const bool need_ds = (w_type == TensorType::Q4_K || w_type == TensorType::Q5_K || w_type == TensorType::Q4_1);
+            const bool need_ds = (w_type == TensorType::Q4_K || w_type == TensorType::Q5_K || w_type == TensorType::Q4_1 || w_type == TensorType::Q5_1);
             BlockQ8_0* x_q8 = scratch.alloc_array<BlockQ8_0>(nb);
             float* x_d = scratch.alloc_array<float>(nb);
             float* x_ds = need_ds ? scratch.alloc_array<float>(nb) : nullptr;
@@ -1975,6 +2014,11 @@ public:
                                 const auto* row = reinterpret_cast<const BlockQ5_0*>(base + static_cast<size_t>(r) * c.row_bytes);
                                 y[r] = dot_q5_0_q8_0_neon(row, c.x_q8, c.x_d, c.nb);
                             }
+                        } else if (c.w_type == TensorType::Q5_1) {
+                            for (; r < r1; ++r) {
+                                const auto* row = reinterpret_cast<const BlockQ5_1*>(base + static_cast<size_t>(r) * c.row_bytes);
+                                y[r] = dot_q5_1_q8_0_neon(row, c.x_q8, c.x_d, c.x_ds, c.nb);
+                            }
                         } else if (c.w_type == TensorType::Q2_K) {
                             const uint32_t nb256 = c.nb / 8;
                             if (c.use_dp) {
@@ -2073,7 +2117,7 @@ public:
         if (is_q8_dot_supported(w_type, in_dim)) {
             StaticArena::Scope scope(scratch);
             const uint32_t nb = in_dim / QK8_0;
-            const bool need_ds = (w_type == TensorType::Q4_K || w_type == TensorType::Q5_K || w_type == TensorType::Q4_1);
+            const bool need_ds = (w_type == TensorType::Q4_K || w_type == TensorType::Q5_K || w_type == TensorType::Q4_1 || w_type == TensorType::Q5_1);
             BlockQ8_0* x_q8 = scratch.alloc_array<BlockQ8_0>(nb);
             float* x_d = scratch.alloc_array<float>(nb);
             float* x_ds = need_ds ? scratch.alloc_array<float>(nb) : nullptr;
@@ -2150,6 +2194,12 @@ public:
                             const uint32_t r = c.row_ids[k];
                             const auto* row = reinterpret_cast<const BlockQ5_0*>(c.base + static_cast<size_t>(r) * c.row_bytes);
                             c.y[r] = dot_q5_0_q8_0_neon(row, c.x_q8, c.x_d, c.nb);
+                        }
+                    } else if (c.w_type == TensorType::Q5_1) {
+                        for (; k < k1; ++k) {
+                            const uint32_t r = c.row_ids[k];
+                            const auto* row = reinterpret_cast<const BlockQ5_1*>(c.base + static_cast<size_t>(r) * c.row_bytes);
+                            c.y[r] = dot_q5_1_q8_0_neon(row, c.x_q8, c.x_d, c.x_ds, c.nb);
                         }
                     } else if (c.w_type == TensorType::Q2_K) {
                         const uint32_t nb256 = c.nb / 8;
@@ -2243,9 +2293,9 @@ public:
         StaticArena::Scope scope(scratch);
         const uint32_t nb_h = d.hidden_dim / QK8_0;
         const uint32_t nb_e = d.e_ffn / QK8_0;
-        const bool need_ds_x = (gt == TensorType::Q4_K || gt == TensorType::Q5_K || gt == TensorType::Q4_1 ||
-                                ut == TensorType::Q4_K || ut == TensorType::Q5_K || ut == TensorType::Q4_1);
-        const bool need_ds_a = (d.down_type == TensorType::Q4_K || d.down_type == TensorType::Q5_K || d.down_type == TensorType::Q4_1);
+        const bool need_ds_x = (gt == TensorType::Q4_K || gt == TensorType::Q5_K || gt == TensorType::Q4_1 || gt == TensorType::Q5_1 ||
+                                ut == TensorType::Q4_K || ut == TensorType::Q5_K || ut == TensorType::Q4_1 || ut == TensorType::Q5_1);
+        const bool need_ds_a = (d.down_type == TensorType::Q4_K || d.down_type == TensorType::Q5_K || d.down_type == TensorType::Q4_1 || d.down_type == TensorType::Q5_1);
 
         BlockQ8_0* x_q8  = scratch.alloc_array<BlockQ8_0>(nb_h);
         float* x_d       = scratch.alloc_array<float>(nb_h);
@@ -2550,7 +2600,7 @@ public:
         if (use_bf16_fp16_ && !DecodeAllocationTracker::is_in_decode_scope() && in_dim > 0) {
             const bool is_float_w = (w_type == TensorType::F16 || w_type == TensorType::BF16 || w_type == TensorType::F32);
             const bool aligned_q  = ((w_type == TensorType::Q4_0 || w_type == TensorType::Q4_1 ||
-                                      w_type == TensorType::Q5_0 || w_type == TensorType::Q8_0 ||
+                                      w_type == TensorType::Q5_0 || w_type == TensorType::Q5_1 || w_type == TensorType::Q8_0 ||
                                       w_type == TensorType::IQ4_NL) && (in_dim % QK8_0) == 0) ||
                                     ((w_type == TensorType::Q2_K || w_type == TensorType::Q3_K ||
                                       w_type == TensorType::Q4_K || w_type == TensorType::Q5_K ||
@@ -2892,7 +2942,7 @@ public:
         if (is_q8_dot_supported(w_type, in_dim)) {
             StaticArena::Scope scope(scratch);
             const uint32_t nb = in_dim / QK8_0;
-            const bool need_ds = (w_type == TensorType::Q4_K || w_type == TensorType::Q5_K || w_type == TensorType::Q4_1);
+            const bool need_ds = (w_type == TensorType::Q4_K || w_type == TensorType::Q5_K || w_type == TensorType::Q4_1 || w_type == TensorType::Q5_1);
             BlockQ8_0* x_q8_all = scratch.alloc_array<BlockQ8_0>(static_cast<size_t>(batch_m) * nb);
             float* x_d_all      = scratch.alloc_array<float>(static_cast<size_t>(batch_m) * nb);
             float* x_ds_all     = need_ds ? scratch.alloc_array<float>(static_cast<size_t>(batch_m) * nb) : nullptr;

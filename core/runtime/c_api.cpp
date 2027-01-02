@@ -306,6 +306,16 @@ struct prt_session_s {
 
 extern "C" {
 
+#define PRT_CAPI_TRY try {
+#define PRT_CAPI_CATCH_STATUS \
+    } catch (const std::bad_alloc&) { \
+        return PRT_ERR_MEMORY_BUDGET_EXCEEDED; \
+    } catch (...) { \
+        return PRT_ERR_INTERNAL; \
+    }
+#define PRT_CAPI_CATCH_VOID \
+    } catch (...) {}
+
 const char* prt_version_string(void) {
     return "0.3.1";
 }
@@ -472,6 +482,7 @@ prt_status_t prt_engine_create(
     if (!gguf_model_path || !out_engine) return PRT_ERR_INVALID_ARGUMENT;
     *out_engine = nullptr;
 
+    PRT_CAPI_TRY
     prt_engine_config_t cfg {};
     prt_status_t cst = normalize_engine_config_abi(config, cfg);
     if (cst != PRT_OK) return cst;
@@ -481,6 +492,7 @@ prt_status_t prt_engine_create(
 
     *out_engine = holder.release();
     return PRT_OK;
+    PRT_CAPI_CATCH_STATUS
 }
 
 void prt_engine_destroy(prt_engine_t* engine) {
@@ -531,6 +543,7 @@ prt_status_t prt_session_create(prt_engine_t* engine, prt_session_t** out_sessio
     if (!engine || !out_session) return PRT_ERR_INVALID_ARGUMENT;
     *out_session = nullptr;
 
+    PRT_CAPI_TRY
     auto s = std::make_unique<prt_session_s>();
     s->impl = std::make_unique<pocketrt::SessionImpl>(engine->impl);
     prt_status_t st = s->impl->init();
@@ -538,6 +551,7 @@ prt_status_t prt_session_create(prt_engine_t* engine, prt_session_t** out_sessio
 
     *out_session = s.release();
     return PRT_OK;
+    PRT_CAPI_CATCH_STATUS
 }
 
 void prt_session_reset(prt_session_t* session, bool keep_pinned_prefix) {
@@ -577,7 +591,9 @@ prt_status_t prt_session_pin_system_prefix(
     const char* system_prompt_utf8
 ) {
     if (!session || !session->impl) return PRT_ERR_INVALID_ARGUMENT;
+    PRT_CAPI_TRY
     return session->impl->pin_system_prefix(system_prompt_utf8);
+    PRT_CAPI_CATCH_STATUS
 }
 
 prt_status_t prt_session_pin_span(
@@ -615,7 +631,9 @@ prt_status_t prt_session_save_kv_snapshot(
     const char* snapshot_path
 ) {
     if (!session || !session->impl) return PRT_ERR_INVALID_ARGUMENT;
+    PRT_CAPI_TRY
     return session->impl->save_kv_snapshot(snapshot_path);
+    PRT_CAPI_CATCH_STATUS
 }
 
 prt_status_t prt_session_load_kv_snapshot(
@@ -623,7 +641,9 @@ prt_status_t prt_session_load_kv_snapshot(
     const char* snapshot_path
 ) {
     if (!session || !session->impl) return PRT_ERR_INVALID_ARGUMENT;
+    PRT_CAPI_TRY
     return session->impl->load_kv_snapshot(snapshot_path);
+    PRT_CAPI_CATCH_STATUS
 }
 
 static prt_status_t copy_output_string(
@@ -706,6 +726,7 @@ prt_status_t prt_session_compact_context(
 ) {
     if (!session || !session->impl) return PRT_ERR_INVALID_ARGUMENT;
 
+    PRT_CAPI_TRY
     prt_perf_metrics_t m {};
     const uint32_t pre_toks = session->impl->kv_cache().current_len();
     const uint32_t pinned_toks = session->impl->kv_cache().pinned_len();
@@ -795,6 +816,7 @@ prt_status_t prt_session_compact_context(
 
     session->impl->trim_unused_kv();
     return copy_output_string(summary, out_summary_buf, out_summary_cap, out_summary_len);
+    PRT_CAPI_CATCH_STATUS
 }
 
 prt_status_t prt_format_chat_prompt(
@@ -808,6 +830,7 @@ prt_status_t prt_format_chat_prompt(
     size_t out_prompt_buf_cap,
     size_t* out_prompt_len
 ) {
+    PRT_CAPI_TRY
     std::string formatted;
     prt_status_t st = pocketrt::format_chat_messages_str(
         optional_engine ? &optional_engine->impl : nullptr,
@@ -820,6 +843,7 @@ prt_status_t prt_format_chat_prompt(
     );
     if (st != PRT_OK) return st;
     return copy_output_string(formatted, out_prompt_buf, out_prompt_buf_cap, out_prompt_len);
+    PRT_CAPI_CATCH_STATUS
 }
 
 prt_status_t prt_session_chat(
@@ -839,6 +863,7 @@ prt_status_t prt_session_chat(
     if (!session || !session->impl || (!messages && num_messages > 0)) {
         return PRT_ERR_INVALID_ARGUMENT;
     }
+    PRT_CAPI_TRY
     std::string formatted;
     prt_status_t fst = pocketrt::format_chat_messages_str(
         &session->impl->engine(),
@@ -862,6 +887,7 @@ prt_status_t prt_session_chat(
     if (out_metrics) *out_metrics = m;
     if (st != PRT_OK) return st;
     return copy_output_string(result, out_text_buf, out_text_buf_cap, out_text_len);
+    PRT_CAPI_CATCH_STATUS
 }
 
 prt_status_t prt_session_generate(
@@ -905,6 +931,7 @@ prt_status_t prt_session_generate_images(
     prt_perf_metrics_t* out_metrics
 ) {
     if (!session || !session->impl || (num_images > 0 && !images)) return PRT_ERR_INVALID_ARGUMENT;
+    PRT_CAPI_TRY
     prt_generation_options_t opts {};
     prt_status_t ost = normalize_generation_options_abi(options, opts);
     if (ost != PRT_OK) return ost;
@@ -916,6 +943,7 @@ prt_status_t prt_session_generate_images(
     if (out_metrics) *out_metrics = m;
     if (st != PRT_OK) return st;
     return copy_output_string(result, out_text_buf, out_text_buf_cap, out_text_len);
+    PRT_CAPI_CATCH_STATUS
 }
 
 prt_status_t prt_session_chat_images(
@@ -936,6 +964,7 @@ prt_status_t prt_session_chat_images(
     if (!session || !session->impl || (num_messages > 0 && !messages) || (num_images > 0 && !images)) {
         return PRT_ERR_INVALID_ARGUMENT;
     }
+    PRT_CAPI_TRY
     std::string formatted;
     prt_status_t fst = pocketrt::format_chat_messages_str(
         &session->impl->engine(),
@@ -960,6 +989,7 @@ prt_status_t prt_session_chat_images(
         out_text_len,
         out_metrics
     );
+    PRT_CAPI_CATCH_STATUS
 }
 
 static bool has_explicit_chat_template_markers(const char* s) noexcept {
@@ -984,6 +1014,7 @@ prt_status_t prt_extract_json(
     prt_perf_metrics_t* out_metrics
 ) {
     if (!session || !session->impl || !json_schema_utf8) return PRT_ERR_INVALID_ARGUMENT;
+    PRT_CAPI_TRY
     prt_generation_options_t opts = prt_default_generation_options();
     opts.json_schema = json_schema_utf8;
     opts.enable_jump_ahead_fsm = true;
@@ -1021,6 +1052,7 @@ prt_status_t prt_extract_json(
         return PRT_ERR_JSON_INCOMPLETE;
     }
     return copy_output_string(result, out_json_buf, out_json_buf_cap, out_json_len);
+    PRT_CAPI_CATCH_STATUS
 }
 
 prt_status_t prt_route_tool_call(
@@ -1036,6 +1068,7 @@ prt_status_t prt_route_tool_call(
     if (!session || !session->impl || !user_query_utf8 || !tools_json_utf8) {
         return PRT_ERR_INVALID_ARGUMENT;
     }
+    PRT_CAPI_TRY
     prt_generation_options_t opts = prt_default_generation_options();
     opts.json_schema = tools_json_utf8;
     opts.enable_jump_ahead_fsm = true;
@@ -1075,6 +1108,7 @@ prt_status_t prt_route_tool_call(
         return PRT_ERR_JSON_INCOMPLETE;
     }
     return copy_output_string(result, out_tool_call_json_buf, out_tool_call_json_cap, out_tool_call_len);
+    PRT_CAPI_CATCH_STATUS
 }
 
 // Asynchronous Dual-Queue NPU/Vision + GPU/LLM Overlapped Batch Pipeline:
@@ -1095,6 +1129,7 @@ prt_status_t prt_extract_json_batch_pipelined(
     if (out_aggregate_metrics) std::memset(out_aggregate_metrics, 0, sizeof(*out_aggregate_metrics));
     if (num_images == 0) return PRT_OK;
 
+    PRT_CAPI_TRY
     pocketrt::SessionImpl llm_session(engine->impl);
     prt_status_t sst = llm_session.init();
     if (sst != PRT_OK) return sst;
@@ -1225,6 +1260,7 @@ prt_status_t prt_extract_json_batch_pipelined(
 
     if (out_aggregate_metrics) *out_aggregate_metrics = agg;
     return first_err;
+    PRT_CAPI_CATCH_STATUS
 }
 
 prt_status_t prt_session_embed_text(
@@ -1237,9 +1273,11 @@ prt_status_t prt_session_embed_text(
     uint32_t* out_prompt_tokens
 ) {
     if (!session || !session->impl) return PRT_ERR_INVALID_ARGUMENT;
+    PRT_CAPI_TRY
     return session->impl->embed_text(
         text_utf8, pooling, l2_normalize, out_embedding, out_embedding_cap, out_prompt_tokens
     );
+    PRT_CAPI_CATCH_STATUS
 }
 
 float prt_cosine_similarity(

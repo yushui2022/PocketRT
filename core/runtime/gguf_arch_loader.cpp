@@ -16,6 +16,7 @@ bool parse_ggml_type_name(const std::string& s, TensorType& out) noexcept {
     else if (s == "Q4_0")   { out = TensorType::Q4_0;   return true; }
     else if (s == "Q4_1")   { out = TensorType::Q4_1;   return true; }
     else if (s == "Q5_0")   { out = TensorType::Q5_0;   return true; }
+    else if (s == "Q5_1")   { out = TensorType::Q5_1;   return true; }
     else if (s == "Q8_0")   { out = TensorType::Q8_0;   return true; }
     else if (s == "Q2_K")   { out = TensorType::Q2_K;   return true; }
     else if (s == "Q3_K")   { out = TensorType::Q3_K;   return true; }
@@ -278,6 +279,7 @@ prt_status_t EngineImpl::parse_hyperparams_and_bind_weights() {
         hp_.scale_emb = 1.0f;
     }
     hp_.attn_scale_override = hp_.is_gemma4 ? 1.0f : gguf_.get_f32(key("attention.scale"), 0.0f);
+    hp_.attn_temp_scale = gguf_.get_f32(key("attention.temperature_scale"), 0.0f);
     hp_.final_logit_softcap = gguf_.get_f32(key("final_logit_softcapping"), 0.0f);
     hp_.default_pooling_type = static_cast<uint32_t>(gguf_.get_u64(key("pooling_type"), 0));
     if (gguf_.get_string(key("Activation"), "") == "gelu" ||

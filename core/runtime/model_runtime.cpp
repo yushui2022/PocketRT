@@ -461,6 +461,7 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
         gd.scale_depth_factor = hp_.scale_depth_factor;
         gd.logit_scale        = hp_.logit_scale;
         gd.attn_scale_override= hp_.attn_scale_override;
+        gd.attn_temp_scale    = hp_.attn_temp_scale;
         gd.final_logit_softcap= hp_.final_logit_softcap;
         gd.ffn_gelu           = hp_.ffn_gelu;
         gd.hybrid_qwen35      = hp_.hybrid_qwen35;
@@ -587,6 +588,48 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
     }
 
     return PRT_OK;
+}
+
+void EngineImpl::register_session_kv(QuantizedKVCache* kv) noexcept {
+    if (!kv) return;
+    std::lock_guard<std::mutex> lk(sessions_mu_);
+    active_session_kvs_.push_back(kv);
+}
+
+void EngineImpl::unregister_session_kv(QuantizedKVCache* kv) noexcept {
+    if (!kv) return;
+    std::lock_guard<std::mutex> lk(sessions_mu_);
+    active_session_kvs_.erase(
+        std::remove(active_session_kvs_.begin(), active_session_kvs_.end(), kv),
+        active_session_kvs_.end()
+    );
+}
+
+void EngineImpl::notify_app_foreground(bool fg) noexcept {
+    const bool prev = is_foreground_.exchange(fg, std::memory_order_relaxed);
+    if (backend_) backend_->set_app_foreground(fg);
+    if (!fg) {
+        std::lock_guard<std::mutex> lk(sessions_mu_);
+        for (QuantizedKVCache* kv : active_session_kvs_) {
+            if (kv) kv->trim_unused_pages();
+        }
+    } else if (!prev) {
+        // mzCache-style async warm-up on foreground resume: fault back active KV & hot dense weights
+        // before the user finishes typing their next prompt (skipped on giant flash-streamed MoE!).
+#if (defined(__APPLE__) || defined(__linux__) || defined(__ANDROID__)) && defined(MADV_WILLNEED)
+        if (!hp_.is_moe && gguf_.is_open() && gguf_.tensor_data_base() && gguf_.tensor_data_bytes() > 0) {
+            const size_t cap = (mem_policy_.tier == PRT_MEM_TIER_4GB_STRICT)
+                ? (512ULL * 1024ULL * 1024ULL)
+                : (2560ULL * 1024ULL * 1024ULL);
+            const size_t warm_bytes = std::min(gguf_.tensor_data_bytes(), cap);
+            ::madvise(const_cast<void*>(gguf_.tensor_data_base()), warm_bytes, MADV_WILLNEED);
+        }
+#endif
+        std::lock_guard<std::mutex> lk(sessions_mu_);
+        for (QuantizedKVCache* kv : active_session_kvs_) {
+            if (kv) kv->prefetch_active_pages();
+        }
+    }
 }
 
 
@@ -1087,6 +1130,17 @@ prt_status_t EngineImpl::forward_llm_embeddings(
             }
         }
 
+        if (hp_.attn_temp_scale > 0.0f && hp_.rope_orig_ctx > 0u) {
+            const float inv_orig = 1.0f / static_cast<float>(hp_.rope_orig_ctx);
+            const size_t q_row_elems = static_cast<size_t>(hp_.n_heads) * l_hd;
+            for (uint32_t m = 0; m < batch_m; ++m) {
+                const float ts = 1.0f + hp_.attn_temp_scale * std::log(1.0f + std::floor(static_cast<float>(pos_ids[m]) * inv_orig));
+                if (ts != 1.0f) {
+                    float* qm = q_buf + static_cast<size_t>(m) * q_row_elems;
+                    for (size_t d = 0; d < q_row_elems; ++d) qm[d] *= ts;
+                }
+            }
+        }
         if (hp_.has_lastkv && l < hp_.lastkv_consumer_slot.size() && hp_.lastkv_consumer_slot[l] >= 0) {
             LastKVAdapterViews ad {
                 lw.lkv_mk_rope_a, lw.lkv_mk_rope_b, lw.lkv_mk_nope, lw.lkv_mv,

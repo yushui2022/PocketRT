@@ -79,6 +79,7 @@ constexpr uint32_t kV73W8A8SafeTypeMask =
     (1u << uint32_t(TensorType::Q4_0))   |
     (1u << uint32_t(TensorType::Q4_1))   |
     (1u << uint32_t(TensorType::Q5_0))   |
+    (1u << uint32_t(TensorType::Q5_1))   |
     (1u << uint32_t(TensorType::Q8_0))   |
     (1u << uint32_t(TensorType::Q2_K))   |
     (1u << uint32_t(TensorType::Q3_K))   |

@@ -33,9 +33,12 @@ namespace pocketrt {
 
 // ── SessionImpl ─────────────────────────────────────────────────────────────
 
-SessionImpl::SessionImpl(EngineImpl& engine) : engine_(engine) {}
+SessionImpl::SessionImpl(EngineImpl& engine) : engine_(engine) {
+    engine_.register_session_kv(&kv_cache_);
+}
 
 SessionImpl::~SessionImpl() {
+    engine_.unregister_session_kv(&kv_cache_);
     if (rec_verify_save_mmap_ && rec_verify_save_bytes_ > 0) {
 #if defined(__APPLE__) || defined(__linux__) || defined(__ANDROID__)
         ::munmap(rec_verify_save_mmap_, rec_verify_save_bytes_);

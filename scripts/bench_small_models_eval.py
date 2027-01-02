@@ -107,9 +107,13 @@ def load_lib(lib_path: str):
 def has_loop(text: str) -> bool:
     if len(text) < 40:
         return False
+    # Ignore Markdown table border lines (`|---|---|`) so structured answers aren't miscounted as loops.
+    cleaned = "\n".join(ln for ln in text.splitlines() if not re.fullmatch(r"[\s|:-]+", ln))
+    if len(cleaned) < 40:
+        return False
     seen: dict[str, int] = {}
-    for i in range(0, len(text) - 14, 2):
-        sub = text[i:i + 14].strip()
+    for i in range(0, len(cleaned) - 14, 2):
+        sub = cleaned[i:i + 14].strip()
         if len(sub) < 10:
             continue
         seen[sub] = seen.get(sub, 0) + 1

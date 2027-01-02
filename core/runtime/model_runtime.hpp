@@ -12,6 +12,7 @@
 
 #include <deque>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 #include <atomic>
@@ -80,6 +81,7 @@ struct ModelHyperparams {
     float scale_depth_factor = 1.0f; // MiniCPM muP residual scale: scale_depth / sqrt(n_layers)
     float logit_scale = 1.0f;        // MiniCPM muP output scale: 1 / (hidden_dim / dim_model_base)
     float attn_scale_override = 0.0f;// Optional explicit `<arch>.attention.scale`
+    float attn_temp_scale = 0.0f;    // Optional Mistral 3 `<arch>.attention.temperature_scale` (> orig_ctx)
     float final_logit_softcap = 0.0f;// Gemma-2 final logit tanh softcap (`cap * tanh(x / cap)`)
     bool is_gemma = false;           // Google Gemma / Gemma-2 / Gemma-3 / Gemma-4
     bool is_gemma4 = false;          // Google Gemma-4 (dual head_dim, shared KV, PLE, v_norm)
@@ -365,10 +367,9 @@ public:
     }
     size_t recommended_session_arena_bytes(uint32_t max_batch_tokens) const noexcept;
 
-    void notify_app_foreground(bool fg) noexcept {
-        is_foreground_.store(fg, std::memory_order_relaxed);
-        if (backend_) backend_->set_app_foreground(fg);
-    }
+    void notify_app_foreground(bool fg) noexcept;
+    void register_session_kv(QuantizedKVCache* kv) noexcept;
+    void unregister_session_kv(QuantizedKVCache* kv) noexcept;
 
     // Encode an image into [total_visual_tokens, hp_.hidden_dim] float embeddings.
     // Thread-safe when given a caller-owned scratch arena (enables NPU/Vision + GPU/LLM overlap!).
@@ -605,6 +606,8 @@ private:
     std::unique_ptr<VisionAccelerator> vision_accel_;
     SharedTemplatePatchCache patch_cache_{2048};
     std::atomic<bool> is_foreground_{true};
+    std::mutex sessions_mu_;
+    std::vector<QuantizedKVCache*> active_session_kvs_;
     std::atomic<uint64_t> last_kv_committed_bytes_{0};
     std::atomic<uint64_t> last_arena_peak_bytes_{0};
     std::atomic<uint64_t> last_arena_capacity_bytes_{0};

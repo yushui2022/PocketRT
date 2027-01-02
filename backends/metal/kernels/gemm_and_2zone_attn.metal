@@ -37,6 +37,19 @@ inline void dequant_row32_4lanes(
         const half4 ohi = half4((hh & 1u) ? 0.0h : -16.0h, (hh & 2u) ? 0.0h : -16.0h, (hh & 4u) ? 0.0h : -16.0h, (hh & 8u) ? 0.0h : -16.0h);
         *reinterpret_cast<threadgroup half4*>(dst32 + xs)       = (half4(q & 0x0Fu) + olo) * d;
         *reinterpret_cast<threadgroup half4*>(dst32 + 16u + xs) = (half4(q >> 4)    + ohi) * d;
+    } else if (W_TYPE == 7u) {
+        device const uchar* blk = w_row + ulong(k0 >> 5) * 24ul;
+        const half d = *reinterpret_cast<device const half*>(blk);
+        const half m = *reinterpret_cast<device const half*>(blk + 2u);
+        const uchar4 hb = *reinterpret_cast<device const packed_uchar4*>(blk + 4u);
+        const uint qh = uint(hb.x) | (uint(hb.y) << 8) | (uint(hb.z) << 16) | (uint(hb.w) << 24);
+        const uint xs = sl * 4u;
+        const uchar4 q = *reinterpret_cast<device const packed_uchar4*>(blk + 8u + xs);
+        const uint hl = (qh >> xs) & 0xFu, hh = (qh >> (xs + 16u)) & 0xFu;
+        const half4 olo = half4((hl & 1u) ? 16.0h : 0.0h, (hl & 2u) ? 16.0h : 0.0h, (hl & 4u) ? 16.0h : 0.0h, (hl & 8u) ? 16.0h : 0.0h);
+        const half4 ohi = half4((hh & 1u) ? 16.0h : 0.0h, (hh & 2u) ? 16.0h : 0.0h, (hh & 4u) ? 16.0h : 0.0h, (hh & 8u) ? 16.0h : 0.0h);
+        *reinterpret_cast<threadgroup half4*>(dst32 + xs)       = fma(half4(q & 0x0Fu) + olo, d, m);
+        *reinterpret_cast<threadgroup half4*>(dst32 + 16u + xs) = fma(half4(q >> 4)    + ohi, d, m);
     } else if (W_TYPE == 8u) {
         device const uchar* blk = w_row + ulong(k0 >> 5) * 34ul;
         const half d = *reinterpret_cast<device const half*>(blk);
@@ -638,7 +651,7 @@ struct QkRopeKvParams {
     uint  rope_scaling_type;
     uint  rope_orig_ctx;
     float rope_scaling_factor;
-    uint  _pad0;
+    float attn_temp_scale;
 };
 
 inline void quant_write_kv_head_regs(
@@ -801,8 +814,11 @@ kernel void prt_qk_norm_rope_kv(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint c = 0u; c < bph; ++c) reg[c] = hbuf[c * 32u + tiisg];
         if ((p.flags & 512u) == 0u && k_mode == 2u) turbo3_rht_regs_32(reg, bph, hd, false, tiisg);
+        const float q_tscale = (p.attn_temp_scale > 0.0f && p.rope_orig_ctx > 0u)
+            ? (1.0f + p.attn_temp_scale * log(1.0f + floor(float(p.rope_base + m) / float(p.rope_orig_ctx))))
+            : 1.0f;
         device float* qd = q_dst + (ulong(m) * ulong(p.nh) + ulong(hid)) * ulong(hd);
-        for (uint c = 0u; c < bph; ++c) qd[c * 32u + tiisg] = reg[c];
+        for (uint c = 0u; c < bph; ++c) qd[c * 32u + tiisg] = reg[c] * q_tscale;
     } else if (hid < p.nh + p.nkv) {
         const uint kh = hid - p.nh;
         device float* ks = k_src + (ulong(m) * ulong(p.nkv) + ulong(kh)) * ulong(hd);
@@ -1999,35 +2015,42 @@ kernel void prt_g4_gqa_attn_512(
     for (uint pos = kv_start + sgitg; pos < kv_len; pos += 8u) {
         const ulong base_blk = (ulong(pos) * ulong(p.n_kv_heads) + ulong(kv_h)) * ulong(slot_bph);
         float dot_local = 0.0f;
-        for (uint c = 0u; c < q_bph; ++c) {
-            if (kv_mode == 2u) {
+        if (kv_mode == 2u) {
+            for (uint c = 0u; c < q_bph; ++c)
                 dot_local = fma(q_reg[c], turbo3_unpack_elem(kl + (base_blk + ulong(c)) * 14ul, tiisg), dot_local);
-            } else if (kv_mode == 1u) {
+        } else if (kv_mode == 1u) {
+            for (uint c = 0u; c < q_bph; ++c) {
                 device const uchar* kb = kl + (base_blk + ulong(c)) * 18ul;
                 const float dk = float(*reinterpret_cast<device const half*>(kb));
                 const uchar qb = kb[q_idx];
                 dot_local = fma(q_reg[c], dk * (float(is_lo ? (qb & 0xFu) : (qb >> 4)) - 8.0f), dot_local);
-            } else {
+            }
+        } else {
+            for (uint c = 0u; c < q_bph; ++c) {
                 device const uchar* kb = kl + (base_blk + ulong(c)) * 34ul;
                 const float dk = float(*reinterpret_cast<device const half*>(kb));
                 dot_local = fma(q_reg[c], dk * float(as_type<char>(kb[2u + tiisg])), dot_local);
             }
         }
         const float score = simd_sum(dot_local);
+        if (m_i > -1e29f && score < m_i - 18.0f) continue; // lossless FP32 V-load skip (< 1.5e-8 rel weight)
         const float m_new = max(m_i, score);
-        const float alpha = fast::exp2((m_i - m_new) * kLog2E);
+        const float alpha = (m_i > -1e29f) ? fast::exp2((m_i - m_new) * kLog2E) : 0.0f;
         const float w     = fast::exp2((score - m_new) * kLog2E);
         l_i = fma(l_i, alpha, w);
         m_i = m_new;
-        for (uint c = 0u; c < out_bph; ++c) {
-            if (v_rot) {
+        if (v_rot) {
+            for (uint c = 0u; c < out_bph; ++c)
                 acc[c] = fma(acc[c], alpha, w * turbo3_unpack_elem(vl + (base_blk + ulong(c)) * 14ul, tiisg));
-            } else if (kv_mode == 1u) {
+        } else if (kv_mode == 1u) {
+            for (uint c = 0u; c < out_bph; ++c) {
                 device const uchar* vb = vl + (base_blk + ulong(c)) * 18ul;
                 const float dv = float(*reinterpret_cast<device const half*>(vb));
                 const uchar qb = vb[q_idx];
                 acc[c] = fma(acc[c], alpha, w * dv * (float(is_lo ? (qb & 0xFu) : (qb >> 4)) - 8.0f));
-            } else {
+            }
+        } else {
+            for (uint c = 0u; c < out_bph; ++c) {
                 device const uchar* vb = vl + (base_blk + ulong(c)) * 34ul;
                 const float dv = float(*reinterpret_cast<device const half*>(vb));
                 acc[c] = fma(acc[c], alpha, w * dv * float(as_type<char>(vb[2u + tiisg])));
