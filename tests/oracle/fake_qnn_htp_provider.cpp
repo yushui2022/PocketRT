@@ -41,16 +41,33 @@ struct FakeMemReg {
     Qnn_DataType_t dtype  = QNN_DATATYPE_UNDEFINED;
 };
 
-struct FakeMatMulGraph {
-    bool           used      = false;
-    bool           finalized = false;
+struct FakeDequantNode {
+    uint32_t src_id    = 0;
+    uint32_t dst_id    = 0;
+    float    src_scale = 1.0f;
+};
+
+struct FakeMmNode {
+    uint32_t       in0_id    = 0;
+    uint32_t       in1_id    = 0;
+    uint32_t       out_id    = 0;
     uint32_t       m         = 0;
     uint32_t       n         = 0;
     uint32_t       k         = 0;
-    Qnn_DataType_t in_dt     = QNN_DATATYPE_UNDEFINED;
+    Qnn_DataType_t in0_dt    = QNN_DATATYPE_UNDEFINED;
+    Qnn_DataType_t in1_dt    = QNN_DATATYPE_UNDEFINED;
     Qnn_DataType_t out_dt    = QNN_DATATYPE_FLOAT_32;
     float          in_scale  = 1.0f;
     float          out_scale = 1.0f;
+};
+
+struct FakeMatMulGraph {
+    bool            used      = false;
+    bool            finalized = false;
+    uint32_t        num_dq    = 0;
+    uint32_t        num_mm    = 0;
+    FakeDequantNode dq[2]     {};
+    FakeMmNode      mm[2]     {};
 };
 
 constexpr uint32_t kMaxRpcBlocks = 128u;
@@ -263,8 +280,23 @@ FAKE_QNN_EXPORT Qnn_ErrorHandle_t QnnGraph_addNode(Qnn_GraphHandle_t gh, Qnn_OpC
     auto* g = static_cast<FakeMatMulGraph*>(gh);
     if (!g || !g->used || op.version != QNN_OPCONFIG_VERSION_1) return 1;
     if (!op.v1.packageName || std::strcmp(op.v1.packageName, "qti.aisw") != 0) return 2;
-    if (!op.v1.typeName || std::strcmp(op.v1.typeName, "MatMul") != 0) return 3;
-    if (op.v1.numOfInputs != 2u || op.v1.numOfOutputs != 1u || op.v1.numOfParams != 2u) return 4;
+    if (!op.v1.typeName) return 3;
+
+    if (std::strcmp(op.v1.typeName, "Dequantize") == 0) {
+        if (op.v1.numOfInputs != 1u || op.v1.numOfOutputs != 1u || g->num_dq >= 2u) return 4;
+        const auto& tin  = op.v1.inputTensors[0].v1;
+        const auto& tout = op.v1.outputTensors[0].v1;
+        if (tin.dataType != QNN_DATATYPE_SFIXED_POINT_8 || tout.dataType != QNN_DATATYPE_FLOAT_16) return 5;
+        auto& dq = g->dq[g->num_dq++];
+        dq.src_id    = tin.id;
+        dq.dst_id    = tout.id;
+        dq.src_scale = tin.quantizeParams.scaleOffsetEncoding.scale;
+        if (dq.src_scale <= 0.0f) dq.src_scale = 1.0f;
+        return QNN_SUCCESS;
+    }
+
+    if (std::strcmp(op.v1.typeName, "MatMul") != 0) return 3;
+    if (op.v1.numOfInputs != 2u || op.v1.numOfOutputs != 1u || op.v1.numOfParams != 2u || g->num_mm >= 2u) return 4;
 
     bool tr0 = true, tr1 = false;
     for (uint32_t p = 0; p < 2u; ++p) {
@@ -280,28 +312,33 @@ FAKE_QNN_EXPORT Qnn_ErrorHandle_t QnnGraph_addNode(Qnn_GraphHandle_t gh, Qnn_OpC
     if (tx.dimensions[1] != tw.dimensions[1] || ty.dimensions[0] != tx.dimensions[0] || ty.dimensions[1] != tw.dimensions[0]) {
         return 7;
     }
-    g->m      = tx.dimensions[0];
-    g->n      = tw.dimensions[0];
-    g->k      = tx.dimensions[1];
-    g->in_dt  = tx.dataType;
-    g->out_dt = ty.dataType;
+    auto& mn = g->mm[g->num_mm++];
+    mn.in0_id = tx.id;
+    mn.in1_id = tw.id;
+    mn.out_id = ty.id;
+    mn.m      = tx.dimensions[0];
+    mn.n      = tw.dimensions[0];
+    mn.k      = tx.dimensions[1];
+    mn.in0_dt = tx.dataType;
+    mn.in1_dt = tw.dataType;
+    mn.out_dt = ty.dataType;
     if (tx.dataType == QNN_DATATYPE_SFIXED_POINT_8) {
-        g->in_scale = tx.quantizeParams.scaleOffsetEncoding.scale * tw.quantizeParams.scaleOffsetEncoding.scale;
+        mn.in_scale = tx.quantizeParams.scaleOffsetEncoding.scale * tw.quantizeParams.scaleOffsetEncoding.scale;
     } else {
-        g->in_scale = 1.0f;
+        mn.in_scale = 1.0f;
     }
     if (ty.dataType == QNN_DATATYPE_SFIXED_POINT_16 || ty.dataType == QNN_DATATYPE_SFIXED_POINT_8) {
-        g->out_scale = ty.quantizeParams.scaleOffsetEncoding.scale;
-        if (g->out_scale <= 0.0f) g->out_scale = 1.0f;
+        mn.out_scale = ty.quantizeParams.scaleOffsetEncoding.scale;
+        if (mn.out_scale <= 0.0f) mn.out_scale = 1.0f;
     } else {
-        g->out_scale = 1.0f;
+        mn.out_scale = 1.0f;
     }
     return QNN_SUCCESS;
 }
 
 FAKE_QNN_EXPORT Qnn_ErrorHandle_t QnnGraph_finalize(Qnn_GraphHandle_t gh, Qnn_ProfileHandle_t, Qnn_SignalHandle_t) {
     auto* g = static_cast<FakeMatMulGraph*>(gh);
-    if (!g || !g->used || g->k == 0) return 1;
+    if (!g || !g->used || g->num_mm == 0u) return 1;
     g->finalized = true;
     return QNN_SUCCESS;
 }
@@ -316,65 +353,125 @@ FAKE_QNN_EXPORT Qnn_ErrorHandle_t QnnGraph_execute(
     Qnn_SignalHandle_t
 ) {
     const auto* g = static_cast<const FakeMatMulGraph*>(gh);
-    if (!g || !g->finalized || numInputs != 2u || numOutputs != 1u || !inputs || !outputs) return 1;
+    if (!g || !g->finalized || numInputs < 2u || numOutputs < 1u || numOutputs != g->num_mm || !inputs || !outputs) {
+        return 1;
+    }
 
-    bool mh0 = false, mh1 = false, mh2 = false;
-    const void* px = resolve_tensor_ptr(inputs[0], mh0);
-    const void* pw = resolve_tensor_ptr(inputs[1], mh1);
-    void*       py = const_cast<void*>(resolve_tensor_ptr(outputs[0], mh2));
-    if (!px || !pw || !py) return 2;
-    if (mh0 && mh1 && mh2) ++g_memhandle_execs;
-
-    auto write_out = [&](size_t idx, float val) noexcept {
-        if (g->out_dt == QNN_DATATYPE_FLOAT_16) {
-            static_cast<uint16_t*>(py)[idx] = pocketrt::fp32_to_fp16(val);
-        } else if (g->out_dt == QNN_DATATYPE_SFIXED_POINT_16) {
-            float q = val / g->out_scale;
-            if (q > 32767.0f) q = 32767.0f;
-            if (q < -32767.0f) q = -32767.0f;
-            int32_t qi = static_cast<int32_t>(q >= 0.0f ? (q + 0.5f) : (q - 0.5f));
-            static_cast<int16_t*>(py)[idx] = static_cast<int16_t>(qi);
-        } else {
-            static_cast<float*>(py)[idx] = val;
+    auto find_in_by_id = [&](uint32_t tid, bool& mh_out) -> const void* {
+        for (uint32_t i = 0; i < numInputs; ++i) {
+            if (inputs[i].v1.id == tid) return resolve_tensor_ptr(inputs[i], mh_out);
         }
+        return nullptr;
+    };
+    auto find_out_by_id = [&](uint32_t tid, bool& mh_out) -> void* {
+        for (uint32_t i = 0; i < numOutputs; ++i) {
+            if (outputs[i].v1.id == tid) return const_cast<void*>(resolve_tensor_ptr(outputs[i], mh_out));
+        }
+        return nullptr;
     };
 
-    if (g->in_dt == QNN_DATATYPE_SFIXED_POINT_8) {
-        const auto* x8 = static_cast<const int8_t*>(px);
-        const auto* w8 = static_cast<const int8_t*>(pw);
-        const float sc = g->in_scale;
-        for (uint32_t m = 0; m < g->m; ++m) {
-            const int8_t* xm = x8 + static_cast<size_t>(m) * g->k;
-            const size_t row_off = static_cast<size_t>(m) * g->n;
-            for (uint32_t n = 0; n < g->n; ++n) {
-                const int8_t* wn = w8 + static_cast<size_t>(n) * g->k;
-                int32_t acc = 0;
-                for (uint32_t k = 0; k < g->k; ++k) {
-                    acc += static_cast<int32_t>(xm[k]) * static_cast<int32_t>(wn[k]);
+    bool all_mh = true;
+    for (uint32_t i = 0; i < numInputs; ++i) {
+        bool mh = false;
+        if (!resolve_tensor_ptr(inputs[i], mh)) return 2;
+        all_mh = all_mh && mh;
+    }
+    for (uint32_t i = 0; i < numOutputs; ++i) {
+        bool mh = false;
+        if (!resolve_tensor_ptr(outputs[i], mh)) return 2;
+        all_mh = all_mh && mh;
+    }
+    if (all_mh) ++g_memhandle_execs;
+
+    for (uint32_t mi = 0; mi < g->num_mm; ++mi) {
+        const auto& mn = g->mm[mi];
+        bool dummy = false;
+        const void* px = find_in_by_id(mn.in0_id, dummy);
+        void*       py = find_out_by_id(mn.out_id, dummy);
+        if (!px || !py) return 2;
+
+        // Check if `mn.in1_id` comes directly from a graph input or from a `qti.aisw::Dequantize` node (`W8A16`)!
+        const void* pw_direct = find_in_by_id(mn.in1_id, dummy);
+        const void* pw_deq_s8 = nullptr;
+        float       deq_scale = 1.0f;
+        if (!pw_direct) {
+            for (uint32_t di = 0; di < g->num_dq; ++di) {
+                if (g->dq[di].dst_id == mn.in1_id) {
+                    pw_deq_s8 = find_in_by_id(g->dq[di].src_id, dummy);
+                    deq_scale = g->dq[di].src_scale;
+                    break;
                 }
-                write_out(row_off + n, static_cast<float>(acc) * sc);
             }
         }
-        return QNN_SUCCESS;
-    }
-    if (g->in_dt == QNN_DATATYPE_FLOAT_16) {
-        const auto* x16 = static_cast<const uint16_t*>(px);
-        const auto* w16 = static_cast<const uint16_t*>(pw);
-        for (uint32_t m = 0; m < g->m; ++m) {
-            const uint16_t* xm = x16 + static_cast<size_t>(m) * g->k;
-            const size_t row_off = static_cast<size_t>(m) * g->n;
-            for (uint32_t n = 0; n < g->n; ++n) {
-                const uint16_t* wn = w16 + static_cast<size_t>(n) * g->k;
-                float acc = 0.0f;
-                for (uint32_t k = 0; k < g->k; ++k) {
-                    acc += pocketrt::fp16_to_fp32(xm[k]) * pocketrt::fp16_to_fp32(wn[k]);
-                }
-                write_out(row_off + n, acc);
+        if (!pw_direct && !pw_deq_s8) return 2;
+
+        auto write_out = [&](size_t idx, float val) noexcept {
+            if (mn.out_dt == QNN_DATATYPE_FLOAT_16) {
+                static_cast<uint16_t*>(py)[idx] = pocketrt::fp32_to_fp16(val);
+            } else if (mn.out_dt == QNN_DATATYPE_SFIXED_POINT_16) {
+                float q = val / mn.out_scale;
+                if (q > 32767.0f) q = 32767.0f;
+                if (q < -32767.0f) q = -32767.0f;
+                int32_t qi = static_cast<int32_t>(q >= 0.0f ? (q + 0.5f) : (q - 0.5f));
+                static_cast<int16_t*>(py)[idx] = static_cast<int16_t>(qi);
+            } else {
+                static_cast<float*>(py)[idx] = val;
             }
+        };
+
+        if (mn.in0_dt == QNN_DATATYPE_SFIXED_POINT_8 && pw_direct) {
+            const auto* x8 = static_cast<const int8_t*>(px);
+            const auto* w8 = static_cast<const int8_t*>(pw_direct);
+            const float sc = mn.in_scale;
+            for (uint32_t m = 0; m < mn.m; ++m) {
+                const int8_t* xm = x8 + static_cast<size_t>(m) * mn.k;
+                const size_t row_off = static_cast<size_t>(m) * mn.n;
+                for (uint32_t n = 0; n < mn.n; ++n) {
+                    const int8_t* wn = w8 + static_cast<size_t>(n) * mn.k;
+                    int32_t acc = 0;
+                    for (uint32_t k = 0; k < mn.k; ++k) {
+                        acc += static_cast<int32_t>(xm[k]) * static_cast<int32_t>(wn[k]);
+                    }
+                    write_out(row_off + n, static_cast<float>(acc) * sc);
+                }
+            }
+        } else if (mn.in0_dt == QNN_DATATYPE_FLOAT_16 && pw_direct) {
+            const auto* x16 = static_cast<const uint16_t*>(px);
+            const auto* w16 = static_cast<const uint16_t*>(pw_direct);
+            for (uint32_t m = 0; m < mn.m; ++m) {
+                const uint16_t* xm = x16 + static_cast<size_t>(m) * mn.k;
+                const size_t row_off = static_cast<size_t>(m) * mn.n;
+                for (uint32_t n = 0; n < mn.n; ++n) {
+                    const uint16_t* wn = w16 + static_cast<size_t>(n) * mn.k;
+                    float acc = 0.0f;
+                    for (uint32_t k = 0; k < mn.k; ++k) {
+                        acc += pocketrt::fp16_to_fp32(xm[k]) * pocketrt::fp16_to_fp32(wn[k]);
+                    }
+                    write_out(row_off + n, acc);
+                }
+            }
+        } else if (mn.in0_dt == QNN_DATATYPE_FLOAT_16 && pw_deq_s8) {
+            // `W8A16` on-DSP fused `Dequantize(S8 -> FP16) + MatMul(FP16)` execution!
+            const auto* x16 = static_cast<const uint16_t*>(px);
+            const auto* w8  = static_cast<const int8_t*>(pw_deq_s8);
+            for (uint32_t m = 0; m < mn.m; ++m) {
+                const uint16_t* xm = x16 + static_cast<size_t>(m) * mn.k;
+                const size_t row_off = static_cast<size_t>(m) * mn.n;
+                for (uint32_t n = 0; n < mn.n; ++n) {
+                    const int8_t* wn = w8 + static_cast<size_t>(n) * mn.k;
+                    float acc = 0.0f;
+                    for (uint32_t k = 0; k < mn.k; ++k) {
+                        const uint16_t w_h = pocketrt::fp32_to_fp16(static_cast<float>(wn[k]) * deq_scale);
+                        acc += pocketrt::fp16_to_fp32(xm[k]) * pocketrt::fp16_to_fp32(w_h);
+                    }
+                    write_out(row_off + n, acc);
+                }
+            }
+        } else {
+            return 3;
         }
-        return QNN_SUCCESS;
     }
-    return 3;
+    return QNN_SUCCESS;
 }
 
 FAKE_QNN_EXPORT uint32_t fake_qnn_get_memhandle_execs(void) { return g_memhandle_execs; }

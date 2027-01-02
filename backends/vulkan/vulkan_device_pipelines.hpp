@@ -401,6 +401,9 @@
         BUILD_PIPE(pipe_q35_dmulti_,      k_q35_delta_net_multi)
         BUILD_PIPE(pipe_q35_gnorm_,       k_q35_gated_rmsnorm_silu)
         BUILD_PIPE(pipe_mul_sig_ig_,      k_mul_sigmoid_interleaved)
+        BUILD_PIPE(pipe_f16_bf16_gemm_,   k_f16_bf16_gemm)
+        BUILD_PIPE(pipe_vit_qkv_rope2d_,  k_vit_qkv_split_rope2d)
+        BUILD_PIPE(pipe_vit_bidir_attn_,  k_vit_bidir_attn)
         #undef BUILD_PIPE
 
         if (!pipe_rope_k_kv_w_) {
@@ -1024,6 +1027,82 @@
                 if (!ok) drop_pipe(pipe_swiglu_q8_);
             }
         }
+        // Validate wave-agnostic ViT F16 GEMM (unaligned K=36 + bias + GELU) & Bidirectional FlashAttn (hd=72)
+        if (pipe_f16_bf16_gemm_ != VK_NULL_HANDLE && weight_stage_buf_.size >= 1024) {
+            const uint32_t rows = 6u, bm = 5u, dim = 36u;
+            std::vector<float> wf(rows * dim), xf(bm * dim), bf(rows), ry(bm * rows), gy(bm * rows, 0.0f);
+            std::vector<uint16_t> wh(rows * dim);
+            for (uint32_t i = 0; i < rows * dim; ++i) {
+                wf[i] = static_cast<float>((static_cast<int>(i) % 13) - 6) * 0.125f;
+                wh[i] = fp32_to_fp16(wf[i]);
+            }
+            for (uint32_t i = 0; i < bm * dim; ++i) xf[i] = static_cast<float>((static_cast<int>(i) % 9) - 4) * 0.25f;
+            for (uint32_t r = 0; r < rows; ++r) bf[r] = 0.1f * static_cast<float>(r + 1u);
+            fallback_->matmul(TensorType::F16, wh.data(), xf.data(), ry.data(), bm, rows, dim, dummy_arena);
+            for (uint32_t m = 0; m < bm; ++m)
+                for (uint32_t r = 0; r < rows; ++r) ry[m * rows + r] += bf[r];
+            fallback_->gelu_inplace(ry.data(), bm * rows);
+            const VkDeviceSize wb = wh.size() * sizeof(uint16_t), xb = xf.size() * sizeof(float);
+            const VkDeviceSize bb = bf.size() * sizeof(float), yb = ry.size() * sizeof(float);
+            std::memcpy(weight_stage_buf_.mapped, wh.data(), static_cast<size_t>(wb));
+            std::memcpy(in_buf_.mapped, xf.data(), static_cast<size_t>(xb));
+            std::memcpy(in2_buf_.mapped, bf.data(), static_cast<size_t>(bb));
+            flush_buffer(weight_stage_buf_, 0, wb); flush_buffer(in_buf_, 0, xb); flush_buffer(in2_buf_, 0, bb);
+            update_desc_set(0, weight_stage_buf_.buf, 0, align4_up(wb), in_buf_.buf, 0, align4_up(xb),
+                            out_buf_.buf, 0, align4_up(yb), in2_buf_.buf, 0, align4_up(bb));
+            FloatGemmPushHost fpc {0u, bm, rows, dim, 0u, 0u, 0u, 0u, 3u | 8u};
+            bool ok = submit_single(pipe_f16_bf16_gemm_, 0, &fpc, sizeof(fpc), (rows + 3u) / 4u, (bm + 3u) / 4u, 1);
+            if (ok) {
+                invalidate_buffer(out_buf_, 0, yb);
+                std::memcpy(gy.data(), out_buf_.mapped, static_cast<size_t>(yb));
+                for (size_t i = 0; i < gy.size(); ++i) {
+                    if (!std::isfinite(gy[i]) || std::fabs(gy[i] - ry[i]) > 1e-3f) { ok = false; break; }
+                }
+            }
+            if (!ok) {
+                fn_.destroy_pipeline(device_, pipe_f16_bf16_gemm_, nullptr);
+                pipe_f16_bf16_gemm_ = VK_NULL_HANDLE;
+            }
+        }
+        if (pipe_vit_bidir_attn_ != VK_NULL_HANDLE) {
+            const uint32_t nt = 11u, nh = 2u, hd = 72u, vh = nh * hd;
+            const float asc = 1.0f / std::sqrt(static_cast<float>(hd));
+            std::vector<float> qf(nt * vh), kf(nt * vh), vf(nt * vh), ry(nt * vh, 0.0f), gy(nt * vh, 0.0f);
+            for (size_t i = 0; i < qf.size(); ++i) {
+                qf[i] = std::sin(static_cast<float>(i) * 0.13f) * 0.4f;
+                kf[i] = std::cos(static_cast<float>(i) * 0.17f) * 0.4f;
+                vf[i] = std::sin(static_cast<float>(i) * 0.21f) * 0.5f;
+            }
+            StaticArena tmp_ar;
+            if (!tmp_ar.init(64 * 1024)) {
+                fn_.destroy_pipeline(device_, pipe_vit_bidir_attn_, nullptr);
+                pipe_vit_bidir_attn_ = VK_NULL_HANDLE;
+                cached_w_ptr_ = nullptr;
+                cached_w_bytes_ = 0;
+                return;
+            }
+            fallback_->vit_bidirectional_attn(qf.data(), kf.data(), vf.data(), ry.data(), nt, nh, hd, asc, tmp_ar);
+            const VkDeviceSize bsz = qf.size() * sizeof(float);
+            std::memcpy(in_buf_.mapped, qf.data(), static_cast<size_t>(bsz));
+            std::memcpy(in2_buf_.mapped, kf.data(), static_cast<size_t>(bsz));
+            std::memcpy(aux_buf_.mapped, vf.data(), static_cast<size_t>(bsz));
+            flush_buffer(in_buf_, 0, bsz); flush_buffer(in2_buf_, 0, bsz); flush_buffer(aux_buf_, 0, bsz);
+            update_desc_set(0, in_buf_.buf, 0, align4_up(bsz), in2_buf_.buf, 0, align4_up(bsz),
+                            aux_buf_.buf, 0, align4_up(bsz), out_buf_.buf, 0, align4_up(bsz));
+            VitAttnPushHost apc {nt, nh, hd, asc};
+            bool ok = submit_single(pipe_vit_bidir_attn_, 0, &apc, sizeof(apc), nh, (nt + 7u) / 8u, 1);
+            if (ok) {
+                invalidate_buffer(out_buf_, 0, bsz);
+                std::memcpy(gy.data(), out_buf_.mapped, static_cast<size_t>(bsz));
+                for (size_t i = 0; i < gy.size(); ++i) {
+                    if (!std::isfinite(gy[i]) || std::fabs(gy[i] - ry[i]) > 1e-4f) { ok = false; break; }
+                }
+            }
+            if (!ok) {
+                fn_.destroy_pipeline(device_, pipe_vit_bidir_attn_, nullptr);
+                pipe_vit_bidir_attn_ = VK_NULL_HANDLE;
+            }
+        }
         cached_w_ptr_ = nullptr;
         cached_w_bytes_ = 0;
     }
@@ -1091,12 +1170,14 @@
 
     void cleanup() noexcept {
         if (device_) {
+            destroy_vit_graphs();
             destroy_llm_graph();
             destroy_buffer(xm_buf_);
             destroy_buffer(xq_buf_);
             destroy_buffer(dummy_buf_);
             destroy_buffer(weight_stage_buf_);
-            destroy_buffer(mmap_weight_buf_);
+            for (auto& reg : mmap_regions_) destroy_buffer(reg.buf);
+            mmap_regions_.clear();
             destroy_buffer(out_buf_);
             destroy_buffer(aux_buf_);
             destroy_buffer(in2_buf_);
@@ -1150,6 +1231,9 @@
             kill_pipe(pipe_q35_dmulti_);
             kill_pipe(pipe_q35_gnorm_);
             kill_pipe(pipe_mul_sig_ig_);
+            kill_pipe(pipe_f16_bf16_gemm_);
+            kill_pipe(pipe_vit_qkv_rope2d_);
+            kill_pipe(pipe_vit_bidir_attn_);
             if (pipe_layout_) fn_.destroy_pipe_layout(device_, pipe_layout_, nullptr);
             if (desc_pool_) fn_.destroy_desc_pool(device_, desc_pool_, nullptr);
             if (ds_layout_) fn_.destroy_ds_layout(device_, ds_layout_, nullptr);

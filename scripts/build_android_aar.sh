@@ -50,7 +50,7 @@ STRIP="${TOOLCHAIN}/bin/llvm-strip"
 echo "==> Using Android NDK: ${NDK_DIR}"
 echo "==> Compiler         : ${CXX}"
 
-# Pre-verified 38 SPIR-V shaders live in core/shaders/vulkan/generated_spirv.hpp.
+# Pre-verified 48 SPIR-V shaders live in core/shaders/vulkan/generated_spirv.hpp.
 # Set POCKETRT_RECOMPILE_SHADERS=1 to regenerate them from core/shaders/vulkan/*.comp.
 if [[ "${POCKETRT_RECOMPILE_SHADERS:-0}" == "1" && -x "${ROOT_DIR}/scripts/compile_vulkan_shaders.sh" ]]; then
     "${ROOT_DIR}/scripts/compile_vulkan_shaders.sh"
@@ -175,7 +175,7 @@ cat > "${AAR_STAGE}/prefab/prefab.json" <<'EOF'
 {
   "schema_version": 2,
   "name": "PocketRT",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "dependencies": []
 }
 EOF

@@ -1,0 +1,74 @@
+#version 450
+
+// PocketRT Vulkan 1.0+ Fused ViT QKV Deinterleave + Optional Qwen3-VL 2D Spatial-Merge Vision RoPE
+// Splits `[n_tok, 3 * vh]` into `Q`, `K`, `V` `[n_tok, vh]` and rotates `(Q, K)` when `use_rope_2d != 0`.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer QkvBuf  { float qkv_data[]; };
+layout(std430, binding = 1) writeonly buffer QOut   { float q_out[]; };
+layout(std430, binding = 2) writeonly buffer KOut   { float k_out[]; };
+layout(std430, binding = 3) writeonly buffer VOut   { float v_out[]; };
+
+layout(push_constant) uniform VitQkvRope2DPush {
+    uint n_tok;
+    uint n_heads;
+    uint head_dim;
+    uint pos_w;
+    uint merge;
+    uint use_rope_2d;
+} pc;
+
+void main() {
+    uint hh     = gl_WorkGroupID.x;
+    uint tok    = gl_WorkGroupID.y;
+    uint tid    = gl_LocalInvocationID.x;
+    uint half_d = pc.head_dim >> 1;
+    if (hh >= pc.n_heads || tok >= pc.n_tok || tid >= half_d) return;
+
+    uint vh   = pc.n_heads * pc.head_dim;
+    uint base = tok * (3u * vh);
+    uint hoff = hh * pc.head_dim;
+    uint dst  = tok * vh + hoff;
+
+    uint qi = base + hoff;
+    uint ki = base + vh + hoff;
+    uint vi = base + 2u * vh + hoff;
+
+    v_out[dst + tid]          = qkv_data[vi + tid];
+    v_out[dst + tid + half_d] = qkv_data[vi + tid + half_d];
+
+    if (pc.use_rope_2d != 0u) {
+        uint m2      = pc.merge * pc.merge;
+        uint pw      = pc.pos_w / pc.merge;
+        uint tile    = tok / m2;
+        uint rem     = tok - tile * m2;
+        uint ty      = tile / pw;
+        uint tx      = tile - ty * pw;
+        uint dy      = rem / pc.merge;
+        uint dx      = rem - dy * pc.merge;
+        uint quarter = half_d >> 1;
+        bool is_x    = (tid >= quarter);
+        uint k_idx   = is_x ? (tid - quarter) : tid;
+        float coord  = is_x ? float(tx * pc.merge + dx) : float(ty * pc.merge + dy);
+        float inv_f  = pow(10000.0, -2.0 * float(k_idx) / float(half_d));
+        float ang    = coord * inv_f;
+        float cs     = cos(ang);
+        float sn     = sin(ang);
+
+        float q0 = qkv_data[qi + tid];
+        float q1 = qkv_data[qi + tid + half_d];
+        q_out[dst + tid]          = q0 * cs - q1 * sn;
+        q_out[dst + tid + half_d] = q0 * sn + q1 * cs;
+
+        float k0 = qkv_data[ki + tid];
+        float k1 = qkv_data[ki + tid + half_d];
+        k_out[dst + tid]          = k0 * cs - k1 * sn;
+        k_out[dst + tid + half_d] = k0 * sn + k1 * cs;
+    } else {
+        q_out[dst + tid]          = qkv_data[qi + tid];
+        q_out[dst + tid + half_d] = qkv_data[qi + tid + half_d];
+        k_out[dst + tid]          = qkv_data[ki + tid];
+        k_out[dst + tid + half_d] = qkv_data[ki + tid + half_d];
+    }
+}

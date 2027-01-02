@@ -11,11 +11,31 @@
 #include <sys/stat.h>
 #include <thread>
 
+#if defined(__APPLE__)
+#  include <TargetConditionals.h>
+#endif
+
 #if defined(__ANDROID__)
 #  include <sys/system_properties.h>
 #endif
 
 namespace pocketrt {
+
+#if defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+
+// iOS devices use Apple Metal + 16-Core CoreML ANE (never Qualcomm Snapdragon FastRPC).
+// Omitting the Android/Linux/macOS-CI QNN bridge on TARGET_OS_IPHONE saves ~14 KB of iOS Mach-O code!
+std::unique_ptr<VisionAccelerator> create_qnn_htp_plugin_accelerator(const char*) { return nullptr; }
+std::unique_ptr<ComputeBackend> maybe_wrap_qnn_htp_llm_backend(std::unique_ptr<ComputeBackend> cpu_inner, const char*) {
+    return cpu_inner;
+}
+void register_qnn_htp_inproc_callbacks_for_test(
+    int (*)(const char*), int (*)(const float*, uint32_t, float*, uint32_t, uint32_t), void (*)(void)) noexcept {}
+void register_qnn_htp_llm_inproc_callbacks_for_test(
+    prt_qnn_llm_init_fn, prt_qnn_llm_register_weights_fn, prt_qnn_llm_matmul_fn,
+    prt_qnn_llm_moe_routed_fn, prt_qnn_llm_shutdown_fn) noexcept {}
+
+#else // Android, Linux, and macOS Host CI Oracle
 
 /*
  * Production Qualcomm Snapdragon QNN (Hexagon HTP NPU) Vision (v1) + LLM & Sparse MoE (v2) Bridge.
@@ -326,11 +346,12 @@ public:
                 close_handle_ = (handle_ != nullptr);
             }
             if (!handle_) return false;
-            fn_init_     = reinterpret_cast<prt_qnn_llm_init_fn>(::dlsym(handle_, "prt_qnn_llm_init"));
-            fn_reg_      = reinterpret_cast<prt_qnn_llm_register_weights_fn>(::dlsym(handle_, "prt_qnn_llm_register_weights"));
-            fn_matmul_   = reinterpret_cast<prt_qnn_llm_matmul_fn>(::dlsym(handle_, "prt_qnn_llm_matmul"));
-            fn_moe_      = reinterpret_cast<prt_qnn_llm_moe_routed_fn>(::dlsym(handle_, "prt_qnn_llm_moe_routed"));
-            fn_shutdown_ = reinterpret_cast<prt_qnn_llm_shutdown_fn>(::dlsym(handle_, "prt_qnn_llm_shutdown"));
+            fn_init_        = reinterpret_cast<prt_qnn_llm_init_fn>(::dlsym(handle_, "prt_qnn_llm_init"));
+            fn_reg_         = reinterpret_cast<prt_qnn_llm_register_weights_fn>(::dlsym(handle_, "prt_qnn_llm_register_weights"));
+            fn_matmul_      = reinterpret_cast<prt_qnn_llm_matmul_fn>(::dlsym(handle_, "prt_qnn_llm_matmul"));
+            fn_matmul_pair_ = reinterpret_cast<prt_qnn_llm_matmul_pair_fn>(::dlsym(handle_, "prt_qnn_llm_matmul_pair"));
+            fn_moe_         = reinterpret_cast<prt_qnn_llm_moe_routed_fn>(::dlsym(handle_, "prt_qnn_llm_moe_routed"));
+            fn_shutdown_    = reinterpret_cast<prt_qnn_llm_shutdown_fn>(::dlsym(handle_, "prt_qnn_llm_shutdown"));
         }
 
         if (!fn_init_ || (!fn_matmul_ && !fn_moe_)) return false;
@@ -415,6 +436,9 @@ public:
         uint32_t in_dim,
         StaticArena& scratch
     ) override {
+        if (fn_matmul_pair_ && try_htp_matmul_pair(w_type, w_a, w_b, x, y_a, y_b, 1u, out_a, out_b, in_dim)) {
+            return;
+        }
         if (can_offload_type(w_type, std::min(out_a, out_b), in_dim) && fn_matmul_) {
             if (try_htp_matmul(w_type, w_a, x, y_a, 1u, out_a, in_dim)) {
                 if (!try_htp_matmul(w_type, w_b, x, y_b, 1u, out_b, in_dim)) {
@@ -504,13 +528,18 @@ public:
                                 const float m[3], const float is[3], float* o, uint64_t* ph) override {
         inner_->preprocess_image_fused(src, tw, th, ps, m, is, o, ph);
     }
+    bool forward_vit_block_graph(const VitBlockGraphParams& vp) override {
+        return inner_->forward_vit_block_graph(vp);
+    }
 
 private:
     bool can_offload_type(TensorType t, uint32_t out_dim, uint32_t in_dim) const noexcept {
         if (tripped_.load(std::memory_order_acquire)) return false;
         const uint32_t code = static_cast<uint32_t>(t);
         if (code >= 32u || (caps_.supported_ggml_type_mask & (1u << code)) == 0u) return false;
-        if (out_dim < caps_.min_offload_out_dim || in_dim == 0u || (in_dim % 32u) != 0u) return false;
+        const bool is_float_w = (t == TensorType::F16 || t == TensorType::BF16 || t == TensorType::F32);
+        const bool k_aligned  = is_float_w ? ((in_dim >= 2u) && ((in_dim & 1u) == 0u)) : ((in_dim % 32u) == 0u);
+        if (out_dim < caps_.min_offload_out_dim || in_dim == 0u || !k_aligned) return false;
         return true;
     }
 
@@ -547,6 +576,42 @@ private:
         std::lock_guard<std::mutex> lk(exec_mu_);
         if (tripped_.load(std::memory_order_relaxed)) return false;
         const int rc = fn_matmul_(static_cast<uint32_t>(w_type), w_data, x, y, batch_m, out_dim, in_dim);
+        if (rc == 0) {
+            consecutive_failures_ = 0;
+            return true;
+        }
+        record_fault_locked();
+        return false;
+    }
+
+    bool try_htp_matmul_pair(
+        TensorType w_type,
+        const void* w_a,
+        const void* w_b,
+        const float* x,
+        float* y_a,
+        float* y_b,
+        uint32_t batch_m,
+        uint32_t out_a,
+        uint32_t out_b,
+        uint32_t in_dim
+    ) noexcept {
+        if (!fn_matmul_pair_ || !w_a || !w_b || !x || !y_a || !y_b || batch_m == 0u ||
+            !can_offload_type(w_type, std::min(out_a, out_b), in_dim)) {
+            return false;
+        }
+        if (registered_model_bytes_ > 64ULL * 1024ULL * 1024ULL) {
+            static const uint32_t env_min_m = []() noexcept -> uint32_t {
+                const char* e = std::getenv("POCKETRT_QNN_MIN_M");
+                if (!e || e[0] == '\0') return 16u;
+                long v = std::strtol(e, nullptr, 10);
+                return (v >= 1 && v <= 256) ? static_cast<uint32_t>(v) : 16u;
+            }();
+            if (batch_m < env_min_m) return false;
+        }
+        std::lock_guard<std::mutex> lk(exec_mu_);
+        if (tripped_.load(std::memory_order_relaxed)) return false;
+        const int rc = fn_matmul_pair_(static_cast<uint32_t>(w_type), w_a, w_b, x, y_a, y_b, batch_m, out_a, out_b, in_dim);
         if (rc == 0) {
             consecutive_failures_ = 0;
             return true;
@@ -615,6 +680,7 @@ private:
     prt_qnn_llm_init_fn fn_init_ = nullptr;
     prt_qnn_llm_register_weights_fn fn_reg_ = nullptr;
     prt_qnn_llm_matmul_fn fn_matmul_ = nullptr;
+    prt_qnn_llm_matmul_pair_fn fn_matmul_pair_ = nullptr;
     prt_qnn_llm_moe_routed_fn fn_moe_ = nullptr;
     prt_qnn_llm_shutdown_fn fn_shutdown_ = nullptr;
     std::mutex exec_mu_;
@@ -662,5 +728,7 @@ void register_qnn_htp_llm_inproc_callbacks_for_test(
     g_inproc_llm_moe_fn      = moe_fn;
     g_inproc_llm_shutdown_fn = shutdown_fn;
 }
+
+#endif // !TARGET_OS_IPHONE
 
 } // namespace pocketrt

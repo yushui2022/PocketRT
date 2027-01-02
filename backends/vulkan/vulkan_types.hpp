@@ -383,6 +383,102 @@ struct GraphLayerState {
     VkDescriptorSet ds_res2_next_rms_q8 = VK_NULL_HANDLE;
 };
 
+struct MappedHostRegion {
+    GpuBuffer buf {};
+    const uint8_t* aligned_base = nullptr;
+    const uint8_t* aligned_end = nullptr;
+};
+
+struct FloatGemmPushHost {
+    uint32_t w_byte_off;
+    uint32_t batch_m;
+    uint32_t out_dim;
+    uint32_t in_dim;
+    uint32_t x_elem_off;
+    uint32_t y_elem_off;
+    uint32_t b_elem_off;
+    uint32_t dtype_mode;
+    uint32_t epilogue_mode;
+};
+
+struct VitQkvRope2DPushHost {
+    uint32_t n_tok;
+    uint32_t n_heads;
+    uint32_t head_dim;
+    uint32_t pos_w;
+    uint32_t merge;
+    uint32_t use_rope_2d;
+};
+
+struct VitAttnPushHost {
+    uint32_t n_tok;
+    uint32_t n_heads;
+    uint32_t head_dim;
+    float    scale;
+};
+
+struct VitBoundWeight {
+    VkBuffer     buf       = VK_NULL_HANDLE;
+    VkDeviceSize bind_off  = 0;
+    VkDeviceSize range     = 0;
+    uint32_t     inner_off = 0;
+    TensorType   type      = TensorType::F32;
+    bool         valid     = false;
+};
+
+struct VitLinearOp {
+    VitBoundWeight  w {};
+    VitBoundWeight  b {};
+    uint32_t        out_dim = 0;
+    uint32_t        in_dim  = 0;
+    VkDescriptorSet ds_main = VK_NULL_HANDLE;
+    VkDescriptorSet ds_bias = VK_NULL_HANDLE;
+    VkDescriptorSet ds_gelu = VK_NULL_HANDLE;
+    VkDescriptorSet ds_res  = VK_NULL_HANDLE;
+};
+
+struct VitLayerGraphState {
+    bool            has_wqkv   = false;
+    bool            has_ds     = false;
+    uint32_t        ds_fc1_dim = 0;
+    VitBoundWeight  ln1_w {}, ln1_b {}, ln2_w {}, ln2_b {};
+    VitBoundWeight  ds_norm_w {}, ds_norm_b {};
+    VitLinearOp     wqkv {}, wq {}, wk {}, wv {}, wo {}, fc1 {}, fc2 {};
+    VitLinearOp     ds_fc1 {}, ds_fc2 {};
+    VkDescriptorSet ds_ln1       = VK_NULL_HANDLE;
+    VkDescriptorSet ds_qkv_split = VK_NULL_HANDLE;
+    VkDescriptorSet ds_attn      = VK_NULL_HANDLE;
+    VkDescriptorSet ds_ln2       = VK_NULL_HANDLE;
+    VkDescriptorSet ds_merger_ln = VK_NULL_HANDLE;
+};
+
+struct VitGraphSlot {
+    bool                            valid            = false;
+    uint64_t                        last_touch       = 0;
+    const void*                     first_ln1_ptr    = nullptr;
+    const void*                     post_ln_ptr      = nullptr;
+    uint32_t                        n_layers         = 0;
+    uint32_t                        vh               = 0;
+    uint32_t                        vff              = 0;
+    uint32_t                        nh               = 0;
+    uint32_t                        n_ds             = 0;
+    uint32_t                        n_ds_actual      = 0;
+    uint32_t                        llm_h            = 0;
+    uint32_t                        max_ds_fc1_dim   = 0;
+    uint32_t                        cap_n_tok        = 0;
+    bool                            has_fused_qkv    = false;
+    bool                            has_quant_linear = false;
+    std::vector<GpuBuffer>          weight_slabs;
+    std::vector<VitLayerGraphState> layers;
+    VitBoundWeight                  post_ln_w {}, post_ln_b {};
+    VkDescriptorSet                 ds_post_ln       = VK_NULL_HANDLE;
+    VkDescriptorPool                desc_pool        = VK_NULL_HANDLE;
+    GpuBuffer                       act_buf {};
+    VkDeviceSize                    off_x = 0, off_norm = 0, off_q = 0, off_k = 0, off_v = 0;
+    VkDeviceSize                    off_work = 0, off_tmp = 0, off_ds = 0;
+    VkDeviceSize                    tok_bytes = 0, work_bytes = 0, tmp_bytes = 0, ds_one_bytes = 0;
+};
+
 } // namespace
 
 // Zero-hard-dependency dynamic Khronos Vulkan 1.1+ Compute Backend for Android (Adreno + Mali) & Linux.

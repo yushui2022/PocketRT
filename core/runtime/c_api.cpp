@@ -298,7 +298,7 @@ struct prt_session_s {
 extern "C" {
 
 const char* prt_version_string(void) {
-    return "0.3.0";
+    return "0.3.1";
 }
 
 uint32_t prt_abi_version(void) {

@@ -50,7 +50,7 @@ jobs:
           cmake -B build-shared -DCMAKE_BUILD_TYPE=Release -DPOCKETRT_SLIM=ON -DPOCKETRT_BUILD_SHARED=ON -DPOCKETRT_BUILD_TESTS=OFF
           cmake --build build-shared -j$(nproc)
           ! nm -D build-shared/libpocketrt.so | grep -E " (socket|connect|getaddrinfo)(@|$)"
-          python3 -c 'import sys; sys.path.insert(0, "sdk-python"); import pocketrt; assert pocketrt.version("build-shared/libpocketrt.so") == "0.3.0"; assert pocketrt.abi_version("build-shared/libpocketrt.so") == 0x000300; caps = pocketrt.probe_capabilities("build-shared/libpocketrt.so"); print("Linux Python SDK probe OK:", caps)'
+          python3 -c 'import sys; sys.path.insert(0, "sdk-python"); import pocketrt; assert pocketrt.version("build-shared/libpocketrt.so") == "0.3.1"; assert pocketrt.abi_version("build-shared/libpocketrt.so") == 0x000301; caps = pocketrt.probe_capabilities("build-shared/libpocketrt.so"); print("Linux Python SDK probe OK:", caps)'
 
   android-ndk-arm64-size-gate:
     name: Android NDK arm64-v8a (Vulkan + dotprod + 16KB Align + <6MB Gate)
