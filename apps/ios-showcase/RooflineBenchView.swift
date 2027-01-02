@@ -364,6 +364,9 @@ struct RooflineBenchView: View {
                         comparisonSection(ref)
                     }
 
+                    // At-a-Glance Visual Proof: PocketRT vs 传统方案 + 90题实测总榜 + 大白话KV说明
+                    atAGlanceSection
+
                     // Benchmark Matrix Config (Model Profiler mode)
                     if mode == .modelProfiler {
                         VStack(alignment: .leading, spacing: 0) {
@@ -1227,6 +1230,199 @@ struct RooflineBenchView: View {
             }
             isBenching = false
             progressLabel = "Running..."
+        }
+    }
+
+    // MARK: - At-a-Glance Visual Proof (Enterprise Light, zero capsules)
+    private var atAGlanceSection: some View {
+        VStack(alignment: .leading, spacing: AppSpacing.s16) {
+            VStack(alignment: .leading, spacing: 0) {
+                AppSectionHeader(title: "一眼看懂 · PocketRT vs 传统方案")
+                AppCard(padding: AppSpacing.s16) {
+                    VStack(alignment: .leading, spacing: AppSpacing.s16) {
+                        compareBarRow(
+                            title: "包体净增量（iOS arm64）",
+                            badge: "小 20×",
+                            pocketLabel: "0.58 MB",
+                            pocketFrac: 0.05,
+                            otherLabel: "11.5 MB",
+                            otherFrac: 1.0,
+                            accent: AppColors.success
+                        )
+                        AppDivider()
+                        compareBarRow(
+                            title: "15K 长文本 Prefill（Qwen3-VL-2B）",
+                            badge: "快 2.88×",
+                            pocketLabel: "14.9 s (BQ=16)",
+                            pocketFrac: 0.35,
+                            otherLabel: "42.9 s (BQ=8)",
+                            otherFrac: 1.0,
+                            accent: AppColors.primary
+                        )
+                        AppDivider()
+                        compareBarRow(
+                            title: "4GB 手机 2B VLM 脏内存",
+                            badge: "稳跑不崩",
+                            pocketLabel: "114 MB（安全）",
+                            pocketFrac: 0.33,
+                            otherLabel: "OOM 闪退",
+                            otherFrac: 1.0,
+                            accent: AppColors.success
+                        )
+                        AppDivider()
+                        compareBarRow(
+                            title: "128K 上下文 KV 缓存占用",
+                            badge: "省 15×",
+                            pocketLabel: "372 MB (混合+T3)",
+                            pocketFrac: 0.07,
+                            otherLabel: "~5.6 GB (稠密2B)",
+                            otherFrac: 1.0,
+                            accent: AppColors.primary
+                        )
+                    }
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 0) {
+                AppSectionHeader(title: "1B–2B 实测榜单（90题 + 16轮不失忆）")
+                AppCard(padding: AppSpacing.s16) {
+                    VStack(alignment: .leading, spacing: AppSpacing.s12) {
+                        modelScoreBar("MiniCPM-V-4.7-1B", score: 0.856, detail: "85.6% · 16轮 5/5 · 371 t/s · 真128K", isTop: true)
+                        modelScoreBar("Qwen3-VL-2B", score: 0.844, detail: "84.4% · 16轮 5/5 · 小票 11/11", isTop: true)
+                        modelScoreBar("Qwen3-1.7B", score: 0.800, detail: "80.0% · 16轮 5/5 · 0 死循环", isTop: false)
+                        modelScoreBar("MiniCPM5-1B", score: 0.744, detail: "74.4% · 16轮 1/5 · 413 t/s", isTop: false)
+                        modelScoreBar("Gemma-3-1B", score: 0.633, detail: "63.3% · JSON 173 ms · 滑窗待补", isTop: false)
+                        modelScoreBar("Llama-3.2-1B", score: 0.589, detail: "58.9% · 16轮 3/5 · 442 t/s", isTop: false)
+                        Text("来源：docs/benchmarks/raw/apple_m5_max/small_models_eval_v031.log")
+                            .font(AppType.caption)
+                            .foregroundColor(AppColors.onSurfaceVariant)
+                            .padding(.top, AppSpacing.s4)
+                    }
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 0) {
+                AppSectionHeader(title: "KV 压缩大白话速查")
+                AppCard(padding: AppSpacing.s12) {
+                    VStack(alignment: .leading, spacing: AppSpacing.s8) {
+                        kvGuideRow(code: "AUTO", desc: "自动挑最稳模式（稠密→K8V3，混合→TURBO3）")
+                        AppDivider()
+                        kvGuideRow(code: "K8V3", desc: "目录高清存 / 内容省 30%，稠密小模型不掉智商")
+                        AppDivider()
+                        kvGuideRow(code: "TURBO3", desc: "省 59% 内存，混合架构 128K 脏内存仅 387 MB")
+                    }
+                }
+            }
+        }
+    }
+
+    private func compareBarRow(
+        title: String,
+        badge: String,
+        pocketLabel: String,
+        pocketFrac: CGFloat,
+        otherLabel: String,
+        otherFrac: CGFloat,
+        accent: Color
+    ) -> some View {
+        VStack(alignment: .leading, spacing: AppSpacing.s8) {
+            HStack {
+                Text(title)
+                    .font(AppType.label)
+                    .foregroundColor(AppColors.onSurface)
+                Spacer()
+                Text(badge)
+                    .font(Font.system(size: 11, weight: .semibold))
+                    .foregroundColor(accent)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(accent.opacity(0.10))
+                    .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: AppSpacing.s8) {
+                    Text("PocketRT")
+                        .font(Font.system(size: 11, weight: .medium))
+                        .foregroundColor(AppColors.onSurface)
+                        .frame(width: 60, alignment: .leading)
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            RoundedRectangle(cornerRadius: 3, style: .continuous)
+                                .fill(AppColors.surfaceHigh)
+                                .frame(height: 10)
+                            RoundedRectangle(cornerRadius: 3, style: .continuous)
+                                .fill(accent)
+                                .frame(width: max(8, geo.size.width * pocketFrac), height: 10)
+                        }
+                    }
+                    .frame(height: 10)
+                    Text(pocketLabel)
+                        .font(Font.system(size: 11, weight: .semibold))
+                        .foregroundColor(AppColors.onSurface)
+                        .frame(width: 96, alignment: .trailing)
+                }
+                HStack(spacing: AppSpacing.s8) {
+                    Text("传统方案")
+                        .font(Font.system(size: 11, weight: .regular))
+                        .foregroundColor(AppColors.onSurfaceVariant)
+                        .frame(width: 60, alignment: .leading)
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            RoundedRectangle(cornerRadius: 3, style: .continuous)
+                                .fill(AppColors.surfaceHigh)
+                                .frame(height: 10)
+                            RoundedRectangle(cornerRadius: 3, style: .continuous)
+                                .fill(AppColors.outlineStrong)
+                                .frame(width: max(8, geo.size.width * otherFrac), height: 10)
+                        }
+                    }
+                    .frame(height: 10)
+                    Text(otherLabel)
+                        .font(Font.system(size: 11, weight: .regular))
+                        .foregroundColor(AppColors.onSurfaceVariant)
+                        .frame(width: 96, alignment: .trailing)
+                }
+            }
+        }
+    }
+
+    private func modelScoreBar(_ name: String, score: CGFloat, detail: String, isTop: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(name)
+                    .font(Font.system(size: 12, weight: isTop ? .semibold : .medium))
+                    .foregroundColor(AppColors.onSurface)
+                Spacer()
+                Text(detail)
+                    .font(Font.system(size: 11, weight: .regular))
+                    .foregroundColor(AppColors.onSurfaceVariant)
+                    .lineLimit(1)
+            }
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    RoundedRectangle(cornerRadius: 3, style: .continuous)
+                        .fill(AppColors.surfaceHigh)
+                        .frame(height: 8)
+                    RoundedRectangle(cornerRadius: 3, style: .continuous)
+                        .fill(isTop ? AppColors.primary : AppColors.primary.opacity(0.45))
+                        .frame(width: max(8, geo.size.width * score), height: 8)
+                }
+            }
+            .frame(height: 8)
+        }
+    }
+
+    private func kvGuideRow(code: String, desc: String) -> some View {
+        HStack(alignment: .top, spacing: AppSpacing.s12) {
+            Text(code)
+                .font(Font.system(size: 11, weight: .semibold, design: .monospaced))
+                .foregroundColor(AppColors.primary)
+                .frame(width: 56, alignment: .leading)
+            Text(desc)
+                .font(AppType.caption)
+                .foregroundColor(AppColors.onSurface)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
         }
     }
 }

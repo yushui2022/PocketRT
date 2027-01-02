@@ -858,6 +858,9 @@ public final class MainActivity extends Activity {
         lpCmp.setMargins(0, 0, 0, dp(AppSpacing.S24));
         col.addView(llCompareSection, lpCmp);
 
+        // At-a-Glance Visual Proof: PocketRT vs 传统方案 + 90题实测总榜 + 大白话KV说明
+        col.addView(buildAtAGlanceSection());
+
         // Profiling Matrix Configuration Card (shown in Model Profiler mode)
         llConfigSection = new LinearLayout(this);
         llConfigSection.setOrientation(LinearLayout.VERTICAL);
@@ -4647,5 +4650,152 @@ public final class MainActivity extends Activity {
                 });
             }
         });
+    }
+
+    private View buildAtAGlanceSection() {
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+
+        // 1. PocketRT vs 传统方案
+        root.addView(DesignSystem.sectionHeader(this, "一眼看懂 · PocketRT vs 传统方案"));
+        LinearLayout cmpCard = DesignSystem.card(this);
+        cmpCard.setPadding(dp(AppSpacing.S16), dp(AppSpacing.S12), dp(AppSpacing.S16), dp(AppSpacing.S12));
+        cmpCard.addView(buildCompareBarRow("包体净增量（Android APK）", "小 20×", "0.52 MB", 0.05f, "11.5 MB", 1.0f, AppColors.SUCCESS));
+        cmpCard.addView(DesignSystem.divider(this));
+        cmpCard.addView(buildCompareBarRow("15K 长文本 Prefill（Qwen3-VL-2B）", "快 2.88×", "14.9 s", 0.35f, "42.9 s", 1.0f, AppColors.PRIMARY));
+        cmpCard.addView(DesignSystem.divider(this));
+        cmpCard.addView(buildCompareBarRow("4GB 手机 2B VLM 脏内存", "稳跑不崩", "114 MB", 0.33f, "OOM 闪退", 1.0f, AppColors.SUCCESS));
+        cmpCard.addView(DesignSystem.divider(this));
+        cmpCard.addView(buildCompareBarRow("128K 上下文 KV 缓存占用", "省 15×", "372 MB", 0.07f, "~5.6 GB", 1.0f, AppColors.PRIMARY));
+        LinearLayout.LayoutParams lpCmpCard = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lpCmpCard.setMargins(0, 0, 0, dp(AppSpacing.S24));
+        root.addView(cmpCard, lpCmpCard);
+
+        // 2. 1B–2B 实测总榜（90题 + 16轮）
+        root.addView(DesignSystem.sectionHeader(this, "1B–2B 实测榜单（90题 + 16轮不失忆）"));
+        LinearLayout lbCard = DesignSystem.card(this);
+        lbCard.setPadding(dp(AppSpacing.S16), dp(AppSpacing.S12), dp(AppSpacing.S16), dp(AppSpacing.S12));
+        lbCard.addView(buildModelScoreBar("MiniCPM-V-4.7-1B", 0.856f, "85.6% · 16轮 5/5 · 真128K", true));
+        lbCard.addView(buildModelScoreBar("Qwen3-VL-2B", 0.844f, "84.4% · 16轮 5/5 · 小票 11/11", true));
+        lbCard.addView(buildModelScoreBar("Qwen3-1.7B", 0.800f, "80.0% · 16轮 5/5 · 0 死循环", false));
+        lbCard.addView(buildModelScoreBar("MiniCPM5-1B", 0.744f, "74.4% · 16轮 1/5 · 413 t/s", false));
+        lbCard.addView(buildModelScoreBar("Gemma-3-1B", 0.633f, "63.3% · JSON 173 ms · 滑窗待补", false));
+        lbCard.addView(buildModelScoreBar("Llama-3.2-1B", 0.589f, "58.9% · 16轮 3/5 · 442 t/s", false));
+        TextView tvSrc = DesignSystem.text(this, "来源：docs/benchmarks/raw/apple_m5_max/small_models_eval_v031.log",
+                AppType.CAPTION, AppType.W_REGULAR, AppColors.ON_SURFACE_VARIANT, false);
+        tvSrc.setPadding(0, dp(AppSpacing.S8), 0, 0);
+        lbCard.addView(tvSrc);
+        LinearLayout.LayoutParams lpLb = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lpLb.setMargins(0, 0, 0, dp(AppSpacing.S24));
+        root.addView(lbCard, lpLb);
+
+        // 3. KV 大白话速查
+        root.addView(DesignSystem.sectionHeader(this, "KV 压缩大白话速查"));
+        LinearLayout kvCard = DesignSystem.card(this);
+        kvCard.setPadding(dp(AppSpacing.S16), dp(AppSpacing.S8), dp(AppSpacing.S16), dp(AppSpacing.S8));
+        kvCard.addView(buildKvGuideRow("AUTO", "自动挑最稳模式（稠密→K8V3，混合→TURBO3）"));
+        kvCard.addView(DesignSystem.divider(this));
+        kvCard.addView(buildKvGuideRow("K8V3", "目录高清存 / 内容省 30%，稠密小模型不掉智商"));
+        kvCard.addView(DesignSystem.divider(this));
+        kvCard.addView(buildKvGuideRow("TURBO3", "省 59% 内存，混合架构 128K 脏内存仅 387 MB"));
+        LinearLayout.LayoutParams lpKv = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lpKv.setMargins(0, 0, 0, dp(AppSpacing.S24));
+        root.addView(kvCard, lpKv);
+
+        return root;
+    }
+
+    private View buildCompareBarRow(String title, String badge, String pocketLabel, float pocketFrac,
+                                    String otherLabel, float otherFrac, int accentColor) {
+        LinearLayout wrap = new LinearLayout(this);
+        wrap.setOrientation(LinearLayout.VERTICAL);
+        wrap.setPadding(0, dp(AppSpacing.S8), 0, dp(AppSpacing.S8));
+
+        LinearLayout hdr = new LinearLayout(this);
+        hdr.setOrientation(LinearLayout.HORIZONTAL);
+        hdr.setGravity(Gravity.CENTER_VERTICAL);
+        hdr.addView(DesignSystem.text(this, title, AppType.LABEL, AppType.W_MEDIUM, AppColors.ON_SURFACE, false),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView tvBadge = DesignSystem.text(this, badge, AppType.CAPTION, AppType.W_SEMIBOLD, accentColor, false);
+        tvBadge.setPadding(dp(6), dp(2), dp(6), dp(2));
+        int bg = (accentColor == AppColors.SUCCESS) ? AppColors.SUCCESS_CONTAINER : AppColors.PRIMARY_CONTAINER;
+        tvBadge.setBackground(DesignSystem.box(this, bg, AppColors.TRANSPARENT, 4));
+        hdr.addView(tvBadge);
+        wrap.addView(hdr);
+
+        wrap.addView(buildSingleBarLine("PocketRT", pocketFrac, pocketLabel, accentColor, true));
+        wrap.addView(buildSingleBarLine("传统方案", otherFrac, otherLabel, AppColors.CHART_SECONDARY, false));
+        return wrap;
+    }
+
+    private View buildSingleBarLine(String prefix, float frac, String valueLabel, int barColor, boolean bold) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(4), 0, 0);
+
+        TextView tvP = DesignSystem.text(this, prefix, AppType.CAPTION, bold ? AppType.W_MEDIUM : AppType.W_REGULAR,
+                bold ? AppColors.ON_SURFACE : AppColors.ON_SURFACE_VARIANT, false);
+        row.addView(tvP, new LinearLayout.LayoutParams(dp(58), ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout track = new LinearLayout(this);
+        track.setOrientation(LinearLayout.HORIZONTAL);
+        track.setBackground(DesignSystem.box(this, AppColors.SURFACE_HIGH, AppColors.TRANSPARENT, AppRadius.BAR));
+        View fill = new View(this);
+        fill.setBackground(DesignSystem.box(this, barColor, AppColors.TRANSPARENT, AppRadius.BAR));
+        float clamped = Math.max(0.05f, Math.min(1.0f, frac));
+        track.addView(fill, new LinearLayout.LayoutParams(0, dp(8), clamped));
+        if (clamped < 1.0f) {
+            track.addView(new View(this), new LinearLayout.LayoutParams(0, dp(8), 1.0f - clamped));
+        }
+        LinearLayout.LayoutParams lpTr = new LinearLayout.LayoutParams(0, dp(8), 1f);
+        lpTr.setMargins(dp(4), 0, dp(8), 0);
+        row.addView(track, lpTr);
+
+        TextView tvV = DesignSystem.text(this, valueLabel, AppType.CAPTION, bold ? AppType.W_SEMIBOLD : AppType.W_REGULAR,
+                bold ? AppColors.ON_SURFACE : AppColors.ON_SURFACE_VARIANT, true);
+        tvV.setGravity(Gravity.END);
+        row.addView(tvV, new LinearLayout.LayoutParams(dp(74), ViewGroup.LayoutParams.WRAP_CONTENT));
+        return row;
+    }
+
+    private View buildModelScoreBar(String name, float score, String detail, boolean isTop) {
+        LinearLayout wrap = new LinearLayout(this);
+        wrap.setOrientation(LinearLayout.VERTICAL);
+        wrap.setPadding(0, dp(4), 0, dp(6));
+
+        LinearLayout hdr = new LinearLayout(this);
+        hdr.setOrientation(LinearLayout.HORIZONTAL);
+        hdr.addView(DesignSystem.text(this, name, AppType.CAPTION, isTop ? AppType.W_SEMIBOLD : AppType.W_MEDIUM,
+                AppColors.ON_SURFACE, false), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        hdr.addView(DesignSystem.text(this, detail, AppType.CAPTION, AppType.W_REGULAR,
+                AppColors.ON_SURFACE_VARIANT, true));
+        wrap.addView(hdr);
+
+        LinearLayout track = new LinearLayout(this);
+        track.setOrientation(LinearLayout.HORIZONTAL);
+        track.setBackground(DesignSystem.box(this, AppColors.SURFACE_HIGH, AppColors.TRANSPARENT, AppRadius.BAR));
+        View fill = new View(this);
+        fill.setBackground(DesignSystem.box(this, isTop ? AppColors.PRIMARY : AppColors.CHART_SECONDARY, AppColors.TRANSPARENT, AppRadius.BAR));
+        float clamped = Math.max(0.05f, Math.min(1.0f, score));
+        track.addView(fill, new LinearLayout.LayoutParams(0, dp(7), clamped));
+        if (clamped < 1.0f) {
+            track.addView(new View(this), new LinearLayout.LayoutParams(0, dp(7), 1.0f - clamped));
+        }
+        LinearLayout.LayoutParams lpTr = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(7));
+        lpTr.setMargins(0, dp(4), 0, 0);
+        wrap.addView(track, lpTr);
+        return wrap;
+    }
+
+    private View buildKvGuideRow(String code, String desc) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setPadding(0, dp(6), 0, dp(6));
+        TextView tvC = DesignSystem.text(this, code, AppType.CAPTION, AppType.W_SEMIBOLD, AppColors.PRIMARY, true);
+        row.addView(tvC, new LinearLayout.LayoutParams(dp(58), ViewGroup.LayoutParams.WRAP_CONTENT));
+        row.addView(DesignSystem.text(this, desc, AppType.CAPTION, AppType.W_REGULAR, AppColors.ON_SURFACE, false),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        return row;
     }
 }
