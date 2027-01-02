@@ -52,8 +52,10 @@ def main() -> int:
 
         # Must not re-introduce stale current iOS delta or misleading headline slogans
         for forbidden, reason in [
-            ("593.6", "stale iOS arm64 delta (current CI is +609.6 KB; keep 593.6 only in BENCHMARK_REPORT historical rows)"),
-            ("20.2×", "stale ratio against 593.6 KB (current ratio vs 12,005.8 / 609.6 is 19.7×)"),
+            ("593.6", "stale iOS arm64 delta (current CI is +609.8 KB; keep 593.6 only in BENCHMARK_REPORT historical rows)"),
+            ("609.6", "stale iOS arm64 delta (current CI run 53291238156 is +609.8 KB)"),
+            ("1.48 MB", "stale Android AAR size (current CI run 53291238156 is 1.47 MB / 1,506.1 KB)"),
+            ("20.2×", "stale ratio against 593.6 KB (current ratio vs 12,005.8 / 609.8 is 19.7×)"),
             ("first mobile runtime", "unverified superlative claim"),
             ("首个在移动端", "unverified superlative claim"),
             ("4 + 1 + 3", "confusing Layer 4/1/3 numbering missing Layer 2"),
@@ -97,8 +99,10 @@ def main() -> int:
         # Historical/decision narratives may mention old values in postmortems; guard active docs strictly
         if rel not in ("docs/EXPERIMENT_REPORT.md", "docs/EXPERIMENT_REPORT.zh-CN.md"):
             for forbidden, reason in [
-                ("593.6", "stale iOS arm64 delta (current is +609.6 KB)"),
-                ("20.2×", "stale ratio against 593.6 KB (current is 19.7×)"),
+                ("593.6", "stale iOS arm64 delta (current CI is +609.8 KB)"),
+                ("609.6", "stale iOS arm64 delta (current CI run 53291238156 is +609.8 KB)"),
+                ("1.48 MB", "stale Android AAR size (current CI run 53291238156 is 1.47 MB / 1,506.1 KB)"),
+                ("20.2×", "stale ratio against 593.6 KB (current ratio vs 12,005.8 / 609.8 is 19.7×)"),
                 ("< 600 KB", "stale iOS gate ceiling (current CI gate is < 800 KB)"),
                 ("37/37", "stale suite count"),
                 ("38/38", "stale suite count"),
@@ -116,7 +120,27 @@ def main() -> int:
             if not resolved.exists():
                 fail(f"{rel} has broken relative link: {target}")
 
-    # 5. Check scripts/run_real_model_e2e_ci.py does not mix drifting [PASS N/M] denominators
+    # 5. Check docs/BENCHMARK_REPORT.md for broken links & stale active-section claims
+    bench_fp = ROOT / "docs/BENCHMARK_REPORT.md"
+    if bench_fp.exists():
+        btxt = bench_fp.read_text(encoding="utf-8")
+        for forbidden, reason in [
+            ("small scratch vectors outside the guard", "stale pre-4476184 JSON FSM alloc note (now fwd=0, fsm_select=0)"),
+            ("52` `spirv-val", "stale Vulkan shader count in Section 1 (current is 58)"),
+            ("1,633.9 KB", "stale Android JNI .so size in Section 1 (current is 1,812.7 KB)"),
+            ("2,036.4 KB", "stale Android JNI .so size in Section 6B (current is 1,812.7 KB)"),
+        ]:
+            if forbidden in btxt:
+                fail(f"docs/BENCHMARK_REPORT.md contains '{forbidden}': {reason}")
+        for m in re.finditer(r"\]\(([^)#]+)\)", btxt):
+            target = m.group(1)
+            if target.startswith(("http://", "https://", "mailto:", "file://")):
+                continue
+            resolved = (bench_fp.parent / target).resolve()
+            if not resolved.exists():
+                fail(f"docs/BENCHMARK_REPORT.md has broken relative link: {target}")
+
+    # 6. Check scripts/run_real_model_e2e_ci.py does not mix drifting [PASS N/M] denominators
     e2e_py = (ROOT / "scripts/run_real_model_e2e_ci.py").read_text(encoding="utf-8")
     bad_pass = re.findall(r"\[PASS \d+/\d+\]", e2e_py)
     if bad_pass:

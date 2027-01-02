@@ -30,7 +30,7 @@ PocketRT（`2026-12-29` → `2027-01-02`）刻意加大了难度，把战场从*
 - **手写源码规模**：**`103,513` 行**（核心与四后端 C++20/Obj-C++ `42,602` 行、手写 Metal 与 58 枚 GLSL 着色器 `14,134` 行、Swift/Kotlin/Java/Python SDK 与双端 App `23,381` 行、测试/Oracle/Fuzz/CI 脚本 `23,396` 行）——明确剔除了 `generated_spirv.hpp` 中 `23,961` 行编译生成的 SPIR-V 数组。
 - **包体与安全红线（CI 自动硬门禁）**：
   - iOS `arm64` 链接后宿主 App Mach-O 净增量：**`+609.8 KB`**（空壳 `48.5 KB` → 链接后 `658.3 KB`，[`scripts/audit_binary_size.sh`](../scripts/audit_binary_size.sh) 硬门禁 **`< 800 KB`**），定位聚焦约 15 个主流端侧模型家族（而非 `llama.cpp + mtmd` 的 100+ 架构）。
-  - Android `arm64-v8a` 独立零依赖 Prefab-v2 AAR：**`1.47 MB`**（`libpocketrt_jni.so = 1,812.9 KB` stripped，严格 `16KB` ELF 页对齐，`0` 硬链接 `libvulkan`，`0` 网络符号）。
+  - Android `arm64-v8a` 独立零依赖 Prefab-v2 AAR：**`1.47 MB`**（`1,506.1 KB`；`libpocketrt_jni.so = 1,812.7 KB` stripped，严格 `16KB` ELF 页对齐，`0` 硬链接 `libvulkan`，`0` 网络符号）。
 - **真实插桩零堆分配**：`Suite 38D` 通过全局 `operator new` 插桩，现已硬断言 **`fwd=0, fsm_select=0 (verified)`**（覆盖前向 Decode 与 JSON FSM 候选选词全路径——此前外部探针抓出的 10 次 FSM 临时分配已彻底清零）。
 - **5 组并行 CI 全绿（[`run 53286567421`](https://github.com/yushui2022/PocketRT/actions/runs/53286567421)）**：
   1. Apple Silicon：40 组 Metal Oracle + Swift XCTest + **macOS ASan/UBSan（含 Metal）** + 通用 `.xcframework` + `< 800 KB` iOS 门禁 + C ABI/JNI 对齐 + 11 项三架构真模型 E2E（含真实 SROIE 小票 VLM 与 20 轮连续 Decode Soak）。

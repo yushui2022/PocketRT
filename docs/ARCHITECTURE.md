@@ -2,7 +2,7 @@
 
 PocketRT is an independent, MIT-licensed C++20 inference runtime and multi-language SDK (`Swift Package` + `Android Prefab-v2 AAR` + zero-dependency `Python ctypes`) engineered from scratch for **embedding multimodal VLMs, mainstream LLMs, RAG embeddings, and flash-streamed 35B sparse MoE models directly inside commercial mobile and desktop apps**.
 
-Unlike general-purpose server/CLI frameworks or heavyweight AOT compiler stacks, PocketRT optimizes simultaneously for **small host binary delta (`+609.6 KB` on iOS `arm64` under a `< 800 KB` CI gate; `~522 KB` compressed Android APK delta)**, **minimal OS dirty RAM (`O_RDONLY + MAP_SHARED` zero-copy weights + verified `0` `operator new` calls in forward decode & JSON FSM selection)**, and **fail-closed structured JSON / offline tool calling**.
+Unlike general-purpose server/CLI frameworks or heavyweight AOT compiler stacks, PocketRT optimizes simultaneously for **small host binary delta (`+609.8 KB` on iOS `arm64` under a `< 800 KB` CI gate; `~522 KB` compressed Android APK delta)**, **minimal OS dirty RAM (`O_RDONLY + MAP_SHARED` zero-copy weights + verified `0` `operator new` calls in forward decode & JSON FSM selection)**, and **fail-closed structured JSON / offline tool calling**.
 
 ---
 
@@ -90,10 +90,10 @@ PocketRT/
 
 ## 3. Core Architectural Mechanisms
 
-### 3.1 Binary Size Discipline (`+609.6 KB` iOS `arm64` Delta, `< 800 KB` CI Gate)
+### 3.1 Binary Size Discipline (`+609.8 KB` iOS `arm64` Delta, `< 800 KB` CI Gate)
 1. **Split Optimization Tiers**: Runtime orchestration (`core/runtime/`, `core/structured/`, `core/vision/`) compiles with `-Oz -ffunction-sections -fdata-sections -fvisibility=hidden`, while compute-bound kernels (`backends/arm_neon_cpu/`, `backends/vulkan/`) compile with `-O3` and runtime `AT_HWCAP` / `sysctlbyname` dispatch (`+dotprod` and `+bf16+fp16` in isolated translation units so older ARMv8.0 devices never hit `SIGILL`).
 2. **Zlib-Compressed Embedded MSL**: All Apple Metal shaders (`~266 KB` raw MSL across `backends/metal/kernels/*.metal`) are comment-stripped, minified, and `zlib-9` compressed into `metal_kernels_packed.inc`, inflated once in memory via system `libz` at engine init.
-3. **Platform Dead-Code Elimination**: Optional Android Qualcomm FastRPC/QNN host glue is compiled out on `TARGET_OS_IPHONE`, keeping the linked iOS `arm64` Mach-O delta at **`+609.6 KB`** (`19.7×` smaller than `llama.cpp + libmtmd`'s `+11.72 MB`, scoped to ~15 mobile model families vs. `llama.cpp`'s 100+ architectures; hard CI gate `< 800 KB` in `scripts/audit_binary_size.sh`).
+3. **Platform Dead-Code Elimination**: Optional Android Qualcomm FastRPC/QNN host glue is compiled out on `TARGET_OS_IPHONE`, keeping the linked iOS `arm64` Mach-O delta at **`+609.8 KB`** (`19.7×` smaller than `llama.cpp + libmtmd`'s `+11.72 MB`, scoped to ~15 mobile model families vs. `llama.cpp`'s 100+ architectures; hard CI gate `< 800 KB` in `scripts/audit_binary_size.sh`).
 
 ### 3.2 Zero-Dirty-Weight `mmap` & Verified Zero-Alloc Decode
 - **iOS Jetsam Survival (`O_RDONLY + MAP_SHARED`)**: On iOS/XNU, mapping a GGUF with `MAP_PRIVATE` and passing it to `newBufferWithBytesNoCopy:` causes CPU-touched pages to be promoted into non-reclaimable `vm.internal` (`phys_footprint`) dirty pages, triggering Jetsam `SIGKILL` on 4GB iPhones. PocketRT maps GGUF checkpoints strictly read-only with `MAP_SHARED`, keeping all weight pages clean and OS-reclaimable.

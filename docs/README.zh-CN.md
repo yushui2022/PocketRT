@@ -11,7 +11,7 @@
 <p>
   <a href="../LICENSE"><img src="https://img.shields.io/badge/开源协议-MIT-16a34a?style=flat-square" alt="MIT"></a>
   <a href="https://github.com/yushui2022/PocketRT/releases/latest"><img src="https://img.shields.io/badge/Releases-v0.3.1_(APK_%7C_IPA_%7C_SDK_%7C_Whl)-2563eb?style=flat-square" alt="Releases"></a>
-  <a href="BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/iOS_arm64_增量-+609.6_KB_(门禁<800KB)-b04322?style=flat-square" alt="iOS 增量"></a>
+  <a href="BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/iOS_arm64_增量-+609.8_KB_(门禁<800KB)-b04322?style=flat-square" alt="iOS 增量"></a>
   <a href="BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/Android_AAR-1.48_MB_(~522KB_APK)-0d9488?style=flat-square" alt="Android AAR 体积"></a>
   <a href="https://github.com/yushui2022/PocketRT/actions/workflows/ci.yml"><img src="https://github.com/yushui2022/PocketRT/actions/workflows/ci.yml/badge.svg?style=flat-square" alt="CI 状态"></a>
   <img src="https://img.shields.io/badge/平台-iOS_16%2B_%7C_Android_8%2B_%7C_macOS_%7C_Linux_%7C_Python-475569?style=flat-square" alt="支持平台">
@@ -38,7 +38,7 @@
 
 全部能力收口在单一 C 头文件（[`core/include/pocket_rt.h`](../core/include/pocket_rt.h)）之后，重点针对移动端内嵌的四个工程约束设计：
 
-- **可控的宿主包体净增量**：通过分目录 `-Oz` / `-O3` 编译与 zlib 压缩内嵌着色器，iOS `arm64` 链接后 Mach-O 净增量为 **`+609.6 KB`**（[`scripts/audit_binary_size.sh`](../scripts/audit_binary_size.sh) 硬 CI 门禁已收紧至 **`< 800 KB`**），Android 压缩 APK 净增量 **`~522 KB`**（独立零依赖 Prefab-v2 AAR `1.48 MB`，满足 16KB 页对齐；Kotlin `PocketEngine` 走 `sdk-android/` 模块），架构范围聚焦于约 15 个主流端侧模型家族。
+- **可控的宿主包体净增量**：通过分目录 `-Oz` / `-O3` 编译与 zlib 压缩内嵌着色器，iOS `arm64` 链接后 Mach-O 净增量为 **`+609.8 KB`**（[`scripts/audit_binary_size.sh`](../scripts/audit_binary_size.sh) 硬 CI 门禁已收紧至 **`< 800 KB`**），Android 压缩 APK 净增量 **`~522 KB`**（独立零依赖 Prefab-v2 AAR `1.47 MB`，满足 16KB 页对齐；Kotlin `PocketEngine` 走 `sdk-android/` 模块），架构范围聚焦于约 15 个主流端侧模型家族。
 - **低 iOS Jetsam 脏内存与经真实插桩验证的零堆分配**：使用只读 `O_RDONLY + MAP_SHARED` 映射 GGUF，使权重页保持干净可回收、不计入 `phys_footprint` 脏内存；配合 16KB 按需匿名分页 KV 池、预分配 `StaticArena` 与 JSON FSM 固定内联 `FrameStack` 缓冲。Suite 38D 通过真实全局 `operator new` 拦截强制断言 **`fwd=0, fsm_select=0`**（前向解码与 JSON 候选选择均 0 次堆分配；同时如实注明运行时字段 `decode_heap_alloc_count` 统计的是 `DecodeNoMallocGuard` 内的 `StaticArena` 越界次数）。
 - **受控 JSON Schema 子集与 Fail-Closed 校验**：Jump-Ahead 压缩状态机将确定性语法字面量合并为微批 Prefill，并在分叉处仅计算合法词表行（核心库 `0` 网络符号）。当前支持明确子集（`type`：`object`/`array`/`string`/`integer`/`number`/`boolean`、`properties`、`items`、`maxItems` `0..16`、`maxLength` `1..256`、`minimum`/`maximum`、字符串 `enum`、`properties` 内 `required`、`additionalProperties: false`）；遇到 `$ref`、`anyOf`/`oneOf`/`allOf`、联合 `type`、`pattern`、`uniqueItems`、`minItems > 0` 等未支持关键字会直接返回 **`PRT_ERR_SCHEMA_INVALID (-8)` 失败关闭**，不再静默忽略。
 - **原生移动芯片异构后端**：Apple 端覆盖统一 Metal 计算图与异步 16 核 CoreML ANE；Android/Linux 端覆盖自研 MIT Arm64 NEON（`SDOT` / `8×8 BFMMLA`）、58 枚着色器的 Vulkan 1.1+ 计算图（覆盖全部 15 种 GGUF 量化、稀疏 MoE 与 Qwen4 HC/PLE/QSA），以及可选 `dlopen` 加载的高通 QNN Hexagon HTP 动态算子插件（`libpocketrt_qnn.so`，`377 KB`）。
@@ -60,7 +60,7 @@
 | 实测任务（同一份 GGUF 文件） | 引擎 / 后端模式 | 冷加载 | 视觉编码 | 热 Prefill | Decode 速度 | 脏内存 (`phys_footprint`) | CPU 映射 RSS (`resident_size`) |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
 | **iOS `arm64` 链接后二进制增量** *(dead-strip)* | `llama.cpp` (LLM + `mtmd`，100+ 架构) | — | — | — | — | **`+11.72 MB`** *(仅 LLM 为 +10.55 MB)* | — |
-| | **PocketRT `v0.3.1` (`main`)** (约 15 个端侧家族) | — | — | — | — | **`+609.6 KB`（小 `19.7×`）** *(v0.1 核心为 +415.8 KB)* | — |
+| | **PocketRT `v0.3.1` (`main`)** (约 15 个端侧家族) | — | — | — | — | **`+609.8 KB`（小 `19.7×`）** *(v0.1 核心为 +415.8 KB)* | — |
 | **`Qwen2.5-0.5B Q4_0`** · 纯文本问答 | `llama.cpp` Metal (`ngl=99`) | `720 ms` | — | **`49.4 ms`** | `52.5 tok/s` | `101.5 MB` | `520.5 MB` |
 | | **PocketRT** (统一 Metal 图) | `103–891 ms` | — | `51.8 ms` | **`78.7 tok/s`** *(`1.50×`)* | **`31.6 MB`** | **`68.0 MB`** |
 | **`Qwen2.5-0.5B Q4_0`** · 小票强约束 JSON | `llama.cpp` Metal + GBNF | `147 ms` | — | `131.8 ms` | `24.2 tok/s` (`1,650 ms`) | `74.2 MB` | `543.6 MB` |
@@ -87,7 +87,7 @@
 *\*`llama.cpp` 同规格 Q8_0 KV 识图解码为 `252.8 tok/s`（FP16 KV 为 `290.7 tok/s`，占 `1,391 MB`）；PocketRT Q4_0 KV 达 `291.7 tok/s`，仅占 `285.6 MB`。*
 
 **坦诚取舍（各自适合的场景）：**
-- **适合评估 PocketRT 的场景**：需要将约 15 个主流端侧 VLM/LLM 家族嵌入对包体与内存敏感的移动 App——iOS `arm64` 链接净增量 **`+609.6 KB`**（较支持 100+ 架构的 `llama.cpp + mtmd` 小 `19.7×`，源于聚焦端侧架构），`MAP_SHARED` 零脏页 Metal 使多模态 `phys_footprint` 脏内存低 `3×–8×`（4GB iPhone 13 可稳跑 `Qwen3-VL-2B`，同场景 `llama.cpp` Metal 触发 `SIGKILL`），单步 Metal 解码快 `1.12×–1.50×`（`Qwen4-35B-A3B` 同口径 `M=1` 快 `+7.5%`，开启 GGUF 内置 `blk.40` MTP 后达 `149.9 tok/s`），强约束 JSON 端到端解码墙钟耗时缩短 `2.76×–6.35×`（辅助指标 `3.94×–8.41× eff tok/s` 含跳步语法），整 Tile Metal ViT 达 `25.2–64.4 ms` 且前向 Decode 经真实 `operator new` 插桩验证为 `0` 堆分配。
+- **适合评估 PocketRT 的场景**：需要将约 15 个主流端侧 VLM/LLM 家族嵌入对包体与内存敏感的移动 App——iOS `arm64` 链接净增量 **`+609.8 KB`**（较支持 100+ 架构的 `llama.cpp + mtmd` 小 `19.7×`，源于聚焦端侧架构），`MAP_SHARED` 零脏页 Metal 使多模态 `phys_footprint` 脏内存低 `3×–8×`（4GB iPhone 13 可稳跑 `Qwen3-VL-2B`，同场景 `llama.cpp` Metal 触发 `SIGKILL`），单步 Metal 解码快 `1.12×–1.50×`（`Qwen4-35B-A3B` 同口径 `M=1` 快 `+7.5%`，开启 GGUF 内置 `blk.40` MTP 后达 `149.9 tok/s`），强约束 JSON 端到端解码墙钟耗时缩短 `2.76×–6.35×`（辅助指标 `3.94×–8.41× eff tok/s` 含跳步语法），整 Tile Metal ViT 达 `25.2–64.4 ms` 且前向 Decode 与 JSON FSM 选词经真实 `operator new` 插桩验证均为 `0` 堆分配（`fwd=0, fsm_select=0`）。
 - **适合优先选 `llama.cpp` 的场景**：需要经过长期大规模生产验证的成熟社区底座、覆盖 100+ 模型架构与语音/扩散模型、桌面大核 GPU 极限 ViT 吞吐（M5 Max 上 `9–27 ms` vs PocketRT Metal ViT `25.2–64.4 ms` / ANE `45–97 ms`）、超长 `M > 200` 图像序列 Prefill，或服务端高并发连续批处理。
 
 > Apple M5 Max 同场对比、四家族整图 Metal ViT 矩阵、Qwen4 `blk.40` MTP（`149.9 tok/s`）+ 32K QSA 长上下文大海捞针（`3K/6.7K/12.8K`）、**荣耀 WIN RT 骁龙 8 Elite（`SM8750` / Adreno 830 / Hexagon HTP v79，Android 17）第二阶段真机实测**：**`38/38` Oracle 全绿**、免闭源头文件 `libpocketrt_qnn.so`（`523 KB`）实测 **Hexagon HTP v79 `Q4_K` NEON 直解 `0.187 ms` 与 `POCKETRT_QNN_W8A16=1`**（行分块 `Gate+Up` 融合 `1.029 ms` 较 FP16 快 `3.94×`，`Qwen2.5-0.5B Q4_K_M` Prefill `+16.6%` / `Qwen3-0.6B` `+19.7%`、ION 驱逐 `-32.5%`）、**Adreno 830 整 Tile 1-CmdBuf Vulkan ViT + GPU 端直接 Argmax**（`LFM2.5-VL` 视觉编码 **`623.5 ms`**、纯文本 **`143.1 tok/s`**、VLM **`104.8 tok/s`** / `240.9 eff` JSON；**`MiniCPM-V 4.7` Vulkan DeltaNet GPU `49.2 tok/s` / `101.4 eff` JSON**、`Qwen3-0.6B` **`53.6 tok/s`**、`Qwen3-VL-2B` **`24.8 tok/s`**）、Adreno 830 `65.74 GB/s` 硬件带宽与 `0.520 ms` 1080p NV12 预处理、15 分钟拔线热衰减/功耗实测（`6.29 W`、`40.0/74.3°C`、`55.4 MB` 脏内存）及[完整原始日志归档](benchmarks/raw/honor_win_rt_sm8750/)，以及**红米 K70（`SM8550` 16GB）35B-A3B `Q2_K`（`7.49–9.40 tok/s`）**详见 [BENCHMARK_REPORT.md](BENCHMARK_REPORT.md)。本地可用 [`scripts/bench_vs_llamacpp.sh`](../scripts/bench_vs_llamacpp.sh) 一键复现。
@@ -150,7 +150,7 @@ python3 ./scripts/run_real_model_e2e_ci.py --auto-download
 # 2. 在 Mac 上一键复现 PocketRT vs. llama.cpp 同模型同场对比（5 轮热态 P50/P95 总耗时、前向步数与双边 JSON 字段语义等价断言）：
 ./scripts/bench_vs_llamacpp.sh --llama-src /path/to/llama.cpp --llama-build /path/to/llama.cpp/build-metal --models-dir /path/to/ggufs --image receipt.png
 
-# 3. 编译 Apple Silicon 通用 PocketRT.xcframework（ios-arm64 + ios-arm64-simulator + macos-arm64）并审计 iOS arm64 体积净增量 (+609.6 KB，<800 KB 门禁)：
+# 3. 编译 Apple Silicon 通用 PocketRT.xcframework（ios-arm64 + ios-arm64-simulator + macos-arm64）并审计 iOS arm64 体积净增量 (+609.8 KB，<800 KB 门禁)：
 ./scripts/build_xcframework.sh && ./scripts/audit_binary_size.sh
 
 # 4. 一键编译安装 SwiftUI 真机展示 App 到 USB iPhone（或编译 v0.3.1 无签名 IPA 用于 Release）：

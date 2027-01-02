@@ -30,7 +30,7 @@ Measured directly on `main@fad2ee6` (`2026-12-29` → `2027-01-02`, 5 git author
 - **Handwritten code**: **`103,513` lines** (`42,602` C++20/Obj-C++ core & backends, `14,134` Metal & 58 GLSL compute shaders, `23,381` Swift/Kotlin/Java/Python SDKs & showcase apps, `23,396` tests/oracle/fuzz/CI scripts) — explicitly excluding `23,961` generated SPIR-V words in `generated_spirv.hpp`.
 - **Binary discipline (CI-gated)**:
   - Linked iOS `arm64` Mach-O host app delta: **`+609.8 KB`** (`48.5 KB` blank → `658.3 KB` linked, hard CI gate **`< 800 KB`** in [`scripts/audit_binary_size.sh`](../scripts/audit_binary_size.sh)), scoped intentionally to ~15 mobile model families vs. `llama.cpp + mtmd`'s 100+ architectures.
-  - Standalone zero-dep Android `arm64-v8a` Prefab-v2 AAR: **`1.47 MB`** (`libpocketrt_jni.so = 1,812.9 KB` stripped, 16KB ELF aligned, `0` hard `libvulkan` link dep, `0` network symbols).
+  - Standalone zero-dep Android `arm64-v8a` Prefab-v2 AAR: **`1.47 MB`** (`1,506.1 KB`; `libpocketrt_jni.so = 1,812.7 KB` stripped, 16KB ELF aligned, `0` hard `libvulkan` link dep, `0` network symbols).
 - **Zero-allocation verified hot path**: Global `operator new` interposition in `Suite 38D` asserts **`fwd=0, fsm_select=0 (verified)`** across both forward decode steps and constrained JSON FSM candidate selection (after eliminating the final 10 scratch allocations exposed by an external probe).
 - **5-Job Parallel CI (`run 53286567421` — 5/5 Green)**:
   1. Apple Silicon: 40-suite Metal Oracle + Swift XCTest + **macOS ASan/UBSan (incl. Metal)** + universal `.xcframework` + `< 800 KB` iOS gate + C ABI/JNI parity + 11-gate Tri-Architecture Real-Model E2E (incl. real-image LFM2.5-VL + 20-turn sequential decode soak).
