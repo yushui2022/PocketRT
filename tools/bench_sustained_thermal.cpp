@@ -70,7 +70,7 @@ bool read_first_int64_file(const char* path, long long& out) noexcept {
     return true;
 }
 
-HardwarePowerSample sample_hardware_sensors() noexcept {
+HardwarePowerSample sample_hardware_sensors(bool force_fresh = false) noexcept {
     HardwarePowerSample s {};
 
 #if defined(__linux__) || defined(__ANDROID__)
@@ -96,7 +96,7 @@ HardwarePowerSample sample_hardware_sensors() noexcept {
             s.has_battery_power = (s.current_ma > 0.1);
         }
         if (!s.has_charge_uah && read_first_int64_file((base + "/charge_counter").c_str(), chg_raw) && chg_raw != 0) {
-            s.charge_uah = chg_raw;
+            s.charge_uah = (chg_raw > 0 && chg_raw < 100000LL) ? (chg_raw * 1000LL) : chg_raw;
             s.has_charge_uah = true;
         }
         if (!s.has_bat_temp && read_first_int64_file((base + "/temp").c_str(), tmp_raw) && tmp_raw > 0) {
@@ -108,6 +108,73 @@ HardwarePowerSample sample_hardware_sensors() noexcept {
         }
     }
 
+#  if defined(__ANDROID__)
+    // Fallback for Android OEMs (e.g., Honor MagicOS / Android 15+) where SELinux restricts
+    // `/sys/class/power_supply/battery/*` for `shell` while `dumpsys battery` remains readable.
+    // Rate-limited to <= 0.5 Hz (unless `force_fresh`) so polling never perturbs tok/s timing.
+    if (!s.has_charge_uah || !s.has_bat_temp) {
+        static bool has_cached_ds = false;
+        static Clock::time_point last_ds_tp {};
+        static long long ds_charge_uah = 0;
+        static double ds_voltage_v = 3.85;
+        static double ds_bat_c = 0.0;
+        static bool ds_has_chg = false, ds_has_tmp = false;
+
+        const auto now_tp = Clock::now();
+        const double since_s = has_cached_ds ? std::chrono::duration<double>(now_tp - last_ds_tp).count() : 1e9;
+        if (force_fresh || !has_cached_ds || since_s >= 2.0) {
+            if (FILE* fp = ::popen("dumpsys battery 2>/dev/null", "r")) {
+                char line[256];
+                while (std::fgets(line, sizeof(line), fp)) {
+                    const char* p = line;
+                    while (*p == ' ' || *p == '\t') ++p;
+                    if (std::strncmp(p, "Charge counter:", 15) == 0) {
+                        const long long v = std::strtoll(p + 15, nullptr, 10);
+                        if (v > 0) {
+                            // AOSP reports uAh (> 100,000); Honor MagicOS reports mAh (< 100,000).
+                            ds_charge_uah = (v < 100000LL) ? (v * 1000LL) : v;
+                            ds_has_chg = true;
+                        }
+                    } else if (std::strncmp(p, "voltage:", 8) == 0) {
+                        const long long v = std::strtoll(p + 8, nullptr, 10);
+                        if (v > 0) {
+                            const double dv = static_cast<double>(v);
+                            ds_voltage_v = (dv > 100000.0) ? (dv / 1e6) : ((dv > 100.0) ? (dv / 1e3) : dv);
+                        }
+                    } else if (std::strncmp(p, "temperature:", 12) == 0) {
+                        const long long v = std::strtoll(p + 12, nullptr, 10);
+                        if (v > 0) {
+                            const double tc = (v > 1000) ? (v / 1000.0) : (v / 10.0);
+                            if (tc >= 10.0 && tc <= 95.0) {
+                                ds_bat_c = tc;
+                                ds_has_tmp = true;
+                            }
+                        }
+                    }
+                }
+                ::pclose(fp);
+                last_ds_tp = now_tp;
+                has_cached_ds = true;
+            }
+        }
+        if (has_cached_ds) {
+            if (!s.has_charge_uah && ds_has_chg) {
+                s.charge_uah = ds_charge_uah;
+                s.has_charge_uah = true;
+            }
+            if (!s.has_bat_temp && ds_has_tmp) {
+                s.battery_c = ds_bat_c;
+                s.has_bat_temp = true;
+            }
+            if (!s.has_battery_power && ds_voltage_v > 2.5 && ds_voltage_v < 5.5) {
+                s.voltage_v = ds_voltage_v;
+            }
+        }
+    }
+#  else
+    (void)force_fresh;
+#  endif
+
     if (DIR* td = ::opendir("/sys/class/thermal")) {
         double peak_c = 0.0;
         while (struct dirent* ent = ::readdir(td)) {
@@ -116,7 +183,8 @@ HardwarePowerSample sample_hardware_sensors() noexcept {
             long long raw_t = 0;
             if (read_first_int64_file(p.c_str(), raw_t) && raw_t > 0) {
                 const double tc = (raw_t > 1000) ? (raw_t / 1000.0) : static_cast<double>(raw_t);
-                if (tc >= 15.0 && tc <= 125.0 && tc > peak_c) {
+                // Exclude unpopulated Qualcomm/OEM sentinel thermal zones reporting 120-125 C.
+                if (tc >= 15.0 && tc < 115.0 && tc > peak_c) {
                     peak_c = tc;
                 }
             }
@@ -430,7 +498,7 @@ int main(int argc, char** argv) {
                              out_buf.data(), out_buf.size(), nullptr, &wm);
     }
 
-    const HardwarePowerSample start_hw = sample_hardware_sensors();
+    const HardwarePowerSample start_hw = sample_hardware_sensors(/*force_fresh=*/true);
     const auto t_bench_start = Clock::now();
     auto t_win_start         = t_bench_start;
 
@@ -439,6 +507,9 @@ int main(int argc, char** argv) {
     double   integrated_mah   = 0.0;
     double   watts_time_sum   = 0.0;
     double   power_time_s     = 0.0;
+    double   voltage_sum      = start_hw.voltage_v;
+    uint32_t voltage_cnt      = 1u;
+    long long prev_win_chg_uah = start_hw.has_charge_uah ? start_hw.charge_uah : 0LL;
     double   peak_bat_c       = start_hw.has_bat_temp ? start_hw.battery_c : 0.0;
     double   peak_soc_c       = start_hw.has_soc_temp ? start_hw.soc_peak_c : 0.0;
     double   peak_dirty_mb    = 0.0;
@@ -477,6 +548,10 @@ int main(int argc, char** argv) {
         if (hw.has_bat_temp) peak_bat_c = std::max(peak_bat_c, hw.battery_c);
         if (hw.has_soc_temp) peak_soc_c = std::max(peak_soc_c, hw.soc_peak_c);
 
+        if (hw.voltage_v > 2.5 && hw.voltage_v < 5.5) {
+            voltage_sum += hw.voltage_v;
+            ++voltage_cnt;
+        }
         if (hw.has_battery_power) {
             integrated_mah += (hw.current_ma * pass_dt_s) / 3600.0;
             watts_time_sum += hw.watts * pass_dt_s;
@@ -495,16 +570,28 @@ int main(int argc, char** argv) {
         const double elapsed_s = std::chrono::duration<double>(t_pass1 - t_bench_start).count();
         const double win_s     = std::chrono::duration<double>(t_pass1 - t_win_start).count();
         if (win_s >= window_sec || elapsed_s >= duration_sec) {
+            const HardwarePowerSample win_hw = hw.has_battery_power ? hw : sample_hardware_sensors(/*force_fresh=*/true);
+            if (win_hw.has_bat_temp) peak_bat_c = std::max(peak_bat_c, win_hw.battery_c);
+            if (win_hw.has_soc_temp) peak_soc_c = std::max(peak_soc_c, win_hw.soc_peak_c);
             WindowBucket b {};
             b.elapsed_s   = elapsed_s;
             b.gen_tokens  = win_gen_tok;
             b.decode_tps  = (win_dec_ms > 0.0) ? (win_gen_tok * 1000.0 / win_dec_ms) : 0.0;
             b.prefill_tps = (win_pre_ms > 0.0) ? (win_pre_tok * 1000.0 / win_pre_ms) : 0.0;
             b.dirty_mb    = dirty_mb;
-            b.bat_c       = hw.has_bat_temp ? hw.battery_c : 0.0;
-            b.soc_c       = hw.has_soc_temp ? hw.soc_peak_c : 0.0;
-            b.avg_watts   = (win_hw_cnt > 0) ? (win_watts_sum / win_hw_cnt) : 0.0;
-            b.avg_ma      = (win_hw_cnt > 0) ? (win_ma_sum / win_hw_cnt) : 0.0;
+            b.bat_c       = win_hw.has_bat_temp ? win_hw.battery_c : 0.0;
+            b.soc_c       = win_hw.has_soc_temp ? win_hw.soc_peak_c : 0.0;
+            if (win_hw_cnt > 0) {
+                b.avg_watts = win_watts_sum / win_hw_cnt;
+                b.avg_ma    = win_ma_sum / win_hw_cnt;
+            } else if (win_hw.has_charge_uah && prev_win_chg_uah > 0 && win_s > 0.5) {
+                const double w_mah = static_cast<double>(prev_win_chg_uah - win_hw.charge_uah) / 1000.0;
+                if (w_mah > 0.0) {
+                    b.avg_ma    = w_mah * 3600.0 / win_s;
+                    b.avg_watts = (b.avg_ma * win_hw.voltage_v) / 1000.0;
+                }
+            }
+            if (win_hw.has_charge_uah) prev_win_chg_uah = win_hw.charge_uah;
             buckets.push_back(b);
 
             const double cold_ref = buckets.front().decode_tps > 0.0 ? buckets.front().decode_tps : b.decode_tps;
@@ -528,7 +615,9 @@ int main(int argc, char** argv) {
         if (elapsed_s >= duration_sec) break;
     }
 
-    const HardwarePowerSample end_hw = sample_hardware_sensors();
+    const HardwarePowerSample end_hw = sample_hardware_sensors(/*force_fresh=*/true);
+    if (end_hw.has_bat_temp) peak_bat_c = std::max(peak_bat_c, end_hw.battery_c);
+    if (end_hw.has_soc_temp) peak_soc_c = std::max(peak_soc_c, end_hw.soc_peak_c);
     double total_mah = integrated_mah;
     if (start_hw.has_charge_uah && end_hw.has_charge_uah) {
         const double delta_mah = std::fabs(static_cast<double>(start_hw.charge_uah - end_hw.charge_uah)) / 1000.0;
@@ -552,7 +641,11 @@ int main(int argc, char** argv) {
     const double tps_10m       = tps_near(std::min(600.0, total_elapsed * 0.667));
     const double tps_15m       = final_tps;
     const double retention_pct = (cold_peak_tps > 0.0) ? (100.0 * tps_15m / cold_peak_tps) : 100.0;
-    const double avg_watts     = (power_time_s > 0.0) ? (watts_time_sum / power_time_s) : 0.0;
+    const double mean_voltage  = (voltage_cnt > 0u) ? (voltage_sum / voltage_cnt) : 3.85;
+    double avg_watts           = (power_time_s > 0.0) ? (watts_time_sum / power_time_s) : 0.0;
+    if (avg_watts <= 0.0 && total_mah > 0.0 && total_elapsed > 1.0) {
+        avg_watts = (total_mah * 3.6 / total_elapsed) * mean_voltage;
+    }
     const double mah_per_1k    = (total_gen_tokens > 0 && total_mah > 0.0)
         ? (total_mah * 1000.0 / static_cast<double>(total_gen_tokens))
         : 0.0;

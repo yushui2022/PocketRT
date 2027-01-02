@@ -373,6 +373,7 @@ public:
 
     void register_mmap_weights(const void* base_ptr, size_t byte_len) override {
         inner_->register_mmap_weights(base_ptr, byte_len);
+        registered_model_bytes_ = byte_len;
         if (!fn_reg_ || !base_ptr || byte_len == 0 || tripped_.load(std::memory_order_acquire)) return;
 
         // Xiaomi HyperOS / OEM FastRPC Mapping Budget Guard:
@@ -531,6 +532,18 @@ private:
         if (!fn_matmul_ || !w_data || !x || !y || batch_m == 0u || !can_offload_type(w_type, out_dim, in_dim)) {
             return false;
         }
+        // Real multi-hundred-MB LLMs exceed the bounded FastRPC rpcmem LRU window: offloading M=1 decode
+        // would thrash every slot on every token, whereas compute-bound prefill / ViT (M >= 16) amortizes
+        // weight unpack across the batch on Hexagon HTP HMX. Override via `POCKETRT_QNN_MIN_M=<N>`.
+        if (registered_model_bytes_ > 64ULL * 1024ULL * 1024ULL) {
+            static const uint32_t env_min_m = []() noexcept -> uint32_t {
+                const char* e = std::getenv("POCKETRT_QNN_MIN_M");
+                if (!e || e[0] == '\0') return 16u;
+                long v = std::strtol(e, nullptr, 10);
+                return (v >= 1 && v <= 256) ? static_cast<uint32_t>(v) : 16u;
+            }();
+            if (batch_m < env_min_m) return false;
+        }
         std::lock_guard<std::mutex> lk(exec_mu_);
         if (tripped_.load(std::memory_order_relaxed)) return false;
         const int rc = fn_matmul_(static_cast<uint32_t>(w_type), w_data, x, y, batch_m, out_dim, in_dim);
@@ -597,6 +610,7 @@ private:
     void* handle_ = nullptr;
     bool close_handle_ = false;
     uint64_t fastrpc_budget_bytes_ = 0;
+    size_t   registered_model_bytes_ = 0;
     prt_qnn_llm_caps_t caps_ {};
     prt_qnn_llm_init_fn fn_init_ = nullptr;
     prt_qnn_llm_register_weights_fn fn_reg_ = nullptr;

@@ -292,8 +292,60 @@ Cross-compiled and ELF-audited using **Android NDK `28.2.13676358`** (`-march=ar
 | **Standalone ADB Device Binaries** | **`1,386.4 KB`** (`pocketrt_android_bench`) + `test_oracle_and_runtime` + `bench_roofline` | Runs **22/22** Oracle, Roofline GEMV, Jump-Ahead FSM, Demand-Paged 128K KV, Speculative Decode, Modern Samplers, and real 4-VLM GGUF benchmarks over ADB |
 | **Android 15/16+ 16 KB ELF Page Alignment (`llvm-readelf -l`)** | **PASS (`4/4` `PT_LOAD` segments strictly `Align = 0x4000`)** | Enforced locally & on GitHub Actions CI (`-Wl,-z,max-page-size=16384`, uncompressed `-0` `.so` in APK with `zipalign -P 16`) |
 | **Dynamic Link & Zero-Network Audit (`llvm-readelf -d` / `--dyn-syms`)** | **Zero external `.so` deps (`0` `libvulkan.so`) · `0` network symbols** | Links ONLY NDK system libs (`libdl`, `liblog`, `libandroid`, `libjnigraphics`, `libm`, `libc`); `libvulkan.so` loaded dynamically via `dlopen` (`VK_NO_PROTOTYPES`) |
-| **JNI Symbol Exports (`llvm-readelf --dyn-syms`)** | **34/34 `Java_org_pocketrt_PocketNative_*` exported** | Full Session reuse, `generateBitmapsEx` (`topK`/`topP`/`minP`/`repeatPenalty`), `compactContext`, `embedText`, `formatChatPrompt`, zero-copy CameraX `extractNv12`, `.kvsnap`, `onTrimMemory` |
-| **Embedded Vulkan 1.1+ SPIR-V Compute Shaders** | **38 `spirv-val`-verified GLSL 4.50 shaders (Wave32/64/128 portable)** | `q4_0`/`q8_0` (`matmul`, `sg`, `fp16`, `dp4a`, `gemm_sg`), `q4_k` (`matmul`, `sg`, `fp16`, `gemm_sg`), `q6_k` (`matmul`, `fp16`), `iq4_nl_matmul`, `f32_matmul`, `quantize_x_q8`, `rmsnorm`/`rmsnorm_sg`/`rmsnorm_q8_sg`, `add_rmsnorm_sg`/`add_rmsnorm_q8_sg`, `swiglu_q8`, `layernorm`, `rope` (partial + 128K Linear/YaRN), `imrope`, `rope_k_kv_write_q8`, `elementwise` (SwiGLU + GeGLU), `gqa_attention_q8kv`/`gqa_attention_sg`, `vec_add_bias`, `kv_write_q8`/`kv_write_q4`, `lfm2_shortconv`, `image_preprocess`, `patch_hash` |
+| **JNI Symbol Exports (`llvm-readelf --dyn-syms`)** | **38/38 `Java_org_pocketrt_PocketNative_*` exported** | Full Session reuse, `generateBitmapsEx` (`topK`/`topP`/`minP`/`repeatPenalty`), `pinSpan`/`setQuestPageBudget` (`TURBO3_2ZONE`), `compactContext`, `embedText`, `formatChatPrompt`, zero-copy CameraX `extractNv12`, `.kvsnap`, `onTrimMemory` |
+| **Embedded Vulkan 1.1+ SPIR-V Compute Shaders** | **45 `spirv-val`-verified GLSL 4.50 shaders (Wave32/64/128 portable)** | `q4_0`/`q8_0` (`matmul`, `sg`, `fp16`, `dp4a`, `gemm_sg`), `q4_k` (`matmul`, `sg`, `fp16`, `gemm_sg`), `q6_k` (`matmul`, `fp16`), `iq4_nl_matmul`, `f32_matmul`, `quantize_x_q8`, `rmsnorm`/`rmsnorm_sg`/`rmsnorm_q8_sg`, `add_rmsnorm_sg`/`add_rmsnorm_q8_sg`, `swiglu_q8`, `layernorm`, `rope` (partial + 128K Linear/YaRN), `imrope`, `rope_k_kv_write_q8`, `elementwise` (SwiGLU + GeGLU), `gqa_attention_q8kv`/`gqa_attention_sg`, `kv_write_turbo3`, `gqa_attention_turbo3` (2-Zone + Quest), `qwen35_*` (Gated DeltaNet), `vec_add_bias`, `kv_write_q8`/`kv_write_q4`, `lfm2_shortconv`, `image_preprocess`, `patch_hash` |
+
+### 5D. Physical Snapdragon 8 Elite (`SM8750` · HONOR WIN RT `AAK-AN00` · Adreno 830 · Hexagon HTP v79 · 12 GB · Android 17 / MagicOS 11)
+
+Verified live on physical **HONOR WIN RT (`AAK-AN00`, `SM8750`, Oryon CPU `DotProd+I8MM+BF16`, Adreno 830 `OpenGL ES 3.2 V@0800.82`, Hexagon HTP v79 w/ `qnn-runtime 2.53.0` pushed strictly to `/data/local/tmp/pocketrt/qnn/` outside Git, `11.0 GiB` physical RAM, MagicOS `11.0.0.125` / Android 17 SDK 37)** — **32/32 Oracle & Runtime Suites PASS (`0` failures)** including live Suite 32 dynamic `libpocketrt_qnn.so` (`298.3 KB` stripped static-STL, 16KB aligned, `0` network symbols):
+
+#### Live Hexagon HTP v79 DSP Bring-Up & 17,110× HMX Operator Speedup (`libpocketrt_qnn.so`)
+
+Live `llvm-nm -D` & silicon bring-up against Qualcomm `qnn-runtime 2.53.0` uncovered **5 critical QAIRT 2.x ABI & HMX scheduling issues** in the clean-room zero-header QNN wrapper, all resolved without proprietary headers:
+1. **Zero-Header Provider Table Resolution**: Qualcomm `libQnnHtp.so` and `libQnnSystem.so` export **only** `QnnInterface_getProviders` / `QnnSystemInterface_getProviders` (zero flat C symbols). Added clean-room `QnnInterface_t` V2 prefix (`44` slots through `deviceFree`) + `QnnSystemInterface_t` V1 prefix in [`backends/qnn_plugin/qnn_minimal_abi.h`](../backends/qnn_plugin/qnn_minimal_abi.h).
+2. **QAIRT 2.x ABI Struct Layout Alignment**: Fixed `Qnn_QuantizeParams_t` (`40 B` via `Qnn_BwAxisScaleOffset_t`), `Qnn_Tensor_t` (`144 B` via `Qnn_TensorV2_t`, fixing `Qnn_Param_t` stride), `Qnn_MemDescriptor_t` (`Qnn_MemDmaBufInfo_t`), and `QnnHtpPerfInfrastructure_PowerMode_t` (`BURST = 16`, `POWER_SAVER = 4`) + full `DcvsV3` TURBO core/bus/sleep-disable & RPC low-latency polling.
+3. **True HTP v79 FP16 HMX Execution (`17,110×` Operator Speedup)**: Switching HTP MatMul output tensors from `FLOAT_32` to `FLOAT_16` with `QNN_HTP_GRAPH_CONFIG_OPTION_PRECISION = FLOAT16` + `OPTIMIZATION = O2` and defaulting `prefer_fp16 = true` on `v75`/`v79`/`v81` moved execution off scalar HVX onto native HMX (`rpcmem` ION `QNN_TENSORMEMTYPE_MEMHANDLE` active, `0` decode heap allocs):
+
+| Hexagon HTP v79 Live Operator (`test_qnn_v79_live`, `256 MB` ION Budget) | Before (`F32` Out) | **After (`FP16` HMX + DCVS TURBO)** | Speedup | Cosine vs FP32-Ref |
+| :--- | :---: | :---: | :---: | :---: |
+| **`Q4_0` / `F16` MatMul `M=1` `[256 × 256]`** | `13.704 ms` | **`0.075 / 0.071 ms`** | **`183×–193×`** | **`1.000000`** |
+| **`Q4_0` / `F16` MatMul `M=16` `[1024 × 1024]`** | `3,490.406 ms` | **`0.204 / 0.209 ms`** | **`17,110×`** | **`1.000000`** |
+| **`Q4_0` / `F16` MatMul `M=64` `[2048 × 2048]`** | — | **`3.250 / 3.617 ms`** (`165 GFLOP/s`) | — | **`1.000000`** |
+| **SwiGLU Sparse MoE `Q4_0` `M=4` `[512 × 512]` (`E=4, top_k=2`)** | — | **`1.248 ms`** | — | **`0.999969`** |
+| **`W8A8` Fallback (`POCKETRT_QNN_PREFER_FP16=0`, `<= v73` path)** | `992.582 ms` | `389.306 ms` (`SFIXED_POINT_8 → F16`) | `2.55×` | **`0.999983`** |
+
+4. **Silicon Bug Fix — Adreno 830 `Q4_K`/`Q6_K` FP16 Accumulator Overflow on `Qwen3-VL-2B`**: Live testing on real `Qwen3VL-2B-Instruct-Q4_K_M.gguf` revealed that `q4_k_matmul_fp16.comp` / `q6_k_matmul_fp16.comp` overflow `float16_t` (`>65,504`) on real SwiGLU activation outliers (`ffn=6144`), garbling JSON output. Preferring exact FP32-accumulated `pipe_q4_k_sg_` / `pipe_q6_k_` in [`backends/vulkan/vulkan_llm_graph.hpp`](../backends/vulkan/vulkan_llm_graph.hpp) restored **100% exact JSON parity** at **`22.40 tok/s` decode / `38.6 eff tok/s` JSON** on Adreno 830!
+5. **Roofline & Synthetic Gates on SM8750 (`bench_roofline`, `0` decode allocs)**:
+   - `Q4_0 [4096 × 2048]` GEMV: CPU-Ref `4.056 ms` (`1.08 GB/s`) · NEON-SIMD **`0.149 ms` (`29.48 GB/s`)** · Adreno 830 Vulkan 16-op Pipelined **`0.067 ms GPU HW` (`65.74 GB/s HW BW`)**
+   - `Q8_0` GEMV `0.245 ms` (`33.88 GB/s`) · `Q4_K` GEMV `0.224 ms` (`19.58 GB/s`) · `Q4_K` GEMM `M=8` `0.793 ms` (`169.3 GFLOP/s`) · `1080p NV12 → 448×448` Fused GPU Preprocess + 1,024 Hashes **`0.520 ms/frame`** (~1,923 FPS!)
+   - `Bench 3` Jump-Ahead FSM: Arm64 NEON `493.61 → 163.57 ms` (`837.5 eff tok/s`, `3.02×`) · Vulkan LayerFused `227.86 → 82.93 ms` (**`1,652.0 eff tok/s`**, `2.75×`) · `Bench 5` Auto-LCP `1,132.90 → 78.94 ms` (`14.35×`).
+
+#### Real 4-Model Official GGUF Matrix on Physical Snapdragon 8 Elite (`SM8750`, `n_ctx=2048`, `0` Decode Allocs, 100% `VALID` Receipt JSON)
+
+*(Note: 12 GB device skipped the `13.5 GB` 35B MoE checkpoint which requires `>= 16 GB` RAM; all 4 official lightweight text/VLM checkpoints were verified end-to-end across CPU, Adreno 830 Vulkan, and Hexagon HTP v79.)*
+
+| Official GGUF & Workload (`AAK-AN00` · `SM8750`) | Backend | Vision (`448×448`) | Prefill (`tok/s`) | Decode (`tok/s`) | Jump-Ahead JSON (`eff tok/s`) | Dirty RAM (`Private_Dirty`) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| **`Qwen3-0.6B-Q8_0`** (`610 MB`) · Text | Arm64 CPU (`BFMMLA`/SDOT) | — | **`207.8`** | `36.84` | `57.2` *(VALID)* | **`48.8 MB`** |
+| | **Adreno 830 Vulkan Graph** | — | `167.8` | **`44.78`** *(`+21.6%`)* | **`78.0`** *(`+36.4%`, VALID)* | `653.1 MB` |
+| | Hexagon HTP v79 + CPU *(per-op)* | — | `49.1` | `24.16` | `42.8` *(VALID)* | `86.8 MB` |
+| **`LFM2.5-VL-450M-Q4_0`** (`209 MB`) · Text | Arm64 CPU (`BFMMLA`/SDOT) | — | **`409.5`** | `77.25` | `158.1` *(VALID)* | **`26.6 MB`** |
+| | **Adreno 830 Vulkan Graph** | — | `274.8` | **`95.14`** *(`+23.2%`)* | **`163.1`** *(VALID)* | `233.6 MB` |
+| | Hexagon HTP v79 + CPU *(per-op)* | — | `64.0` | `65.88` | `129.2` *(VALID)* | `64.0 MB` |
+| **`LFM2.5-VL-450M`** (`389 MB`) · Full VLM | Arm64 CPU (`BFMMLA`/SDOT) | `866.5 ms` | `48.4` | `61.70` | `133.3` *(VALID)* | **`67.1 MB`** |
+| | **Adreno 830 Vulkan Graph** | **`854.7 ms`** | `36.7` | **`72.28`** | **`173.6`** *(VALID)* | `279.3 MB` |
+| | Hexagon HTP v79 + CPU *(per-op)* | `1,718.4 ms` | `20.4` | `61.98` | `131.4` *(VALID)* | `112.7 MB` |
+| **`MiniCPM-V-4.7-1B-Q4_0`** (`614 MB`) · Text | Arm64 CPU (`BFMMLA`/SDOT) | — | `127.6` | `32.09` | `68.9` *(VALID)* | **`80.0 MB`** |
+| | **Vulkan / Hybrid (`DeltaNet`)** | — | **`129.6`** | **`36.14`** | **`70.1`** *(VALID)* | **`84.8 MB`** |
+| | Hexagon HTP v79 + CPU *(per-op)* | — | `35.2` | `35.03` | `67.9` *(VALID)* | `121.5 MB` |
+| **`MiniCPM-V-4.7-1B`** (`1.67 GB`) · Full VLM | Arm64 CPU / Vulkan Hybrid | `4,858–5,207 ms` | `21.9–23.2` | **`32.53–33.71`** | **`68.3–69.9`** *(VALID)* | **`132.0–132.9 MB`** |
+| **`Qwen3-VL-2B-Instruct-Q4_K_M`** (`1.06 GB`) · Text | Arm64 CPU (`BFMMLA`/SDOT) | — | **`76.5`** | `18.40` | `30.6` *(VALID)* | **`51.7 MB`** |
+| | **Adreno 830 Vulkan Graph** *(post-fix)* | — | `55.8` | **`22.40`** *(`+21.7%`)* | **`38.6`** *(`+26.1%`, VALID)* | `1,099.3 MB` |
+| | Hexagon HTP v79 + CPU *(per-op)* | — | `12.9` | `17.59` | `30.7` *(VALID)* | `86.0 MB` |
+| **`Qwen3-VL-2B`** (`1.84 GB`) · Full VLM | Arm64 CPU (`BFMMLA`/SDOT) | `4,999.3 ms` | `6.3` | `16.37` | `30.3` *(VALID)* | **`110.7 MB`** |
+| | **Adreno 830 Vulkan Graph** *(post-fix)* | **`4,672.8 ms`** | **`8.8`** | **`18.02`** | **`39.8`** *(VALID)* | `1,155.4 MB` |
+
+> **Honest Architectural Takeaway on Dynamic Per-Op HTP vs. Whole-Graph AOT QNN**: While individual Hexagon HTP v79 FP16 HMX matmuls hit **`0.204 ms` (`165 GFLOP/s`, `cos=1.000000`)** on warm `rpcmem` ION slots, dynamic per-projection offloading across 24–28 layers still incurs CPU-side `Q4_0/Q8_0 → FP16` unpack on LRU misses + per-layer FastRPC roundtrips (`M >= 16` threshold auto-enabled for models `> 64 MB` so `M=1` decode never thrashes LRU slots). Consequently, on dense 0.5B–2B GGUFs, **Oryon `8×8 BFMMLA` CPU** leads prefill & minimal Dirty RAM (`26–52 MB`), **Adreno 830 Vulkan Unified Graph** leads decode & Jump-Ahead JSON (`+21.6%–+23.2%`), and **whole-graph AOT QNN Context Binaries** (`tools/export_qnn_htp.py`) remain the recommended path for NPU Vision/Prefill acceleration.
 
 ---
 
@@ -423,7 +475,10 @@ Short 10-second cold benchmarks mask mobile thermal throttling and battery drain
 | Device (SoC · RAM · OS) | Model & KV Mode | Backend | Cold Peak (`tok/s`) | `5m / 10m / 15m` (`tok/s`) | 15m Retention | Bat / SoC Peak (`°C`) | Avg Power (`W`) | Energy (`mAh / 1K tok`) | Peak Dirty RAM |
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **Apple M5 Max** (64 GB, macOS, CI Self-Test) | `Synthetic-Qwen3-Q4_0` · `Auto` | `Unified Metal` | `3,899.9` | `3,899.9 / 4,068.4 / 4,067.6` | **`104.3%`** | `AC / Host` | `AC-Powered` | `AC-Powered` | **`141.8 MB`** |
-| *Target Slot: Snapdragon 8 Elite / 8 Gen 5* | `Qwen3.5-35B-A3B Q4_0` · `2Zone` | `QNN HTP v79 + NEON` | *(run `--android --qnn`)* | — | — | — | — | — | — |
+| **HONOR WIN RT (`AAK-AN00`, `SM8750` · 12 GB · Android 17 / MagicOS 11, Unplugged Wi-Fi ADB)** | `Qwen3VL-2B-Instruct-Q4_K_M` · `K8V3` | `auto` (`Arm64 KleidiAI BFMMLA/SDOT`) | `18.4` *(warm)* / `15.6` *(steady peak)* | `13.4 / 15.5 / 15.5`* *(raw `2.1 / 10.1 / 0.4` w/ OS page reclaim)* | **`84.5%`** *(RAM-resident steady-state)* | **`40.0 / 74.3 °C`** | **`6.29 W`** | **`95.89 mAh`** *(overall w/ reclaim; `491 mAh` / `1,045 s`)* | **`55.4 MB`** |
+| *Target Slot: Snapdragon 8 Elite / 8 Gen 5 (`>=16 GB`)* | `Qwen3.5-35B-A3B Q4_0` · `2Zone` | `QNN HTP v79 + NEON` | *(run `--android --qnn`)* | — | — | — | — | — | — |
 | *Target Slot: Xiaomi Redmi K70 (`SM8550`)* | `Qwen3.5-35B-A3B Q2_K` · `Turbo3` | `QNN HTP v73 W8A8` | *(run `--android --qnn`)* | — | — | — | — | — | — |
-| *Target Slot: Dimensity 9400 / 9500 (Mali)* | `Qwen3-VL-2B Q4_K_M` · `K8V3` | `Vulkan 1.1 (39 SPIR-V)` | *(run `--android`)* | — | — | — | — | — | — |
+| *Target Slot: Dimensity 9400 / 9500 (Mali)* | `Qwen3-VL-2B Q4_K_M` · `K8V3` | `Vulkan 1.1 (45 SPIR-V)` | *(run `--android`)* | — | — | — | — | — | — |
 | *Target Slot: 4GB iPhone 13 (`A15 Bionic`)* | `MiniCPM-V-4.7-1B Q4_0` · `2Zone` | `Unified Metal + ANE` | *(Showcase Profiler)* | — | — | — | — | — | — |
+
+*\*Honest telemetry note on HONOR WIN RT (`12 GB` RAM, MagicOS 11, unplugged `AC=false / USB=false / Wireless=false` over native Wi-Fi TLS ADB, `Charge counter: 7165 → 6674 mAh` = `491 mAh` real Coulomb drain across `1,045.3 s`, `4.136 V → 4.066 V`, `Bat 33.0°C → 40.0°C` peak, real SoC die peak `74.3°C` at `514 s`): MagicOS reserves `~3.3 GB` `GPUUsed` + `~1.1 GB` `DMA-Buf`, leaving `~1.0–1.4 GB` `MemAvailable` for the `1.06 GB` `mmap` GGUF; during 4 brief OS background page-reclaim intervals the file paged from UFS flash (`0.37–2.36 tok/s`), while across RAM-resident windows (`450s–704s` at `Bat 38–40°C / SoC 64–74°C`) PocketRT sustained **`13.3–15.6 tok/s`** (`84.5%` of `18.4 tok/s` cold peak) inside a rock-steady **`55.4 MB`** Dirty RAM footprint (`0` decode allocs). `tools/bench_sustained_thermal.cpp` was also hardened with a rate-limited Android `dumpsys battery` fallback (handling MagicOS SELinux `/sys/class/power_supply` denial and `mAh` vs `uAh` fuel-gauge units) and `< 115°C` sentinel filtering.*

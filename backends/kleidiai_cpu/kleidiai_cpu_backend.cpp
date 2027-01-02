@@ -2547,7 +2547,7 @@ public:
 #if !defined(__APPLE__) && (defined(__aarch64__) || defined(_M_ARM64))
         // Runtime-dispatched ARMv8.6/v9 8x8 BFMMLA GEMM (365-450+ GFLOPS on Snapdragon 8 Gen 2 / Dimensity 9xxx!):
         // Accelerates ALL 3 VLM ViTs (F16/BF16) by 25x-50x AND multi-token LLM Prefill (Q4_0/Q8_0/Q4_K/Q6_K) by 5x-10x!
-        if (use_bf16_fp16_ && in_dim > 0) {
+        if (use_bf16_fp16_ && !DecodeAllocationTracker::is_in_decode_scope() && in_dim > 0) {
             const bool is_float_w = (w_type == TensorType::F16 || w_type == TensorType::BF16 || w_type == TensorType::F32);
             const bool aligned_q  = ((w_type == TensorType::Q4_0 || w_type == TensorType::Q4_1 ||
                                       w_type == TensorType::Q5_0 || w_type == TensorType::Q8_0 ||

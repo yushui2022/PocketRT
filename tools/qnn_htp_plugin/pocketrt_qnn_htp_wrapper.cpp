@@ -236,9 +236,10 @@ struct QnnDynamicApi {
                 if (get_prov(&provs, &n_provs) == QNN_SUCCESS && provs && n_provs > 0) {
                     const QnnInterface_t* chosen = nullptr;
                     for (uint32_t i = 0; i < n_provs; ++i) {
-                        if (provs[i] && provs[i]->apiVersion.coreApiVersion.major == 2u) {
-                            chosen = provs[i];
-                            break;
+                        const auto* p = provs[i];
+                        if (!p || p->apiVersion.coreApiVersion.major != 2u) continue;
+                        if (!chosen || p->apiVersion.coreApiVersion.minor > chosen->apiVersion.coreApiVersion.minor) {
+                            chosen = p;
                         }
                     }
                     if (!chosen) chosen = provs[0];
@@ -1115,6 +1116,9 @@ public:
         htp_arch_ = detect_snapdragon_htp_arch(cfg_path);
         const bool allow_fp16 = (htp_arch_ >= PRT_QNN_HTP_V75);
         route_flags_ = PRT_QNN_ROUTE_HMX_INT8_W8A8 | (allow_fp16 ? PRT_QNN_ROUTE_HMX_FP16 : 0u);
+        // On Hexagon v75/v79/v81, native FP16 HMX (`F16 x F16 -> F16`) runs >500x faster than mixed-dtype
+        // fallback and avoids per-row int8 quantization noise; honor explicit `POCKETRT_QNN_PREFER_FP16=0/1`.
+        prefer_fp16_ = allow_fp16;
         if (const char* pref = std::getenv("POCKETRT_QNN_PREFER_FP16")) {
             prefer_fp16_ = allow_fp16 && (pref[0] == '1');
         }
@@ -1190,8 +1194,12 @@ public:
         if (max_slot_rows == 0u) return -4;
         const uint32_t n_step_cap = std::min<uint32_t>(out_dim, max_slot_rows);
 
+        const Qnn_DataType_t out_dt = QNN_DATATYPE_FLOAT_16;
+        const size_t out_elem_bytes = sizeof(uint16_t);
+        const float out_s16_scale   = 1.0f;
+
         const uint32_t max_m_in  = static_cast<uint32_t>(act_in_dma_.bytes / row_dma_bytes);
-        const uint32_t max_m_out = static_cast<uint32_t>(act_out_dma_.bytes / (static_cast<size_t>(n_step_cap) * sizeof(float)));
+        const uint32_t max_m_out = static_cast<uint32_t>(act_out_dma_.bytes / (static_cast<size_t>(n_step_cap) * out_elem_bytes));
         const uint32_t max_m_cap = std::min<uint32_t>({64u, max_m_in, max_m_out});
         if (max_m_cap == 0u) return -5;
 
@@ -1233,48 +1241,55 @@ public:
                 WeightLruSlot* slot = acquire_weight_slot(ggml_type, tile_src, n_tile, in_dim, w_row_src_bytes, use_fp16);
                 if (!slot) return -6;
 
-                CachedMatMulGraph* cg = get_or_compile_matmul_graph(m_bkt, n_tile, in_dim, use_fp16);
+                CachedMatMulGraph* cg = get_or_compile_matmul_graph(m_bkt, n_tile, in_dim, use_fp16, out_s16_scale);
                 if (!cg) return -7;
 
                 ensure_dma_mem_registered(slot->dma, n_tile, in_dim, in_dt);
-                ensure_dma_mem_registered(act_out_dma_, m_bkt, n_tile, QNN_DATATYPE_FLOAT_32);
+                ensure_dma_mem_registered(act_out_dma_, m_bkt, n_tile, out_dt);
 
                 Qnn_Tensor_t ins[2]  = { cg->t_x, cg->t_w };
                 Qnn_Tensor_t outs[1] = { cg->t_y };
                 bind_tensor_dma(ins[0],  act_in_dma_,  static_cast<size_t>(m_bkt) * in_dim * w_elem_bytes);
                 bind_tensor_dma(ins[1],  slot->dma,    static_cast<size_t>(n_tile) * in_dim * w_elem_bytes);
-                bind_tensor_dma(outs[0], act_out_dma_, static_cast<size_t>(m_bkt) * n_tile * sizeof(float));
+                bind_tensor_dma(outs[0], act_out_dma_, static_cast<size_t>(m_bkt) * n_tile * out_elem_bytes);
 
                 if (api_.graphExecute(cg->graph, ins, 2u, outs, 1u, nullptr, nullptr) != QNN_SUCCESS) {
                     return -8;
                 }
                 ++stats_.graph_executes;
 
-                const float* htp_out = static_cast<const float*>(act_out_dma_.ptr);
                 if (use_fp16) {
+                    const auto* htp_out16 = static_cast<const uint16_t*>(act_out_dma_.ptr);
                     for (uint32_t m = 0; m < m_run; ++m) {
-                        std::memcpy(y + static_cast<size_t>(m_off + m) * out_dim + n_off,
-                                    htp_out + static_cast<size_t>(m) * n_tile,
-                                    static_cast<size_t>(n_tile) * sizeof(float));
+                        const uint16_t* src_row = htp_out16 + static_cast<size_t>(m) * n_tile;
+                        float* dst_row = y + static_cast<size_t>(m_off + m) * out_dim + n_off;
+                        uint32_t j = 0;
+#if (defined(__aarch64__) || defined(_M_ARM64)) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+                        for (; j + 7u < n_tile; j += 8u) {
+                            const float16x8_t h = vld1q_f16(reinterpret_cast<const __fp16*>(src_row + j));
+                            vst1q_f32(dst_row + j,      vcvt_f32_f16(vget_low_f16(h)));
+                            vst1q_f32(dst_row + j + 4u, vcvt_f32_f16(vget_high_f16(h)));
+                        }
+#endif
+                        for (; j < n_tile; ++j) dst_row[j] = fp16_to_fp32(src_row[j]);
                     }
                 } else {
+                    const auto* htp_out16 = static_cast<const uint16_t*>(act_out_dma_.ptr);
                     const float* w_scales = slot->row_amax;
                     for (uint32_t m = 0; m < m_run; ++m) {
                         const float a_sc = act_amax_[m];
-                        const float* src_row = htp_out + static_cast<size_t>(m) * n_tile;
+                        const uint16_t* src_row = htp_out16 + static_cast<size_t>(m) * n_tile;
                         float* dst_row = y + static_cast<size_t>(m_off + m) * out_dim + n_off;
-#if defined(__aarch64__) || defined(_M_ARM64)
-                        const float32x4_t va = vdupq_n_f32(a_sc);
                         uint32_t j = 0;
-                        for (; j + 3u < n_tile; j += 4u) {
-                            const float32x4_t vw = vld1q_f32(w_scales + j);
-                            const float32x4_t vh = vld1q_f32(src_row + j);
-                            vst1q_f32(dst_row + j, vmulq_f32(vh, vmulq_f32(va, vw)));
+#if (defined(__aarch64__) || defined(_M_ARM64)) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+                        const float32x4_t va = vdupq_n_f32(a_sc);
+                        for (; j + 7u < n_tile; j += 8u) {
+                            const float16x8_t h = vld1q_f16(reinterpret_cast<const __fp16*>(src_row + j));
+                            vst1q_f32(dst_row + j,      vmulq_f32(vcvt_f32_f16(vget_low_f16(h)),  vmulq_f32(va, vld1q_f32(w_scales + j))));
+                            vst1q_f32(dst_row + j + 4u, vmulq_f32(vcvt_f32_f16(vget_high_f16(h)), vmulq_f32(va, vld1q_f32(w_scales + j + 4u))));
                         }
-                        for (; j < n_tile; ++j) dst_row[j] = src_row[j] * (a_sc * w_scales[j]);
-#else
-                        for (uint32_t j = 0; j < n_tile; ++j) dst_row[j] = src_row[j] * (a_sc * w_scales[j]);
 #endif
+                        for (; j < n_tile; ++j) dst_row[j] = fp16_to_fp32(src_row[j]) * (a_sc * w_scales[j]);
                     }
                 }
             }
@@ -1442,13 +1457,44 @@ private:
 
     void vote_power_mode(QnnHtpPerfInfrastructure_PowerMode_t mode, uint32_t dcvs_enable) noexcept {
         if (!has_power_cfg_ || !perf_infra_.setPowerConfig) return;
+        const bool is_burst = (mode == QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_BURST);
         QnnHtpPerfInfrastructure_PowerConfig_t pcfg {};
         pcfg.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_DCVS_V3;
-        pcfg.dcvsV3Config.contextId = power_cfg_id_;
-        pcfg.dcvsV3Config.setDcvsEnable = 1u;
-        pcfg.dcvsV3Config.dcvsEnable = dcvs_enable;
-        pcfg.dcvsV3Config.powerMode = mode;
+        pcfg.dcvsV3Config.contextId      = power_cfg_id_;
+        pcfg.dcvsV3Config.setDcvsEnable  = 1u;
+        pcfg.dcvsV3Config.dcvsEnable     = dcvs_enable;
+        pcfg.dcvsV3Config.powerMode      = mode;
+#if !defined(POCKETRT_WITH_QAIRT_SDK)
+        if (is_burst) {
+            pcfg.dcvsV3Config.setSleepLatency         = 1u;
+            pcfg.dcvsV3Config.sleepLatency            = 40u;
+            pcfg.dcvsV3Config.setSleepDisable         = 1u;
+            pcfg.dcvsV3Config.sleepDisable            = 1u;
+            pcfg.dcvsV3Config.setBusParams            = 1u;
+            pcfg.dcvsV3Config.busVoltageCornerMin     = DCVS_VOLTAGE_VCORNER_TURBO;
+            pcfg.dcvsV3Config.busVoltageCornerTarget  = DCVS_VOLTAGE_VCORNER_TURBO;
+            pcfg.dcvsV3Config.busVoltageCornerMax     = DCVS_VOLTAGE_VCORNER_TURBO_PLUS;
+            pcfg.dcvsV3Config.setCoreParams           = 1u;
+            pcfg.dcvsV3Config.coreVoltageCornerMin    = DCVS_VOLTAGE_VCORNER_TURBO;
+            pcfg.dcvsV3Config.coreVoltageCornerTarget = DCVS_VOLTAGE_VCORNER_TURBO;
+            pcfg.dcvsV3Config.coreVoltageCornerMax    = DCVS_VOLTAGE_VCORNER_TURBO_PLUS;
+        }
+        QnnHtpPerfInfrastructure_PowerConfig_t rpc_lat {};
+        rpc_lat.option                  = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_RPC_CONTROL_LATENCY;
+        rpc_lat.rpcControlLatencyConfig = is_burst ? 100u : 0u;
+        QnnHtpPerfInfrastructure_PowerConfig_t rpc_poll {};
+        rpc_poll.option                 = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_RPC_POLLING_TIME;
+        rpc_poll.rpcPollingTimeConfig   = is_burst ? 9999u : 0u;
+        const QnnHtpPerfInfrastructure_PowerConfig_t* cfgs[] = {
+            &pcfg,
+            is_burst ? &rpc_lat : nullptr,
+            is_burst ? &rpc_poll : nullptr,
+            nullptr
+        };
+#else
+        (void)is_burst;
         const QnnHtpPerfInfrastructure_PowerConfig_t* cfgs[] = { &pcfg, nullptr };
+#endif
         perf_infra_.setPowerConfig(power_cfg_id_, cfgs);
     }
 
@@ -1718,7 +1764,8 @@ private:
         Qnn_TensorType_t ttype,
         Qnn_DataType_t dtype,
         uint32_t* dims2,
-        bool is_quant_s8
+        bool is_quant,
+        float quant_scale = kW8A8UnitScale
     ) noexcept {
         Qnn_Tensor_t t {};
         t.version       = QNN_TENSOR_VERSION_1;
@@ -1727,10 +1774,10 @@ private:
         t.v1.type       = ttype;
         t.v1.dataFormat = QNN_TENSOR_DATA_FORMAT_FLAT_BUFFER;
         t.v1.dataType   = dtype;
-        if (is_quant_s8) {
+        if (is_quant) {
             t.v1.quantizeParams.encodingDefinition               = QNN_DEFINITION_DEFINED;
             t.v1.quantizeParams.quantizationEncoding             = QNN_QUANTIZATION_ENCODING_SCALE_OFFSET;
-            t.v1.quantizeParams.scaleOffsetEncoding.scale        = kW8A8UnitScale;
+            t.v1.quantizeParams.scaleOffsetEncoding.scale        = quant_scale;
             t.v1.quantizeParams.scaleOffsetEncoding.offset       = 0;
         } else {
             t.v1.quantizeParams.encodingDefinition               = QNN_DEFINITION_UNDEFINED;
@@ -1742,7 +1789,7 @@ private:
         return t;
     }
 
-    CachedMatMulGraph* get_or_compile_matmul_graph(uint32_t m_bkt, uint32_t n_dim, uint32_t k_dim, bool is_fp16) noexcept {
+    CachedMatMulGraph* get_or_compile_matmul_graph(uint32_t m_bkt, uint32_t n_dim, uint32_t k_dim, bool is_fp16, float out_s16_scale) noexcept {
         for (uint32_t i = 0; i < kMaxCachedGraphs; ++i) {
             if (graphs_[i].used && graphs_[i].m_bucket == m_bkt &&
                 graphs_[i].n_dim == n_dim && graphs_[i].k_dim == k_dim &&
@@ -1772,15 +1819,39 @@ private:
         std::snprintf(cg.w_name, sizeof(cg.w_name), "w_%u", slot);
         std::snprintf(cg.y_name, sizeof(cg.y_name), "y_%u", slot);
 
-        if (api_.graphCreate(context_, cg.g_name, nullptr, &cg.graph) != QNN_SUCCESS || !cg.graph) {
-            return nullptr;
+#if !defined(POCKETRT_WITH_QAIRT_SDK)
+        QnnHtpGraph_CustomConfig_t htp_prec {};
+        htp_prec.option    = QNN_HTP_GRAPH_CONFIG_OPTION_PRECISION;
+        htp_prec.precision = QNN_PRECISION_FLOAT16;
+        QnnHtpGraph_CustomConfig_t htp_opt {};
+        htp_opt.option                        = QNN_HTP_GRAPH_CONFIG_OPTION_OPTIMIZATION;
+        htp_opt.optimizationOption.type       = 1u;
+        htp_opt.optimizationOption.floatValue = 2.0f;
+        QnnGraph_Config_t g_cfg_prec {};
+        g_cfg_prec.option       = QNN_GRAPH_CONFIG_OPTION_CUSTOM;
+        g_cfg_prec.customConfig = &htp_prec;
+        QnnGraph_Config_t g_cfg_opt {};
+        g_cfg_opt.option       = QNN_GRAPH_CONFIG_OPTION_CUSTOM;
+        g_cfg_opt.customConfig = &htp_opt;
+        const void* g_cfgs_f16[] = { &g_cfg_prec, &g_cfg_opt, nullptr };
+        const void* g_cfgs_q8[]  = { &g_cfg_opt, nullptr };
+        const void** g_cfgs = is_fp16 ? g_cfgs_f16 : g_cfgs_q8;
+#else
+        const void** g_cfgs = nullptr;
+#endif
+        if (api_.graphCreate(context_, cg.g_name, g_cfgs, &cg.graph) != QNN_SUCCESS || !cg.graph) {
+            if (api_.graphCreate(context_, cg.g_name, nullptr, &cg.graph) != QNN_SUCCESS || !cg.graph) {
+                return nullptr;
+            }
         }
 
-        const Qnn_DataType_t in_dt = is_fp16 ? QNN_DATATYPE_FLOAT_16 : QNN_DATATYPE_SFIXED_POINT_8;
+        (void)out_s16_scale;
+        const Qnn_DataType_t in_dt  = is_fp16 ? QNN_DATATYPE_FLOAT_16 : QNN_DATATYPE_SFIXED_POINT_8;
+        const Qnn_DataType_t out_dt = QNN_DATATYPE_FLOAT_16;
         const uint32_t base_id = (slot + 1u) * 8u;
-        cg.t_x = make_tensor_v1(base_id + 1u, cg.x_name, QNN_TENSOR_TYPE_APP_WRITE, in_dt,                 cg.dims_x, !is_fp16);
-        cg.t_w = make_tensor_v1(base_id + 2u, cg.w_name, QNN_TENSOR_TYPE_APP_WRITE, in_dt,                 cg.dims_w, !is_fp16);
-        cg.t_y = make_tensor_v1(base_id + 3u, cg.y_name, QNN_TENSOR_TYPE_APP_READ,  QNN_DATATYPE_FLOAT_32, cg.dims_y, false);
+        cg.t_x = make_tensor_v1(base_id + 1u, cg.x_name, QNN_TENSOR_TYPE_APP_WRITE, in_dt,  cg.dims_x, !is_fp16, kW8A8UnitScale);
+        cg.t_w = make_tensor_v1(base_id + 2u, cg.w_name, QNN_TENSOR_TYPE_APP_WRITE, in_dt,  cg.dims_w, !is_fp16, kW8A8UnitScale);
+        cg.t_y = make_tensor_v1(base_id + 3u, cg.y_name, QNN_TENSOR_TYPE_APP_READ,  out_dt, cg.dims_y, false, 1.0f);
 
         auto create_gt = [&](Qnn_Tensor_t& t) -> bool {
             if (api_.tensorCreateGraphTensor) {
