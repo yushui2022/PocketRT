@@ -358,7 +358,7 @@ struct ModelPickerSheet: View {
 
             MSPanel(
                 title: "精选端侧模型下载中心",
-                subtitle: "仅 App 层按需拉取 HuggingFace 权重，核心 C++ 库保持 0 网络符号",
+                subtitle: "App 层按需拉取，核心 C++ 零网络",
                 icon: "icloud.and.arrow.down",
                 iconTone: .accent,
                 contentPadding: 0

@@ -73,7 +73,7 @@ struct ChatView: View {
     @State private var pendingImages: [UIImage] = []
     @State private var skillMode: ChatSkillMode = .freeChat
     @State private var showXRayTelemetry: Bool = false
-    @State private var maxReplyTokens: UInt32 = 384
+    @State private var maxReplyTokens: UInt32 = 512
     @State private var copiedMessageID: UUID?
     @State private var compactedSummary: String = ""
     @State private var compactedMessageCount: Int = 0
@@ -621,11 +621,15 @@ struct ChatView: View {
                             }
                         }
                     }
-                    Text(msg.text)
-                        .font(AppType.body)
-                        .foregroundColor(AppColors.onSurface)
-                        .lineSpacing(3)
-                        .textSelection(.enabled)
+                    if activeTavernCard != nil {
+                        AppMarkdownView(text: msg.text, roleplayStyling: true)
+                    } else {
+                        Text(msg.text)
+                            .font(AppType.body)
+                            .foregroundColor(AppColors.onSurface)
+                            .lineSpacing(3)
+                            .textSelection(.enabled)
+                    }
 
                     if !engine.isRunning {
                         Button {
@@ -1311,13 +1315,14 @@ struct ChatView: View {
         sendStartedAt: Date
     ) {
         let targetSessionID = store.activeSessionID
-        let tokenLimit = maxReplyTokens
         let activeMode = activeTavernCard != nil ? ChatSkillMode.freeChat : skillMode
         let rpCard = activeTavernCard
 
         if activeMode == .deepThink {
             engine.skipThinking = false
         }
+        // Grant dedicated thinking headroom so <think>...</think> never starves the visible reply.
+        let tokenLimit: UInt32 = engine.skipThinking ? maxReplyTokens : max(maxReplyTokens + 512, 1024)
 
         Task {
             // Mode A: Doubao-style Offline One-Sentence Function Calling Card
@@ -1920,7 +1925,7 @@ private struct KnowledgeBaseSheet: View {
 
                     MSPanel(
                         title: "对话中启用离线 RAG 召回",
-                        subtitle: "提问时先本地计算查询向量，取 Top-3 片段注入上下文",
+                        subtitle: "本地向量检索 Top-3 片段并附来源分",
                         icon: "books.vertical",
                         iconTone: kb.isEnabledInChat ? .ok : .neutral,
                         contentPadding: 12
@@ -2005,28 +2010,43 @@ private struct KnowledgeBaseSheet: View {
                         }
                     }
 
-                    MSPanel(
-                        title: "已索引本地文档",
-                        subtitle: kb.needsReindex(for: engine.selectedModel) ? "当前模型与索引向量模型不一致，提问或点击重建将自动更新" : "全部向量存储在设备本地，0 网络上传",
-                        icon: "folder",
-                        contentPadding: 0
-                    ) {
-                        HStack(spacing: 6) {
-                            if kb.needsReindex(for: engine.selectedModel) {
-                                MSButton(title: "重建向量", icon: "arrow.clockwise", variant: .secondary, size: .xs, isLoading: kb.isIndexing) {
+                    if kb.needsReindex(for: engine.selectedModel) {
+                        MSPanel(contentPadding: 12) {
+                            HStack(spacing: 10) {
+                                MSFramedIcon(systemImage: "arrow.triangle.2.circlepath", tone: .warn, size: 30)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("模型已切换，需更新向量维度")
+                                        .font(Font.system(size: 13, weight: .semibold))
+                                        .foregroundColor(AppColors.onSurface)
+                                        .lineLimit(1)
+                                    Text("点击重建以匹配当前模型嵌入空间")
+                                        .font(AppType.caption)
+                                        .foregroundColor(AppColors.muted)
+                                        .lineLimit(1)
+                                }
+                                Spacer(minLength: 6)
+                                MSButton(title: "重建向量", icon: "arrow.clockwise", variant: .primary, size: .xs, isLoading: kb.isIndexing) {
                                     Task { errorMsg = await kb.reindexAll(using: engine) }
                                 }
                             }
-                            MSButton(
-                                title: "加载示例资料",
-                                icon: "bolt.fill",
-                                variant: kb.documents.isEmpty ? .primary : .secondary,
-                                size: .xs,
-                                isLoading: kb.isIndexing,
-                                disabled: engine.selectedModel == nil
-                            ) {
-                                Task { errorMsg = await kb.seedBuiltInSampleCorpus(using: engine) }
-                            }
+                        }
+                    }
+
+                    MSPanel(
+                        title: "已索引本地文档",
+                        subtitle: "纯本地向量存储 · 0 网络外发",
+                        icon: "folder",
+                        contentPadding: 0
+                    ) {
+                        MSButton(
+                            title: "加载示例",
+                            icon: "bolt.fill",
+                            variant: kb.documents.isEmpty ? .primary : .secondary,
+                            size: .xs,
+                            isLoading: kb.isIndexing,
+                            disabled: engine.selectedModel == nil
+                        ) {
+                            Task { errorMsg = await kb.seedBuiltInSampleCorpus(using: engine) }
                         }
                     } content: {
                         if kb.documents.isEmpty {
@@ -2096,7 +2116,7 @@ private struct LoreMatchInspectSheet: View {
                 VStack(alignment: .leading, spacing: 12) {
                     MSPanel(
                         title: "本轮命中的世界书条目",
-                        subtitle: "关键词触发自动注入 System Prompt，退出话题自动卸载省 KV",
+                        subtitle: "关键词自动注入上下文，离题自动回收",
                         icon: "book.pages",
                         iconTone: .accent,
                         contentPadding: 0

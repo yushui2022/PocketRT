@@ -23,7 +23,7 @@ private enum SchemaPreset: Int, CaseIterable {
 
     var subtitle: String {
         switch self {
-        case .receipt:   return "可空字段 [\"string\",\"null\"] · 可选字段按需省略"
+        case .receipt:   return "支持 [\"string\",\"null\"] 与可选字段"
         case .utf8Order: return "跨 BPE 流式 UTF-8（生僻汉字 + 4 字节 Emoji）· 码点 maxLength"
         case .travel:    return "数值边界 minimum · 枚举 enum 强约束"
         case .contact:   return "多字段联系人抽取 · 0 堆分配"
@@ -126,6 +126,7 @@ struct ReceiptExtractorView: View {
     @State private var showPdfImporter: Bool = false
     @State private var batchJobs: [BatchReceiptJob] = []
     @State private var isRunningBatch: Bool = false
+    @State private var isExtractingSingle: Bool = false
     @State private var instructionText: String = SchemaPreset.receipt.samplePrompt
     @State private var preset: SchemaPreset = .receipt
     @State private var schemaText: String = SchemaPreset.receipt.schema
@@ -199,7 +200,7 @@ struct ReceiptExtractorView: View {
                     VStack(alignment: .leading, spacing: AppSpacing.s16) {
                         MSPageHeader(
                             title: "结构化提取",
-                            subtitle: "Jump-Ahead 跳步状态机 · 跨 BPE UTF-8 · Fail-Closed"
+                            subtitle: "跳步状态机 · 跨 BPE UTF-8 · Fail-Closed"
                         ) {
                             MSButton(
                                 title: showRawSchemaEditor ? "收起 Schema" : "Schema",
@@ -467,8 +468,8 @@ struct ReceiptExtractorView: View {
                         }
 
                         // Extracted Output Panel (reuses MSPanel + MSSegmentedControl + MSMetricRow)
-                        if !jsonResult.isEmpty || !engine.streamedText.isEmpty {
-                            let activeRaw = jsonResult.isEmpty ? engine.streamedText : jsonResult
+                        let activeRaw = !jsonResult.isEmpty ? jsonResult : (isExtractingSingle ? engine.streamedText : "")
+                        if !activeRaw.isEmpty {
                             let fields = parsedFields(activeRaw)
                             MSPanel(
                                 title: "结构化提取结果",
@@ -676,8 +677,8 @@ struct ReceiptExtractorView: View {
             MSPanel(
                 title: "票据批量处理队列",
                 subtitle: (engine.selectedModel?.isMultimodal ?? false)
-                    ? "顺序调用本地 VLM + Jump-Ahead 状态机，稳定不涨脏内存"
-                    : "提示：当前模型为纯文本，请切换多模态模型（如 LFM2.5-VL）以识图提取",
+                    ? "本地 VLM + 跳步状态机队列 · 0 堆分配"
+                    : "请切换多模态模型（如 LFM2.5-VL）以识图提取",
                 icon: "rectangle.stack",
                 iconTone: .accent,
                 contentPadding: 0
@@ -871,7 +872,10 @@ struct ReceiptExtractorView: View {
         let prompt = instructionText.trimmingCharacters(in: .whitespacesAndNewlines)
         let effective = prompt.isEmpty ? "按 Schema 提取严格 JSON。" : prompt
         let pages = pdfPages
+        isExtractingSingle = true
+        jsonResult = ""
         Task {
+            defer { isExtractingSingle = false }
             if pages.count > 1 {
                 var agg = RunTelemetry()
                 var pageEntries: [String] = []

@@ -222,7 +222,7 @@ struct MSButton: View {
         }
         .buttonStyle(.plain)
         .disabled(disabled || isLoading)
-        .opacity(disabled ? 0.45 : 1.0)
+        .opacity(isLoading ? 0.88 : (disabled ? 0.45 : 1.0))
     }
 
     private var fgColor: Color {
@@ -1773,6 +1773,18 @@ struct AppMarkdownView: View {
                         .font(AppType.title)
                         .foregroundColor(AppColors.onSurface)
                         .padding(.top, 4)
+                } else if line.hasPrefix("> ") {
+                    HStack(alignment: .top, spacing: 8) {
+                        RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                            .fill(AppColors.outline)
+                            .frame(width: 2.5)
+                        inlineText(String(line.dropFirst(2)))
+                            .font(AppType.label)
+                            .foregroundColor(AppColors.onSurfaceVariant)
+                            .lineSpacing(3.5)
+                    }
+                    .padding(.vertical, 3)
+                    .padding(.leading, 2)
                 } else if line.hasPrefix("- ") || line.hasPrefix("* ") {
                     HStack(alignment: .top, spacing: 7) {
                         Text("•")
