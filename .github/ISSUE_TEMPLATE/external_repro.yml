@@ -1,0 +1,56 @@
+name: External Reproduction Report
+description: Submit an independent benchmark, quality parity, or device test log for PocketRT.
+title: "[Repro] <Device / OS>: <Pass / Partial / Fail>"
+labels: ["reproduction", "verification"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for independently reproducing PocketRT! Passing, partial, and
+        failing logs are equally valuable and will be archived honestly.
+        See `docs/EXTERNAL_REPRO.md` for the 3-command reproduction steps.
+  - type: input
+    id: device
+    attributes:
+      label: Hardware, OS & GPU/Driver
+      placeholder: "e.g., MacBook Pro M3 Pro 18GB (macOS 15.x) / Pixel 9 Pro / Ubuntu 24.04 RTX 4070"
+    validations:
+      required: true
+  - type: input
+    id: commits
+    attributes:
+      label: PocketRT Commit & llama.cpp Version/Commit
+      placeholder: "e.g., PocketRT fad2ee6, llama.cpp b5xxx (commit abc1234)"
+    validations:
+      required: true
+  - type: dropdown
+    id: outcome
+    attributes:
+      label: Overall Result
+      options:
+        - "All ran tests passed"
+        - "Partial pass (minor divergence or skipped optional suite)"
+        - "Failure / crash / regression found"
+    validations:
+      required: true
+  - type: textarea
+    id: commands
+    attributes:
+      label: Exact Commands Executed
+      placeholder: |
+        ./scripts/run_tests_and_bench.sh
+        python3 ./scripts/eval_llamacpp_quality_parity.py --llama-bin ... --mtmd-bin ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Verbatim Output Logs (or attach/link raw log)
+      placeholder: "Paste unedited output including GGUF SHA-256s, parity scores, and any errors."
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Discrepancies / Notes vs. README or BENCHMARK_REPORT.md
+      placeholder: "Call out any number that did not reproduce or behavior that surprised you."

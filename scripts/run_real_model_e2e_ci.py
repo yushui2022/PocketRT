@@ -589,7 +589,33 @@ def main() -> int:
                 args.vlm_mmproj, args.auto_download, VLM_REPO, VLM_MMPROJ_FILE, 120_000_000
             )
             run_vlm_receipt_gate(vlm_path, mmproj_path, args.lib, caps)
-            print("\nALL 10 TRI-ARCHITECTURE (QWEN2 + LLAMA + REAL-IMAGE LFM2.5-VL) E2E GATES PASSED.")
+
+            # [Gate 11] Real-Model 20-Turn Sequential Decode Soak (PR CI memory plateau & 0 StaticArena overflows)
+            with PocketEngine(
+                model_path,
+                backend=PocketBackend.AUTO,
+                kv_quant=PocketKVQuant.Q8_0,
+                max_context_tokens=2048,
+                lib_path=args.lib,
+            ) as eng_soak:
+                soak_msgs = []
+                phys_samples = []
+                total_gen = 0
+                for turn in range(20):
+                    soak_msgs.append({"role": "user", "content": f"Turn {turn + 1}: reply ok {turn + 1}."})
+                    rep_s, met_s = eng_soak.chat(soak_msgs, max_new_tokens=12, temperature=0.0)
+                    soak_msgs.append({"role": "assistant", "content": rep_s})
+                    total_gen += met_s.generated_tokens_total
+                    ms_s = eng_soak.memory_stats()
+                    assert ms_s.decode_heap_alloc_count == 0, f"Soak turn {turn + 1} arena overflow: {ms_s.decode_heap_alloc_count}"
+                    phys_samples.append(ms_s.os_phys_footprint_bytes / (1024 * 1024))
+                drift_mb = phys_samples[-1] - phys_samples[1] if len(phys_samples) >= 2 else 0.0
+                assert drift_mb < 64.0, f"Soak phys_footprint drift too high: {drift_mb:+.1f} MB"
+                print(
+                    f"  [PASS 11] 20-Turn Decode Soak  | Qwen2.5-0.5B gen={total_gen} tok | "
+                    f"phys={phys_samples[0]:.1f}->{phys_samples[-1]:.1f}MB (d={drift_mb:+.1f}MB) | Allocs=0"
+                )
+            print("\nALL 11 TRI-ARCHITECTURE (QWEN2 + LLAMA + REAL-IMAGE LFM2.5-VL + SOAK) E2E GATES PASSED.")
         else:
             print("\nALL 9 DUAL-ARCHITECTURE (QWEN2 Q4_0 + LLAMA Q4_K_M) REAL-MODEL OFFICIAL GGUF E2E GATES PASSED.")
     else:

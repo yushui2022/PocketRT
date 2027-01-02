@@ -601,6 +601,7 @@ class PocketEngine:
         backend: PocketBackend = PocketBackend.AUTO,
         memory_tier: PocketMemoryTier = PocketMemoryTier.AUTO,
         max_context_tokens: int = 0,
+        max_image_slices: int = 0,
         kv_quant: PocketKVQuant = PocketKVQuant.AUTO,
         sliding_window_sink_tokens: int = 0,
         num_threads: int = 0,
@@ -615,6 +616,8 @@ class PocketEngine:
         cfg.backend = int(backend)
         cfg.memory_tier = int(memory_tier)
         cfg.max_context_tokens = int(max_context_tokens)
+        if int(max_image_slices) > 0:
+            cfg.max_image_slices = int(max_image_slices)
         cfg.kv_quant = int(kv_quant)
         cfg.sliding_window_sink_tokens = int(sliding_window_sink_tokens)
         cfg.num_threads = int(num_threads)

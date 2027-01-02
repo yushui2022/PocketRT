@@ -77,25 +77,37 @@ def main() -> int:
             if not resolved.exists():
                 fail(f"{rel} has broken relative link: {target}")
 
-    # 4. Check docs/ARCHITECTURE.md, llms.txt & skills/pocketrt/SKILL.md for stale counts/metrics/broken links
-    for rel in ("docs/ARCHITECTURE.md", "llms.txt", "skills/pocketrt/SKILL.md"):
+    # 4. Check docs/ARCHITECTURE.md, AGENTS.md, AI_QUICKSTART.md, llms.txt, skills/pocketrt/SKILL.md,
+    #    docs/EXTERNAL_REPRO.md, docs/EXPERIMENT_REPORT*.md for stale counts/metrics/broken links
+    for rel in (
+        "docs/ARCHITECTURE.md",
+        "AGENTS.md",
+        "AI_QUICKSTART.md",
+        "llms.txt",
+        "skills/pocketrt/SKILL.md",
+        "docs/EXTERNAL_REPRO.md",
+        "docs/EXPERIMENT_REPORT.md",
+        "docs/EXPERIMENT_REPORT.zh-CN.md",
+    ):
         fp = ROOT / rel
         if not fp.exists():
             fail(f"Missing required doc: {rel}")
             continue
         txt = fp.read_text(encoding="utf-8")
-        for forbidden, reason in [
-            ("593.6", "stale iOS arm64 delta (current is +609.6 KB)"),
-            ("20.2×", "stale ratio against 593.6 KB (current is 19.7×)"),
-            ("< 600 KB", "stale iOS gate ceiling (current CI gate is < 800 KB)"),
-            ("37/37", "stale suite count"),
-            ("38/38", "stale suite count"),
-            ("39/39", "stale suite count"),
-            ("52 spirv-val", "stale Vulkan shader count"),
-            ("52 GLSL", "stale Vulkan shader count"),
-        ]:
-            if forbidden in txt:
-                fail(f"{rel} contains '{forbidden}': {reason}")
+        # Historical/decision narratives may mention old values in postmortems; guard active docs strictly
+        if rel not in ("docs/EXPERIMENT_REPORT.md", "docs/EXPERIMENT_REPORT.zh-CN.md"):
+            for forbidden, reason in [
+                ("593.6", "stale iOS arm64 delta (current is +609.6 KB)"),
+                ("20.2×", "stale ratio against 593.6 KB (current is 19.7×)"),
+                ("< 600 KB", "stale iOS gate ceiling (current CI gate is < 800 KB)"),
+                ("37/37", "stale suite count"),
+                ("38/38", "stale suite count"),
+                ("39/39", "stale suite count"),
+                ("52 spirv-val", "stale Vulkan shader count"),
+                ("52 GLSL", "stale Vulkan shader count"),
+            ]:
+                if forbidden in txt:
+                    fail(f"{rel} contains '{forbidden}': {reason}")
         for m in re.finditer(r"\]\(([^)#]+)\)", txt):
             target = m.group(1)
             if target.startswith(("http://", "https://", "mailto:", "file://")):
@@ -115,8 +127,17 @@ def main() -> int:
     if "assert ${DELTA_BYTES} < 819200" not in audit_sh:
         fail("scripts/audit_binary_size.sh is not enforcing the 800 KB (819200 B) hard ceiling")
 
-    # 5. Check required governance & agent-native files exist
-    for req in ("docs/SUPPORT_MATRIX.md", "docs/DECISION_LOG.md", "llms.txt", "skills/pocketrt/SKILL.md"):
+    # 7. Check required governance & agent-native files exist
+    for req in (
+        "docs/SUPPORT_MATRIX.md",
+        "docs/DECISION_LOG.md",
+        "docs/EXTERNAL_REPRO.md",
+        "docs/EXPERIMENT_REPORT.md",
+        "docs/EXPERIMENT_REPORT.zh-CN.md",
+        "AI_QUICKSTART.md",
+        "llms.txt",
+        "skills/pocketrt/SKILL.md",
+    ):
         if not (ROOT / req).exists():
             fail(f"Missing required governance/distribution doc: {req}")
 

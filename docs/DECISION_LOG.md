@@ -1,12 +1,30 @@
-# PocketRT Decision & Bug-Escape Log (`DECISION_LOG.md`)
+# PocketRT Decision, Intervention & Bug-Escape Log (`DECISION_LOG.md`)
 
-This log records engineering decisions, external audit catches, bug escapes,
-and scope trade-offs chronologically. Every entry links to the commit, test, or
-raw log that proved (or disproved) the claim.
+This log records engineering decisions, human director interventions, external
+audit catches, bug escapes, and scope trade-offs chronologically. Every entry
+links to the commit, CI run, or raw log that proved (or disproved) the claim.
 
 ---
 
-## 2027-01-02 — Stabilization & Honesty Pass
+## Project Experiment Telemetry (Snapshot: `2026-12-29` → `2027-01-02`, 5 Calendar Days)
+
+- **Scale**: `137+` commits (`39 / 24 / 12 / 24 / 38` per day), `83` merged PRs, `5` git authors (`Orlando Liu` + 4 community contributors: `xwhder` Vulkan shaders, `Amamiya` SM8750 bring-up, `tbs567-rgb`, `Aster`).
+- **Codebase Breakdown** (tracked lines on `fad2ee6`): `42,602` C++20/Obj-C++ core & backends, `14,134` handwritten Metal/GLSL shaders, `23,381` Swift/Kotlin/Java/Python SDKs & showcase apps, `23,396` tests/oracle/fuzz/scripts/CI (`103,513` handwritten lines total, explicitly excluding `23,961` generated SPIR-V words in `generated_spirv.hpp`).
+- **API / Token Cost Accounting**: Interactive coding-agent token spend was not metered per session during Days 1–5 (logged honestly as untracked; future sessions record major intervention milestones below).
+
+## Human Director Intervention Log
+
+| Date | Agent Proposal / Trajectory | Human Director Intervention / Veto | Verified Outcome |
+| :--- | :--- | :--- | :--- |
+| 2026-12-29 | Initially planned surgical trim of `ggml` + Arm `KleidiAI` (`plan.md`). | Enforced zero-dependency single-header C ABI + strict binary budget & clean-room MIT core; later required explicit provenance clarification in `NOTICE` and `PRT_BACKEND_ARM_NEON` alias. | Independent C++20 runtime (`+609.8 KB` iOS `arm64` delta vs `< 800 KB` CI gate), `0` network symbols, honest `NOTICE`. |
+| 2026-12-30 | Generated synthetic Starbucks/FamilyMart receipts to demo JSON extraction. | **Vetoed** synthetic receipts (*"感觉不对！是你自己做的，给真实的"*); required real scanned receipts + simulator/device validation. | Archived 11 real receipts (10 ICDAR-2019 SROIE + 1 Asprise photo) in `tests/fixtures/receipts/` & `scripts/bench_receipt_extraction.py`. |
+| 2026-12-31 | Proposed chasing vendor-proprietary NPU assembly (Hexagon HMX / Dimensity Neuron) to match `MobiInfer` peak 35B speed. | **Vetoed** proprietary NPU chase to protect `< 1 MB` cross-platform footprint; redirected focus to mobile chat UX, structured JSON reliability, and 1B–3B phone models. | QNN stayed a separate `dlopen` optional plugin (`0 B` in core iOS/Android binaries); core remained standard-GGUF portable. |
+| 2027-01-01 | Maintained tight `600 KB` marketing headline while adding features & new models rapidly. | Raised binary gate explicitly to **`< 800 KB`** (*"放宽到 800KB 是为了完善项目而不是变成一个 demo"*), while inviting multiple harsh external AI audits. | `scripts/audit_binary_size.sh` tightened from `6.0 MB` to `800 KB` (`819,200 B`); eliminated silent marketing-vs-gate drift. |
+| 2027-01-02 | Agents kept expanding model families and paper features while leaving `Suite 39` xzone crash, `c_api.cpp` missing `try/catch`, stale docs, and unverified real-model parity behind. | **Froze new model families**; ordered convergence sprint (*"把快速扩张的病根完善掉"*) + open `llama.cpp` task-level quality parity & multi-depth needle evals. | 4 monoliths split (`<= 1,681` lines), `fsm_select=0` real `operator new`, macOS+Linux ASan+2,008-input Fuzz, Vulkan `VK_TIMEOUT` UAF fixed, real `Qwen3` `TURBO3_2ZONE` 0/15 failure caught & documented. |
+
+---
+
+## 2027-01-02 — Stabilization, Real-Model Parity & Honesty Pass
 
 ### Bug Escape #1: `Suite 38D` `logits(256)` 12-Byte Heap Overflow → `Suite 39` xzone Crash
 - **Reported by**: External AI review running `./scripts/run_tests_and_bench.sh` on macOS M5 Max (`EXC_BREAKPOINT` inside `libsystem_malloc` xzone freelist during `Suite 39`).
@@ -46,6 +64,22 @@ raw log that proved (or disproved) the claim.
   1. Loaded `vkDeviceWaitIdle` in `VkFnTable`, detected software CPU Vulkan ICDs (`VK_PHYSICAL_DEVICE_TYPE_CPU`), raised `submit_and_wait()` fence timeout to `30 s` on real GPUs / `120 s` on software CPU ICDs, quarantined `device_lost_ = true` + drained via `vkDeviceWaitIdle` on any `VK_TIMEOUT`, and added `vkDeviceWaitIdle` to `cleanup()` (under `gpu_mu_`), `destroy_llm_graph()`, and `destroy_vit_graph_slot()`.
   2. Pinned `libvulkan.so` with `RTLD_NODELETE` (`88f83b8`) and placed `VulkanDynamicBackend` in the TU anonymous namespace (eliminating GCC `-Wsubobject-linkage` warnings).
   3. Kept unbuffered Oracle `stdout` + Linux `SIGSEGV` `backtrace_symbols_fd` (`-rdynamic`) and zero-apt ASan `handle_segv=1` fallback on Linux E2E failure so any future native crash is diagnosed in one CI pass.
+
+### Finding #8: Real-Model `PocketRT vs. llama.cpp` Quality Parity & Silent `TURBO3_2ZONE` Failure on Qwen3
+- **Eval harness**: Added open, reproducible [`scripts/eval_llamacpp_quality_parity.py`](../scripts/eval_llamacpp_quality_parity.py) comparing identical SHA-256 GGUFs and identical raw prompts against `llama.cpp 1.2.0-dev` (`llama-completion` & `llama-mtmd-cli`), archived verbatim in [`docs/benchmarks/raw/apple_m5_max/llamacpp_quality_parity_v031.log`](benchmarks/raw/apple_m5_max/llamacpp_quality_parity_v031.log).
+- **Greedy Output Parity (16 prompts, `temp=0.0`)**:
+  - `LFM2.5-1.2B-Instruct Q4_K_M`: **`16/16 (100.0%)` Exact**, `TokenF1=1.0000` vs `llama.cpp Q8_0` & `FP16` on both Metal and Arm64 NEON.
+  - `SmolLM2-135M Q4_K_M`: **`13/16 (81.2%)` Exact**, `TokenF1=0.9618` vs `llama.cpp FP16` (matching `llama.cpp`'s own `Q8_0 vs FP16 = 13/16`).
+  - `Qwen3-1.7B Q4_K_M`: **`14/16 (87.5%)` Exact**, `TokenF1=0.8958` vs `llama.cpp FP16` (`NEON vs llama.cpp Q8_0 = 14/16, 0.9137`); transparently logged `math_add` Metal rounding flip (`'17'` vs `'45'`).
+  - `Qwen2.5-0.5B Q4_0`: **`9/16 (56.2%)` Exact**, `TokenF1=0.8441` vs `llama.cpp Q8_0` (matching `llama.cpp`'s own `Q8_0 vs FP16 = 9/16, 0.8167`).
+- **SROIE 11-Receipt Extraction F1 (`PocketRT` vs `llama-mtmd-cli --json-schema`)**:
+  - Exposed missing `max_image_slices` parameter in `sdk-python/pocketrt.py` (`Qwen3-VL-2B` jumped from `448px / 196 vtok / 72.7%` to `768px / 576 vtok / 81.8%`: `ValidJSON=11/11`, `Date=11/11`, `Total(±0.05)=10/11`, `33-Field-Acc=27/33`, `548 ms` warm session).
+  - `llama-mtmd-cli` scored higher on native higher resolution (`30/33 = 90.9%`, `Total(±0.05)=11/11`, `2,718 ms` cold CLI); `LFM2.5-VL-450M` scored `22/33 (66.7%, 76 ms)` vs `llama-mtmd-cli` `26/33 (78.8%, 404 ms)`.
+- **Silent Failure Caught — Multi-Depth Needle Grid (`2K/4K/8K` × `5` depths = 15 cells)**:
+  - `Qwen3-1.7B Q4_K_M`: `llama.cpp Q8_0 = 15/15`, `PocketRT Q8_0 = 15/15`, **`PocketRT K8V3 = 15/15 (100.0%)`**, **but `PocketRT TURBO3_2ZONE = 0/15 (0.0%)`**!
+  - `LFM2.5-1.2B Q4_K_M`: `llama.cpp Q8_0 = 8/15 (53.3%)`, `PocketRT Q8_0 = 7/15 (46.7%)`, `PocketRT K8V3 = 4/15 (26.7%)`, **`PocketRT TURBO3_2ZONE = 12/15 (80.0%, 5/5 at 8K)`**!
+  - **Root cause**: PocketRT's `Turbo3` implements the 3-bit MSE Lloyd-Max stage (`14 B / 32 elems`) without Google TurboQuant's 1-bit QJL inner-product residual; on `Qwen2.5`/`Qwen3` high-norm Key distributions, 3-bit Key RMS error injects large softmax logit noise, whereas `K8V3` (8-bit Keys + 3.5-bit Turbo3 Values) achieves `15/15`. Synthetic Gaussian Oracle suites missed this completely — validating the need for real-model task-level evals.
+  - **Action**: Updated `docs/SUPPORT_MATRIX.md` and READMEs to explicitly recommend `Q8_0` or `K8V3` on `Qwen2.5`/`Qwen3` and warn against `TURBO3`/`TURBO3_2ZONE` on Qwen keys until QJL residual or K8-FarZone support is added.
 
 ### Structural Debt Reduction (Post-Audit Convergence)
 - **Zero-Alloc Constrained JSON FSM**: Replaced heap-allocated `std::vector<Frame>` / `std::string` candidate copies inside `JumpAheadJsonDecoder::select_next_value_token` with inline trivially-copyable `FixedStr<264>` + `FrameStack` + single-winner re-apply. `Suite 38D` global `operator new` interposition now asserts **`fwd=0, fsm_select=0 (verified)`** (down from `10`).

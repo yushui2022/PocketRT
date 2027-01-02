@@ -11,9 +11,12 @@
 - Constrained JSON Schema subset (fail-closed): supports `type` (`object`/`array`/`string`/`integer`/`number`/`boolean`), `properties`, `items`, `maxItems` (`0..16`), `maxLength` (`1..256`), `minimum`, `maximum`, string `enum`, `required` (subset of `properties`), `additionalProperties: false`. Unsupported keywords (`$ref`, `anyOf`/`oneOf`/`allOf`, union `type`, `pattern`, `uniqueItems`, `minItems > 0`) return `PRT_ERR_SCHEMA_INVALID (-8)`.
 
 ## Where to Look
+- [AI_QUICKSTART.md](AI_QUICKSTART.md): 60-second machine-readable integration snippets & hard contracts for coding agents.
 - [README.md](README.md): Overview, benchmarks vs `llama.cpp` (with explicit caveats), quickstarts, research references.
 - [docs/SUPPORT_MATRIX.md](docs/SUPPORT_MATRIX.md): Tier-1 CI-gated vs Tier-2 experimental model × backend policy.
-- [docs/DECISION_LOG.md](docs/DECISION_LOG.md): Bug escapes, root causes, and governance decisions.
+- [docs/DECISION_LOG.md](docs/DECISION_LOG.md): Human director interventions, bug escapes, root causes, and governance decisions.
+- [docs/EXTERNAL_REPRO.md](docs/EXTERNAL_REPRO.md): 3-command third-party reproduction & `v1.0.0` readiness checklist.
+- [docs/EXPERIMENT_REPORT.md](docs/EXPERIMENT_REPORT.md) ([中文](docs/EXPERIMENT_REPORT.zh-CN.md)): Evidence-backed report on building & verifying PocketRT with coding agents, including raw receipts.
 - [docs/MODELS.md](docs/MODELS.md): Verified GGUF model links and mirrors.
 - [docs/BENCHMARK_REPORT.md](docs/BENCHMARK_REPORT.md): Detailed measurements and archived raw-log links.
 - [skills/pocketrt/SKILL.md](skills/pocketrt/SKILL.md): Concise integration & verification instructions for coding agents.

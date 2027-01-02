@@ -33,7 +33,7 @@ To prevent surface-area drift, model × backend support is explicitly tiered in
 2. **4GB Device Survival & Honest Allocation Bounds**:
    - Weights load via page-aligned read-only `mmap(PROT_READ)` (`MAP_SHARED` on Apple platforms so Metal `newBufferWithBytesNoCopy` keeps weight pages clean and outside `phys_footprint`).
    - Activations use a pre-sized `StaticArena`; KV caches use 16KB demand-paged anonymous `mmap`.
-   - Be exact about allocation telemetry: `prt_memory_stats_t.decode_heap_alloc_count` tracks `StaticArena` overflows inside `DecodeNoMallocGuard` (not global `malloc`/`new`). Suite 38 verifies **0 real `operator new` calls** during model forward decode steps via global interposition, while `JumpAheadJsonDecoder::select_next_value_token` still allocates small scratch vectors outside the guard — never claim "strict zero allocations across the whole constrained loop" unless interposition covers it.
+   - Be exact about allocation telemetry: `prt_memory_stats_t.decode_heap_alloc_count` tracks `StaticArena` overflows inside `DecodeNoMallocGuard` (not global `malloc`/`new`). Suite 38D verifies **`0` real `operator new` calls** across both model forward decode steps and `JumpAheadJsonDecoder::select_next_value_token` via global interposition (`fwd=0, fsm_select=0`), while outer string formatting / user-facing SDK copies remain outside the hot loop — never claim "zero allocations in the entire host process" unless interposition covers it.
 
 3. **iOS Foreground GPU Execution Rule**:
    - `MetalBackend` checks foreground permission on iOS, trims temporary vision scratch buffers on background notification, and falls back to Arm64 NEON CPU when backgrounded.
@@ -67,9 +67,10 @@ python3 ./scripts/check_docs_consistency.py
 # 3. C ABI struct layout, exported symbols & Android JNI parity:
 python3 ./scripts/check_abi_layout.py --lib build-host/libpocketrt.dylib
 
-# 4. Real-model HuggingFace GGUF E2E CI gate & multi-model parity/soak check:
+# 4. Real-model HuggingFace GGUF E2E CI gate, internal parity/soak & head-to-head llama.cpp quality parity:
 python3 ./scripts/run_real_model_e2e_ci.py --auto-download
 python3 ./scripts/run_real_model_parity_check.py --lib build-host/libpocketrt.dylib
+python3 ./scripts/eval_llamacpp_quality_parity.py --llama-bin /path/to/llama-completion --mtmd-bin /path/to/llama-mtmd-cli --lib build-host/libpocketrt.dylib
 
 # 5. Apple .xcframework + strict < 800 KB iOS arm64 delta gate & Android AAR:
 ./scripts/build_xcframework.sh && ./scripts/audit_binary_size.sh
