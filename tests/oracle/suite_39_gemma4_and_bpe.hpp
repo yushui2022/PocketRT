@@ -286,7 +286,11 @@ void test_gemma4_unified_metal_and_bpe_oracle() {
     {
         auto b_ref  = create_cpu_ref_backend();
         auto b_neon = create_arm_neon_cpu_backend(1);
+#if defined(__APPLE__)
         auto b_mtl  = create_metal_backend(nullptr);
+#else
+        std::unique_ptr<ComputeBackend> b_mtl;
+#endif
         const uint32_t IN = 256, OUT = 64;
         auto w_f = make_det_floats(size_t(OUT) * IN, 0.25f, 701);
         std::vector<BlockQ5_1> w_q(size_t(OUT) * (IN / QK5_1));

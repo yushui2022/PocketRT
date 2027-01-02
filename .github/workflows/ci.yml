@@ -22,17 +22,20 @@ jobs:
       - name: Enforce <6.0 MB iOS arm64 App Binary Delta Gate
         run: ./scripts/audit_binary_size.sh
 
-      - name: Cache Official HuggingFace GGUF Checkpoints for Dual-Architecture Real-Model E2E Gate
+      - name: Verify C ABI Struct Layout, Symbol Exports & Android JNI Parity
+        run: python3 ./scripts/check_abi_layout.py --lib build-host/libpocketrt.dylib
+
+      - name: Cache Official HuggingFace GGUF Checkpoints for Tri-Architecture Real-Model E2E Gate (incl. VLM)
         uses: actions/cache@v4
         with:
           path: ~/.cache/pocketrt
-          key: pocketrt-real-gguf-dual-arch-v2
+          key: pocketrt-real-gguf-tri-arch-vlm-v1
 
-      - name: Run Dual-Architecture Real-Model Official GGUF E2E Gate (Qwen2 Q4_0 + Llama Q4_K_M)
-        run: python3 ./scripts/run_real_model_e2e_ci.py --auto-download --lib build-host/libpocketrt.dylib
+      - name: Run Tri-Architecture Real-Model Official GGUF E2E Gate (Qwen2 + Llama + Real-Image LFM2.5-VL)
+        run: python3 ./scripts/run_real_model_e2e_ci.py --auto-download --with-vlm --lib build-host/libpocketrt.dylib
 
   linux-cmake-and-oracle:
-    name: Linux C++20 CMake, Live Mesa Lavapipe Vulkan, ASan/UBSan & 38-Suite Oracle
+    name: Linux C++20 CMake, Live Mesa Lavapipe Vulkan, ASan/UBSan, Fuzz & 39-Suite Oracle
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -54,10 +57,10 @@ jobs:
             -o build-host/libfake_qnn_htp.so
           ln -sfn ../build-host build/build-host
 
-      - name: Run Live Mesa Lavapipe Vulkan + QNN Dynamic Plugin 38-Suite Oracle
+      - name: Run Live Mesa Lavapipe Vulkan + QNN Dynamic Plugin 39-Suite Oracle
         run: ctest --test-dir build --output-on-failure -V
 
-      - name: Run AddressSanitizer + UndefinedBehaviorSanitizer Memory-Safety Gate (38 Suites)
+      - name: Run AddressSanitizer + UndefinedBehaviorSanitizer Memory-Safety Gate (39 Suites)
         run: |
           cmake -B build-asan \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
@@ -71,10 +74,20 @@ jobs:
           UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
           ./build-asan/test_oracle_and_runtime
 
-      - name: Verify Shared Library Zero-Network, Pure dlopen Vulkan & Python SDK Probe
+      - name: Run ASan + UBSan Hostile Parser Fuzz Smoke (GGUF / JSON Schema / Tokenizer)
+        run: |
+          c++ -std=c++20 -O1 -g -DPRT_FUZZ_STANDALONE=1 -fsanitize=address,undefined -fno-sanitize-recover=undefined \
+            -I. -Icore/include -Icore/internal tests/fuzz/fuzz_pocketrt_parsers.cpp \
+            core/runtime/gguf_loader.cpp core/runtime/tokenizer.cpp core/structured/json_schema_fsm.cpp \
+            -o build-asan/fuzz_pocketrt_parsers
+          ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+            ./build-asan/fuzz_pocketrt_parsers
+
+      - name: Verify Shared Library Zero-Network, C ABI Layout/Exports, Pure dlopen Vulkan & Python SDK Probe
         run: |
           cmake -B build-shared -DCMAKE_BUILD_TYPE=Release -DPOCKETRT_SLIM=ON -DPOCKETRT_BUILD_SHARED=ON -DPOCKETRT_BUILD_TESTS=OFF
           cmake --build build-shared -j$(nproc)
+          python3 ./scripts/check_abi_layout.py --lib build-shared/libpocketrt.so
           ! nm -D build-shared/libpocketrt.so | grep -E " (socket|connect|getaddrinfo)(@|$)"
           ! ldd build-shared/libpocketrt.so | grep -q "libvulkan"
           python3 -c 'import sys; sys.path.insert(0, "sdk-python"); import pocketrt; assert pocketrt.version("build-shared/libpocketrt.so") == "0.3.1"; assert pocketrt.abi_version("build-shared/libpocketrt.so") == 0x000301; caps = pocketrt.probe_capabilities("build-shared/libpocketrt.so"); assert caps["has_vulkan_compute"] is True, f"Expected live Lavapipe Vulkan in CI, got {caps}"; print("Linux Python SDK + Live Lavapipe Vulkan probe OK:", caps)'
@@ -128,6 +141,21 @@ jobs:
           test "$("$READELF" --dyn-syms build-android-arm64/libpocketrt_jni.stripped.so | grep -c "Java_org_pocketrt_PocketNative_")" -eq 38
           "$READELF" -l build-android-arm64/libpocketrt_jni.stripped.so | grep -q "LOAD"
           ! "$READELF" -l build-android-arm64/libpocketrt_jni.stripped.so | grep "LOAD" | awk '{print $NF}' | grep -qv "0x4000"
+
+      - name: Build & Verify Standalone Zero-Dep Android AAR (classes.jar + Prefab v2 + 16KB Align)
+        run: |
+          export ANDROID_NDK_HOME="${{ steps.setup-ndk.outputs.ndk-path }}"
+          POCKETRT_REQUIRE_AAR_JAVA=0 ./scripts/build_android_aar.sh
+          test -f build-android/PocketRT-arm64-v8a.aar
+          python3 - <<'PY'
+          import zipfile, sys
+          with zipfile.ZipFile("build-android/PocketRT-arm64-v8a.aar") as zf:
+              names = set(zf.namelist())
+              for req in ("AndroidManifest.xml", "classes.jar", "jni/arm64-v8a/libpocketrt_jni.so", "prefab/prefab.json"):
+                  assert req in names, f"AAR missing {req}: {sorted(names)}"
+              assert not any("__MACOSX" in n or ".DS_Store" in n for n in names), "AAR contains junk metadata"
+              print(f"AAR smoke OK: {len(names)} entries verified (Prefab v2 + JNI + classes.jar)")
+          PY
 
   enterprise-ui-and-spm-audit:
     name: Enterprise Light UI & Remote SPM Compatibility Audit

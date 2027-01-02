@@ -41,7 +41,90 @@ DEFAULT_REPO = "Qwen/Qwen2.5-0.5B-Instruct-GGUF"
 DEFAULT_FILE = "qwen2.5-0.5b-instruct-q4_0.gguf"
 SECONDARY_REPO = "bartowski/SmolLM2-135M-Instruct-GGUF"
 SECONDARY_FILE = "SmolLM2-135M-Instruct-Q4_K_M.gguf"
+VLM_REPO = "LiquidAI/LFM2.5-VL-450M-GGUF"
+VLM_FILE = "LFM2.5-VL-450M-Q4_0.gguf"
+VLM_MMPROJ_FILE = "mmproj-LFM2.5-VL-450m-F16.gguf"
 GGUF_MAGIC = b"GGUF"
+
+
+def load_image_rgba(path: Path) -> tuple[bytes, int, int]:
+    try:
+        from PIL import Image, ImageOps
+        im = ImageOps.exif_transpose(Image.open(path)).convert("RGBA")
+        return im.tobytes(), im.width, im.height
+    except ImportError:
+        pass
+    import struct
+    with tempfile.TemporaryDirectory() as td:
+        bmp = Path(td) / "img.bmp"
+        if sys.platform == "darwin" and shutil.which("sips"):
+            subprocess.run(["sips", "-s", "format", "bmp", str(path), "--out", str(bmp)],
+                           check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        elif shutil.which("ffmpeg"):
+            subprocess.run(["ffmpeg", "-y", "-i", str(path), "-pix_fmt", "bgr24", str(bmp)],
+                           check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            raise RuntimeError("Install Pillow or have sips/ffmpeg available to decode JPEG fixture")
+        raw = bmp.read_bytes()
+        data_off, = struct.unpack_from("<I", raw, 10)
+        w, h, _planes, bpp = struct.unpack_from("<iiHH", raw, 18)
+        top_down = h < 0
+        h = abs(h)
+        bpp_bytes = bpp // 8
+        row_stride = ((w * bpp_bytes + 3) // 4) * 4
+        out = bytearray(w * h * 4)
+        for y in range(h):
+            sy = y if top_down else (h - 1 - y)
+            src_row = data_off + sy * row_stride
+            dst_row = y * w * 4
+            for x in range(w):
+                si = src_row + x * bpp_bytes
+                di = dst_row + x * 4
+                b, g, r = raw[si], raw[si + 1], raw[si + 2]
+                out[di], out[di + 1], out[di + 2], out[di + 3] = r, g, b, 255
+        return bytes(out), w, h
+
+
+def run_vlm_receipt_gate(
+    vlm_path: Path,
+    mmproj_path: Path,
+    lib_path: str | None,
+    caps: dict,
+) -> None:
+    img_path = REPO_ROOT / "tests" / "fixtures" / "receipts" / "sroie_000.jpg"
+    rgba, w, h = load_image_rgba(img_path)
+    pimg = pocketrt.PocketImage(data=rgba, width=w, height=h)
+    bk = PocketBackend.METAL if caps.get("has_metal_gpu") else PocketBackend.AUTO
+    bk_name = "METAL" if bk == PocketBackend.METAL else "AUTO"
+    schema = {
+        "type": "object",
+        "properties": {
+            "merchant": {"type": "string", "maxLength": 48},
+            "total": {"type": "number"},
+        },
+        "required": ["merchant", "total"],
+    }
+    with PocketEngine(
+        vlm_path,
+        mmproj_path=mmproj_path,
+        backend=bk,
+        max_context_tokens=2048,
+        lib_path=lib_path,
+    ) as eng:
+        js, vm = eng.extract_json(
+            "Read this receipt image and extract JSON with merchant and total.",
+            schema,
+            image=pimg,
+        )
+        assert isinstance(js, dict) and "merchant" in js and "total" in js, f"Invalid VLM JSON: {js}"
+        assert abs(float(js["total"]) - 9.0) < 0.05, f"Unexpected SROIE total (expected 9.00): {js}"
+        assert vm.visual_tokens > 0 and vm.vision_encode_ms > 0.0, f"VLM mmproj did not run: {vm}"
+        assert eng.memory_stats().decode_heap_alloc_count == 0
+        print(
+            f"\nModel 3: {vlm_path.name} + {mmproj_path.name} ({bk_name})\n"
+            f"  [PASS 10/10] Real-Image VLM JSON | {w}x{h} -> {vm.visual_tokens} vis tok "
+            f"(enc={vm.vision_encode_ms:.1f}ms) | {js} | Allocs=0"
+        )
 
 
 def resolve_or_download_checkpoint(
@@ -237,6 +320,9 @@ def main() -> int:
     ap.add_argument("--secondary-model", default=None, help="Path to SmolLM2-135M-Instruct-Q4_K_M.gguf")
     ap.add_argument("--secondary-only", action="store_true", help="Run only compact Llama Q4_K_M gates (fast Linux/Vulkan CI)")
     ap.add_argument("--skip-secondary", action="store_true", help="Skip secondary Llama Q4_K_M checkpoint")
+    ap.add_argument("--with-vlm", action="store_true", help="Also run real-image LFM2.5-VL-450M + mmproj SROIE receipt JSON gate")
+    ap.add_argument("--vlm-model", default=None, help="Optional path to LFM2.5-VL-450M-Q4_0.gguf")
+    ap.add_argument("--vlm-mmproj", default=None, help="Optional path to mmproj-LFM2.5-VL-450m-F16.gguf")
     ap.add_argument("--require-vulkan", action="store_true", help="Assert live Vulkan backend execution on Model 2")
     ap.add_argument("--auto-download", action="store_true", help="Download official GGUF checkpoints if absent")
     ap.add_argument("--lib", default=None, help="Optional explicit path to libpocketrt.{dylib,so}")
@@ -495,7 +581,17 @@ def main() -> int:
             args.secondary_model, args.auto_download, SECONDARY_REPO, SECONDARY_FILE, 75_000_000
         )
         run_secondary_llama_kquant_gates(smol_path, args.lib, caps, args.require_vulkan)
-        print("\nALL 9 DUAL-ARCHITECTURE (QWEN2 Q4_0 + LLAMA Q4_K_M) REAL-MODEL OFFICIAL GGUF E2E GATES PASSED.")
+        if args.with_vlm:
+            vlm_path = resolve_or_download_checkpoint(
+                args.vlm_model, args.auto_download, VLM_REPO, VLM_FILE, 150_000_000
+            )
+            mmproj_path = resolve_or_download_checkpoint(
+                args.vlm_mmproj, args.auto_download, VLM_REPO, VLM_MMPROJ_FILE, 120_000_000
+            )
+            run_vlm_receipt_gate(vlm_path, mmproj_path, args.lib, caps)
+            print("\nALL 10 TRI-ARCHITECTURE (QWEN2 + LLAMA + REAL-IMAGE LFM2.5-VL) E2E GATES PASSED.")
+        else:
+            print("\nALL 9 DUAL-ARCHITECTURE (QWEN2 Q4_0 + LLAMA Q4_K_M) REAL-MODEL OFFICIAL GGUF E2E GATES PASSED.")
     else:
         print("\nALL 6 REAL-MODEL OFFICIAL GGUF E2E QUALITY & ZERO-ALLOC GATES PASSED.")
     return 0

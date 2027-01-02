@@ -202,13 +202,33 @@ if [[ -z "${ANDROID_SDK_DIR}" ]]; then
     ANDROID_SDK_DIR="$(cd "${NDK_DIR}/../.." 2>/dev/null && pwd || true)"
 fi
 PLATFORM_JAR="$(ls -d "${ANDROID_SDK_DIR}/platforms"/android-*/android.jar 2>/dev/null | sort -V | tail -n 1 || true)"
+mkdir -p "${AAR_CLASSES}/META-INF"
+cat > "${AAR_CLASSES}/META-INF/pocketrt-sdk.properties" <<'EOF'
+artifact=pocketrt-lite-zero-dep
+abi=0x000301
+version=0.3.1
+java_classes=org.pocketrt.PocketNative,org.pocketrt.PocketLiteEngine
+kotlin_module=sdk-android/
+EOF
 if [[ -n "${PLATFORM_JAR}" && -f "${PLATFORM_JAR}" ]] && command -v javac >/dev/null 2>&1; then
     javac -source 11 -target 11 -cp "${PLATFORM_JAR}" -d "${AAR_CLASSES}" \
         "${ROOT_DIR}/apps/android-showcase/src/org/pocketrt/PocketNative.java" \
         "${ROOT_DIR}/apps/android-showcase/src/org/pocketrt/PocketLiteEngine.java"
     (cd "${AAR_CLASSES}" && jar cf "${AAR_STAGE}/classes.jar" .)
+    JAR_LIST="$(jar tf "${AAR_STAGE}/classes.jar")"
+    for cls in "org/pocketrt/PocketNative.class" "org/pocketrt/PocketLiteEngine.class"; do
+        if ! grep -q "^${cls}$" <<< "${JAR_LIST}"; then
+            echo "ERROR: classes.jar missing required class ${cls}" >&2
+            exit 1
+        fi
+    done
+    echo "Verified AAR classes.jar contains PocketNative + PocketLiteEngine (zero-dep Java API)."
+elif [[ "${POCKETRT_REQUIRE_AAR_JAVA:-0}" == "1" ]]; then
+    echo "ERROR: POCKETRT_REQUIRE_AAR_JAVA=1 but android.jar or javac not found (SDK=${ANDROID_SDK_DIR})" >&2
+    exit 1
 else
-    (cd "${AAR_STAGE}" && jar cf classes.jar -C "${AAR_STAGE}" R.txt)
+    echo "WARNING: android.jar/javac missing; packaging native-only Prefab AAR without compiled Java wrappers." >&2
+    (cd "${AAR_CLASSES}" && jar cf "${AAR_STAGE}/classes.jar" META-INF)
 fi
 find "${AAR_STAGE}" -name ".DS_Store" -delete
 (cd "${AAR_STAGE}" && COPYFILE_DISABLE=1 zip -qr -X "${OUT_ROOT}/PocketRT-arm64-v8a.aar" AndroidManifest.xml R.txt classes.jar jni prefab -x "*.DS_Store" -x "*__MACOSX*")
