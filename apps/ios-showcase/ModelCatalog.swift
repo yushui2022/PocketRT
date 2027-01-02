@@ -912,6 +912,7 @@ final class EngineManager: ObservableObject {
 
         final class StreamBox: @unchecked Sendable {
             weak var mgr: EngineManager?
+            var sessPtr: OpaquePointer?
             let streamToUI: Bool
             let onToken: (@Sendable (String) -> Void)?
             var acc = ""
@@ -942,6 +943,7 @@ final class EngineManager: ObservableObject {
                     cont.resume(returning: ("", RunTelemetry(), PRT_ERR_INTERNAL))
                     return
                 }
+                box.sessPtr = sess
                 let hasImageInput = (pbBox.buf != nil) || !metaList.isEmpty
                 let expectedImages = (pbBox.buf != nil) ? 1 : metaList.count
                 let effectivePrompt: String
@@ -1023,8 +1025,10 @@ final class EngineManager: ObservableObject {
                         if b.streamToUI {
                             b.acc += piece
                             let snapshot = b.acc
+                            let liveCtx = b.sessPtr.map { prt_session_current_context_tokens($0) }
                             Task { @MainActor in
                                 b.mgr?.streamedText = snapshot
+                                if let c = liveCtx { b.mgr?.currentContextTokens = c }
                             }
                         }
                     }
