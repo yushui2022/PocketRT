@@ -6,6 +6,10 @@ on:
   pull_request:
     branches: [main]
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   apple-oracle-swift-and-ios-size-gate:
     name: Apple Silicon (Oracle + Swift SDK + iOS arm64 <800KB Gate)
@@ -35,10 +39,8 @@ jobs:
       - name: Enforce <800 KB iOS arm64 App Binary Delta Gate
         run: ./scripts/audit_binary_size.sh
 
-      - name: Verify C ABI Struct Layout, Symbol Exports, JNI Parity & Docs Consistency
-        run: |
-          python3 ./scripts/check_abi_layout.py --lib build-host/libpocketrt.dylib
-          python3 ./scripts/check_docs_consistency.py
+      - name: Verify C ABI Struct Layout, Symbol Exports & JNI Parity
+        run: python3 ./scripts/check_abi_layout.py --lib build-host/libpocketrt.dylib
 
       - name: Cache Official HuggingFace GGUF Checkpoints for Tri-Architecture Real-Model E2E Gate (incl. VLM)
         uses: actions/cache@v4
@@ -55,14 +57,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Vulkan Headers & Mesa Lavapipe Software Vulkan 1.3 ICD
+      - name: Install Vulkan Headers, Mesa Lavapipe Software Vulkan 1.3 ICD & ccache
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libvulkan-dev mesa-vulkan-drivers
+          sudo apt-get install -y --no-install-recommends libvulkan-dev mesa-vulkan-drivers ccache
+
+      - name: Restore Linux Build ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-linux-vk-${{ hashFiles('CMakeLists.txt', 'backends/vulkan/*', 'core/shaders/vulkan/*') }}
+          restore-keys: ccache-linux-vk-
 
       - name: Configure & Build via CMake (POCKETRT_SLIM=ON + QNN Plugin + Fake HTP Provider)
         run: |
-          cmake -B build -DCMAKE_BUILD_TYPE=Release -DPOCKETRT_SLIM=ON -DPOCKETRT_BUILD_TESTS=ON -DPOCKETRT_BUILD_QNN_PLUGIN=ON
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DPOCKETRT_SLIM=ON -DPOCKETRT_BUILD_TESTS=ON -DPOCKETRT_BUILD_QNN_PLUGIN=ON \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build build -j$(nproc)
           mkdir -p build-host
           cp build/libpocketrt_qnn.so build-host/libpocketrt_qnn.so
@@ -75,32 +85,10 @@ jobs:
       - name: Run Live Mesa Lavapipe Vulkan + QNN Dynamic Plugin 40-Suite Oracle
         run: ctest --test-dir build --output-on-failure -V
 
-      - name: Run AddressSanitizer + UndefinedBehaviorSanitizer Memory-Safety Gate (40 Suites)
-        run: |
-          cmake -B build-asan \
-            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-            -DPOCKETRT_SLIM=OFF \
-            -DPOCKETRT_BUILD_TESTS=ON \
-            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined" \
-            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
-          cmake --build build-asan --target test_oracle_and_runtime -j$(nproc)
-          VK_ICD_FILENAMES=/nonexistent \
-          ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 \
-          UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
-          ./build-asan/test_oracle_and_runtime
-
-      - name: Run ASan + UBSan Hostile Parser Fuzz Smoke (GGUF / JSON Schema / Tokenizer)
-        run: |
-          c++ -std=c++20 -O1 -g -DPRT_FUZZ_STANDALONE=1 -fsanitize=address,undefined -fno-sanitize-recover=undefined \
-            -I. -Icore/include -Icore/internal tests/fuzz/fuzz_pocketrt_parsers.cpp \
-            core/runtime/gguf_loader.cpp core/runtime/tokenizer.cpp core/structured/json_schema_fsm.cpp \
-            -o build-asan/fuzz_pocketrt_parsers
-          ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
-            ./build-asan/fuzz_pocketrt_parsers
-
       - name: Verify Shared Library Zero-Network, C ABI Layout/Exports, Pure dlopen Vulkan & Python SDK Probe
         run: |
-          cmake -B build-shared -DCMAKE_BUILD_TYPE=Release -DPOCKETRT_SLIM=ON -DPOCKETRT_BUILD_SHARED=ON -DPOCKETRT_BUILD_TESTS=OFF
+          cmake -B build-shared -DCMAKE_BUILD_TYPE=Release -DPOCKETRT_SLIM=ON -DPOCKETRT_BUILD_SHARED=ON -DPOCKETRT_BUILD_TESTS=OFF \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build build-shared -j$(nproc)
           python3 ./scripts/check_abi_layout.py --lib build-shared/libpocketrt.so
           ! nm -D build-shared/libpocketrt.so | grep -E " (socket|connect|getaddrinfo)(@|$)"
@@ -117,6 +105,48 @@ jobs:
         env:
           PYTHONFAULTHANDLER: "1"
         run: python3 -u ./scripts/run_real_model_e2e_ci.py --auto-download --secondary-only --require-vulkan --lib build-shared/libpocketrt.so
+
+  linux-asan-and-fuzz:
+    name: Linux ASan + UBSan (40 Suites + Hostile Parser Fuzz)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install ccache
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ccache
+
+      - name: Restore Linux ASan ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-linux-asan-${{ hashFiles('CMakeLists.txt') }}
+          restore-keys: ccache-linux-asan-
+
+      - name: Run AddressSanitizer + UndefinedBehaviorSanitizer Memory-Safety Gate (40 Suites)
+        run: |
+          cmake -B build-asan \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DPOCKETRT_SLIM=OFF \
+            -DPOCKETRT_BUILD_TESTS=ON \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+          cmake --build build-asan --target test_oracle_and_runtime -j$(nproc)
+          VK_ICD_FILENAMES=/nonexistent \
+          ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 \
+          UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+          ./build-asan/test_oracle_and_runtime
+
+      - name: Run ASan + UBSan Hostile Parser Fuzz Smoke (GGUF / JSON Schema / Tokenizer)
+        run: |
+          c++ -std=c++20 -O1 -g -DPRT_FUZZ_STANDALONE=1 -fsanitize=address,undefined -fno-sanitize-recover=undefined \
+            -I. -Icore/include -Icore/internal tests/fuzz/fuzz_pocketrt_parsers.cpp \
+            core/runtime/gguf_loader.cpp core/runtime/tokenizer.cpp core/structured/json_schema_fsm.cpp \
+            -o build-asan/fuzz_pocketrt_parsers
+          ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+            ./build-asan/fuzz_pocketrt_parsers
 
   android-ndk-arm64-size-gate:
     name: Android NDK arm64-v8a (Vulkan + dotprod + 16KB Align + <6MB Gate)
@@ -180,8 +210,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Verify Zero unsafeFlags in Package.swift & Enterprise Light UI Rules
+      - name: Verify Docs Consistency, Zero unsafeFlags in Package.swift & Enterprise Light UI Rules
         run: |
+          python3 ./scripts/check_docs_consistency.py
           python3 - <<'PY'
           import pathlib, re, sys
           root = pathlib.Path(".")

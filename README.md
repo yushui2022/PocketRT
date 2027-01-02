@@ -106,9 +106,9 @@ For full shader lists, backend internals, and Tier-1 vs Tier-2 maturity, see [do
   - **Android / Linux**: Independent MIT Arm64 NEON (`SDOT` / `8×8 BFMMLA`) kernels, **58 `spirv-val`-verified Vulkan 1.0/1.1+ SPIR-V shaders** (live Mesa Lavapipe CI across all `40/40` differential suites; all 15 quant types, sparse MoE, Qwen4 HC/PLE/QSA, ViT, `LastKV`), and an optional 16KB-aligned `dlopen` Qualcomm QNN Hexagon HTP plugin (`libpocketrt_qnn.so`, requires device QNN/FastRPC libs at runtime).
 - **Real-Image Receipt OCR & Fail-Closed JSON Subset**:
   - Jump-Ahead compressed FSM skips deterministic syntax literals and evaluates only legal candidate rows (`matvec_rows`); unsupported JSON Schema keywords fail closed with `PRT_ERR_SCHEMA_INVALID (-8)`.
-  - Verified on **11 real scanned receipts** (10 ICDAR-2019 SROIE + 1 smartphone photo, archived raw logs):
-    - **`LFM2.5-VL-450M Q4_0`**: `ValidJSON=11/11`, `ExactTotal=7/11`, `MerchantHit=8/11`, `WarmAvg=76 ms` ([log](docs/benchmarks/raw/apple_m5_max/sroie_receipts_lfm25_vl_450m_v031.log))
-    - **`Qwen3-VL-2B Q4_K_M`**: `ValidJSON=11/11`, `ExactTotal=10/11`, `MerchantHit=7/11`, `WarmAvg=538 ms` ([log](docs/benchmarks/raw/apple_m5_max/sroie_receipts_qwen3_vl_2b_v031.log))
+  - Verified on **11 real scanned receipts** (10 ICDAR-2019 SROIE + 1 smartphone photo, archived raw logs; total tolerance `±0.05` for cash rounding, e.g. `60.31` vs `60.30`):
+    - **`LFM2.5-VL-450M Q4_0`**: `ValidJSON=11/11`, `Total(±0.05)=7/11`, `MerchantHit=8/11`, `WarmAvg=76 ms` ([log](docs/benchmarks/raw/apple_m5_max/sroie_receipts_lfm25_vl_450m_v031.log))
+    - **`Qwen3-VL-2B Q4_K_M`**: `ValidJSON=11/11`, `Total(±0.05)=10/11`, `MerchantHit=7/11`, `WarmAvg=538 ms` ([log](docs/benchmarks/raw/apple_m5_max/sroie_receipts_qwen3_vl_2b_v031.log))
 - **Additional Runtime Features**: Flash-streamed 35B-A3B MoE (`Counting-Sort` Grouped GEMM, `L -> L+1` LES lookahead, `les.moe.layout` v1 `LCO-*`), zero-alloc modern samplers (`repeat_penalty`/`min_p`/`top_p`/`top_k`), auto-detected chat templates (7 families), multi-image VLM comparison, L2-normalized embeddings (`prt_session_embed_text`), and optional standalone loopback server (`tools/pocketrt-serve.cpp`).
 
 ---

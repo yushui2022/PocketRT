@@ -177,7 +177,7 @@ def main():
         print(f"  [{it['file']:21s}] valid={str(v_ok):5s} total={'OK' if t_ok else 'XX'} (gt={it['total']:6.2f}) merch={'OK' if m_ok else 'XX'} | {wall_ms:4.0f}ms vtok={met.visual_tokens} jump={met.jump_ahead_tokens_fast} | {txt}")
 
     warm_avg = sum(walls[1:]) / max(1, len(walls) - 1)
-    print(f"SUMMARY: ValidJSON={valid_n}/{len(gt_items)} | ExactTotal={total_ok_n}/{len(gt_items)} | MerchantHit={merch_hit_n}/{len(gt_items)} | WarmAvg={warm_avg:.0f}ms")
+    print(f"SUMMARY: ValidJSON={valid_n}/{len(gt_items)} | Total(±0.05)={total_ok_n}/{len(gt_items)} | MerchantHit={merch_hit_n}/{len(gt_items)} | WarmAvg={warm_avg:.0f}ms")
 
     lib.prt_session_destroy(sess)
     lib.prt_engine_destroy(eng)

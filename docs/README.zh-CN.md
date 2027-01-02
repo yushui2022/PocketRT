@@ -107,9 +107,9 @@
   - **Android / Linux**：自研独立 MIT Arm64 NEON（`SDOT` / `8×8 BFMMLA`）内核、**58 枚 `spirv-val` 校验 Vulkan 1.0/1.1+ SPIR-V 着色器**（GitHub Actions Linux Mesa Lavapipe 实时跑全 `40/40` 套件；覆盖全部 15 种量化、稀疏 MoE、Qwen4 HC/PLE/QSA、ViT、`LastKV`），以及可选 16KB 对齐 `dlopen` 高通 QNN Hexagon HTP 插件（`libpocketrt_qnn.so`，运行期依赖手机侧高通 QNN/FastRPC 系统库）。
 - **真实小票 OCR 实测与 Fail-Closed Schema 子集**：
   - Jump-Ahead 压缩状态机跳过确定性语法字面量并仅算合法词表行（`matvec_rows`）；未支持的 JSON Schema 关键字直接 fail-closed 返回 `PRT_ERR_SCHEMA_INVALID (-8)`。
-  - 在仓库自带的 **11 张真实小票**（10 张 ICDAR-2019 SROIE + 1 张实拍图，原始日志已归档）上实测：
-    - **`LFM2.5-VL-450M Q4_0`**：`ValidJSON=11/11`、`ExactTotal=7/11`、`MerchantHit=8/11`、`WarmAvg=76 ms`（[原始日志](benchmarks/raw/apple_m5_max/sroie_receipts_lfm25_vl_450m_v031.log)）
-    - **`Qwen3-VL-2B Q4_K_M`**：`ValidJSON=11/11`、`ExactTotal=10/11`、`MerchantHit=7/11`、`WarmAvg=538 ms`（[原始日志](benchmarks/raw/apple_m5_max/sroie_receipts_qwen3_vl_2b_v031.log)）
+  - 在仓库自带的 **11 张真实小票**（10 张 ICDAR-2019 SROIE + 1 张实拍图，原始日志已归档；金额容差 `±0.05` 以兼容分位舍入如 `60.31` vs `60.30`）上实测：
+    - **`LFM2.5-VL-450M Q4_0`**：`ValidJSON=11/11`、`Total(±0.05)=7/11`、`MerchantHit=8/11`、`WarmAvg=76 ms`（[原始日志](benchmarks/raw/apple_m5_max/sroie_receipts_lfm25_vl_450m_v031.log)）
+    - **`Qwen3-VL-2B Q4_K_M`**：`ValidJSON=11/11`、`Total(±0.05)=10/11`、`MerchantHit=7/11`、`WarmAvg=538 ms`（[原始日志](benchmarks/raw/apple_m5_max/sroie_receipts_qwen3_vl_2b_v031.log)）
 - **其他内置能力**：闪存流式 35B-A3B MoE（计数排序 Grouped GEMM、`L -> L+1` LES 前瞻、`les.moe.layout` v1 `LCO-*`）、零堆分配现代采样器、7 大家族自动对话模板、多图 VLM 对比、L2 归一化 Embedding 及可选本地 `pocketrt-serve`。
 
 ---
