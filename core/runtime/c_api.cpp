@@ -33,7 +33,7 @@ prt_chat_template_t EngineImpl::detected_chat_template() const noexcept {
             ct.find("<|end_header_id|>") != std::string::npos) {
             return PRT_CHAT_TEMPLATE_LLAMA3;
         }
-        if (ct.find("<start_of_turn>") != std::string::npos) {
+        if (ct.find("<start_of_turn>") != std::string::npos || ct.find("<|turn>") != std::string::npos) {
             return PRT_CHAT_TEMPLATE_GEMMA;
         }
         if (ct.find("<|end|>") != std::string::npos &&
@@ -55,9 +55,9 @@ prt_chat_template_t EngineImpl::detected_chat_template() const noexcept {
     }
 
     const std::string& arch = hp_.arch_name;
-    if (arch == "gemma" || arch == "gemma2" || arch == "gemma3") return PRT_CHAT_TEMPLATE_GEMMA;
+    if (arch == "gemma" || arch == "gemma2" || arch == "gemma3" || arch == "gemma4") return PRT_CHAT_TEMPLATE_GEMMA;
     if (arch == "phi2" || arch == "phi3") return PRT_CHAT_TEMPLATE_PHI3;
-    if (arch == "mistral" || arch == "ministral") return PRT_CHAT_TEMPLATE_MISTRAL;
+    if (arch == "mistral" || arch == "ministral" || arch == "mistral3") return PRT_CHAT_TEMPLATE_MISTRAL;
     if (arch == "deepseek" || arch == "deepseek2") return PRT_CHAT_TEMPLATE_DEEPSEEK_R1;
     if (arch == "smolvlm" || hp_.family == PRT_FAMILY_SMOLVLM2) return PRT_CHAT_TEMPLATE_SMOLVLM;
     if (arch == "llama") {
@@ -146,6 +146,10 @@ prt_status_t format_chat_messages_str(
         }
 
         case PRT_CHAT_TEMPLATE_GEMMA: {
+            const bool is_g4 = opt_eng && (opt_eng->hparams().arch_name == "gemma4" ||
+                opt_eng->tokenizer().raw_chat_template().find("<|turn>") != std::string::npos);
+            const char* t_open  = is_g4 ? "<|turn>" : "<start_of_turn>";
+            const char* t_close = is_g4 ? "<turn|>\n" : "<end_of_turn>\n";
             std::string sys_prefix;
             for (size_t i = 0; i < num_messages; ++i) {
                 const char* role = safe_role(messages[i].role);
@@ -155,31 +159,33 @@ prt_status_t format_chat_messages_str(
                     sys_prefix += content;
                     continue;
                 }
+                if (is_g4 && !sys_prefix.empty()) {
+                    out += t_open; out += "system\n";
+                    if (enable_thinking) out += "<|think|>\n";
+                    out += sys_prefix; out += t_close;
+                    sys_prefix.clear();
+                }
                 const char* g_role = (std::strcmp(role, "assistant") == 0 || std::strcmp(role, "model") == 0)
                     ? "model" : "user";
-                out += "<start_of_turn>";
-                out += g_role;
-                out += '\n';
+                out += t_open; out += g_role; out += '\n';
                 if (!sys_prefix.empty() && std::strcmp(g_role, "user") == 0) {
                     out += sys_prefix;
-                    if (content[0] != '\0') {
-                        out += "\n\n";
-                        out += content;
-                    }
+                    if (content[0] != '\0') { out += "\n\n"; out += content; }
                     sys_prefix.clear();
                 } else {
                     out += content;
                 }
-                out += "<end_of_turn>\n";
+                out += t_close;
             }
             if (!sys_prefix.empty()) {
-                out += "<start_of_turn>user\n";
-                out += sys_prefix;
-                out += "<end_of_turn>\n";
+                out += t_open; out += is_g4 ? "system\n" : "user\n";
+                if (is_g4 && enable_thinking) out += "<|think|>\n";
+                out += sys_prefix; out += t_close;
             }
-            if (add_gen_prompt) {
-                out += "<start_of_turn>model\n";
+            if (is_g4 && enable_thinking && (num_messages == 0 || std::strcmp(safe_role(messages[0].role), "system") != 0)) {
+                out += t_open; out += "system\n<|think|>\n"; out += t_close;
             }
+            if (add_gen_prompt) { out += t_open; out += "model\n"; }
             break;
         }
 
@@ -198,6 +204,7 @@ prt_status_t format_chat_messages_str(
         }
 
         case PRT_CHAT_TEMPLATE_MISTRAL: {
+            const bool has_sys_tag = opt_eng && opt_eng->tokenizer().has_special_token("[SYSTEM_PROMPT]");
             std::string sys_prefix;
             for (size_t i = 0; i < num_messages; ++i) {
                 const char* role = safe_role(messages[i].role);
@@ -207,29 +214,30 @@ prt_status_t format_chat_messages_str(
                     sys_prefix += content;
                     continue;
                 }
+                if (has_sys_tag && !sys_prefix.empty()) {
+                    out += "[SYSTEM_PROMPT]"; out += sys_prefix; out += "[/SYSTEM_PROMPT]";
+                    sys_prefix.clear();
+                }
                 if (std::strcmp(role, "assistant") == 0) {
-                    out += ' ';
+                    if (!has_sys_tag) out += ' ';
                     out += content;
                     out += "</s>";
                 } else {
-                    out += "[INST] ";
+                    out += has_sys_tag ? "[INST]" : "[INST] ";
                     if (!sys_prefix.empty()) {
                         out += sys_prefix;
-                        if (content[0] != '\0') {
-                            out += "\n\n";
-                            out += content;
-                        }
+                        if (content[0] != '\0') { out += "\n\n"; out += content; }
                         sys_prefix.clear();
                     } else {
                         out += content;
                     }
-                    out += " [/INST]";
+                    out += has_sys_tag ? "[/INST]" : " [/INST]";
                 }
             }
             if (!sys_prefix.empty()) {
-                out += "[INST] ";
+                out += has_sys_tag ? "[SYSTEM_PROMPT]" : "[INST] ";
                 out += sys_prefix;
-                out += " [/INST]";
+                out += has_sys_tag ? "[/SYSTEM_PROMPT]" : " [/INST]";
             }
             break;
         }

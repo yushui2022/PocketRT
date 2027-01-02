@@ -216,7 +216,8 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
     {
         const uint32_t kv_layers = hp_.has_lastkv
             ? (1u + (hp_.has_mtp ? 1u : 0u))
-            : ((hp_.hybrid_qwen35 || hp_.hybrid_lfm2) ? std::max(1u, hp_.n_attn_layers) : hp_.n_layers);
+            : (hp_.gemma4_kv_owned_layers > 0u ? hp_.gemma4_kv_owned_layers
+            : ((hp_.hybrid_qwen35 || hp_.hybrid_lfm2) ? std::max(1u, hp_.n_attn_layers) : hp_.n_layers));
         const size_t q8_bytes_per_tok = static_cast<size_t>(kv_layers) * hp_.n_kv_heads *
             (hp_.head_dim / QK8_0) * sizeof(BlockQ8_0) * 2ULL;
         const size_t q4_bytes_per_tok = static_cast<size_t>(kv_layers) * hp_.n_kv_heads *
@@ -336,12 +337,12 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
     const bool has_out_norm = hp_.is_qwen4
         ? (hc_head_norm_ && hc_head_down_ && hc_head_up_)
         : (output_norm_ != nullptr);
-    const bool enable_metal_graph = (backend_->type() == PRT_BACKEND_METAL &&
+    const bool enable_metal_graph = (!hp_.is_gemma4 && backend_->type() == PRT_BACKEND_METAL &&
                                      has_out_norm && output_weight_ && !llm_layers_.empty());
     const bool prefer_vk_graph = (cfg.backend == PRT_BACKEND_VULKAN) ||
                                  backend_->supports_zero_copy_weights() ||
                                  !hw_caps.has_arm_dotprod;
-    const bool enable_vulkan_graph = (!hp_.is_moe && !hp_.is_qwen4 &&
+    const bool enable_vulkan_graph = (!hp_.is_gemma4 && !hp_.is_moe && !hp_.is_qwen4 &&
                                       cfg.sliding_window_sink_tokens == 0 &&
                                       backend_->type() == PRT_BACKEND_VULKAN &&
                                       prefer_vk_graph &&
@@ -586,6 +587,10 @@ size_t EngineImpl::recommended_session_arena_bytes(uint32_t max_batch_tokens) co
     } else if (hp_.hybrid_lfm2) {
         per_tok_floats += h * 4 + 64;
     }
+    if (hp_.is_gemma4 && hp_.gemma4_ple_dim > 0) {
+        per_tok_floats += static_cast<size_t>(hp_.n_layers) * hp_.gemma4_ple_dim * 2ULL +
+                          static_cast<size_t>(hp_.gemma4_ple_dim) * 2ULL + q_dim * 4ULL + 128ULL;
+    }
     if (hp_.is_moe) {
         per_tok_floats += static_cast<size_t>(hp_.n_experts) + static_cast<size_t>(hp_.ffn_dim) * 4 + h * 3 + 128;
     }
@@ -684,10 +689,12 @@ prt_status_t EngineImpl::forward_llm_embeddings(
     // earlier consumer layers (`l < donor_layer`) only ever query Donor positions `k <= q - C < chunk_start`,
     // which `donor_layer` already computed and committed in the preceding chunk!
     const uint32_t metal_chunk_cap = (mem_policy_.tier == PRT_MEM_TIER_4GB_STRICT) ? 128u : 256u;
-    const uint32_t eff_lastkv_c = (backend_->type() == PRT_BACKEND_METAL)
-        ? std::min<uint32_t>(hp_.lastkv_chunk_size, metal_chunk_cap)
-        : hp_.lastkv_chunk_size;
-    if (hp_.has_lastkv && eff_lastkv_c > 0 && batch_m > eff_lastkv_c) {
+    const uint32_t eff_lastkv_c = hp_.has_lastkv
+        ? ((backend_->type() == PRT_BACKEND_METAL)
+            ? std::min<uint32_t>(hp_.lastkv_chunk_size, metal_chunk_cap)
+            : hp_.lastkv_chunk_size)
+        : (hp_.gemma4_ple_dim > 0u ? 128u : 0u);
+    if (eff_lastkv_c > 0 && batch_m > eff_lastkv_c) {
         const uint32_t C = eff_lastkv_c;
         const uint32_t hc_dim = hp_.is_qwen4 ? (hp_.hc_mult * hp_.hidden_dim) : 0u;
         for (uint32_t off = 0; off < batch_m; off += C) {
@@ -865,7 +872,7 @@ prt_status_t EngineImpl::forward_llm_embeddings(
     const bool use_sparse_head = (out_last_logits && active_logit_rows && num_active_logit_rows > 0 &&
                                   num_active_logit_rows * 8u < hp_.vocab_size &&
                                   tokenizer_.vocab_size() <= hp_.vocab_size);
-    const bool graph_eligible = (!hp_.has_lastkv && !pos_4d && !deepstack && !compute_all_logits && !out_normed_hidden);
+    const bool graph_eligible = (!hp_.is_gemma4 && !hp_.has_lastkv && !pos_4d && !deepstack && !compute_all_logits && !out_normed_hidden);
     if (graph_eligible) {
         bool graph_ok = false;
         if (use_sparse_head) {
@@ -922,48 +929,139 @@ prt_status_t EngineImpl::forward_llm_embeddings(
         }
     };
 
+    // Gemma-4 Per-Layer Embeddings (PLE): precompute [batch_m, n_layers, ple_d] once before layer 0.
+    // Math mirrors ggml-org/llama.cpp src/models/gemma4.cpp (MIT).
+    const uint32_t g4_ple_d = (hp_.is_gemma4 && hp_.gemma4_ple_dim > 0 && per_layer_tok_embd_ &&
+                               gemma4_ple_model_proj_ && gemma4_ple_proj_norm_) ? hp_.gemma4_ple_dim : 0u;
+    float* g4_ple_in = nullptr;
+    float* g4_ple_g  = nullptr;
+    float* g4_q_pad  = nullptr;
+    float* g4_k_pad  = nullptr;
+    float* g4_v_pad  = nullptr;
+    float* g4_o_pad  = nullptr;
+    if (hp_.is_gemma4) {
+        g4_q_pad = arena.alloc_array<float>(static_cast<size_t>(batch_m) * q_dim);
+        g4_k_pad = arena.alloc_array<float>(static_cast<size_t>(batch_m) * kv_dim);
+        g4_v_pad = arena.alloc_array<float>(static_cast<size_t>(batch_m) * kv_dim);
+        g4_o_pad = arena.alloc_array<float>(static_cast<size_t>(batch_m) * q_dim);
+        if (!g4_q_pad || !g4_k_pad || !g4_v_pad || !g4_o_pad) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+    }
+    if (g4_ple_d > 0u) {
+        const uint32_t ple_all = hp_.n_layers * g4_ple_d;
+        g4_ple_in = arena.alloc_array<float>(static_cast<size_t>(batch_m) * ple_all);
+        float* g4_ple_proj = arena.alloc_array<float>(static_cast<size_t>(batch_m) * ple_all);
+        g4_ple_g = arena.alloc_array<float>(static_cast<size_t>(batch_m) * g4_ple_d);
+        if (!g4_ple_in || !g4_ple_proj || !g4_ple_g) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+        linear_op(gemma4_ple_model_proj_, x, g4_ple_proj, ple_all, h);
+        const float tok_sc = std::sqrt(static_cast<float>(g4_ple_d)) * 0.7071067811865475244f;
+        const float prj_sc = 0.7071067811865475244f;
+        const float prj_eps = hp_.rms_eps * static_cast<float>(h);
+        const float* pnw = static_cast<const float*>(gemma4_ple_proj_norm_->data);
+        for (uint32_t m = 0; m < batch_m; ++m) {
+            const uint32_t tid = (batch_token_ids && batch_token_ids[m] < hp_.vocab_size) ? batch_token_ids[m] : 0u;
+            float* dst_tok = g4_ple_in + static_cast<size_t>(m) * ple_all;
+            read_tensor_row_to_f32(*per_layer_tok_embd_, tid, ple_all, dst_tok);
+            const float* prj_tok = g4_ple_proj + static_cast<size_t>(m) * ple_all;
+            for (uint32_t ll = 0; ll < hp_.n_layers; ++ll) {
+                float* dt = dst_tok + static_cast<size_t>(ll) * g4_ple_d;
+                const float* pt = prj_tok + static_cast<size_t>(ll) * g4_ple_d;
+                float ss = 0.0f;
+                for (uint32_t d = 0; d < g4_ple_d; ++d) ss += pt[d] * pt[d];
+                const float inv_rms = 1.0f / std::sqrt(ss / static_cast<float>(g4_ple_d) + prj_eps);
+                for (uint32_t d = 0; d < g4_ple_d; ++d) {
+                    dt[d] = dt[d] * tok_sc + pt[d] * inv_rms * pnw[d] * prj_sc;
+                }
+            }
+        }
+    }
+
     for (uint32_t l = 0; l < hp_.n_layers; ++l) {
         const auto& lw = llm_layers_[l];
+        const uint32_t l_hd     = lw.head_dim ? lw.head_dim : hp_.head_dim;
+        const uint32_t l_q_dim  = hp_.n_heads * l_hd;
+        const uint32_t l_kv_dim = hp_.n_kv_heads * l_hd;
+        const uint32_t l_ffn    = lw.ffn_dim ? lw.ffn_dim : ffn;
+        const uint32_t l_rdims  = lw.rope_dims ? lw.rope_dims : hp_.rope_dims;
+        const bool share_kv     = (lw.kv_source_slot >= 0);
 
         backend_->rmsnorm(x, static_cast<const float*>(lw.attn_norm->data), x_norm, batch_m, h, hp_.rms_eps);
-        linear_op(lw.wq, x_norm, q_buf, q_dim, h);
-        linear_pair_op(lw.wk, lw.wv, x_norm, k_buf, v_buf, kv_dim, kv_dim, h);
+        linear_op(lw.wq, x_norm, q_buf, l_q_dim, h);
+        if (!share_kv) {
+            linear_pair_op(lw.wk, lw.wv, x_norm, k_buf, v_buf, l_kv_dim, l_kv_dim, h);
+        }
 
         // Optional Qwen2/Qwen2.5 QKV biases
         if (lw.bq && lw.bq->type == TensorType::F32) {
             const auto* b = static_cast<const float*>(lw.bq->data);
-            for (uint32_t m = 0; m < batch_m; ++m) vec_add_scaled_inplace(q_buf + size_t(m) * q_dim, b, 1.0f, q_dim);
+            for (uint32_t m = 0; m < batch_m; ++m) vec_add_scaled_inplace(q_buf + size_t(m) * l_q_dim, b, 1.0f, l_q_dim);
         }
-        if (lw.bk && lw.bk->type == TensorType::F32) {
+        if (!share_kv && lw.bk && lw.bk->type == TensorType::F32) {
             const auto* b = static_cast<const float*>(lw.bk->data);
-            for (uint32_t m = 0; m < batch_m; ++m) vec_add_scaled_inplace(k_buf + size_t(m) * kv_dim, b, 1.0f, kv_dim);
+            for (uint32_t m = 0; m < batch_m; ++m) vec_add_scaled_inplace(k_buf + size_t(m) * l_kv_dim, b, 1.0f, l_kv_dim);
         }
-        if (lw.bv && lw.bv->type == TensorType::F32) {
+        if (!share_kv && lw.bv && lw.bv->type == TensorType::F32) {
             const auto* b = static_cast<const float*>(lw.bv->data);
-            for (uint32_t m = 0; m < batch_m; ++m) vec_add_scaled_inplace(v_buf + size_t(m) * kv_dim, b, 1.0f, kv_dim);
+            for (uint32_t m = 0; m < batch_m; ++m) vec_add_scaled_inplace(v_buf + size_t(m) * l_kv_dim, b, 1.0f, l_kv_dim);
         }
 
-        // Optional Qwen3 per-head QK RMSNorm (applied per head before RoPE)
+        // Optional Qwen3 / Gemma-3/4 per-head QK RMSNorm (and scale-free V RMSNorm on Gemma-4)
         if (lw.q_norm && lw.q_norm->type == TensorType::F32) {
-            backend_->rmsnorm(q_buf, static_cast<const float*>(lw.q_norm->data), q_buf, batch_m * hp_.n_heads, hp_.head_dim, hp_.rms_eps);
+            backend_->rmsnorm(q_buf, static_cast<const float*>(lw.q_norm->data), q_buf, batch_m * hp_.n_heads, l_hd, hp_.rms_eps);
         }
-        if (lw.k_norm && lw.k_norm->type == TensorType::F32) {
-            backend_->rmsnorm(k_buf, static_cast<const float*>(lw.k_norm->data), k_buf, batch_m * hp_.n_kv_heads, hp_.head_dim, hp_.rms_eps);
+        if (!share_kv && lw.k_norm && lw.k_norm->type == TensorType::F32) {
+            backend_->rmsnorm(k_buf, static_cast<const float*>(lw.k_norm->data), k_buf, batch_m * hp_.n_kv_heads, l_hd, hp_.rms_eps);
+        }
+        if (hp_.is_gemma4 && !share_kv) {
+            for (uint32_t row = 0; row < batch_m * hp_.n_kv_heads; ++row) {
+                float* vr = v_buf + static_cast<size_t>(row) * l_hd;
+                float ss = 0.0f;
+                for (uint32_t d = 0; d < l_hd; ++d) ss += vr[d] * vr[d];
+                const float inv_rms = 1.0f / std::sqrt(ss / static_cast<float>(l_hd) + hp_.rms_eps);
+                for (uint32_t d = 0; d < l_hd; ++d) vr[d] *= inv_rms;
+            }
         }
 
         const float layer_theta = (lw.rope_theta > 0.0f) ? lw.rope_theta : hp_.rope_theta;
-        if (hp_.use_imrope && pos_4d) {
-            apply_interleaved_mrope(q_buf, batch_m, hp_.n_heads, hp_.head_dim, hp_.rope_dims,
+        if (hp_.is_gemma4 && l_hd == hp_.head_dim && gemma4_rope_freqs_ && gemma4_rope_freqs_->type == TensorType::F32) {
+            // Gemma-4 global proportional RoPE (p-RoPE): inv_freq uses full head_dim & rope_freqs.weight
+            const uint32_t half_d = l_hd / 2u;
+            const float* rf = static_cast<const float*>(gemma4_rope_freqs_->data);
+            const uint32_t rf_n = static_cast<uint32_t>(std::min<uint64_t>(half_d, gemma4_rope_freqs_->dims[0]));
+            auto apply_g4_prope = [&](float* buf, uint32_t nh_l) {
+                for (uint32_t m = 0; m < batch_m; ++m) {
+                    const float pos = static_cast<float>(pos_ids[m]);
+                    for (uint32_t hh = 0; hh < nh_l; ++hh) {
+                        float* v = buf + (static_cast<size_t>(m) * nh_l + hh) * l_hd;
+                        for (uint32_t i = 0; i < rf_n; ++i) {
+                            if (rf[i] >= 1e20f) continue;
+                            const float inv_f = 1.0f / (std::pow(layer_theta, static_cast<float>(2u * i) / static_cast<float>(l_hd)) * rf[i]);
+                            const float ang = pos * inv_f;
+                            const float c = std::cos(ang), sn = std::sin(ang);
+                            const float x0 = v[i], x1 = v[i + half_d];
+                            v[i]          = x0 * c - x1 * sn;
+                            v[i + half_d] = x0 * sn + x1 * c;
+                        }
+                    }
+                }
+            };
+            apply_g4_prope(q_buf, hp_.n_heads);
+            if (!share_kv) apply_g4_prope(k_buf, hp_.n_kv_heads);
+        } else if (hp_.use_imrope && pos_4d) {
+            apply_interleaved_mrope(q_buf, batch_m, hp_.n_heads, l_hd, l_rdims,
                                     layer_theta, hp_.mrope_sections, pos_4d, rope_base,
                                     hp_.rope_scaling_type, hp_.rope_scaling_factor, hp_.rope_orig_ctx);
-            apply_interleaved_mrope(k_buf, batch_m, hp_.n_kv_heads, hp_.head_dim, hp_.rope_dims,
-                                    layer_theta, hp_.mrope_sections, pos_4d, rope_base,
-                                    hp_.rope_scaling_type, hp_.rope_scaling_factor, hp_.rope_orig_ctx);
+            if (!share_kv) {
+                apply_interleaved_mrope(k_buf, batch_m, hp_.n_kv_heads, l_hd, l_rdims,
+                                        layer_theta, hp_.mrope_sections, pos_4d, rope_base,
+                                        hp_.rope_scaling_type, hp_.rope_scaling_factor, hp_.rope_orig_ctx);
+            }
         } else {
-            backend_->rope_inplace(q_buf, batch_m, hp_.n_heads, hp_.head_dim, pos_ids, layer_theta, hp_.rope_neox,
-                                   hp_.rope_scaling_type, hp_.rope_scaling_factor, hp_.rope_orig_ctx, hp_.rope_dims);
-            backend_->rope_inplace(k_buf, batch_m, hp_.n_kv_heads, hp_.head_dim, pos_ids, layer_theta, hp_.rope_neox,
-                                   hp_.rope_scaling_type, hp_.rope_scaling_factor, hp_.rope_orig_ctx, hp_.rope_dims);
+            backend_->rope_inplace(q_buf, batch_m, hp_.n_heads, l_hd, pos_ids, layer_theta, hp_.rope_neox,
+                                   hp_.rope_scaling_type, hp_.rope_scaling_factor, hp_.rope_orig_ctx, l_rdims);
+            if (!share_kv) {
+                backend_->rope_inplace(k_buf, batch_m, hp_.n_kv_heads, l_hd, pos_ids, layer_theta, hp_.rope_neox,
+                                       hp_.rope_scaling_type, hp_.rope_scaling_factor, hp_.rope_orig_ctx, l_rdims);
+            }
         }
 
         if (hp_.has_lastkv && l < hp_.lastkv_consumer_slot.size() && hp_.lastkv_consumer_slot[l] >= 0) {
@@ -980,34 +1078,94 @@ prt_status_t EngineImpl::forward_llm_embeddings(
                 attn_scale, kv_cache, arena
             );
         } else {
-            const uint32_t kv_slot = hp_.has_lastkv ? hp_.lastkv_donor_slot : l;
+            const uint32_t kv_slot = share_kv ? static_cast<uint32_t>(lw.kv_source_slot)
+                                              : (hp_.has_lastkv ? hp_.lastkv_donor_slot : l);
+            const float* q_att = q_buf;
+            const float* k_att = k_buf;
+            const float* v_att = v_buf;
+            float* o_att = attn_out;
+            if (hp_.is_gemma4 && l_hd < hp_.head_dim) {
+                const uint32_t pad = hp_.head_dim - l_hd;
+                for (uint32_t row = 0; row < batch_m * hp_.n_heads; ++row) {
+                    float* dst = g4_q_pad + static_cast<size_t>(row) * hp_.head_dim;
+                    std::memcpy(dst, q_buf + static_cast<size_t>(row) * l_hd, l_hd * sizeof(float));
+                    std::memset(dst + l_hd, 0, pad * sizeof(float));
+                }
+                q_att = g4_q_pad;
+                o_att = g4_o_pad;
+                if (!share_kv) {
+                    for (uint32_t row = 0; row < batch_m * hp_.n_kv_heads; ++row) {
+                        float* dk = g4_k_pad + static_cast<size_t>(row) * hp_.head_dim;
+                        float* dv = g4_v_pad + static_cast<size_t>(row) * hp_.head_dim;
+                        std::memcpy(dk, k_buf + static_cast<size_t>(row) * l_hd, l_hd * sizeof(float));
+                        std::memset(dk + l_hd, 0, pad * sizeof(float));
+                        std::memcpy(dv, v_buf + static_cast<size_t>(row) * l_hd, l_hd * sizeof(float));
+                        std::memset(dv + l_hd, 0, pad * sizeof(float));
+                    }
+                    k_att = g4_k_pad;
+                    v_att = g4_v_pad;
+                }
+            }
             backend_->set_attention_sliding_window(lw.sliding_window);
+            backend_->set_attention_skip_kv_write(share_kv);
             backend_->gqa_attention_q8kv(
-                kv_slot, q_buf, k_buf, v_buf, attn_out,
+                kv_slot, q_att, k_att, v_att, o_att,
                 batch_m, start_pos, hp_.n_heads, hp_.n_kv_heads, hp_.head_dim,
                 attn_scale, kv_cache, arena
             );
+            backend_->set_attention_skip_kv_write(false);
             backend_->set_attention_sliding_window(0u);
+            if (hp_.is_gemma4 && l_hd < hp_.head_dim) {
+                for (uint32_t row = 0; row < batch_m * hp_.n_heads; ++row) {
+                    std::memcpy(attn_out + static_cast<size_t>(row) * l_hd,
+                                g4_o_pad + static_cast<size_t>(row) * hp_.head_dim,
+                                l_hd * sizeof(float));
+                }
+            }
         }
 
-        linear_op(lw.wo, attn_out, proj_out, h, q_dim);
+        linear_op(lw.wo, attn_out, proj_out, h, l_q_dim);
         if (lw.post_attn_norm && lw.post_attn_norm->type == TensorType::F32) {
             backend_->rmsnorm(proj_out, static_cast<const float*>(lw.post_attn_norm->data), proj_out, batch_m, h, hp_.rms_eps);
         }
         vec_add_scaled_inplace(x, proj_out, hp_.scale_depth_factor, static_cast<size_t>(batch_m) * h);
 
         backend_->rmsnorm(x, static_cast<const float*>(lw.ffn_norm->data), x_norm, batch_m, h, hp_.rms_eps);
-        linear_pair_op(lw.w_gate, lw.w_up, x_norm, gate_buf, up_buf, ffn, ffn, h);
+        linear_pair_op(lw.w_gate, lw.w_up, x_norm, gate_buf, up_buf, l_ffn, l_ffn, h);
         if (hp_.ffn_gelu) {
-            backend_->geglu(gate_buf, up_buf, act_buf, batch_m * ffn);
+            backend_->geglu(gate_buf, up_buf, act_buf, batch_m * l_ffn);
         } else {
-            backend_->swiglu(gate_buf, up_buf, act_buf, batch_m * ffn);
+            backend_->swiglu(gate_buf, up_buf, act_buf, batch_m * l_ffn);
         }
-        linear_op(lw.w_down, act_buf, proj_out, h, ffn);
+        linear_op(lw.w_down, act_buf, proj_out, h, l_ffn);
         if (lw.post_ffn_norm && lw.post_ffn_norm->type == TensorType::F32) {
             backend_->rmsnorm(proj_out, static_cast<const float*>(lw.post_ffn_norm->data), proj_out, batch_m, h, hp_.rms_eps);
         }
         vec_add_scaled_inplace(x, proj_out, hp_.scale_depth_factor, static_cast<size_t>(batch_m) * h);
+
+        // Gemma-4 per-layer input (PLE) gated injection + per-layer output scalar
+        if (g4_ple_in && g4_ple_g && lw.ple_inp_gate && lw.ple_proj && lw.ple_post_norm &&
+            lw.ple_post_norm->type == TensorType::F32) {
+            linear_op(lw.ple_inp_gate, x, g4_ple_g, g4_ple_d, h);
+            constexpr float kSqrt2OverPi = 0.7978845608028654f;
+            for (uint32_t m = 0; m < batch_m; ++m) {
+                float* gm = g4_ple_g + static_cast<size_t>(m) * g4_ple_d;
+                const float* pm = g4_ple_in + (static_cast<size_t>(m) * hp_.n_layers + l) * g4_ple_d;
+                for (uint32_t d = 0; d < g4_ple_d; ++d) {
+                    const float v = gm[d];
+                    const float gel = 0.5f * v * (1.0f + std::tanh(kSqrt2OverPi * (v + 0.044715f * v * v * v)));
+                    gm[d] = gel * pm[d];
+                }
+            }
+            linear_op(lw.ple_proj, g4_ple_g, proj_out, h, g4_ple_d);
+            backend_->rmsnorm(proj_out, static_cast<const float*>(lw.ple_post_norm->data), proj_out, batch_m, h, hp_.rms_eps);
+            vec_add_scaled_inplace(x, proj_out, 1.0f, static_cast<size_t>(batch_m) * h);
+        }
+        if (lw.layer_output_scale && lw.layer_output_scale->type == TensorType::F32) {
+            const float ls = *static_cast<const float*>(lw.layer_output_scale->data);
+            const size_t n_el = static_cast<size_t>(batch_m) * h;
+            for (size_t i = 0; i < n_el; ++i) x[i] *= ls;
+        }
 
         // Qwen3-VL DeepStack visual injection into early LLM layers (l = 0..n_deepstack_layers-1)
         if (deepstack && deepstack->data && l < deepstack->n_layers) {

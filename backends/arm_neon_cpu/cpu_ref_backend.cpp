@@ -389,7 +389,9 @@ public:
             );
             return;
         }
-        kv_cache.write_kv_batch(layer_idx, start_pos, batch_m, k_new, v_new);
+        if (!attn_skip_kv_write_) {
+            kv_cache.write_kv_batch(layer_idx, start_pos, batch_m, k_new, v_new);
+        }
 
         StaticArena::Scope scope(scratch);
         const uint32_t max_seq = start_pos + batch_m;

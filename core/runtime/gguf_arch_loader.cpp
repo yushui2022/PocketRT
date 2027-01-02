@@ -193,15 +193,16 @@ prt_status_t EngineImpl::parse_hyperparams_and_bind_weights() {
         hp_.family = PRT_FAMILY_LFM2_VL;
     } else if (arch.find("smolvlm") != std::string::npos) {
         hp_.family = PRT_FAMILY_SMOLVLM2;
-    } else if (arch == "gemma" || arch == "gemma2" || arch == "gemma3" || arch == "gemma3n") {
-        hp_.family   = PRT_FAMILY_GEMMA;
-        hp_.is_gemma = true;
-        hp_.ffn_gelu = true;
+    } else if (arch == "gemma" || arch == "gemma2" || arch == "gemma3" || arch == "gemma3n" || arch == "gemma4") {
+        hp_.family    = PRT_FAMILY_GEMMA;
+        hp_.is_gemma  = true;
+        hp_.is_gemma4 = (arch == "gemma4");
+        hp_.ffn_gelu  = true;
     } else if (arch == "phi2" || arch == "phi3" || arch == "phi4") {
         hp_.family = PRT_FAMILY_PHI;
     } else if (arch == "deepseek" || arch == "deepseek2") {
         hp_.family = PRT_FAMILY_DEEPSEEK;
-    } else if (arch == "llama" || arch == "mistral" || arch == "ministral" ||
+    } else if (arch == "llama" || arch == "mistral" || arch == "ministral" || arch == "mistral3" ||
                arch == "internlm2" || arch == "starcoder2" || arch == "yi" ||
                arch == "baichuan" || arch == "granite") {
         hp_.family = PRT_FAMILY_LLAMA;
@@ -237,6 +238,12 @@ prt_status_t EngineImpl::parse_hyperparams_and_bind_weights() {
     hp_.n_layers   = (n_blocks_all > n_nextn) ? (n_blocks_all - n_nextn) : n_blocks_all;
     hp_.ffn_dim    = static_cast<uint32_t>(gguf_.get_u64(key("feed_forward_length"),
         gguf_.get_u64(key("expert_feed_forward_length"), hp_.hidden_dim * 4)));
+    const auto* ffn_arr = gguf_.get_int_array(key("feed_forward_length"));
+    if (ffn_arr && !ffn_arr->empty()) {
+        uint32_t max_ffn = 0;
+        for (int64_t v : *ffn_arr) if (v > 0) max_ffn = std::max(max_ffn, static_cast<uint32_t>(v));
+        if (max_ffn > 0) hp_.ffn_dim = max_ffn;
+    }
     hp_.n_heads    = static_cast<uint32_t>(gguf_.get_u64(key("attention.head_count"), 1));
     hp_.n_kv_heads = static_cast<uint32_t>(gguf_.get_u64(key("attention.head_count_kv"), hp_.n_heads));
     if (const auto* kv_arr = gguf_.get_int_array(key("attention.head_count_kv")); kv_arr && !kv_arr->empty()) {
@@ -248,6 +255,7 @@ prt_status_t EngineImpl::parse_hyperparams_and_bind_weights() {
     hp_.n_ctx_train = static_cast<uint32_t>(gguf_.get_u64(key("context_length"), 0));
     hp_.rms_eps    = gguf_.get_f32(key("attention.layer_norm_rms_epsilon"), 1e-5f);
     hp_.rope_theta = gguf_.get_f32(key("rope.freq_base"), 10000.0f);
+    const uint32_t max_hd = hp_.is_gemma4 ? 512u : 256u;
     if (hp_.hidden_dim == 0 || hp_.hidden_dim > 32768u ||
         hp_.vocab_size == 0 || hp_.vocab_size > 524288u ||
         hp_.n_layers == 0 || hp_.n_layers > 256u ||
@@ -255,7 +263,7 @@ prt_status_t EngineImpl::parse_hyperparams_and_bind_weights() {
         hp_.n_heads == 0 || hp_.n_heads > 256u ||
         hp_.n_kv_heads == 0 || hp_.n_kv_heads > hp_.n_heads ||
         (hp_.n_heads % hp_.n_kv_heads) != 0u ||
-        hp_.head_dim == 0 || hp_.head_dim > 256u || (hp_.head_dim & 1u) != 0u) {
+        hp_.head_dim == 0 || hp_.head_dim > max_hd || (hp_.head_dim & 1u) != 0u) {
         return PRT_ERR_CORRUPT_GGUF;
     }
     hp_.rope_dims  = static_cast<uint32_t>(gguf_.get_u64(key("rope.dimension_count"), hp_.head_dim));
@@ -269,7 +277,7 @@ prt_status_t EngineImpl::parse_hyperparams_and_bind_weights() {
     } else {
         hp_.scale_emb = 1.0f;
     }
-    hp_.attn_scale_override = gguf_.get_f32(key("attention.scale"), 0.0f);
+    hp_.attn_scale_override = hp_.is_gemma4 ? 1.0f : gguf_.get_f32(key("attention.scale"), 0.0f);
     hp_.final_logit_softcap = gguf_.get_f32(key("final_logit_softcapping"), 0.0f);
     hp_.default_pooling_type = static_cast<uint32_t>(gguf_.get_u64(key("pooling_type"), 0));
     if (gguf_.get_string(key("Activation"), "") == "gelu" ||
@@ -301,7 +309,7 @@ prt_status_t EngineImpl::parse_hyperparams_and_bind_weights() {
     // llama.cpp converters permute Q/K for LLaMA/Mistral/DeepSeek/MiniCPM/InternLM2/Granite -> interleaved (NORM) RoPE;
     // Qwen* / Gemma* / Phi* / LFM2 / StarCoder2 keep split-half (NEOX) RoPE.
     hp_.rope_neox = !(arch == "llama" || arch == "minicpm" || arch == "minicpm3" || arch == "pocketrt_vlm" ||
-                      arch == "mistral" || arch == "ministral" || arch == "deepseek" || arch == "deepseek2" ||
+                      arch == "mistral" || arch == "ministral" || arch == "mistral3" || arch == "deepseek" || arch == "deepseek2" ||
                       arch == "internlm2" || arch == "baichuan" || arch == "granite");
 
     // Qwen3-VL 3D IMRoPE + DeepStack visual injection metadata
@@ -357,6 +365,26 @@ prt_status_t EngineImpl::parse_hyperparams_and_bind_weights() {
     const bool full_swa = (arch == "mistral" || arch == "ministral" || arch == "llama") &&
                           (swa_window_meta > 0 && (hp_.n_ctx_train == 0 || swa_window_meta < hp_.n_ctx_train));
     const float gemma3_swa_theta = gguf_.get_f32(key("rope.freq_base_swa"), 10000.0f);
+    const auto* g4_swa_pat = hp_.is_gemma4 ? gguf_.get_int_array(key("attention.sliding_window_pattern")) : nullptr;
+    const uint32_t g4_hd_swa = hp_.is_gemma4 ? static_cast<uint32_t>(gguf_.get_u64(key("attention.key_length_swa"), hp_.head_dim)) : hp_.head_dim;
+    const uint32_t g4_rd_swa = hp_.is_gemma4 ? static_cast<uint32_t>(gguf_.get_u64(key("rope.dimension_count_swa"), g4_hd_swa)) : hp_.rope_dims;
+    const uint32_t g4_shared = hp_.is_gemma4 ? static_cast<uint32_t>(gguf_.get_u64(key("attention.shared_kv_layers"), 0)) : 0u;
+    if (hp_.is_gemma4) {
+        if (g4_shared >= hp_.n_layers || g4_hd_swa == 0 || g4_hd_swa > hp_.head_dim || (g4_hd_swa % QK8_0) != 0) {
+            return PRT_ERR_CORRUPT_GGUF;
+        }
+        hp_.gemma4_kv_owned_layers = hp_.n_layers - g4_shared;
+        hp_.gemma4_ple_dim = static_cast<uint32_t>(gguf_.get_u64(key("embedding_length_per_layer_input"), 0));
+        gemma4_rope_freqs_ = gguf_.find_tensor("rope_freqs.weight");
+        if (hp_.gemma4_ple_dim > 0) {
+            per_layer_tok_embd_    = gguf_.find_tensor("per_layer_token_embd.weight");
+            gemma4_ple_model_proj_ = gguf_.find_tensor("per_layer_model_proj.weight");
+            gemma4_ple_proj_norm_  = gguf_.find_tensor("per_layer_proj_norm.weight");
+            if (!per_layer_tok_embd_ || !gemma4_ple_model_proj_ || !gemma4_ple_proj_norm_) {
+                return PRT_ERR_CORRUPT_GGUF;
+            }
+        }
+    }
 
     llm_layers_.resize(hp_.n_layers);
     for (uint32_t l = 0; l < hp_.n_layers; ++l) {
@@ -408,7 +436,29 @@ prt_status_t EngineImpl::parse_hyperparams_and_bind_weights() {
         }
         lw.w_down    = gguf_.find_tensor(p + "ffn_down.weight");
 
-        if (gemma3_swa) {
+        if (hp_.is_gemma4) {
+            const bool is_swa = (g4_swa_pat && l < g4_swa_pat->size()) ? ((*g4_swa_pat)[l] != 0) : (((l + 1u) % 5u) != 0u);
+            lw.head_dim       = is_swa ? g4_hd_swa : hp_.head_dim;
+            lw.rope_dims      = is_swa ? g4_rd_swa : hp_.rope_dims;
+            lw.rope_theta     = is_swa ? gemma3_swa_theta : hp_.rope_theta;
+            lw.sliding_window = is_swa ? swa_window_meta : 0u;
+            lw.ffn_dim        = (ffn_arr && l < ffn_arr->size() && (*ffn_arr)[l] > 0) ? static_cast<uint32_t>((*ffn_arr)[l]) : hp_.ffn_dim;
+            if (l >= hp_.gemma4_kv_owned_layers) {
+                int32_t src = static_cast<int32_t>(hp_.gemma4_kv_owned_layers) - 1;
+                for (int32_t k = src; k >= 0; --k) {
+                    const bool k_swa = (g4_swa_pat && static_cast<size_t>(k) < g4_swa_pat->size())
+                        ? ((*g4_swa_pat)[k] != 0) : (((k + 1) % 5) != 0);
+                    if (k_swa == is_swa) { src = k; break; }
+                }
+                lw.kv_source_slot = src;
+            }
+            if (hp_.gemma4_ple_dim > 0) {
+                lw.ple_inp_gate  = gguf_.find_tensor(p + "inp_gate.weight");
+                lw.ple_proj      = gguf_.find_tensor(p + "proj.weight");
+                lw.ple_post_norm = gguf_.find_tensor(p + "post_norm.weight");
+            }
+            lw.layer_output_scale = gguf_.find_tensor(p + "layer_output_scale.weight");
+        } else if (gemma3_swa) {
             const bool is_global = (((l + 1u) % 6u) == 0u);
             lw.rope_theta = is_global ? hp_.rope_theta : gemma3_swa_theta;
             lw.sliding_window = is_global ? 0u : swa_window_meta;
@@ -418,7 +468,8 @@ prt_status_t EngineImpl::parse_hyperparams_and_bind_weights() {
             lw.sliding_window = swa_window_meta;
         }
 
-        if (!lw.attn_norm || !lw.wq || !lw.wk || !lw.wv || !lw.wo ||
+        const bool need_kv = (lw.kv_source_slot < 0);
+        if (!lw.attn_norm || !lw.wq || (need_kv && (!lw.wk || !lw.wv)) || !lw.wo ||
             !lw.ffn_norm || !lw.w_gate || !lw.w_up || !lw.w_down) {
             return PRT_ERR_CORRUPT_GGUF;
         }

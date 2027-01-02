@@ -262,7 +262,7 @@ bool Tokenizer::load_from_gguf(const GGUFModelFile& gguf) {
     }
 
     const std::string model_kind = gguf.get_string("tokenizer.ggml.model", "gpt2");
-    if (model_kind == "llama" || model_kind == "spm") {
+    if (model_kind == "llama" || model_kind == "spm" || model_kind == "gemma4") {
         style_ = Style::SENTENCEPIECE;
     } else if (model_kind == "gpt2" || model_kind == "qwen2" || model_kind == "bpe") {
         style_ = Style::GPT2_BYTE_BPE;
@@ -319,7 +319,7 @@ bool Tokenizer::load_from_gguf(const GGUFModelFile& gguf) {
         if (raw == "<think>") has_think_token_ = true;
 
         if (raw == "<|im_end|>" || raw == "<|endoftext|>" || raw == "<|eot_id|>" || raw == "</s>" ||
-            raw == "<end_of_turn>" || raw == "<|end|>" || raw == "<end_of_utterance>" ||
+            raw == "<end_of_turn>" || raw == "<turn|>" || raw == "<|end|>" || raw == "<end_of_utterance>" ||
             raw == "<\xEF\xBD\x9C" "end\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>") {
             extra_eos_ids_.push_back(id);
             is_special_[i] = true;
@@ -564,9 +564,10 @@ std::vector<uint32_t> Tokenizer::encode(const std::string& text, bool add_bos) c
 
     while (pos < text.size()) {
         bool hit_special = false;
-        if (text[pos] == '<') {
+        if (text[pos] == '<' || text[pos] == '[') {
             for (const auto& sp : special_tokens_) {
-                if (pos + sp.first.size() <= text.size() &&
+                if (sp.first[0] == text[pos] &&
+                    pos + sp.first.size() <= text.size() &&
                     text.compare(pos, sp.first.size(), sp.first) == 0) {
                     flush_plain(pos);
                     out.push_back(sp.second);

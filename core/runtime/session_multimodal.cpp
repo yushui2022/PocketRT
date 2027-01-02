@@ -62,9 +62,10 @@ prt_status_t SessionImpl::init() {
 
     const uint32_t kv_layers = hp.has_lastkv
         ? (1u + (hp.has_mtp ? 1u : 0u))
+        : (hp.gemma4_kv_owned_layers > 0u ? hp.gemma4_kv_owned_layers
         : ((hp.hybrid_qwen35 || hp.hybrid_lfm2)
             ? (std::max(1u, hp.n_attn_layers) + (hp.has_mtp ? 1u : 0u))
-            : hp.n_layers);
+            : hp.n_layers));
     const prt_kv_quant_t kv_quant = engine_.resolved_kv_quant();
     const uint32_t ctx_tokens = engine_.resolved_max_context_tokens();
     if (!kv_cache_.init(kv_layers, ctx_tokens, hp.n_kv_heads, hp.head_dim, kv_quant)) {

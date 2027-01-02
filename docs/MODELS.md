@@ -45,11 +45,29 @@ Out of the box, PocketRT auto-detects GGUF architecture tensors, RoPE layouts, a
 | Family (`general.architecture`) | Representative HuggingFace GGUFs | Native Architecture & Template Support |
 | :--- | :--- | :--- |
 | **Meta Llama 3.1 / 3.2** (`llama`) | `bartowski/Llama-3.2-1B-Instruct-GGUF`, `Llama-3.2-3B-Instruct-GGUF` | GQA + RoPE (`theta=500K`, 128K Linear/YaRN scaling across CPU, Metal & Vulkan), `<\|start_header_id\|>` `Llama-3` template & `<\|eot_id\|>` stop |
-| **Google Gemma 2 & Gemma 3** (`gemma2`, `gemma3`) | `ggml-org/gemma-3-1b-it-GGUF`, `gemma-3-4b-it-GGUF`, `gemma-2-2b-it-GGUF` | `sqrt(d)` embed scale, GeGLU (`gelu_tanh`), 4-RMSNorm residual fusion, QK-Norm, dual local (`10K`) / global (`1M`) RoPE, logit softcapping across CPU, Metal & Vulkan, `<start_of_turn>` template |
+| **Google Gemma 2, 3 & 4** (`gemma2`, `gemma3`, `gemma4`) | `ggml-org/gemma-4-E2B-it-GGUF`, `ggml-org/gemma-3-1b-it-GGUF`, `gemma-2-2b-it-GGUF` | `sqrt(d)` embed scale, GeGLU (`gelu_tanh`), 4-RMSNorm fusion, QK-Norm, dual local/global RoPE, logit softcapping, `<start_of_turn>`/`<|turn>` templates; **Gemma 4** adds dual `head_dim` (`512`/`256`), `p-RoPE`, `shared_kv_layers`, `v_norm`, `layer_output_scale`, and PLE (`CPU NEON` verified) |
 | **Microsoft Phi-3.5 / Phi-4-mini** (`phi3`) | `bartowski/microsoft_Phi-4-mini-instruct-GGUF`, `Phi-3.5-mini-instruct-GGUF` | Zero-copy row-slicing of fused `attn_qkv.weight` & `ffn_up.weight`, partial rotary dims across CPU, Metal & Vulkan, `<\|user\|>...<\|end\|>` template |
-| **Mistral / Ministral** (`llama` / `mistral`) | `bartowski/Ministral-8B-Instruct-2410-GGUF`, `Mistral-7B-Instruct-v0.3-GGUF` | Sliding-Window Attention (`sliding_window`) + `[INST] ... [/INST]` template |
+| **Mistral / Ministral 3** (`llama` / `mistral` / `mistral3`) | `mistralai/Ministral-3-3B-Instruct-2512-GGUF`, `bartowski/Mistral-7B-Instruct-v0.3-GGUF` | Sliding-Window Attention (`sliding_window`), YaRN scaling, `[INST]` / `[SYSTEM_PROMPT]` control tokenization & templates |
+| **IBM Granite 4.2** (`granite`) | `ibm-granite/granite-4.2-3b-GGUF` | Explicit `attention.scale` (`1/64`), 131K context, interleaved RoPE, ChatML + `<think></think>` |
 | **DeepSeek-R1-Distill** (`qwen2` / `llama`) | `bartowski/DeepSeek-R1-Distill-Qwen-1.5B-GGUF` | `<｜User｜>...<｜Assistant｜><think>` template with `enable_thinking` toggle |
 | **On-Device RAG Embeddings** (Any GGUF) | `Qwen/Qwen3-Embedding-0.6B-GGUF`, `Qwen3-0.6B-Q8_0.gguf`, `Llama-3.2-1B` | `prt_session_embed_text` (`AUTO` -> `LAST`-token EOS pooling on causal decoders, `MEAN`/`CLS` pooling, unit L2 norm) + `POST /v1/embeddings` |
+
+### Verified 2026–2027 `≤ 3B` (Plus `Qwen3.5-4B` Ref) Eval Results (Apple M5 Max, 90-Item + 16-Turn + ~25K–32K Needle)
+
+Reproducible via `scripts/bench_small_models_eval.py` and `tests/fixtures/eval/small_model_eval_set.json` (raw logs under `docs/benchmarks/raw/apple_m5_max/`). Every row verified `0` decode heap allocations and `0/15` greeting echoes:
+
+| Model (`Q4_K_M` / `Q4_0`) | Disk | Arch / Backend | 90-Item (`GSM8K` / `MMLU` / `CEval`) | Decode | 16T Mem / Loops | ~25K–32K Needle (`KV`) |
+| :--- | :---: | :--- | :---: | :---: | :---: | :---: |
+| **`Qwen3.5-4B`** *(ref)* | `2.6 GB` | `qwen35` / Metal | **`87/90` (`96.7%`)** (`30`/`29`/`28`) | `114.0 t/s` | `5/5` / `0/16` | `31.8K` **HIT** (`TURBO3`, `281.0 MB`) |
+| **`Qwen3.5-2B`** | `1.2 GB` | `qwen35` / Metal | **`85/90` (`94.4%`)** (`27`/`29`/`29`) | `236.8 t/s` | `4/5` / `0/16` | `31.8K` **HIT** (`TURBO3`, `105.9 MB`) |
+| **`Ministral-3-3B-2512`** | `2.0 GB` | `mistral3` / Metal | **`81/90` (`90.0%`)** (`28`/`29`/`24`) | `163.0 t/s` | `5/5` / `0/16` | `27.0K` **HIT** (`K8V3`, `1,030.7 MB`) |
+| **`Granite-4.2-3B`** | `2.1 GB` | `granite` / Metal | **`77/90` (`85.6%`)** (`29`/`28`/`20`) | `151.2 t/s` | `3/5` / `0`*(7 table sep)* | `25.2K` **HIT** (`K8V3`, `740.6 MB`) |
+| **`Gemma-4-E2B-it`** (`Q4_0`) | `2.6 GB` | `gemma4` / NEON CPU | **`70/90` (`77.8%`)** (`21`/`28`/`21`) | `48.0 t/s` | **`5/5`** / `0/16` | `6.3K` **HIT** (`Q8_0`, `98.9 MB`, NEON) |
+| **`Qwen3.5-0.8B`** | `508 MB` | `qwen35` / Metal | **`68/90` (`75.6%`)** (`18`/`29`/`21`) | **`388.7 t/s`** | `3/5` / `0/16` | `25.2K` **HIT** (`TURBO3`, `84.1 MB`) |
+| **`LFM2.5-1.2B-Instruct`** | `697 MB` | `lfm2` / Metal | **`67/90` (`74.4%`)** (`25`/`25`/`17`) | **`448.2 t/s`** | **`5/5`** / `0/16` | `27.0K` **HIT** (`TURBO3`, `69.5 MB`) |
+| **`LFM2.5-2.6B`** *(base)* | `1.6 GB` | `lfm2` / Metal | `55/90` (`61.1%`)* (`30`/`14`/`11`) | `206.5 t/s` | **`5/5`** / `0/16` | — |
+
+*\*`LFM2.5-2.6B` is a non-Instruct checkpoint that answers MCQs in full prose past `max_tok=8` despite `30/30` GSM8K and `5/5` 16T memory. `Granite-4.2-3B` formatted chat responses as Markdown tables, causing `|---|---|` borders to trip the 14-char substring loop detector.*
 
 ---
 

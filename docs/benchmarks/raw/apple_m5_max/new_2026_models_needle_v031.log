@@ -1,0 +1,6 @@
+=== PocketRT 2026-2027 <=3B Long-Context Needle Verification (Apple M5 Max) ===
+[Qwen3.5-0.8B     | TURBO3 | Metal] tok=25246 hit=True out='882147' pre=9.9s dec=81.0t/s kv=84.1MB phys=338.9MB alloc=0
+[LFM2.5-1.2B      | TURBO3 | Metal] tok=27046 hit=True out='882147' pre=12.9s dec=111.6t/s kv=69.5MB phys=410.7MB alloc=0
+[Ministral-3-3B   | K8V3   | Metal] tok=27042 hit=True out='882147' pre=67.8s dec=24.1t/s kv=1030.7MB phys=661.6MB alloc=0
+[Granite-4.2-3B   | K8V3   | Metal] tok=25242 hit=True out='882147' pre=74.4s dec=20.5t/s kv=740.6MB phys=669.2MB alloc=0
+[Gemma-4-E2B      | Q8_0   | NEON ] tok=6345  hit=True out='882147' pre=104.2s dec=15.1t/s kv=98.9MB phys=232.0MB alloc=0

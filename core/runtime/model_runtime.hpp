@@ -81,8 +81,11 @@ struct ModelHyperparams {
     float logit_scale = 1.0f;        // MiniCPM muP output scale: 1 / (hidden_dim / dim_model_base)
     float attn_scale_override = 0.0f;// Optional explicit `<arch>.attention.scale`
     float final_logit_softcap = 0.0f;// Gemma-2 final logit tanh softcap (`cap * tanh(x / cap)`)
-    bool is_gemma = false;           // Google Gemma / Gemma-2 / Gemma-3
+    bool is_gemma = false;           // Google Gemma / Gemma-2 / Gemma-3 / Gemma-4
+    bool is_gemma4 = false;          // Google Gemma-4 (dual head_dim, shared KV, PLE, v_norm)
     bool ffn_gelu = false;           // GeGLU (`gelu_tanh(gate) * up`) vs SwiGLU (`silu(gate) * up`)
+    uint32_t gemma4_ple_dim = 0;     // Per-layer input embedding width (e.g. 256 on E2B/E4B)
+    uint32_t gemma4_kv_owned_layers = 0; // First N layers owning KV (remaining share KV)
     uint32_t default_pooling_type = 0; // GGUF `<arch>.pooling_type` (0=unset->MEAN, 1=MEAN, 2=CLS, 3=LAST)
     uint32_t rope_dims = 0;          // partial rotary dims (0 = full head_dim)
     int32_t mrope_sections[4] = {11, 11, 10, 0}; // IMRoPE / MRoPE dimension sections
@@ -200,8 +203,16 @@ struct LLMLayerWeights {
     // Qwen3.5 / Qwen4 hybrid & Gemma-2/3 4-Norm extras
     const TensorView* post_attn_norm = nullptr; // post-attention (Gemma-2/3) or pre-FFN (Qwen3.5) RMSNorm
     const TensorView* post_ffn_norm = nullptr;  // Gemma-2/3 post-FFN RMSNorm ("post_ffw_norm")
-    float rope_theta = 0.0f;                    // optional per-layer RoPE freq_base (Gemma-3 local/global)
+    float rope_theta = 0.0f;                    // optional per-layer RoPE freq_base (Gemma-3/4 local/global)
     uint32_t sliding_window = 0;                // optional per-layer local causal window (0 = full causal)
+    uint32_t head_dim = 0;                      // optional per-layer head_dim override (Gemma-4: 256 vs 512)
+    uint32_t ffn_dim = 0;                       // optional per-layer FFN width override (Gemma-4: 6144 vs 12288)
+    uint32_t rope_dims = 0;                     // optional per-layer rotary width override
+    int32_t kv_source_slot = -1;                // >=0 reuses another layer's KV slot (Gemma-4 shared_kv_layers)
+    const TensorView* ple_inp_gate = nullptr;       // Gemma-4 blk.l.inp_gate.weight [h -> ple_d]
+    const TensorView* ple_proj = nullptr;           // Gemma-4 blk.l.proj.weight [ple_d -> h]
+    const TensorView* ple_post_norm = nullptr;      // Gemma-4 blk.l.post_norm.weight [h]
+    const TensorView* layer_output_scale = nullptr; // Gemma-4 blk.l.layer_output_scale.weight [1]
     const TensorView* ssm_qkv = nullptr;        // attn_qkv  [n_embd -> 2*key_dim + value_dim]
     const TensorView* ssm_z = nullptr;          // attn_gate [n_embd -> value_dim]
     const TensorView* ssm_qkv_gate = nullptr;   // merged attn_qkv_gate [n_embd -> 2*key_dim + 2*value_dim]
@@ -558,6 +569,9 @@ private:
     const TensorView* hc_head_down_ = nullptr;
     const TensorView* hc_head_up_ = nullptr;
     const TensorView* per_layer_tok_embd_ = nullptr;
+    const TensorView* gemma4_ple_model_proj_ = nullptr;
+    const TensorView* gemma4_ple_proj_norm_ = nullptr;
+    const TensorView* gemma4_rope_freqs_ = nullptr;
     float per_layer_tok_embd_scale_ = 1.0f;
     std::vector<float> ple_conv1d_f32_; // pre-decoded F32 copy of 32 KB F16 ple_conv1d.weight
     std::deque<TensorView> synthetic_views_; // zero-copy row slices for fused QKV / Gate-Up weights (Phi-3/4)

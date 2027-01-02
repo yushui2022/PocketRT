@@ -672,7 +672,9 @@ public:
 
     // Optional per-layer local causal sliding-window override (0 = full causal; >0 = Gemma-2/3 / Mistral SWA)
     uint32_t attn_sliding_window_ = 0;
+    bool attn_skip_kv_write_ = false;
     void set_attention_sliding_window(uint32_t window) noexcept { attn_sliding_window_ = window; }
+    void set_attention_skip_kv_write(bool skip) noexcept { attn_skip_kv_write_ = skip; }
 
     // Causal Grouped-Query Attention reading directly from Q8_0 QuantizedKVCache.
     // Appends the new [batch_m, n_kv_heads, head_dim] K/V slices at start_pos..start_pos+batch_m-1.

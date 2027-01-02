@@ -417,7 +417,7 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
         const uint32_t full_len = total_prefill + static_cast<uint32_t>(init_fast.size());
         std::vector<float> full_embeds(static_cast<size_t>(full_len) * hp.hidden_dim);
         std::vector<uint32_t> full_tok_ids;
-        if (hp.has_ple) {
+        if (hp.has_ple || hp.gemma4_ple_dim > 0u) {
             full_tok_ids.reserve(full_len);
             const uint32_t img_tid = static_cast<uint32_t>(hp.ple_image_token_id != 0 ? hp.ple_image_token_id : hp.ple_eos_token_id);
             full_tok_ids.insert(full_tok_ids.end(), prefix_toks.begin(), prefix_toks.end());

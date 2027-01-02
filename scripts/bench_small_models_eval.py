@@ -144,7 +144,16 @@ def main() -> int:
     ap.add_argument("--backend", type=int, default=3, help="3=Metal, 2=ARM_NEON, 4=Vulkan")
     ap.add_argument("--kv-quant", type=int, default=0, help="0=AUTO")
     ap.add_argument("--log-out", default="")
+    ap.add_argument("--model-spec", action="append", default=[], help="Optional Name:filename override (repeatable)")
+    ap.add_argument("--skip-chat", action="store_true", help="Skip 16-turn chat audit")
     args = ap.parse_args()
+
+    models = DEFAULT_MODELS
+    if args.model_spec:
+        models = []
+        for sp in args.model_spec:
+            n, fn = sp.split(":", 1)
+            models.append((n.strip(), fn.strip()))
 
     data = json.loads(Path(args.fixture).read_text(encoding="utf-8"))
     lib = load_lib(args.lib)
@@ -155,7 +164,7 @@ def main() -> int:
         lines.append(msg)
 
     emit(f"=== PocketRT Small-Model Eval Suite (90-item + 16-turn chat) | backend={args.backend} ===")
-    for name, fn in DEFAULT_MODELS:
+    for name, fn in models:
         mpath = Path(args.models_dir) / fn
         if not mpath.exists():
             emit(f"SKIP {name}: not found at {mpath}")
