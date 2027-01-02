@@ -3925,7 +3925,7 @@ public final class MainActivity extends Activity {
         final int maxToks = chatMaxTokens;
         final float minP = chatMinP;
         final float topP = chatTopP;
-        final float repPen = chatRepeatPenalty;
+        final float repPen = (rpCard != null) ? Math.max(1.18f, chatRepeatPenalty) : chatRepeatPenalty;
         final String userSysPrompt = chatSystemPrompt != null ? chatSystemPrompt.trim() : "";
         final String targetSessionId = (chatStore != null) ? chatStore.getActiveId() : "";
         final String initCompactedSum = chatCompactedSummary;

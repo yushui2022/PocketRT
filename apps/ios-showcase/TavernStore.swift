@@ -228,7 +228,7 @@ final class TavernStore: ObservableObject {
         if !customSys.isEmpty {
             sections.append(customSys)
         } else {
-            sections.append("你正在进行沉浸式角色扮演，请始终以「\(cName)」的第一人称视角行动与对话。用 *星号包裹动作、神态与环境细节*，直接说出角色的台词，绝不跳出角色，也不要替「\(uName)」发言。")
+            sections.append("你正在进行沉浸式角色扮演，请始终以「\(cName)」的第一人称视角行动与对话。适度描写动作、神态与环境氛围，直接说出角色台词，推进剧情且不要重复前文已说过的话，绝不跳出角色，也不要替「\(uName)」发言。")
         }
 
         let desc = Self.expandMacros(card.description, charName: cName, userName: uName).trimmingCharacters(in: .whitespacesAndNewlines)

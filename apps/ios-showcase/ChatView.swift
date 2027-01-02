@@ -1350,6 +1350,7 @@ struct ChatView: View {
                 continueConversation: false,
                 allowPrefixReuse: reusePrefix,
                 temperatureOverride: tempOverride,
+                repeatPenaltyOverride: rpCard != nil ? max(1.18, engine.repeatPenalty) : nil,
                 ownerChatSessionID: targetSessionID
             )
             finalizeAssistantTurn(
