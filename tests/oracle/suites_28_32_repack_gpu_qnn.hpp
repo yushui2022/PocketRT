@@ -229,14 +229,20 @@ void test_moe_16kb_repack_and_les_lco_loader_oracle() {
     write_variant(p_badver, 4);
     write_variant(p_badstr, 5);
 
-    // 28A-1. Verify 16KB physical page alignment of every mmap'd tensor pointer in `p_std16k` & `p_lco`
+    // 28A-1. Verify 16KB file-offset alignment (and OS page alignment) of every mmap'd tensor in `p_std16k` & `p_lco`.
+    // Note: On 4KB-page Android/Linux kernels, `mmap()` guarantees 4KB VA alignment while the GGUF file offsets
+    // remain strictly 16KB-aligned (`(data - mmap_base) % 16384 == 0`), enabling 16KB-page zero-copy on iOS & Android 15+.
     for (const std::string& mp : {p_std16k, p_lco}) {
         GGUFModelFile mf;
         CHECK(mf.open_mmap(mp.c_str()) == PRT_OK, "open_mmap failed on %s", mp.c_str());
+        const uintptr_t base_va = reinterpret_cast<uintptr_t>(mf.mmap_base());
         for (const char* tn : {"token_embd.weight", "output.weight", "blk.0.ffn_gate_inp.weight"}) {
             const TensorView* tv = mf.find_tensor(tn);
-            CHECK(tv && (reinterpret_cast<uintptr_t>(tv->data) % 16384ULL) == 0ULL,
-                  "Tensor %s in %s not 16KB page-aligned!", tn, mp.c_str());
+            const uintptr_t file_off = tv ? (reinterpret_cast<uintptr_t>(tv->data) - base_va) : 1ULL;
+            CHECK(tv && (file_off % 16384ULL) == 0ULL && (reinterpret_cast<uintptr_t>(tv->data) % 4096ULL) == 0ULL,
+                  "Tensor %s in %s not 16KB file-aligned (off=%llu, va=0x%llx)!",
+                  tn, mp.c_str(), static_cast<unsigned long long>(file_off),
+                  static_cast<unsigned long long>(tv ? reinterpret_cast<uintptr_t>(tv->data) : 0ULL));
         }
     }
 

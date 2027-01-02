@@ -94,11 +94,20 @@ typedef struct {
 } Qnn_AxisScaleOffset_t;
 
 typedef struct {
+    uint32_t bitwidth;
+    int32_t  axis;
+    uint32_t numElements;
+    float*   scales;
+    int32_t* offsets;
+} Qnn_BwAxisScaleOffset_t;
+
+typedef struct {
     Qnn_Definition_t           encodingDefinition;
     Qnn_QuantizationEncoding_t quantizationEncoding;
     union {
-        Qnn_ScaleOffset_t     scaleOffsetEncoding;
-        Qnn_AxisScaleOffset_t axisScaleOffsetEncoding;
+        Qnn_ScaleOffset_t       scaleOffsetEncoding;
+        Qnn_AxisScaleOffset_t   axisScaleOffsetEncoding;
+        Qnn_BwAxisScaleOffset_t bwAxisScaleOffsetEncoding; /* 32B largest member in QAIRT 2.x */
     };
 } Qnn_QuantizeParams_t;
 
@@ -152,9 +161,36 @@ typedef struct {
 } Qnn_TensorV1_t;
 
 typedef struct {
+    uint32_t type;
+    uint32_t numSpecifiedElements;
+    uint32_t numSparseDimensions;
+} Qnn_SparseParams_t;
+
+typedef struct {
+    uint32_t               id;
+    const char*            name;
+    Qnn_TensorType_t       type;
+    Qnn_TensorDataFormat_t dataFormat;
+    Qnn_DataType_t         dataType;
+    Qnn_QuantizeParams_t   quantizeParams;
+    uint32_t               rank;
+    uint32_t*              dimensions;
+    Qnn_TensorMemType_t    memType;
+    union {
+        Qnn_ClientBuffer_t clientBuf;
+        Qnn_MemHandle_t    memHandle;
+        void*              retrieveRaw;
+    };
+    uint8_t*               isDynamicDimensions;
+    Qnn_SparseParams_t     sparseParams;
+    uint8_t                isProduced;
+} Qnn_TensorV2_t;
+
+typedef struct {
     Qnn_TensorVersion_t version;
     union {
         Qnn_TensorV1_t v1;
+        Qnn_TensorV2_t v2; /* ensures sizeof(Qnn_Tensor_t) == 144 matching QAIRT 2.x */
     };
 } Qnn_Tensor_t;
 
@@ -233,11 +269,18 @@ typedef struct {
 } Qnn_MemIonInfo_t;
 
 typedef struct {
+    int32_t fd;
+    void*   data;
+} Qnn_MemDmaBufInfo_t;
+
+typedef struct {
     Qnn_MemShape_t memShape;
     Qnn_DataType_t dataType;
     Qnn_MemType_t  memType;
     union {
-        Qnn_MemIonInfo_t ionInfo;
+        Qnn_MemIonInfo_t    ionInfo;
+        void*               customInfo;
+        Qnn_MemDmaBufInfo_t dmaBufInfo; /* 16B largest member in QAIRT 2.x */
     };
 } Qnn_MemDescriptor_t;
 
@@ -248,31 +291,105 @@ typedef enum {
 } QnnHtpDevice_InfrastructureType_t;
 
 typedef enum {
-    QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_DCVS_V3 = 1,
-    QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_UNKNOWN = 0x7FFFFFFF
+    QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_DCVS_V3             = 1,
+    QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_RPC_CONTROL_LATENCY = 2,
+    QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_RPC_POLLING_TIME    = 3,
+    QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_UNKNOWN             = 0x7FFFFFFF
 } QnnHtpPerfInfrastructure_PowerConfigOption_t;
 
 typedef enum {
-    QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_ADJUST_UP_DOWN   = 0,
-    QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_POWER_SAVER_MODE = 1,
-    QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_BURST            = 2,
-    QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_SUSTAINED_HIGH_PERFORMANCE = 3
+    DCVS_VOLTAGE_VCORNER_DISABLE            = 0x10,
+    DCVS_VOLTAGE_VCORNER_MIN_VOLTAGE_CORNER = 0x20,
+    DCVS_VOLTAGE_VCORNER_SVS2               = 0x30,
+    DCVS_VOLTAGE_VCORNER_SVS                = 0x40,
+    DCVS_VOLTAGE_VCORNER_SVS_PLUS           = 0x50,
+    DCVS_VOLTAGE_VCORNER_NOM                = 0x60,
+    DCVS_VOLTAGE_VCORNER_NOM_PLUS           = 0x70,
+    DCVS_VOLTAGE_VCORNER_TURBO              = 0x80,
+    DCVS_VOLTAGE_VCORNER_TURBO_PLUS         = 0x90,
+    DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER = 0xA0
+} QnnHtpPerfInfrastructure_VoltageCorner_t;
+
+typedef enum {
+    QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_ADJUST_UP_DOWN             = 1,
+    QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_ADJUST_ONLY_UP             = 2,
+    QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_POWER_SAVER_MODE           = 4,
+    QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_POWER_SAVER_AGGRESSIVE_MODE= 8,
+    QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_PERFORMANCE_MODE           = 16,
+    QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_BURST                      = 16,
+    QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_SUSTAINED_HIGH_PERFORMANCE = 16,
+    QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_DUTY_CYCLE_MODE            = 32
 } QnnHtpPerfInfrastructure_PowerMode_t;
 
 typedef struct {
-    uint32_t                             contextId;
-    uint32_t                             setDcvsEnable;
-    uint32_t                             dcvsEnable;
-    QnnHtpPerfInfrastructure_PowerMode_t powerMode;
-    uint32_t                             reserved[12];
+    uint32_t                                 contextId;
+    uint32_t                                 setDcvsEnable;
+    uint32_t                                 dcvsEnable;
+    QnnHtpPerfInfrastructure_PowerMode_t     powerMode;
+    uint32_t                                 setSleepLatency;
+    uint32_t                                 sleepLatency;
+    uint32_t                                 setSleepDisable;
+    uint32_t                                 sleepDisable;
+    uint32_t                                 setBusParams;
+    QnnHtpPerfInfrastructure_VoltageCorner_t busVoltageCornerMin;
+    QnnHtpPerfInfrastructure_VoltageCorner_t busVoltageCornerTarget;
+    QnnHtpPerfInfrastructure_VoltageCorner_t busVoltageCornerMax;
+    uint32_t                                 setCoreParams;
+    QnnHtpPerfInfrastructure_VoltageCorner_t coreVoltageCornerMin;
+    QnnHtpPerfInfrastructure_VoltageCorner_t coreVoltageCornerTarget;
+    QnnHtpPerfInfrastructure_VoltageCorner_t coreVoltageCornerMax;
 } QnnHtpPerfInfrastructure_DcvsV3_t;
 
 typedef struct {
     QnnHtpPerfInfrastructure_PowerConfigOption_t option;
     union {
         QnnHtpPerfInfrastructure_DcvsV3_t dcvsV3Config;
+        uint32_t                          rpcControlLatencyConfig;
+        uint32_t                          rpcPollingTimeConfig;
     };
 } QnnHtpPerfInfrastructure_PowerConfig_t;
+
+typedef enum {
+    QNN_PRECISION_FLOAT32   = 0,
+    QNN_PRECISION_FLOAT16   = 1,
+    QNN_PRECISION_UNDEFINED = 0x7FFFFFFF
+} Qnn_Precision_t;
+
+typedef enum {
+    QNN_GRAPH_CONFIG_OPTION_CUSTOM    = 0,
+    QNN_GRAPH_CONFIG_OPTION_UNDEFINED = 0x7FFFFFFF
+} QnnGraph_ConfigOption_t;
+
+typedef struct {
+    QnnGraph_ConfigOption_t option;
+    union {
+        void*    customConfig;
+        uint32_t priority;
+        void*    profileHandle;
+    };
+} QnnGraph_Config_t;
+
+typedef enum {
+    QNN_HTP_GRAPH_CONFIG_OPTION_OPTIMIZATION = 1,
+    QNN_HTP_GRAPH_CONFIG_OPTION_PRECISION    = 2,
+    QNN_HTP_GRAPH_CONFIG_OPTION_VTCM_SIZE    = 3,
+    QNN_HTP_GRAPH_CONFIG_OPTION_UNKNOWN      = 0x7FFFFFFF
+} QnnHtpGraph_ConfigOption_t;
+
+typedef struct {
+    uint32_t type;       /* 1 = QNN_HTP_GRAPH_OPTIMIZATION_TYPE_FINALIZE_OPTIMIZATION_FLAG */
+    float    floatValue; /* 1.0f..3.0f (O1..O3) */
+} QnnHtpGraph_OptimizationOption_t;
+
+typedef struct {
+    QnnHtpGraph_ConfigOption_t option;
+    union {
+        QnnHtpGraph_OptimizationOption_t optimizationOption;
+        Qnn_Precision_t                  precision;
+        uint32_t                         vtcmSizeInMB;
+        uint64_t                         numHvxThreads;
+    };
+} QnnHtpGraph_CustomConfig_t;
 
 typedef Qnn_ErrorHandle_t (*QnnHtpPerfInfrastructure_CreatePowerConfigIdFn_t)(
     uint32_t deviceId, uint32_t coreId, uint32_t* powerConfigId);

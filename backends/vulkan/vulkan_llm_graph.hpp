@@ -1827,14 +1827,16 @@ private:
             return;
         }
         if (t == TensorType::Q4_K) {
-            if (allow_fp16 && pipe_q4_k_fp16_ != VK_NULL_HANDLE && aligned_io && (in_dim % 256u) == 0u) {
-                out_pipe = pipe_q4_k_fp16_;
-                out_rows_per_wg = 4u;
-                return;
-            }
+            // Avoid float16_t accumulator overflow on real-world SwiGLU activation outliers (e.g. Qwen3-VL-2B FFN):
+            // prefer exact FP32 subgroup Q4_K kernel (`pipe_q4_k_sg_`) over `pipe_q4_k_fp16_`.
             if (pipe_q4_k_sg_ != VK_NULL_HANDLE && aligned_io && (in_dim % 256u) == 0u) {
                 out_pipe = pipe_q4_k_sg_;
                 out_rows_per_wg = sg_per_wg * 2u;
+                return;
+            }
+            if (allow_fp16 && pipe_q4_k_fp16_ != VK_NULL_HANDLE && aligned_io && (in_dim % 256u) == 0u) {
+                out_pipe = pipe_q4_k_fp16_;
+                out_rows_per_wg = 4u;
                 return;
             }
             out_pipe = (in_dim % 256u == 0u) ? pipe_q4_k_ : VK_NULL_HANDLE;
@@ -1842,12 +1844,19 @@ private:
             return;
         }
         if (t == TensorType::Q6_K) {
+            // Avoid float16_t accumulator overflow ([-32..31] * activation outliers > 65504) on real LLMs:
+            // prefer exact FP32 `pipe_q6_k_` over `pipe_q6_k_fp16_`.
+            if (pipe_q6_k_ != VK_NULL_HANDLE && (in_dim % 256u) == 0u) {
+                out_pipe = pipe_q6_k_;
+                out_rows_per_wg = 4u;
+                return;
+            }
             if (allow_fp16 && pipe_q6_k_fp16_ != VK_NULL_HANDLE && aligned_io && (in_dim % 256u) == 0u) {
                 out_pipe = pipe_q6_k_fp16_;
                 out_rows_per_wg = 4u;
                 return;
             }
-            out_pipe = (in_dim % 256u == 0u) ? pipe_q6_k_ : VK_NULL_HANDLE;
+            out_pipe = VK_NULL_HANDLE;
             out_rows_per_wg = 4u;
             return;
         }
