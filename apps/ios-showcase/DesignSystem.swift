@@ -1,34 +1,35 @@
 import SwiftUI
 import UIKit
 
-/// PocketRT Enterprise Design System Tokens & Primitives (iOS / SwiftUI).
+/// PocketRT Editorial Architectural Design System (iOS / SwiftUI).
 ///
-/// Follows strict visual discipline:
-/// - Semantic color tokens only (no raw hex/rainbow colors in feature views; brand <= 10% screen)
-/// - Strict 4pt grid spacing (4 / 8 / 12 / 16 / 24 / 32)
-/// - Strict radii: Tag 8pt, Control 12pt, Card 16pt (ZERO Capsule() anywhere)
-/// - Weights strictly regular (400), medium (500), semibold (600) + tabular digits
-/// - Flat surface hierarchy with 1pt hairline outline + minimalist vector sparkline & memory breakdown
+/// Quiet, high-craft pro-tool aesthetic:
+/// - Warm gallery paper (#F7F6F2), pure white sheets (#FFFFFF), obsidian ink (#141413)
+/// - Deep obsidian primary actions + restrained PocketRT terracotta vermilion (#C84B24, < 8% screen)
+/// - Crisp architectural radii: Tag 4pt, Control 8pt, Panel 10pt (zero pill/capsule shapes anywhere)
+/// - Hairline 1pt structural rules, tabular numerals, editorial underline tabs, zero card-in-card clutter
 
 enum AppColors {
-    static let bg               = Color(red: 0.965, green: 0.969, blue: 0.976) // #F6F7F9
-    static let surface          = Color.white                                   // #FFFFFF
-    static let surfaceHigh      = Color(red: 0.933, green: 0.945, blue: 0.961) // #EEF1F5
-    static let outline          = Color(red: 0.059, green: 0.090, blue: 0.165).opacity(0.08)
-    static let outlineStrong    = Color(red: 0.059, green: 0.090, blue: 0.165).opacity(0.14)
-    static let onSurface        = Color(red: 0.059, green: 0.090, blue: 0.165) // #0F172A
-    static let onSurfaceVariant = Color(red: 0.278, green: 0.333, blue: 0.412) // #475569
-    static let primary          = Color(red: 0.145, green: 0.388, blue: 0.922) // #2563EB
+    static let bg               = Color(red: 0.969, green: 0.965, blue: 0.949) // #F7F6F2 warm alabaster paper
+    static let surface          = Color.white                                   // #FFFFFF editorial sheet
+    static let surfaceHigh      = Color(red: 0.937, green: 0.929, blue: 0.906) // #EFEDE7 warm stone fill
+    static let outline          = Color(red: 0.078, green: 0.078, blue: 0.075).opacity(0.09)
+    static let outlineStrong    = Color(red: 0.078, green: 0.078, blue: 0.075).opacity(0.18)
+    static let onSurface        = Color(red: 0.078, green: 0.078, blue: 0.075) // #141413 obsidian ink
+    static let onSurfaceVariant = Color(red: 0.361, green: 0.353, blue: 0.333) // #5C5A55 warm graphite
+    static let muted            = Color(red: 0.549, green: 0.537, blue: 0.510) // #8C8982 technical index gray
+    static let inkAction        = Color(red: 0.078, green: 0.078, blue: 0.075) // #141413 crisp black primary CTA
+    static let primary          = Color(red: 0.784, green: 0.294, blue: 0.141) // #C84B24 PocketRT terracotta accent
     static let onPrimary        = Color.white
-    static let primaryContainer = Color(red: 0.937, green: 0.965, blue: 1.000) // #EFF6FF
-    static let success          = Color(red: 0.082, green: 0.502, blue: 0.239) // #15803D
-    static let successContainer = Color(red: 0.925, green: 0.992, blue: 0.961) // #ECFDF5
-    static let warning          = Color(red: 0.706, green: 0.325, blue: 0.035) // #B45309
-    static let warningContainer = Color(red: 1.000, green: 0.984, blue: 0.922) // #FFFBEB
-    static let error            = Color(red: 0.725, green: 0.110, blue: 0.110) // #B91C1C
-    static let errorContainer   = Color(red: 0.996, green: 0.949, blue: 0.949) // #FEF2F2
-    static let chartSecondary   = Color(red: 0.392, green: 0.455, blue: 0.545) // #64748B
-    static let brandMark        = Color(red: 0.690, green: 0.263, blue: 0.133) // #B04322
+    static let primaryContainer = Color(red: 0.988, green: 0.953, blue: 0.937) // #FCF3EF soft terracotta wash
+    static let success          = Color(red: 0.122, green: 0.388, blue: 0.259) // #1F6342 editorial forest green
+    static let successContainer = Color(red: 0.933, green: 0.969, blue: 0.945) // #EEF7F1 quiet sage wash
+    static let warning          = Color(red: 0.627, green: 0.310, blue: 0.067) // #A04F11 muted ochre
+    static let warningContainer = Color(red: 0.992, green: 0.969, blue: 0.929) // #FDF7ED
+    static let error            = Color(red: 0.659, green: 0.145, blue: 0.145) // #A82525 deep wine
+    static let errorContainer   = Color(red: 0.992, green: 0.945, blue: 0.945) // #FDF1F1
+    static let chartSecondary   = Color(red: 0.525, green: 0.514, blue: 0.490) // #86837D stone slate
+    static let brandMark        = Color(red: 0.784, green: 0.294, blue: 0.141) // #C84B24 unified brand mark
 }
 
 enum AppSpacing {
@@ -41,29 +42,60 @@ enum AppSpacing {
 }
 
 enum AppRadius {
-    static let bar:     CGFloat = 2
-    static let tag:     CGFloat = 8
-    static let control: CGFloat = 12
-    static let card:    CGFloat = 16
+    static let bar:     CGFloat = 1.5
+    static let tag:     CGFloat = 4
+    static let control: CGFloat = 8
+    static let card:    CGFloat = 10
 }
 
 enum AppType {
-    static let display  = Font.system(size: 32, weight: .semibold)
-    static let headline = Font.system(size: 24, weight: .semibold)
-    static let title    = Font.system(size: 18, weight: .semibold)
-    static let body     = Font.system(size: 15, weight: .regular)
-    static let label    = Font.system(size: 13, weight: .medium)
-    static let caption  = Font.system(size: 12, weight: .regular)
-    static let numeric  = Font.system(size: 15, weight: .semibold).monospacedDigit()
-    static let heroNum  = Font.system(size: 32, weight: .semibold).monospacedDigit()
+    static let display   = Font.system(size: 30, weight: .semibold)
+    static let editorial = Font.system(size: 24, weight: .semibold, design: .serif)
+    static let headline  = Font.system(size: 22, weight: .semibold)
+    static let title     = Font.system(size: 16, weight: .semibold)
+    static let body      = Font.system(size: 15, weight: .regular)
+    static let label     = Font.system(size: 13, weight: .medium)
+    static let caption   = Font.system(size: 12, weight: .regular)
+    static let micro     = Font.system(size: 11, weight: .medium, design: .monospaced)
+    static let numeric   = Font.system(size: 14, weight: .semibold).monospacedDigit()
+    static let heroNum   = Font.system(size: 34, weight: .semibold).monospacedDigit()
 }
 
+/// Ultra-subtle architectural drafting grid for quiet hero atmosphere (zero visual clutter).
+struct AppEngineeringGridBackground: View {
+    var spacing: CGFloat = 24
+
+    var body: some View {
+        Canvas { ctx, size in
+            let lineColor = AppColors.onSurface.opacity(0.032)
+            var path = Path()
+            var x: CGFloat = 0
+            while x <= size.width {
+                path.move(to: CGPoint(x: x, y: 0))
+                path.addLine(to: CGPoint(x: x, y: size.height))
+                x += spacing
+            }
+            var y: CGFloat = 0
+            while y <= size.height {
+                path.move(to: CGPoint(x: 0, y: y))
+                path.addLine(to: CGPoint(x: size.width, y: y))
+                y += spacing
+            }
+            ctx.stroke(path, with: .color(lineColor), lineWidth: 0.75)
+        }
+        .allowsHitTesting(false)
+    }
+}
+
+/// Crisp editorial white sheet with 1pt hairline border and optional 2pt top accent rule.
 struct AppCard<Content: View>: View {
     let padding: CGFloat
+    var topAccent: Color? = nil
     @ViewBuilder let content: () -> Content
 
-    init(padding: CGFloat = AppSpacing.s16, @ViewBuilder content: @escaping () -> Content) {
+    init(padding: CGFloat = AppSpacing.s16, topAccent: Color? = nil, @ViewBuilder content: @escaping () -> Content) {
         self.padding = padding
+        self.topAccent = topAccent
         self.content = content
     }
 
@@ -75,15 +107,82 @@ struct AppCard<Content: View>: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(AppColors.surface)
         .clipShape(RoundedRectangle(cornerRadius: AppRadius.card, style: .continuous))
+        .overlay(alignment: .top) {
+            if let accent = topAccent {
+                Rectangle()
+                    .fill(accent)
+                    .frame(height: 2)
+                    .padding(.horizontal, AppSpacing.s16)
+            }
+        }
         .overlay(
             RoundedRectangle(cornerRadius: AppRadius.card, style: .continuous)
                 .stroke(AppColors.outline, lineWidth: 1)
         )
+        .shadow(color: AppColors.onSurface.opacity(0.025), radius: 6, x: 0, y: 2)
+    }
+}
+
+/// Editorial Underline Tab Strip — replaces chunky grey-box demo segmented controls.
+struct AppUnderlineTabs<T: Hashable>: View {
+    let items: [(title: String, value: T)]
+    @Binding var selection: T
+    var onChange: ((T) -> Void)? = nil
+
+    var body: some View {
+        HStack(spacing: 0) {
+            ForEach(items, id: \.value) { item in
+                let isSel = (selection == item.value)
+                Button {
+                    withAnimation(.easeOut(duration: 0.16)) {
+                        selection = item.value
+                        onChange?(item.value)
+                    }
+                } label: {
+                    VStack(spacing: AppSpacing.s8) {
+                        Text(item.title)
+                            .font(Font.system(size: 13, weight: isSel ? .semibold : .regular))
+                            .foregroundColor(isSel ? AppColors.onSurface : AppColors.onSurfaceVariant)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                            .padding(.top, AppSpacing.s4)
+                        Rectangle()
+                            .fill(isSel ? AppColors.primary : Color.clear)
+                            .frame(height: 2)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .contentShape(Rectangle())
+                }
+            }
+        }
+        .overlay(alignment: .bottom) {
+            AppDivider()
+        }
+    }
+}
+
+/// Quiet inline status indicator (`● label`) — replaces noisy colored pill badges.
+struct AppStatusDot: View {
+    let text: String
+    var color: Color = AppColors.success
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Circle()
+                .fill(color)
+                .frame(width: 6, height: 6)
+            Text(text)
+                .font(Font.system(size: 12, weight: .medium).monospacedDigit())
+                .foregroundColor(color)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+        }
     }
 }
 
 enum AppButtonVariant {
     case filled
+    case accent
     case tonal
     case outlined
     case text
@@ -100,24 +199,26 @@ struct AppButtonStyle: ButtonStyle {
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .font(variant == .filled ? Font.system(size: 15, weight: .medium) : AppType.label)
+            .font((variant == .filled || variant == .accent) ? Font.system(size: 14, weight: .medium) : AppType.label)
             .foregroundColor(fgColor)
-            .padding(.horizontal, variant == .filled ? AppSpacing.s24 : AppSpacing.s16)
+            .padding(.horizontal, (variant == .filled || variant == .accent) ? AppSpacing.s24 : AppSpacing.s12)
             .frame(maxWidth: fullWidth ? .infinity : nil)
-            .frame(minHeight: variant == .filled ? 48 : 40)
+            .frame(minHeight: (variant == .filled || variant == .accent) ? 46 : 38)
             .background(bgColor)
             .clipShape(RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
-                    .stroke(borderColor, lineWidth: variant == .outlined || variant == .tonal ? 1 : 0)
+                    .stroke(borderColor, lineWidth: (variant == .outlined || variant == .tonal) ? 1 : 0)
             )
-            .scaleEffect(configuration.isPressed ? 0.98 : 1.0)
-            .animation(.easeOut(duration: 0.15), value: configuration.isPressed)
+            .opacity(configuration.isPressed ? 0.86 : 1.0)
+            .scaleEffect(configuration.isPressed ? 0.99 : 1.0)
+            .animation(.easeOut(duration: 0.14), value: configuration.isPressed)
     }
 
     private var fgColor: Color {
         switch variant {
         case .filled:   return AppColors.onPrimary
+        case .accent:   return AppColors.onPrimary
         case .tonal:    return AppColors.onSurface
         case .outlined: return AppColors.onSurface
         case .text:     return AppColors.onSurfaceVariant
@@ -126,7 +227,8 @@ struct AppButtonStyle: ButtonStyle {
 
     private var bgColor: Color {
         switch variant {
-        case .filled:   return AppColors.primary
+        case .filled:   return AppColors.inkAction
+        case .accent:   return AppColors.primary
         case .tonal:    return AppColors.surfaceHigh
         case .outlined: return AppColors.surface
         case .text:     return Color.clear
@@ -142,7 +244,7 @@ struct AppButtonStyle: ButtonStyle {
     }
 }
 
-/// 8pt square-rounded tag — strictly non-capsule, single-line (no vertical wrapping).
+/// 4pt architectural micro-tag — flat, quiet, single-line, zero puffy pills.
 struct AppTag: View {
     let text: String
     var fg: Color = AppColors.onSurfaceVariant
@@ -150,22 +252,22 @@ struct AppTag: View {
 
     var body: some View {
         Text(text)
-            .font(Font.system(size: 12, weight: .medium).monospacedDigit())
+            .font(Font.system(size: 11, weight: .medium).monospacedDigit())
             .foregroundColor(fg)
             .lineLimit(1)
             .fixedSize(horizontal: true, vertical: false)
-            .padding(.horizontal, AppSpacing.s8)
-            .padding(.vertical, AppSpacing.s4)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 3)
             .background(bg)
             .clipShape(RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous)
-                    .stroke(AppColors.outline, lineWidth: 1)
+                    .stroke(AppColors.outline, lineWidth: 0.75)
             )
     }
 }
 
-/// Compact 8pt segmented option row for profiler configuration (non-capsule).
+/// Crisp inline option selector with hairline active state.
 struct AppOptionRow<T: Hashable>: View {
     let label: String
     let options: [(title: String, value: T)]
@@ -177,17 +279,17 @@ struct AppOptionRow<T: Hashable>: View {
                 .font(AppType.label)
                 .foregroundColor(AppColors.onSurfaceVariant)
             Spacer(minLength: AppSpacing.s8)
-            HStack(spacing: AppSpacing.s4) {
+            HStack(spacing: 2) {
                 ForEach(options, id: \.value) { opt in
                     let isSel = (selection == opt.value)
                     Button {
-                        withAnimation(.easeOut(duration: 0.15)) { selection = opt.value }
+                        withAnimation(.easeOut(duration: 0.14)) { selection = opt.value }
                     } label: {
                         Text(opt.title)
-                            .font(Font.system(size: 12, weight: .medium).monospacedDigit())
+                            .font(Font.system(size: 12, weight: isSel ? .semibold : .regular).monospacedDigit())
                             .foregroundColor(isSel ? AppColors.onSurface : AppColors.onSurfaceVariant)
-                            .padding(.horizontal, AppSpacing.s12)
-                            .frame(height: 32)
+                            .padding(.horizontal, AppSpacing.s8)
+                            .frame(height: 28)
                             .background(isSel ? AppColors.surface : Color.clear)
                             .clipShape(RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous))
                             .overlay(
@@ -197,27 +299,33 @@ struct AppOptionRow<T: Hashable>: View {
                     }
                 }
             }
-            .padding(AppSpacing.s4)
+            .padding(3)
             .background(AppColors.surfaceHigh)
-            .clipShape(RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous)
-                    .stroke(AppColors.outline, lineWidth: 1)
-            )
+            .clipShape(RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous))
         }
-        .frame(minHeight: 48)
+        .frame(minHeight: 46)
     }
 }
 
+/// Quiet editorial section heading with optional monospaced section code (`01`, `SPEC`, etc.).
 struct AppSectionHeader: View {
     let title: String
+    var index: String? = nil
 
     var body: some View {
-        Text(title)
-            .font(AppType.label)
-            .foregroundColor(AppColors.onSurfaceVariant)
-            .padding(.top, AppSpacing.s8)
-            .padding(.bottom, AppSpacing.s8)
+        HStack(spacing: AppSpacing.s8) {
+            if let index {
+                Text(index)
+                    .font(AppType.micro)
+                    .foregroundColor(AppColors.primary)
+            }
+            Text(title)
+                .font(Font.system(size: 12, weight: .semibold))
+                .foregroundColor(AppColors.onSurfaceVariant)
+                .tracking(0.3)
+        }
+        .padding(.top, AppSpacing.s8)
+        .padding(.bottom, AppSpacing.s8)
     }
 }
 
@@ -231,7 +339,7 @@ struct AppDivider: View {
 
 struct AppRatioBar: View {
     let ratio: Double
-    var tint: Color = AppColors.primary
+    var tint: Color = AppColors.inkAction
 
     var body: some View {
         GeometryReader { geo in
@@ -240,14 +348,14 @@ struct AppRatioBar: View {
                     .fill(AppColors.surfaceHigh)
                 RoundedRectangle(cornerRadius: AppRadius.bar, style: .continuous)
                     .fill(tint)
-                    .frame(width: max(4, geo.size.width * CGFloat(max(0.02, min(1.0, ratio)))))
+                    .frame(width: max(3, geo.size.width * CGFloat(max(0.02, min(1.0, ratio)))))
             }
         }
-        .frame(height: AppSpacing.s4)
+        .frame(height: 3)
     }
 }
 
-/// 56pt enterprise metric row with tabular right-aligned numeral and optional 4pt ratio indicator.
+/// Clean tabular key-value row (52pt rhythm, hairline separator, 3pt precision indicator).
 struct AppMetricRow: View {
     let label: String
     let value: String
@@ -256,10 +364,10 @@ struct AppMetricRow: View {
     var showDivider: Bool = true
 
     var body: some View {
-        VStack(alignment: .leading, spacing: AppSpacing.s8) {
+        VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline, spacing: AppSpacing.s12) {
                 Text(label)
-                    .font(AppType.body)
+                    .font(AppType.label)
                     .foregroundColor(AppColors.onSurfaceVariant)
                     .lineLimit(1)
                 Spacer(minLength: AppSpacing.s8)
@@ -269,11 +377,11 @@ struct AppMetricRow: View {
                     .lineLimit(1)
             }
             if let r = ratio {
-                AppRatioBar(ratio: r, tint: valueColor == AppColors.onSurface ? AppColors.primary : valueColor)
+                AppRatioBar(ratio: r, tint: valueColor == AppColors.onSurface ? AppColors.inkAction : valueColor)
             }
         }
-        .frame(minHeight: 56 - AppSpacing.s12 * 2, alignment: .center)
-        .padding(.vertical, AppSpacing.s12)
+        .frame(minHeight: 30, alignment: .center)
+        .padding(.vertical, 11)
         .overlay(alignment: .bottom) {
             if showDivider { AppDivider() }
         }
@@ -300,12 +408,12 @@ struct AppMemoryBreakdownBar: View {
                     }
                     if arenaMB > 0.1 {
                         Rectangle()
-                            .fill(AppColors.chartSecondary)
+                            .fill(AppColors.inkAction)
                             .frame(width: max(2, geo.size.width * CGFloat(min(1.0, arenaMB / denom))))
                     }
                     if otherMB > 0.1 {
                         Rectangle()
-                            .fill(AppColors.outlineStrong)
+                            .fill(AppColors.chartSecondary.opacity(0.45))
                             .frame(width: max(2, geo.size.width * CGFloat(min(1.0, otherMB / denom))))
                     }
                     Spacer(minLength: 0)
@@ -313,17 +421,17 @@ struct AppMemoryBreakdownBar: View {
                 .background(AppColors.surfaceHigh)
                 .clipShape(RoundedRectangle(cornerRadius: AppRadius.bar, style: .continuous))
             }
-            .frame(height: AppSpacing.s8)
+            .frame(height: 5)
 
             Text(String(format: "KV %.1f MB · Arena %.1f MB · Runtime %.1f MB / %.0f MB",
                         kvMB, arenaMB, otherMB, budgetMB))
-                .font(Font.system(size: 12, weight: .regular).monospacedDigit())
+                .font(Font.system(size: 11, weight: .regular).monospacedDigit())
                 .foregroundColor(AppColors.onSurfaceVariant)
         }
     }
 }
 
-/// Comparison metric row: label + "Local vs Ref" + semantic +/-% 8pt delta tag.
+/// Comparison metric row: label + "Local vs Ref" + clean monospaced delta.
 struct AppCompareRow: View {
     let label: String
     let localStr: String
@@ -336,10 +444,9 @@ struct AppCompareRow: View {
         let better = lowerIsBetter ? (deltaPct <= 0) : (deltaPct >= 0)
         let neutral = abs(deltaPct) < 0.5
         let fg = neutral ? AppColors.onSurfaceVariant : (better ? AppColors.success : AppColors.warning)
-        let bg = neutral ? AppColors.surfaceHigh : (better ? AppColors.successContainer : AppColors.warningContainer)
 
         HStack(spacing: AppSpacing.s12) {
-            VStack(alignment: .leading, spacing: AppSpacing.s4) {
+            VStack(alignment: .leading, spacing: 3) {
                 Text(label)
                     .font(AppType.label)
                     .foregroundColor(AppColors.onSurface)
@@ -348,19 +455,18 @@ struct AppCompareRow: View {
                     .foregroundColor(AppColors.onSurfaceVariant)
             }
             Spacer(minLength: AppSpacing.s8)
-            AppTag(text: String(format: "%@%.1f%%", deltaPct >= 0 ? "+" : "", deltaPct), fg: fg, bg: bg)
+            Text(String(format: "%@%.1f%%", deltaPct >= 0 ? "+" : "", deltaPct))
+                .font(Font.system(size: 12, weight: .semibold).monospacedDigit())
+                .foregroundColor(fg)
         }
-        .frame(minHeight: 56 - AppSpacing.s12 * 2)
-        .padding(.vertical, AppSpacing.s12)
+        .padding(.vertical, 11)
         .overlay(alignment: .bottom) {
             if showDivider { AppDivider() }
         }
     }
 }
 
-/// Minimalist Vico-Spec Single/Dual-Series Curve Chart (Sparkline & Context Scaling Sweep):
-/// 2pt smooth curve, primary 20%->0% vertical gradient, optional dashed reference overlay,
-/// optional discrete nodes, 3 subtle 8% dashed lines, and custom X-axis labels.
+/// Minimalist Editorial Curve Chart: 1.75pt obsidian/terracotta curve, faint wash, 3 hairline guides.
 struct AppSparklineChart: View {
     let values: [Double]
     var refValues: [Double] = []
@@ -412,7 +518,7 @@ struct AppSparklineChart: View {
                     let padTop: CGFloat = AppSpacing.s8
                     let chartH = max(1, size.height - padTop - AppSpacing.s4)
 
-                    let dashStyle = StrokeStyle(lineWidth: 1, dash: [4, 4])
+                    let dashStyle = StrokeStyle(lineWidth: 0.75, dash: [3, 4])
                     for g in 0..<3 {
                         let gy = padTop + chartH * CGFloat(g) / 2.0
                         var p = Path()
@@ -424,7 +530,7 @@ struct AppSparklineChart: View {
                     if refValues.count >= 2 {
                         let refLine = buildPath(pts: refValues, width: size.width, padTop: padTop, chartH: chartH, lo: lo, span: span, closeArea: false)
                         ctx.stroke(refLine, with: .color(AppColors.chartSecondary),
-                                   style: StrokeStyle(lineWidth: 2, lineCap: .round, dash: [8, 4]))
+                                   style: StrokeStyle(lineWidth: 1.5, lineCap: .round, dash: [6, 4]))
                     }
 
                     let area = buildPath(pts: values, width: size.width, padTop: padTop, chartH: chartH, lo: lo, span: span, closeArea: true)
@@ -433,7 +539,7 @@ struct AppSparklineChart: View {
                     ctx.fill(
                         area,
                         with: .linearGradient(
-                            Gradient(colors: [AppColors.primary.opacity(0.20), AppColors.primary.opacity(0.0)]),
+                            Gradient(colors: [AppColors.primary.opacity(0.14), AppColors.primary.opacity(0.0)]),
                             startPoint: CGPoint(x: 0, y: padTop),
                             endPoint: CGPoint(x: 0, y: padTop + chartH)
                         )
@@ -441,7 +547,7 @@ struct AppSparklineChart: View {
                     ctx.stroke(
                         line,
                         with: .color(AppColors.primary),
-                        style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round)
+                        style: StrokeStyle(lineWidth: 1.75, lineCap: .round, lineJoin: .round)
                     )
 
                     if showDots {
@@ -450,12 +556,12 @@ struct AppSparklineChart: View {
                             let x = size.width * CGFloat(i) / CGFloat(n - 1)
                             let norm = CGFloat(max(0, min(1, (values[i] - lo) / span)))
                             let y = padTop + chartH * (1 - norm)
-                            let rect = CGRect(x: x - 3, y: y - 3, width: 6, height: 6)
-                            ctx.fill(Path(ellipseIn: rect), with: .color(AppColors.primary))
+                            let rect = CGRect(x: x - 2.5, y: y - 2.5, width: 5, height: 5)
+                            ctx.fill(Path(ellipseIn: rect), with: .color(AppColors.inkAction))
                         }
                     }
                 }
-                .frame(height: 112)
+                .frame(height: 108)
 
                 if let labels = xLabels, labels.count == values.count {
                     HStack {
@@ -464,8 +570,8 @@ struct AppSparklineChart: View {
                             Text(lbl)
                         }
                     }
-                    .font(Font.system(size: 12, weight: .regular).monospacedDigit())
-                    .foregroundColor(AppColors.onSurfaceVariant)
+                    .font(Font.system(size: 11, weight: .regular).monospacedDigit())
+                    .foregroundColor(AppColors.muted)
                 } else {
                     HStack {
                         Text("tok 1")
@@ -474,15 +580,15 @@ struct AppSparklineChart: View {
                         Spacer()
                         Text("tok \(values.count)")
                     }
-                    .font(Font.system(size: 12, weight: .regular).monospacedDigit())
-                    .foregroundColor(AppColors.onSurfaceVariant)
+                    .font(Font.system(size: 11, weight: .regular).monospacedDigit())
+                    .foregroundColor(AppColors.muted)
                 }
             }
         }
     }
 }
 
-/// Native crisp vector PocketRT Kangaroo brand mark inside a 28pt 8pt-rounded Light badge.
+/// Crisp vector PocketRT Kangaroo brand mark on warm paper tile.
 struct AppBrandLogo: View {
     var size: CGFloat = 28
 
@@ -495,7 +601,6 @@ struct AppBrandLogo: View {
         }
 
         var p = Path()
-        // 1. Tail
         p.move(to: pt(73.5, 75.5))
         p.addCurve(to: pt(13.0, 92.5), control1: pt(57.5, 91.5), control2: pt(35.5, 99.5))
         p.addCurve(to: pt(2.0, 79.8),  control1: pt(6.5, 90.5),  control2: pt(2.5, 85.2))
@@ -503,7 +608,6 @@ struct AppBrandLogo: View {
         p.addCurve(to: pt(67.8, 53.0), control1: pt(39.5, 79.8), control2: pt(55.2, 69.5))
         p.addCurve(to: pt(73.5, 75.5), control1: pt(67.0, 61.8), control2: pt(69.2, 69.8))
         p.closeSubpath()
-        // 2. Body + ears + snout
         p.move(to: pt(72.5, 50.2))
         p.addCurve(to: pt(114.5, 30.5), control1: pt(83.5, 38.2),  control2: pt(98.5, 32.2))
         p.addCurve(to: pt(123.0, 15.8), control1: pt(119.5, 26.5), control2: pt(122.5, 20.8))
@@ -519,7 +623,6 @@ struct AppBrandLogo: View {
         p.addCurve(to: pt(70.2, 67.8),  control1: pt(84.5, 89.2),  control2: pt(71.8, 81.8))
         p.addCurve(to: pt(72.5, 50.2),  control1: pt(69.4, 61.2),  control2: pt(70.4, 55.0))
         p.closeSubpath()
-        // Eye & pouch cutouts
         let eyeC = pt(142.0, 27.8)
         let eyeR = 3.4 * scale
         p.addEllipse(in: CGRect(x: eyeC.x - eyeR, y: eyeC.y - eyeR, width: eyeR * 2, height: eyeR * 2))
@@ -528,7 +631,6 @@ struct AppBrandLogo: View {
         p.addCurve(to: pt(117.0, 57.0), control1: pt(96.8, 75.5),  control2: pt(108.4, 71.2))
         p.addCurve(to: pt(120.8, 57.4), control1: pt(118.2, 55.0), control2: pt(121.4, 55.6))
         p.closeSubpath()
-        // 3. Forepaw
         p.move(to: pt(134.2, 47.4))
         p.addLine(to: pt(146.2, 51.4))
         p.addCurve(to: pt(148.0, 56.8), control1: pt(148.8, 52.2), control2: pt(149.4, 54.6))
@@ -537,7 +639,6 @@ struct AppBrandLogo: View {
         p.addLine(to: pt(141.6, 56.2))
         p.addLine(to: pt(132.6, 54.4))
         p.closeSubpath()
-        // 4. Hind leg
         p.move(to: pt(94.0, 91.8))
         p.addCurve(to: pt(107.6, 98.8), control1: pt(103.0, 90.2), control2: pt(110.5, 93.8))
         p.addLine(to: pt(95.8, 108.4))
@@ -557,23 +658,23 @@ struct AppBrandLogo: View {
             ctx.fill(path, with: .color(AppColors.brandMark), style: FillStyle(eoFill: true))
         }
         .frame(width: size, height: size)
-        .background(AppColors.bg)
-        .clipShape(RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous))
+        .background(AppColors.surface)
+        .clipShape(RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous)
+            RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
                 .stroke(AppColors.outline, lineWidth: 1)
         )
     }
 }
 
-/// Asymmetric chat bubble shape (16pt corners + 4pt speaker anchor — strictly non-capsule).
+/// Architectural chat bubble shape (10pt corners + 3pt speaker anchor — crisp, non-capsule).
 struct AppChatBubbleShape: Shape {
     let isUser: Bool
 
     func path(in rect: CGRect) -> Path {
-        let tl: CGFloat = isUser ? AppRadius.card : AppSpacing.s4
+        let tl: CGFloat = isUser ? AppRadius.card : 3
         let tr: CGFloat = AppRadius.card
-        let br: CGFloat = isUser ? AppSpacing.s4 : AppRadius.card
+        let br: CGFloat = isUser ? 3 : AppRadius.card
         let bl: CGFloat = AppRadius.card
         var p = Path()
         p.move(to: CGPoint(x: rect.minX + tl, y: rect.minY))
@@ -590,7 +691,7 @@ struct AppChatBubbleShape: Shape {
     }
 }
 
-/// Clean collapsible reasoning disclosure block for models that emit <think>...</think> traces.
+/// Editorial collapsible reasoning trace block with 2pt left terracotta accent rule.
 struct AppThinkDisclosure: View {
     let thought: String
     let isStreaming: Bool
@@ -598,13 +699,9 @@ struct AppThinkDisclosure: View {
     @State private var expanded: Bool = false
 
     private var headerTitle: String {
-        if isStreaming {
-            return "深度思考中..."
-        }
-        if durationSec > 0.05 {
-            return String(format: "已深度思考（用时 %.1f 秒）", durationSec)
-        }
-        return "已深度思考"
+        if isStreaming { return "深度思考中..." }
+        if durationSec > 0.05 { return String(format: "已深度思考（%.1fs）", durationSec) }
+        return "思考过程"
     }
 
     var body: some View {
@@ -613,16 +710,13 @@ struct AppThinkDisclosure: View {
                 withAnimation(.easeOut(duration: 0.15)) { expanded.toggle() }
             } label: {
                 HStack(spacing: AppSpacing.s8) {
-                    Image(systemName: "sparkles")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundColor(AppColors.primary)
                     Text(headerTitle)
                         .font(AppType.caption)
-                        .foregroundColor(AppColors.onSurface)
+                        .foregroundColor(AppColors.onSurfaceVariant)
                     Spacer()
                     Image(systemName: expanded || isStreaming ? "chevron.up" : "chevron.down")
                         .font(.system(size: 10, weight: .medium))
-                        .foregroundColor(AppColors.onSurfaceVariant)
+                        .foregroundColor(AppColors.muted)
                 }
             }
             if expanded || isStreaming {
@@ -633,17 +727,17 @@ struct AppThinkDisclosure: View {
                     .textSelection(.enabled)
             }
         }
-        .padding(AppSpacing.s12)
-        .background(AppColors.bg)
-        .clipShape(RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
-                .stroke(AppColors.outline, lineWidth: 1)
-        )
+        .padding(.leading, AppSpacing.s12)
+        .padding(.vertical, AppSpacing.s4)
+        .overlay(alignment: .leading) {
+            Rectangle()
+                .fill(AppColors.primary.opacity(0.65))
+                .frame(width: 2)
+        }
     }
 }
 
-/// Structured In-Chat Card for Doubao-style Offline Tool Calling & Jump-Ahead Receipt JSON Extraction.
+/// Structured In-Chat Ledger Card for Offline Tool Calling & Jump-Ahead Receipt JSON.
 struct AppStructuredSkillCard: View {
     let kind: String // "tool" or "receipt"
     let rawJSON: String
@@ -659,19 +753,12 @@ struct AppStructuredSkillCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: AppSpacing.s12) {
             HStack(spacing: AppSpacing.s8) {
-                Image(systemName: kind == "tool" ? "bolt.horizontal.circle" : "doc.text.viewfinder")
-                    .font(.system(size: 14, weight: .semibold))
+                Text(kind == "tool" ? "OFFLINE ACTION" : "JUMP-AHEAD JSON")
+                    .font(AppType.micro)
                     .foregroundColor(AppColors.primary)
-                Text(kind == "tool" ? "离线指令路由卡 (Function Calling)" : "强约束票据提取卡 (Jump-Ahead FSM)")
-                    .font(AppType.label)
-                    .foregroundColor(AppColors.onSurface)
                 Spacer()
                 if jumpAheadTokens > 0 {
-                    AppTag(
-                        text: "跳步 +\(jumpAheadTokens) tok",
-                        fg: AppColors.success,
-                        bg: AppColors.successContainer
-                    )
+                    AppStatusDot(text: "跳步 +\(jumpAheadTokens) tok", color: AppColors.success)
                 }
             }
 
@@ -687,7 +774,7 @@ struct AppStructuredSkillCard: View {
                         Spacer()
                         Text(toolName)
                             .font(.system(size: 13, weight: .semibold, design: .monospaced))
-                            .foregroundColor(AppColors.primary)
+                            .foregroundColor(AppColors.onSurface)
                     }
                     if let args = dict["arguments"] as? [String: Any] {
                         ForEach(args.keys.sorted(), id: \.self) { k in
@@ -733,23 +820,19 @@ struct AppStructuredSkillCard: View {
                 Button {
                     executed = true
                 } label: {
-                    HStack(spacing: AppSpacing.s4) {
-                        Image(systemName: executed ? "checkmark.circle.fill" : "play.circle")
-                            .font(.system(size: 12, weight: .medium))
-                        Text(executed ? "已在本地确认执行" : (kind == "tool" ? "确认执行指令" : "记入本地账本"))
-                            .font(AppType.caption)
-                    }
-                    .foregroundColor(executed ? AppColors.success : AppColors.primary)
-                    .padding(.horizontal, AppSpacing.s12)
-                    .frame(height: 30)
-                    .background(executed ? AppColors.successContainer : AppColors.primaryContainer)
-                    .clipShape(RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous))
+                    Text(executed ? "✓ 已在本地执行" : (kind == "tool" ? "确认执行" : "记入账本"))
+                        .font(AppType.caption)
+                        .foregroundColor(executed ? AppColors.success : AppColors.onPrimary)
+                        .padding(.horizontal, AppSpacing.s12)
+                        .frame(height: 30)
+                        .background(executed ? AppColors.successContainer : AppColors.inkAction)
+                        .clipShape(RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous))
                 }
                 Spacer()
                 if forwardSteps > 0 {
-                    Text("仅 \(forwardSteps) 次前向算子")
-                        .font(Font.system(size: 11, weight: .regular).monospacedDigit())
-                        .foregroundColor(AppColors.onSurfaceVariant)
+                    Text("\(forwardSteps) 步前向")
+                        .font(AppType.micro)
+                        .foregroundColor(AppColors.muted)
                 }
             }
         }
@@ -763,7 +846,7 @@ struct AppStructuredSkillCard: View {
     }
 }
 
-/// Lightweight native Markdown & fenced-code-block renderer for Enterprise Light chat bubbles.
+/// Clean native Markdown & fenced-code-block renderer.
 struct AppMarkdownView: View {
     let text: String
 
@@ -858,9 +941,10 @@ struct AppMarkdownView: View {
                         .padding(.top, AppSpacing.s4)
                 } else if line.hasPrefix("- ") || line.hasPrefix("* ") {
                     HStack(alignment: .top, spacing: AppSpacing.s8) {
-                        Text("•")
-                            .font(AppType.body)
-                            .foregroundColor(AppColors.onSurfaceVariant)
+                        Text("—")
+                            .font(AppType.caption)
+                            .foregroundColor(AppColors.muted)
+                            .padding(.top, 2)
                         inlineText(String(line.dropFirst(2)))
                             .font(AppType.body)
                             .foregroundColor(AppColors.onSurface)
@@ -893,11 +977,11 @@ private struct AppCodeBlockView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Text(language)
-                    .font(Font.system(size: 11, weight: .medium, design: .monospaced))
-                    .foregroundColor(AppColors.onSurfaceVariant)
+                Text(language.uppercased())
+                    .font(AppType.micro)
+                    .foregroundColor(AppColors.muted)
                 Spacer()
-                Button(copied ? "Copied" : "Copy") {
+                Button(copied ? "已复制" : "复制") {
                     UIPasteboard.general.string = code
                     copied = true
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { copied = false }
@@ -935,28 +1019,27 @@ struct AppEmptyState: View {
     var action: (() -> Void)? = nil
 
     var body: some View {
-        VStack(spacing: AppSpacing.s8) {
+        VStack(alignment: .leading, spacing: AppSpacing.s8) {
             Text(title)
                 .font(AppType.title)
                 .foregroundColor(AppColors.onSurface)
-                .multilineTextAlignment(.center)
             Text(message)
-                .font(AppType.body)
+                .font(AppType.caption)
                 .foregroundColor(AppColors.onSurfaceVariant)
-                .multilineTextAlignment(.center)
-                .lineLimit(3)
+                .lineSpacing(3)
+                .fixedSize(horizontal: false, vertical: true)
             if let actionTitle, let action {
                 Button(actionTitle, action: action)
                     .buttonStyle(AppButtonStyle(.outlined))
-                    .padding(.top, AppSpacing.s8)
+                    .padding(.top, AppSpacing.s4)
             }
         }
-        .frame(maxWidth: .infinity)
-        .padding(AppSpacing.s24)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.vertical, AppSpacing.s8)
     }
 }
 
-/// Compact 3-column tabular KPI strip with hairline dividers (no nested card clutter).
+/// Editorial 3-column hairline ledger strip (top & bottom 1pt rules, zero puffy box).
 struct AppStatStripItem: Identifiable {
     let id = UUID()
     let label: String
@@ -968,47 +1051,45 @@ struct AppStatStrip: View {
     let items: [AppStatStripItem]
 
     var body: some View {
-        HStack(spacing: 0) {
-            ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
-                if idx > 0 {
-                    Rectangle()
-                        .fill(AppColors.outline)
-                        .frame(width: 1, height: 28)
+        VStack(spacing: 0) {
+            AppDivider()
+            HStack(spacing: 0) {
+                ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
+                    if idx > 0 {
+                        Rectangle()
+                            .fill(AppColors.outline)
+                            .frame(width: 1, height: 26)
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(item.value)
+                            .font(Font.system(size: 16, weight: .semibold).monospacedDigit())
+                            .foregroundColor(item.valueColor)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                        Text(item.label)
+                            .font(Font.system(size: 11, weight: .regular))
+                            .foregroundColor(AppColors.muted)
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, idx == 0 ? 0 : AppSpacing.s12)
                 }
-                VStack(spacing: 3) {
-                    Text(item.value)
-                        .font(Font.system(size: 14, weight: .semibold).monospacedDigit())
-                        .foregroundColor(item.valueColor)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
-                    Text(item.label)
-                        .font(Font.system(size: 11, weight: .regular))
-                        .foregroundColor(AppColors.onSurfaceVariant)
-                        .lineLimit(1)
-                }
-                .frame(maxWidth: .infinity)
             }
+            .padding(.vertical, AppSpacing.s12)
+            AppDivider()
         }
-        .padding(.vertical, AppSpacing.s12)
-        .background(AppColors.surface)
-        .clipShape(RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
-                .stroke(AppColors.outline, lineWidth: 1)
-        )
     }
 }
 
-/// Programmatic high-DPI vector test image renderer for offline Simulator / no-camera VLM demos
-/// (zero bundled image assets, zero binary size bloat).
+/// Programmatic high-DPI vector test image renderer for offline Simulator / no-camera VLM demos.
 enum AppOfflineSampleImage {
     case cafeReceipt
     case hardwareSpec
 
     var title: String {
         switch self {
-        case .cafeReceipt:  return "高清消费小票"
-        case .hardwareSpec: return "芯片规格参数卡"
+        case .cafeReceipt:  return "消费小票"
+        case .hardwareSpec: return "芯片规格卡"
         }
     }
 
@@ -1052,7 +1133,7 @@ enum AppOfflineSampleImage {
 
             func drawRule(y: CGFloat) {
                 UIColor(AppColors.outlineStrong).setStroke()
-                cg.setLineWidth(2)
+                cg.setLineWidth(1.5)
                 cg.move(to: CGPoint(x: 44, y: y))
                 cg.addLine(to: CGPoint(x: size.width - 44, y: y))
                 cg.strokePath()

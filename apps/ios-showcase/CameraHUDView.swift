@@ -107,14 +107,28 @@ struct CameraPreviewLayer: UIViewRepresentable {
     }
 }
 
+private enum VisionSourceTab: Int, CaseIterable {
+    case receipt = 0
+    case spec = 1
+    case album = 2
+
+    var title: String {
+        switch self {
+        case .receipt: return "消费小票"
+        case .spec:    return "芯片规格卡"
+        case .album:   return "本地相册"
+        }
+    }
+}
+
 struct CameraHUDView: View {
     @EnvironmentObject var engine: EngineManager
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @StateObject private var camera = LiveCameraController()
     @State private var useOfflineWorkbench = true
+    @State private var sourceTab: VisionSourceTab = .receipt
     @State private var selectedPhotoItem: PhotosPickerItem?
     @State private var workbenchImage: UIImage = AppOfflineSampleImage.cafeReceipt.render()
-    @State private var activeSample: AppOfflineSampleImage = .cafeReceipt
     @State private var promptText = AppOfflineSampleImage.cafeReceipt.defaultQuestion
     @State private var lastPrompt = ""
     @State private var lastOutput = ""
@@ -153,8 +167,9 @@ struct CameraHUDView: View {
             Task {
                 if let data = try? await item?.loadTransferable(type: Data.self),
                    let img = UIImage(data: data) {
+                    sourceTab = .album
                     workbenchImage = img
-                    promptText = "请详细识别并总结这张图片的关键内容。"
+                    promptText = "请识别并总结这张图片中的关键信息。"
                 }
             }
         }
@@ -162,38 +177,35 @@ struct CameraHUDView: View {
 
     private var offlineVisionWorkbench: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: AppSpacing.s16) {
-                // Header
-                HStack(alignment: .top, spacing: AppSpacing.s8) {
-                    VStack(alignment: .leading, spacing: AppSpacing.s4) {
-                        Text("离线多模态视觉")
-                            .font(AppType.headline)
+            VStack(alignment: .leading, spacing: AppSpacing.s24) {
+                // Editorial Header
+                HStack(alignment: .bottom) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(camera.hasHardwareCamera ? "NV12 LIVE · OFFLINE VIT" : "SIMULATOR · OFFLINE VIT WORKBENCH")
+                            .font(AppType.micro)
+                            .foregroundColor(AppColors.muted)
+                        Text("多模态视觉")
+                            .font(AppType.editorial)
                             .foregroundColor(AppColors.onSurface)
-                        Text(camera.hasHardwareCamera
-                             ? "支持实时零拷贝 NV12 相机帧与离线样本测试台切换"
-                             : "当前环境无实体相机（Simulator），已自动启用高清离线视觉测试台")
-                            .font(AppType.caption)
-                            .foregroundColor(AppColors.onSurfaceVariant)
                     }
-                    Spacer(minLength: AppSpacing.s4)
+                    Spacer()
                     if camera.hasHardwareCamera && camera.isAuthorized {
-                        Button("实时相机") {
+                        Button("切回相机") {
                             useOfflineWorkbench = false
                         }
-                        .buttonStyle(AppButtonStyle(.tonal))
-                    } else {
-                        AppTag(text: "离线测试台", fg: AppColors.primary, bg: AppColors.primaryContainer)
+                        .font(AppType.label)
+                        .foregroundColor(AppColors.primary)
                     }
                 }
 
-                // Live Telemetry Strip
+                // Hairline 3-Column Live Telemetry Strip
                 AppStatStrip(items: [
                     AppStatStripItem(
                         label: "视觉编码 ViT",
                         value: engine.lastTelemetry.visionEncodeMs > 0.1
                             ? String(format: "%.0f ms", engine.lastTelemetry.visionEncodeMs)
-                            : "待实测",
-                        valueColor: AppColors.primary
+                            : "待测",
+                        valueColor: engine.lastTelemetry.visionEncodeMs > 0.1 ? AppColors.primary : AppColors.onSurfaceVariant
                     ),
                     AppStatStripItem(
                         label: "解码速度",
@@ -209,136 +221,150 @@ struct CameraHUDView: View {
                     )
                 ])
 
-                // Model VLM readiness hint
+                // Quiet Left-Rule Warning when text-only model is active
                 if !activeModelIsVLM {
-                    AppCard(padding: AppSpacing.s12) {
-                        HStack(spacing: AppSpacing.s12) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text("当前模型不支持识图")
-                                    .font(AppType.label)
-                                    .foregroundColor(AppColors.warning)
-                                Text(vlmModels.isEmpty
-                                     ? "请先导入配对的视觉模型与 mmproj.gguf。"
-                                     : "切换至已挂载的多模态模型（如 \(vlmModels[0].displayName)）即可离线识图。")
-                                    .font(AppType.caption)
-                                    .foregroundColor(AppColors.onSurfaceVariant)
+                    HStack(spacing: AppSpacing.s12) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("当前为纯文本模型")
+                                .font(AppType.label)
+                                .foregroundColor(AppColors.warning)
+                            Text(vlmModels.isEmpty ? "请先导入带 mmproj.gguf 的多模态模型。" : "切至多模态模型即可离线识图。")
+                                .font(AppType.caption)
+                                .foregroundColor(AppColors.onSurfaceVariant)
+                        }
+                        Spacer()
+                        if let firstVLM = vlmModels.first {
+                            Button("切到 \(firstVLM.displayName)") {
+                                engine.selectedModel = firstVLM
                             }
-                            Spacer()
-                            if let firstVLM = vlmModels.first {
-                                Button("切到 \(firstVLM.displayName)") {
-                                    engine.selectedModel = firstVLM
-                                }
-                                .buttonStyle(AppButtonStyle(.tonal))
-                            }
+                            .font(AppType.caption)
+                            .foregroundColor(AppColors.primary)
                         }
                     }
+                    .padding(.horizontal, AppSpacing.s12)
+                    .padding(.vertical, 10)
+                    .background(AppColors.surface)
+                    .overlay(alignment: .leading) {
+                        Rectangle().fill(AppColors.warning).frame(width: 2.5)
+                    }
+                    .overlay(
+                        RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous)
+                            .stroke(AppColors.outline, lineWidth: 1)
+                    )
                 }
 
-                // Image Canvas + Quick Sample Switcher
-                AppCard {
-                    VStack(alignment: .leading, spacing: AppSpacing.s12) {
-                        HStack(spacing: AppSpacing.s8) {
-                            sampleButton(.cafeReceipt)
-                            sampleButton(.hardwareSpec)
-                            PhotosPicker(selection: $selectedPhotoItem, matching: .images) {
-                                HStack(spacing: 4) {
-                                    Image(systemName: "photo")
-                                        .font(.system(size: 11, weight: .medium))
-                                    Text("相册选图")
-                                        .font(AppType.caption)
+                // Editorial Underline Sample Switcher + Clean Gallery Frame
+                VStack(alignment: .leading, spacing: AppSpacing.s12) {
+                    AppUnderlineTabs(
+                        items: VisionSourceTab.allCases.map { ($0.title, $0) },
+                        selection: $sourceTab
+                    ) { next in
+                        if next == .receipt {
+                            workbenchImage = AppOfflineSampleImage.cafeReceipt.render()
+                            promptText = AppOfflineSampleImage.cafeReceipt.defaultQuestion
+                        } else if next == .spec {
+                            workbenchImage = AppOfflineSampleImage.hardwareSpec.render()
+                            promptText = AppOfflineSampleImage.hardwareSpec.defaultQuestion
+                        }
+                    }
+
+                    AppCard(padding: 0) {
+                        VStack(alignment: .leading, spacing: 0) {
+                            ZStack(alignment: .bottomTrailing) {
+                                Image(uiImage: workbenchImage)
+                                    .resizable()
+                                    .scaledToFit()
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 232)
+                                    .padding(.vertical, AppSpacing.s12)
+                                    .background(AppColors.bg.opacity(0.65))
+
+                                PhotosPicker(selection: $selectedPhotoItem, matching: .images) {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "photo")
+                                            .font(.system(size: 11, weight: .medium))
+                                        Text("换图")
+                                            .font(AppType.caption)
+                                    }
+                                    .foregroundColor(AppColors.onSurface)
+                                    .padding(.horizontal, 10)
+                                    .frame(height: 28)
+                                    .background(AppColors.surface)
+                                    .clipShape(RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous)
+                                            .stroke(AppColors.outlineStrong, lineWidth: 1)
+                                    )
                                 }
+                                .padding(AppSpacing.s12)
+                            }
+
+                            AppDivider()
+
+                            TextField("输入对这张图片的问题...", text: $promptText, axis: .vertical)
+                                .font(AppType.body)
                                 .foregroundColor(AppColors.onSurface)
-                                .padding(.horizontal, AppSpacing.s12)
-                                .frame(height: 32)
-                                .background(AppColors.bg)
-                                .clipShape(RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous)
-                                        .stroke(AppColors.outlineStrong, lineWidth: 1)
-                                )
-                            }
+                                .lineSpacing(3)
+                                .lineLimit(2...4)
+                                .padding(AppSpacing.s16)
                         }
+                    }
 
-                        Image(uiImage: workbenchImage)
-                            .resizable()
-                            .scaledToFit()
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 220)
-                            .background(AppColors.bg)
-                            .clipShape(RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
-                                    .stroke(AppColors.outline, lineWidth: 1)
-                            )
-
-                        TextField("输入对这张图片的问题...", text: $promptText, axis: .vertical)
-                            .font(AppType.body)
-                            .foregroundColor(AppColors.onSurface)
-                            .lineLimit(1...3)
-                            .padding(AppSpacing.s12)
-                            .background(AppColors.bg)
-                            .clipShape(RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
-                                    .stroke(AppColors.outlineStrong, lineWidth: 1)
-                            )
-
-                        HStack(spacing: AppSpacing.s8) {
-                            if engine.isRunning {
-                                Button("停止生成") { engine.cancelActive() }
-                                    .buttonStyle(AppButtonStyle(.outlined, fullWidth: true))
-                                    .foregroundColor(AppColors.error)
-                            } else {
-                                Button("识图问答") {
-                                    let q = promptText.trimmingCharacters(in: .whitespacesAndNewlines)
-                                    let ask = q.isEmpty ? "简要描述这张图片的内容。" : q
-                                    lastPrompt = ask
-                                    lastOutput = ""
-                                    Task {
-                                        let res = await engine.runInference(
-                                            image: workbenchImage,
-                                            prompt: ask,
-                                            jsonSchema: nil,
-                                            maxTokens: 128
-                                        )
-                                        lastOutput = res.text
-                                    }
+                    // ONE Obsidian-Black Primary CTA + Quiet Hairline JSON Action
+                    HStack(spacing: AppSpacing.s8) {
+                        if engine.isRunning {
+                            Button("停止生成") { engine.cancelActive() }
+                                .buttonStyle(AppButtonStyle(.outlined, fullWidth: true))
+                                .foregroundColor(AppColors.error)
+                        } else {
+                            Button("识图问答") {
+                                let q = promptText.trimmingCharacters(in: .whitespacesAndNewlines)
+                                let ask = q.isEmpty ? "简要描述这张图片的内容。" : q
+                                lastPrompt = ask
+                                lastOutput = ""
+                                Task {
+                                    let res = await engine.runInference(
+                                        image: workbenchImage,
+                                        prompt: ask,
+                                        jsonSchema: nil,
+                                        maxTokens: 128
+                                    )
+                                    lastOutput = res.text
                                 }
-                                .buttonStyle(AppButtonStyle(activeModelIsVLM ? .filled : .tonal, fullWidth: true))
-                                .disabled(!activeModelIsVLM || engine.isLoadingModel)
-
-                                Button("直接提 JSON") {
-                                    let schema = #"{"type":"object","properties":{"merchant":{"type":"string","maxLength":32},"total":{"type":"number","minimum":0},"currency":{"enum":["CNY","USD"]}},"required":["merchant","total","currency"],"additionalProperties":false}"#
-                                    lastPrompt = "直接提取小票 JSON"
-                                    lastOutput = ""
-                                    Task {
-                                        let res = await engine.runInference(
-                                            image: workbenchImage,
-                                            prompt: "识别图片中的商户名、总金额与币种，按 JSON 输出。",
-                                            jsonSchema: schema,
-                                            maxTokens: 96
-                                        )
-                                        lastOutput = res.text
-                                    }
-                                }
-                                .buttonStyle(AppButtonStyle(.outlined))
-                                .disabled(!activeModelIsVLM || engine.isLoadingModel)
-                                .opacity(activeModelIsVLM ? 1.0 : 0.45)
                             }
+                            .buttonStyle(AppButtonStyle(activeModelIsVLM ? .filled : .tonal, fullWidth: true))
+                            .disabled(!activeModelIsVLM || engine.isLoadingModel)
+
+                            Button("提取 JSON") {
+                                let schema = #"{"type":"object","properties":{"merchant":{"type":"string","maxLength":32},"total":{"type":"number","minimum":0},"currency":{"enum":["CNY","USD"]}},"required":["merchant","total","currency"],"additionalProperties":false}"#
+                                lastPrompt = "提取小票 JSON"
+                                lastOutput = ""
+                                Task {
+                                    let res = await engine.runInference(
+                                        image: workbenchImage,
+                                        prompt: "识别图片中的商户名、总金额与币种，按 JSON 输出。",
+                                        jsonSchema: schema,
+                                        maxTokens: 96
+                                    )
+                                    lastOutput = res.text
+                                }
+                            }
+                            .buttonStyle(AppButtonStyle(.outlined))
+                            .disabled(!activeModelIsVLM || engine.isLoadingModel)
+                            .opacity(activeModelIsVLM ? 1.0 : 0.45)
                         }
                     }
                 }
 
-                // Output Card
+                // Output Panel
                 if !engine.streamedText.isEmpty || !lastOutput.isEmpty || engine.isRunning {
                     let display = engine.isRunning ? (engine.streamedText.isEmpty ? "正在编码图像特征（ViT）..." : engine.streamedText + " ▍") : (lastOutput.isEmpty ? engine.streamedText : lastOutput)
-                    AppCard {
-                        VStack(alignment: .leading, spacing: AppSpacing.s8) {
+                    AppCard(topAccent: AppColors.primary) {
+                        VStack(alignment: .leading, spacing: AppSpacing.s12) {
                             HStack {
-                                AppBrandLogo(size: 20)
-                                Text(engine.selectedModel?.displayName ?? "多模态视觉模型")
-                                    .font(AppType.caption)
-                                    .foregroundColor(AppColors.onSurfaceVariant)
+                                Text((engine.selectedModel?.displayName ?? "VLM").uppercased())
+                                    .font(AppType.micro)
+                                    .foregroundColor(AppColors.muted)
                                 Spacer()
                                 if !display.isEmpty && !engine.isRunning {
                                     Button(copied ? "已复制" : "复制") {
@@ -347,14 +373,8 @@ struct CameraHUDView: View {
                                         DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { copied = false }
                                     }
                                     .font(AppType.caption)
-                                    .foregroundColor(copied ? AppColors.success : AppColors.primary)
+                                    .foregroundColor(copied ? AppColors.success : AppColors.onSurfaceVariant)
                                 }
-                            }
-                            if !lastPrompt.isEmpty {
-                                Text(lastPrompt)
-                                    .font(AppType.caption)
-                                    .foregroundColor(AppColors.onSurfaceVariant)
-                                    .lineLimit(1)
                             }
                             AppDivider()
                             Text(display)
@@ -371,28 +391,6 @@ struct CameraHUDView: View {
             .padding(.bottom, 84)
         }
         .background(AppColors.bg.ignoresSafeArea())
-    }
-
-    private func sampleButton(_ sample: AppOfflineSampleImage) -> some View {
-        let isSel = (activeSample == sample)
-        return Button {
-            activeSample = sample
-            workbenchImage = sample.render()
-            promptText = sample.defaultQuestion
-        } label: {
-            Text(sample.title)
-                .font(AppType.caption)
-                .foregroundColor(isSel ? AppColors.primary : AppColors.onSurfaceVariant)
-                .lineLimit(1)
-                .padding(.horizontal, AppSpacing.s12)
-                .frame(height: 32)
-                .background(isSel ? AppColors.primaryContainer : AppColors.bg)
-                .clipShape(RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous)
-                        .stroke(isSel ? AppColors.primary : AppColors.outline, lineWidth: 1)
-                )
-        }
     }
 
     private var liveCameraView: some View {
@@ -416,7 +414,7 @@ struct CameraHUDView: View {
     private var telemetryHeader: some View {
         HStack(spacing: AppSpacing.s8) {
             AppTag(
-                text: String(format: "脏内存 %.0fM", engine.dirtyRamMB),
+                text: String(format: "RAM %.0fM", engine.dirtyRamMB),
                 fg: engine.dirtyRamMB < engine.budgetMB ? AppColors.onSurface : AppColors.error,
                 bg: AppColors.surface.opacity(0.92)
             )
@@ -437,10 +435,9 @@ struct CameraHUDView: View {
     private var responsePanel: some View {
         VStack(alignment: .leading, spacing: AppSpacing.s8) {
             HStack(spacing: AppSpacing.s8) {
-                AppBrandLogo(size: 20)
-                Text(engine.selectedModel?.displayName ?? "多模态模型")
-                    .font(AppType.caption)
-                    .foregroundColor(AppColors.onSurfaceVariant)
+                Text((engine.selectedModel?.displayName ?? "VLM").uppercased())
+                    .font(AppType.micro)
+                    .foregroundColor(AppColors.muted)
                 Spacer()
                 if !engine.streamedText.isEmpty && !engine.isRunning {
                     Button(copied ? "已复制" : "复制") {
@@ -451,12 +448,6 @@ struct CameraHUDView: View {
                     .font(AppType.caption)
                     .foregroundColor(copied ? AppColors.success : AppColors.onSurfaceVariant)
                 }
-            }
-            if !lastPrompt.isEmpty {
-                Text(lastPrompt)
-                    .font(AppType.caption)
-                    .foregroundColor(AppColors.onSurfaceVariant)
-                    .lineLimit(1)
             }
             ScrollView {
                 Text(engine.streamedText.isEmpty ? "正在编码实时 NV12 画面..." : (engine.isRunning ? engine.streamedText + " ▍" : engine.streamedText))
@@ -472,7 +463,7 @@ struct CameraHUDView: View {
             if reduceTransparency {
                 AppColors.surface
             } else {
-                AppColors.surface.opacity(0.84).background(.ultraThinMaterial)
+                AppColors.surface.opacity(0.88).background(.ultraThinMaterial)
             }
         }
         .clipShape(RoundedRectangle(cornerRadius: AppRadius.card, style: .continuous))
@@ -488,7 +479,7 @@ struct CameraHUDView: View {
                 .font(AppType.body)
                 .foregroundColor(AppColors.onSurface)
                 .padding(.horizontal, AppSpacing.s12)
-                .frame(minHeight: 48)
+                .frame(minHeight: 46)
                 .background(AppColors.surface.opacity(0.94))
                 .clipShape(RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous))
                 .overlay(
@@ -500,7 +491,6 @@ struct CameraHUDView: View {
                 Button("停止") { engine.cancelActive() }
                     .buttonStyle(AppButtonStyle(.outlined))
                     .foregroundColor(AppColors.error)
-                    .frame(minHeight: 48)
             } else {
                 Button("抓帧识别") {
                     guard let pb = camera.snapshotPixelBuffer() else { return }

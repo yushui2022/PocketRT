@@ -23,11 +23,11 @@ private enum SchemaPreset: Int, CaseIterable {
 
     var subtitle: String {
         switch self {
-        case .receipt:   return "演示可空字段 [\"string\",\"null\"] 与非 required 可选字段省略"
-        case .utf8Order: return "演示跨 BPE 流式 UTF-8（生僻汉字 + 4 字节 Emoji）与按码点 maxLength"
-        case .travel:    return "演示数值范围 minimum + 字符串枚举 enum 强约束"
-        case .contact:   return "演示多字段名片结构化抽取（零堆分配）"
-        case .custom:    return "自由编辑 JSON Schema（未支持关键字将 Fail-Closed 拦截）"
+        case .receipt:   return "可空字段 [\"string\",\"null\"] · 可选字段按需省略"
+        case .utf8Order: return "跨 BPE 流式 UTF-8（生僻汉字 + 4 字节 Emoji）· 码点 maxLength"
+        case .travel:    return "数值边界 minimum · 枚举 enum 强约束"
+        case .contact:   return "多字段联系人抽取 · 0 堆分配"
+        case .custom:    return "自由编辑 JSON Schema（未支持关键字 Fail-Closed 拦截）"
         }
     }
 
@@ -102,7 +102,7 @@ struct ReceiptExtractorView: View {
     @State private var preset: SchemaPreset = .receipt
     @State private var schemaText: String = SchemaPreset.receipt.schema
     @State private var showRawSchemaEditor: Bool = false
-    @State private var outputTab: Int = 0 // 0=字段表, 1=原始 JSON
+    @State private var outputTab: Int = 0 // 0=字段, 1=JSON
     @State private var jsonResult: String = ""
     @State private var telemetry = RunTelemetry()
     @State private var ablationResult: JumpAheadAblationResult?
@@ -120,111 +120,86 @@ struct ReceiptExtractorView: View {
     var body: some View {
         NavigationStack {
             ScrollViewReader { proxy in
-            ScrollView {
-                VStack(alignment: .leading, spacing: AppSpacing.s16) {
-                    // Header
-                    HStack(alignment: .top, spacing: AppSpacing.s8) {
-                        VStack(alignment: .leading, spacing: AppSpacing.s4) {
-                            Text("结构化 JSON 提取")
-                                .font(AppType.headline)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: AppSpacing.s24) {
+                        // Editorial Header (zero noisy badge pills)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("JUMP-AHEAD FSM · UTF-8 · NULLABLE · FAIL-CLOSED")
+                                .font(AppType.micro)
+                                .foregroundColor(AppColors.muted)
+                            Text("结构化提取")
+                                .font(AppType.editorial)
                                 .foregroundColor(AppColors.onSurface)
-                            Text("Jump-Ahead 跳步状态机 · 跨 BPE UTF-8 · 可空/可选字段 · Fail-Closed")
+                            Text("强约束 JSON Schema 编译为压缩状态机，跳过固定语法前向计算。")
                                 .font(AppType.caption)
                                 .foregroundColor(AppColors.onSurfaceVariant)
                         }
-                        Spacer(minLength: AppSpacing.s4)
-                        AppTag(text: "0 堆分配", fg: AppColors.success, bg: AppColors.successContainer)
-                    }
 
-                    // Source Card
-                    AppCard {
-                        VStack(alignment: .leading, spacing: AppSpacing.s12) {
-                            HStack {
-                                Text("输入源（图片 / 多页 PDF / 文本）")
-                                    .font(AppType.label)
-                                    .foregroundColor(AppColors.onSurface)
-                                Spacer()
-                                Button("填入示例") {
-                                    instructionText = preset.samplePrompt
+                        // Schema Preset Underline Tabs (clean editorial navigation)
+                        VStack(alignment: .leading, spacing: AppSpacing.s8) {
+                            AppUnderlineTabs(
+                                items: SchemaPreset.allCases.map { ($0.title, $0) },
+                                selection: $preset
+                            ) { next in
+                                schemaText = next.schema
+                                if activeImage == nil && pdfPages.isEmpty {
+                                    instructionText = next.samplePrompt
+                                }
+                                if next == .custom { showRawSchemaEditor = true }
+                            }
+
+                            HStack(alignment: .firstTextBaseline) {
+                                Text(preset.subtitle)
+                                    .font(AppType.caption)
+                                    .foregroundColor(AppColors.onSurfaceVariant)
+                                Spacer(minLength: AppSpacing.s8)
+                                Button(showRawSchemaEditor ? "收起 Schema" : "查看 Schema") {
+                                    withAnimation(.easeOut(duration: 0.15)) { showRawSchemaEditor.toggle() }
                                 }
                                 .font(AppType.caption)
                                 .foregroundColor(AppColors.primary)
                             }
 
-                            if let img = pdfPages.first ?? activeImage {
-                                VStack(alignment: .leading, spacing: AppSpacing.s8) {
-                                    ZStack(alignment: .topTrailing) {
-                                        Image(uiImage: img)
-                                            .resizable()
-                                            .scaledToFit()
-                                            .frame(maxWidth: .infinity)
-                                            .frame(height: 170)
-                                            .background(AppColors.bg)
-                                            .clipShape(RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous))
-                                            .overlay(
-                                                RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
-                                                    .stroke(AppColors.outline, lineWidth: 1)
-                                            )
-                                        Button("移除") {
-                                            activeImage = nil
-                                            pdfPages.removeAll()
-                                            pdfFileName = ""
-                                        }
-                                        .buttonStyle(AppButtonStyle(.outlined))
-                                        .padding(AppSpacing.s8)
-                                    }
-                                    if !pdfPages.isEmpty {
-                                        AppTag(
-                                            text: "PDF 共 \(pdfPages.count) 页 · \(pdfFileName)",
-                                            fg: AppColors.primary,
-                                            bg: AppColors.primaryContainer
-                                        )
-                                    } else if let m = engine.selectedModel, !m.isMultimodal {
-                                        AppTag(
-                                            text: "当前模型为纯文本模型，请切换多模态模型（如 LFM2.5-VL / Qwen3-VL）识图",
-                                            fg: AppColors.warning,
-                                            bg: AppColors.warningContainer
-                                        )
-                                    }
-                                }
-                            } else {
-                                HStack(spacing: AppSpacing.s8) {
+                            if showRawSchemaEditor {
+                                TextField("JSON Schema", text: $schemaText, axis: .vertical)
+                                    .font(.system(size: 12, weight: .regular, design: .monospaced))
+                                    .foregroundColor(AppColors.onSurface)
+                                    .lineLimit(3...7)
+                                    .padding(AppSpacing.s12)
+                                    .background(AppColors.surface)
+                                    .clipShape(RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
+                                            .stroke(AppColors.outlineStrong, lineWidth: 1)
+                                    )
+                            }
+                        }
+
+                        // Unified Input Sheet (toolbar integrated into top hairline strip — zero nested boxes!)
+                        AppCard(padding: 0) {
+                            VStack(alignment: .leading, spacing: 0) {
+                                // Integrated Source Toolbar
+                                HStack(spacing: AppSpacing.s16) {
                                     PhotosPicker(selection: $selectedItem, matching: .images) {
-                                        HStack(spacing: AppSpacing.s4) {
+                                        HStack(spacing: 4) {
                                             Image(systemName: "photo")
                                                 .font(.system(size: 12, weight: .medium))
-                                            Text("选图")
+                                            Text("图片")
                                                 .font(AppType.caption)
                                         }
-                                        .foregroundColor(AppColors.onSurface)
-                                        .frame(maxWidth: .infinity)
-                                        .frame(height: 38)
-                                        .background(AppColors.bg)
-                                        .clipShape(RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous))
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
-                                                .stroke(AppColors.outlineStrong, lineWidth: 1)
-                                        )
+                                        .foregroundColor(AppColors.onSurfaceVariant)
                                     }
 
                                     Button {
                                         showPdfImporter = true
                                     } label: {
-                                        HStack(spacing: AppSpacing.s4) {
-                                            Image(systemName: "doc.richtext")
+                                        HStack(spacing: 4) {
+                                            Image(systemName: "doc")
                                                 .font(.system(size: 12, weight: .medium))
-                                            Text("导入 PDF")
+                                            Text("PDF")
                                                 .font(AppType.caption)
                                         }
-                                        .foregroundColor(AppColors.onSurface)
-                                        .frame(maxWidth: .infinity)
-                                        .frame(height: 38)
-                                        .background(AppColors.bg)
-                                        .clipShape(RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous))
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
-                                                .stroke(AppColors.outlineStrong, lineWidth: 1)
-                                        )
+                                        .foregroundColor(AppColors.onSurfaceVariant)
                                     }
 
                                     Button {
@@ -233,390 +208,345 @@ struct ReceiptExtractorView: View {
                                         activeImage = AppOfflineSampleImage.cafeReceipt.render()
                                         preset = .receipt
                                         schemaText = SchemaPreset.receipt.schema
-                                        instructionText = "请读取图中的消费小票，按 JSON Schema 提取商户名、总额、币种、支付状态和优惠券（无优惠券填 null）。"
+                                        instructionText = "读取图中的消费小票，按 JSON Schema 提取商户名、总额、币种、支付状态和优惠券（无优惠券填 null）。"
                                     } label: {
-                                        HStack(spacing: AppSpacing.s4) {
-                                            Image(systemName: "wand.and.stars")
+                                        HStack(spacing: 4) {
+                                            Image(systemName: "doc.viewfinder")
                                                 .font(.system(size: 12, weight: .medium))
-                                            Text("生成测试票据")
+                                            Text("测试票据图")
                                                 .font(AppType.caption)
                                         }
                                         .foregroundColor(AppColors.primary)
-                                        .frame(maxWidth: .infinity)
-                                        .frame(height: 38)
-                                        .background(AppColors.primaryContainer)
-                                        .clipShape(RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous))
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
-                                                .stroke(AppColors.primary.opacity(0.35), lineWidth: 1)
-                                        )
                                     }
+
+                                    Spacer()
+
+                                    Button("重置示例") {
+                                        instructionText = preset.samplePrompt
+                                    }
+                                    .font(AppType.caption)
+                                    .foregroundColor(AppColors.muted)
                                 }
-                            }
+                                .padding(.horizontal, AppSpacing.s16)
+                                .padding(.vertical, 10)
+                                .background(AppColors.bg.opacity(0.6))
 
-                            AppDivider()
+                                AppDivider()
 
-                            VStack(alignment: .leading, spacing: AppSpacing.s8) {
-                                Text("提取文本或指令")
-                                    .font(AppType.label)
-                                    .foregroundColor(AppColors.onSurface)
+                                // Attached Image / PDF Preview (if present)
+                                if let img = pdfPages.first ?? activeImage {
+                                    VStack(alignment: .leading, spacing: AppSpacing.s8) {
+                                        ZStack(alignment: .topTrailing) {
+                                            Image(uiImage: img)
+                                                .resizable()
+                                                .scaledToFit()
+                                                .frame(maxWidth: .infinity)
+                                                .frame(height: 164)
+                                                .background(AppColors.bg)
+                                            Button {
+                                                activeImage = nil
+                                                pdfPages.removeAll()
+                                                pdfFileName = ""
+                                            } label: {
+                                                Image(systemName: "xmark")
+                                                    .font(.system(size: 11, weight: .semibold))
+                                                    .foregroundColor(AppColors.onSurface)
+                                                    .frame(width: 26, height: 26)
+                                                    .background(AppColors.surface)
+                                                    .clipShape(RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous))
+                                                    .overlay(
+                                                        RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous)
+                                                            .stroke(AppColors.outlineStrong, lineWidth: 1)
+                                                    )
+                                            }
+                                            .padding(AppSpacing.s8)
+                                        }
+                                        if !pdfPages.isEmpty {
+                                            Text("PDF · \(pdfPages.count) 页 · \(pdfFileName)")
+                                                .font(AppType.micro)
+                                                .foregroundColor(AppColors.primary)
+                                                .padding(.horizontal, AppSpacing.s16)
+                                        } else if let m = engine.selectedModel, !m.isMultimodal {
+                                            Text("提示：当前模型不支持识图，请切换至多模态模型（如 LFM2.5-VL / Qwen3-VL）")
+                                                .font(AppType.caption)
+                                                .foregroundColor(AppColors.warning)
+                                                .padding(.horizontal, AppSpacing.s16)
+                                        }
+                                    }
+                                    .padding(.bottom, AppSpacing.s8)
+                                    AppDivider()
+                                }
+
+                                // Clean Borderless Prompt TextField inside the Sheet
                                 TextField("粘贴待解析文本，或输入识图提取指令...", text: $instructionText, axis: .vertical)
                                     .font(AppType.body)
                                     .foregroundColor(AppColors.onSurface)
-                                    .lineLimit(2...5)
-                                    .padding(AppSpacing.s12)
-                                    .background(AppColors.bg)
-                                    .clipShape(RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous))
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
-                                            .stroke(AppColors.outlineStrong, lineWidth: 1)
-                                    )
-                            }
-                        }
-                    }
-
-                    // Schema Preset Card
-                    VStack(alignment: .leading, spacing: 0) {
-                        HStack {
-                            AppSectionHeader(title: "目标 JSON Schema（支持可空/可选/UTF-8 码点）")
-                            Spacer()
-                            Button(showRawSchemaEditor ? "收起 Schema" : "查看 Schema") {
-                                withAnimation(.easeOut(duration: 0.15)) { showRawSchemaEditor.toggle() }
-                            }
-                            .buttonStyle(AppButtonStyle(.text))
-                        }
-                        AppCard {
-                            VStack(alignment: .leading, spacing: AppSpacing.s12) {
-                                HStack(spacing: AppSpacing.s4) {
-                                    ForEach(SchemaPreset.allCases, id: \.self) { p in
-                                        let isSel = (preset == p)
-                                        Button {
-                                            withAnimation(.easeOut(duration: 0.15)) {
-                                                preset = p
-                                                schemaText = p.schema
-                                                if activeImage == nil && pdfPages.isEmpty {
-                                                    instructionText = p.samplePrompt
-                                                }
-                                                if p == .custom { showRawSchemaEditor = true }
-                                            }
-                                        } label: {
-                                            Text(p.title)
-                                                .font(Font.system(size: 12, weight: .medium))
-                                                .foregroundColor(isSel ? AppColors.onSurface : AppColors.onSurfaceVariant)
-                                                .lineLimit(1)
-                                                .minimumScaleFactor(0.85)
-                                                .frame(maxWidth: .infinity)
-                                                .frame(height: 34)
-                                                .background(isSel ? AppColors.surface : Color.clear)
-                                                .clipShape(RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous))
-                                                .overlay(
-                                                    RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous)
-                                                        .stroke(isSel ? AppColors.outlineStrong : Color.clear, lineWidth: 1)
-                                                )
-                                        }
-                                    }
-                                }
-                                .padding(AppSpacing.s4)
-                                .background(AppColors.surfaceHigh)
-                                .clipShape(RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
-                                        .stroke(AppColors.outline, lineWidth: 1)
-                                )
-
-                                Text(preset.subtitle)
-                                    .font(AppType.caption)
-                                    .foregroundColor(AppColors.onSurfaceVariant)
-
-                                if showRawSchemaEditor {
-                                    TextField("JSON Schema", text: $schemaText, axis: .vertical)
-                                        .font(.system(size: 12, weight: .regular, design: .monospaced))
-                                        .foregroundColor(AppColors.onSurface)
-                                        .lineLimit(3...7)
-                                        .padding(AppSpacing.s12)
-                                        .background(AppColors.bg)
-                                        .clipShape(RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous))
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
-                                                .stroke(AppColors.outlineStrong, lineWidth: 1)
-                                        )
-                                }
-                            }
-                        }
-                    }
-
-                    // Primary CTA + Live Jump-Ahead Ablation Button
-                    VStack(spacing: AppSpacing.s8) {
-                        HStack(spacing: AppSpacing.s8) {
-                            Button {
-                                runSingleExtraction()
-                            } label: {
-                                HStack(spacing: AppSpacing.s8) {
-                                    if engine.isLoadingModel || (engine.isRunning && !isComparingJumpAhead) {
-                                        ProgressView().controlSize(.small).tint(AppColors.onPrimary)
-                                    }
-                                    Text(engine.isLoadingModel ? "模型加载中..." : (engine.isRunning && !isComparingJumpAhead ? "正在提取..." : "提取结构化 JSON"))
-                                }
-                            }
-                            .buttonStyle(AppButtonStyle(canRun ? .filled : .tonal, fullWidth: true))
-                            .disabled(!canRun)
-
-                            if engine.isRunning {
-                                Button("取消") { engine.cancelActive() }
-                                    .buttonStyle(AppButtonStyle(.outlined))
-                                    .foregroundColor(AppColors.error)
+                                    .lineSpacing(3)
+                                    .lineLimit(3...6)
+                                    .padding(AppSpacing.s16)
                             }
                         }
 
-                        // Killer Demo Row: Live Jump-Ahead Ablation + Fail-Closed Contract Check
-                        HStack(spacing: AppSpacing.s8) {
-                            Button {
-                                runJumpAheadAblation()
-                            } label: {
-                                HStack(spacing: AppSpacing.s4) {
-                                    if isComparingJumpAhead {
-                                        ProgressView().controlSize(.small).tint(AppColors.primary)
-                                    } else {
-                                        Image(systemName: "bolt.fill")
-                                            .font(.system(size: 12, weight: .semibold))
-                                    }
-                                    Text(isComparingJumpAhead ? "同场实测中..." : "实测跳步 vs 逐词")
-                                        .font(AppType.caption)
-                                        .lineLimit(1)
-                                }
-                                .foregroundColor(AppColors.primary)
-                                .frame(maxWidth: .infinity)
-                                .frame(height: 40)
-                                .background(AppColors.primaryContainer)
-                                .clipShape(RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
-                                        .stroke(AppColors.primary.opacity(0.35), lineWidth: 1)
-                                )
-                            }
-                            .disabled(!canRun || pdfPages.count > 1)
-                            .opacity((!canRun || pdfPages.count > 1) ? 0.5 : 1.0)
-
-                            Button {
-                                runFailClosedCheck()
-                            } label: {
-                                HStack(spacing: AppSpacing.s4) {
-                                    if isTestingFailClosed {
-                                        ProgressView().controlSize(.small).tint(AppColors.onSurface)
-                                    } else {
-                                        Image(systemName: "checkmark.shield")
-                                            .font(.system(size: 12, weight: .medium))
-                                    }
-                                    Text("测 Fail-Closed 拦截")
-                                        .font(AppType.caption)
-                                        .lineLimit(1)
-                                }
-                                .foregroundColor(AppColors.onSurface)
-                                .frame(maxWidth: .infinity)
-                                .frame(height: 40)
-                                .background(AppColors.surface)
-                                .clipShape(RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
-                                        .stroke(AppColors.outlineStrong, lineWidth: 1)
-                                )
-                            }
-                            .disabled(engine.isRunning || isTestingFailClosed || engine.selectedModel == nil)
-                            .opacity((engine.isRunning || isTestingFailClosed || engine.selectedModel == nil) ? 0.5 : 1.0)
-                        }
-                    }
-
-                    // Live Jump-Ahead Ablation Comparison Card
-                    if let ab = ablationResult {
-                        VStack(alignment: .leading, spacing: 0) {
-                            AppSectionHeader(title: "现场实测 · 逐词解码 vs PocketRT 跳步 FSM")
-                            AppCard {
-                                VStack(alignment: .leading, spacing: AppSpacing.s12) {
-                                    HStack(alignment: .firstTextBaseline) {
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text(String(format: "墙钟提速 %.2f×", ab.wallSpeedup))
-                                                .font(AppType.headline)
-                                                .foregroundColor(AppColors.primary)
-                                            Text(String(format: "前向计算步数减少 %.0f%%（%u → %u 步）",
-                                                        max(0, ab.stepReductionPct), ab.standardSteps, ab.jumpSteps))
-                                                .font(Font.system(size: 12, weight: .regular).monospacedDigit())
-                                                .foregroundColor(AppColors.onSurfaceVariant)
-                                        }
-                                        Spacer()
-                                        AppTag(
-                                            text: "跳步 +\(ab.fastForwarded) tok",
-                                            fg: AppColors.success,
-                                            bg: AppColors.successContainer
-                                        )
-                                    }
-
-                                    AppDivider()
-
-                                    let maxMs = max(1.0, max(ab.standardMs, ab.jumpMs))
-                                    ablationBarRow(
-                                        label: "PocketRT 跳步",
-                                        value: String(format: "%.1f ms · %u 步", ab.jumpMs, ab.jumpSteps),
-                                        ratio: ab.jumpMs / maxMs,
-                                        tint: AppColors.primary
-                                    )
-                                    ablationBarRow(
-                                        label: "标准逐词约束",
-                                        value: String(format: "%.1f ms · %u 步", ab.standardMs, ab.standardSteps),
-                                        ratio: ab.standardMs / maxMs,
-                                        tint: AppColors.chartSecondary
-                                    )
-
-                                    Text(String(format: "同模型同输入实测 · 合法 JSON: %@ · Decode 堆分配: %llu",
-                                                ab.isValidJSON ? "100% 通过" : "异常", ab.decodeAllocs))
-                                        .font(Font.system(size: 11, weight: .regular).monospacedDigit())
-                                        .foregroundColor(AppColors.onSurfaceVariant)
-                                }
-                            }
-                        }
-                        .id("ablation_card")
-                    }
-
-                    // Live Fail-Closed Check Card
-                    if let fc = failClosedResult {
-                        AppCard(padding: AppSpacing.s12) {
-                            HStack(alignment: .top, spacing: AppSpacing.s12) {
-                                Image(systemName: fc.passed ? "checkmark.shield.fill" : "exclamationmark.triangle.fill")
-                                    .font(.system(size: 18, weight: .semibold))
-                                    .foregroundColor(fc.passed ? AppColors.success : AppColors.error)
-                                VStack(alignment: .leading, spacing: 4) {
+                        // ONE Obsidian-Black Primary CTA + Quiet Secondary Verification Links
+                        VStack(alignment: .leading, spacing: AppSpacing.s12) {
+                            HStack(spacing: AppSpacing.s8) {
+                                Button {
+                                    runSingleExtraction()
+                                } label: {
                                     HStack(spacing: AppSpacing.s8) {
-                                        Text("Fail-Closed 非法 Schema 拦截实测")
+                                        if engine.isLoadingModel || (engine.isRunning && !isComparingJumpAhead) {
+                                            ProgressView().controlSize(.small).tint(AppColors.onPrimary)
+                                        }
+                                        Text(engine.isLoadingModel ? "模型加载中..." : (engine.isRunning && !isComparingJumpAhead ? "提取中..." : "提取结构化 JSON"))
+                                    }
+                                }
+                                .buttonStyle(AppButtonStyle(canRun ? .filled : .tonal, fullWidth: true))
+                                .disabled(!canRun)
+
+                                if engine.isRunning {
+                                    Button("取消") { engine.cancelActive() }
+                                        .buttonStyle(AppButtonStyle(.outlined))
+                                        .foregroundColor(AppColors.error)
+                                }
+                            }
+
+                            HStack(spacing: AppSpacing.s16) {
+                                Button {
+                                    runJumpAheadAblation()
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        if isComparingJumpAhead {
+                                            ProgressView().controlSize(.mini).tint(AppColors.primary)
+                                        } else {
+                                            Image(systemName: "bolt.fill")
+                                                .font(.system(size: 11, weight: .semibold))
+                                                .foregroundColor(AppColors.primary)
+                                        }
+                                        Text(isComparingJumpAhead ? "同场实测中..." : "对比跳步 vs 逐词")
                                             .font(AppType.label)
                                             .foregroundColor(AppColors.onSurface)
-                                        AppTag(
-                                            text: fc.passed ? "通过 (-8)" : "异常",
-                                            fg: fc.passed ? AppColors.success : AppColors.error,
-                                            bg: fc.passed ? AppColors.successContainer : AppColors.errorContainer
-                                        )
                                     }
-                                    Text(fc.detail)
-                                        .font(Font.system(size: 12, weight: .regular).monospacedDigit())
-                                        .foregroundColor(AppColors.onSurfaceVariant)
                                 }
-                                Spacer(minLength: 0)
-                            }
-                        }
-                    }
+                                .disabled(!canRun || pdfPages.count > 1)
+                                .opacity((!canRun || pdfPages.count > 1) ? 0.45 : 1.0)
 
-                    // Extracted Output Card
-                    if !jsonResult.isEmpty || !engine.streamedText.isEmpty {
-                        let activeRaw = jsonResult.isEmpty ? engine.streamedText : jsonResult
-                        let fields = parsedFields(activeRaw)
-                        VStack(alignment: .leading, spacing: 0) {
-                            HStack {
-                                AppSectionHeader(title: "提取结果")
+                                Rectangle()
+                                    .fill(AppColors.outlineStrong)
+                                    .frame(width: 1, height: 12)
+
+                                Button {
+                                    runFailClosedCheck()
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        if isTestingFailClosed {
+                                            ProgressView().controlSize(.mini).tint(AppColors.onSurface)
+                                        } else {
+                                            Image(systemName: "shield.lefthalf.filled")
+                                                .font(.system(size: 11, weight: .medium))
+                                                .foregroundColor(AppColors.onSurfaceVariant)
+                                        }
+                                        Text("校验 Fail-Closed 拦截")
+                                            .font(AppType.label)
+                                            .foregroundColor(AppColors.onSurfaceVariant)
+                                    }
+                                }
+                                .disabled(engine.isRunning || isTestingFailClosed || engine.selectedModel == nil)
+                                .opacity((engine.isRunning || isTestingFailClosed || engine.selectedModel == nil) ? 0.45 : 1.0)
+
                                 Spacer()
-                                Button(copiedJSON ? "已复制" : "复制 JSON") {
-                                    UIPasteboard.general.string = prettyJSON(activeRaw)
-                                    copiedJSON = true
-                                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { copiedJSON = false }
-                                }
-                                .buttonStyle(AppButtonStyle(.text))
                             }
-                            AppCard {
-                                VStack(alignment: .leading, spacing: AppSpacing.s12) {
-                                    HStack(spacing: AppSpacing.s8) {
-                                        AppTag(
-                                            text: telemetry.isValidJSON ? "合法 JSON" : (engine.isRunning ? "生成中" : "原始输出"),
-                                            fg: telemetry.isValidJSON ? AppColors.success : AppColors.onSurfaceVariant,
-                                            bg: telemetry.isValidJSON ? AppColors.successContainer : AppColors.surfaceHigh
+                        }
+
+                        // Live Jump-Ahead Ablation Scorecard (2pt terracotta top rule)
+                        if let ab = ablationResult {
+                            VStack(alignment: .leading, spacing: 0) {
+                                AppSectionHeader(title: "同场实测 · 逐词解码 vs 跳步状态机", index: "01")
+                                AppCard(topAccent: AppColors.primary) {
+                                    VStack(alignment: .leading, spacing: AppSpacing.s16) {
+                                        HStack(alignment: .firstTextBaseline) {
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(String(format: "%.2f×", ab.wallSpeedup))
+                                                    .font(AppType.heroNum)
+                                                    .foregroundColor(AppColors.onSurface)
+                                                Text(String(format: "墙钟提速 · 前向步数减少 %.0f%%（%u → %u 步）",
+                                                            max(0, ab.stepReductionPct), ab.standardSteps, ab.jumpSteps))
+                                                    .font(AppType.caption)
+                                                    .foregroundColor(AppColors.onSurfaceVariant)
+                                            }
+                                            Spacer()
+                                            AppStatusDot(text: "跳步 +\(ab.fastForwarded) tok", color: AppColors.primary)
+                                        }
+
+                                        AppDivider()
+
+                                        let maxMs = max(1.0, max(ab.standardMs, ab.jumpMs))
+                                        ablationBarRow(
+                                            label: "PocketRT 跳步",
+                                            value: String(format: "%.1f ms · %u 步", ab.jumpMs, ab.jumpSteps),
+                                            ratio: ab.jumpMs / maxMs,
+                                            tint: AppColors.primary
                                         )
-                                        if telemetry.jumpAheadTokens > 0 {
-                                            AppTag(text: "跳步 +\(telemetry.jumpAheadTokens) tok", fg: AppColors.primary, bg: AppColors.primaryContainer)
-                                        }
-                                        Spacer()
-                                        if !fields.isEmpty {
-                                            HStack(spacing: AppSpacing.s4) {
-                                                modeChip("字段", active: outputTab == 0) { outputTab = 0 }
-                                                modeChip("JSON", active: outputTab == 1) { outputTab = 1 }
-                                            }
-                                            .padding(2)
-                                            .background(AppColors.surfaceHigh)
-                                            .clipShape(RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous))
-                                        }
+                                        ablationBarRow(
+                                            label: "标准逐词约束",
+                                            value: String(format: "%.1f ms · %u 步", ab.standardMs, ab.standardSteps),
+                                            ratio: ab.standardMs / maxMs,
+                                            tint: AppColors.chartSecondary
+                                        )
+
+                                        Text(String(format: "SAME MODEL · VALID JSON %@ · DECODE ALLOCS %llu",
+                                                    ab.isValidJSON ? "PASS" : "FAIL", ab.decodeAllocs))
+                                            .font(AppType.micro)
+                                            .foregroundColor(AppColors.muted)
                                     }
+                                }
+                            }
+                            .id("ablation_card")
+                        }
 
-                                    if outputTab == 0 && !fields.isEmpty {
-                                        VStack(spacing: 0) {
-                                            ForEach(Array(fields.enumerated()), id: \.offset) { idx, pair in
-                                                AppMetricRow(
-                                                    label: pair.key,
-                                                    value: pair.value,
-                                                    valueColor: pair.value == "null" ? AppColors.onSurfaceVariant : AppColors.onSurface,
-                                                    showDivider: idx < fields.count - 1
-                                                )
+                        // Quiet Editorial Left-Rule Notice for Fail-Closed Verification
+                        if let fc = failClosedResult {
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
+                                    Text("FAIL-CLOSED CONTRACT")
+                                        .font(AppType.micro)
+                                        .foregroundColor(fc.passed ? AppColors.success : AppColors.error)
+                                    Spacer()
+                                    AppStatusDot(text: fc.passed ? "拦截通过 (-8)" : "异常", color: fc.passed ? AppColors.success : AppColors.error)
+                                }
+                                Text(fc.detail)
+                                    .font(Font.system(size: 12, weight: .regular).monospacedDigit())
+                                    .foregroundColor(AppColors.onSurfaceVariant)
+                            }
+                            .padding(.horizontal, AppSpacing.s12)
+                            .padding(.vertical, 10)
+                            .background(AppColors.surface)
+                            .overlay(alignment: .leading) {
+                                Rectangle()
+                                    .fill(fc.passed ? AppColors.success : AppColors.error)
+                                    .frame(width: 2.5)
+                            }
+                            .overlay(
+                                RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous)
+                                    .stroke(AppColors.outline, lineWidth: 1)
+                            )
+                        }
+
+                        // Extracted Output Ledger
+                        if !jsonResult.isEmpty || !engine.streamedText.isEmpty {
+                            let activeRaw = jsonResult.isEmpty ? engine.streamedText : jsonResult
+                            let fields = parsedFields(activeRaw)
+                            VStack(alignment: .leading, spacing: 0) {
+                                HStack {
+                                    AppSectionHeader(title: "提取结果", index: ablationResult != nil ? "02" : "01")
+                                    Spacer()
+                                    Button(copiedJSON ? "已复制" : "复制 JSON") {
+                                        UIPasteboard.general.string = prettyJSON(activeRaw)
+                                        copiedJSON = true
+                                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { copiedJSON = false }
+                                    }
+                                    .font(AppType.caption)
+                                    .foregroundColor(copiedJSON ? AppColors.success : AppColors.onSurfaceVariant)
+                                }
+                                AppCard {
+                                    VStack(alignment: .leading, spacing: AppSpacing.s12) {
+                                        HStack(spacing: AppSpacing.s12) {
+                                            AppStatusDot(
+                                                text: telemetry.isValidJSON ? "合法 JSON" : (engine.isRunning ? "流式生成中" : "原始输出"),
+                                                color: telemetry.isValidJSON ? AppColors.success : AppColors.onSurfaceVariant
+                                            )
+                                            if telemetry.jumpAheadTokens > 0 {
+                                                Text("跳步 +\(telemetry.jumpAheadTokens) tok")
+                                                    .font(AppType.micro)
+                                                    .foregroundColor(AppColors.primary)
+                                            }
+                                            Spacer()
+                                            if !fields.isEmpty {
+                                                HStack(spacing: AppSpacing.s12) {
+                                                    modeLink("字段", active: outputTab == 0) { outputTab = 0 }
+                                                    modeLink("JSON", active: outputTab == 1) { outputTab = 1 }
+                                                }
                                             }
                                         }
-                                    } else {
-                                        Text(prettyJSON(activeRaw))
-                                            .font(.system(size: 13, weight: .regular, design: .monospaced))
-                                            .foregroundColor(AppColors.onSurface)
-                                            .textSelection(.enabled)
-                                            .padding(AppSpacing.s12)
-                                            .frame(maxWidth: .infinity, alignment: .leading)
-                                            .background(AppColors.bg)
-                                            .clipShape(RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous))
+
+                                        AppDivider()
+
+                                        if outputTab == 0 && !fields.isEmpty {
+                                            VStack(spacing: 0) {
+                                                ForEach(Array(fields.enumerated()), id: \.offset) { idx, pair in
+                                                    AppMetricRow(
+                                                        label: pair.key,
+                                                        value: pair.value,
+                                                        valueColor: pair.value == "null" ? AppColors.muted : AppColors.onSurface,
+                                                        showDivider: idx < fields.count - 1
+                                                    )
+                                                }
+                                            }
+                                        } else {
+                                            Text(prettyJSON(activeRaw))
+                                                .font(.system(size: 12, weight: .regular, design: .monospaced))
+                                                .foregroundColor(AppColors.onSurface)
+                                                .textSelection(.enabled)
+                                                .padding(AppSpacing.s12)
+                                                .frame(maxWidth: .infinity, alignment: .leading)
+                                                .background(AppColors.bg)
+                                                .clipShape(RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous))
+                                        }
+
+                                        AppDivider()
+
+                                        Text(String(format: "%.1f ms · %u 步前向 · %@ %.0f ms · 脏内存 %.1f MB · %llu 堆分配",
+                                                    telemetry.decodeMs,
+                                                    telemetry.forwardSteps,
+                                                    telemetry.usedANE ? "ANE" : "ViT",
+                                                    telemetry.visionEncodeMs,
+                                                    telemetry.dirtyRamMB,
+                                                    telemetry.decodeAllocs))
+                                            .font(AppType.micro)
+                                            .foregroundColor(AppColors.muted)
                                     }
+                                }
+                            }
+                            .id("extracted_output_card")
+                        }
 
-                                    AppDivider()
-
-                                    Text(String(format: "解码 %.1f ms · %u 步前向 · %@ %.0f ms · 脏内存 %.1f MB · %llu 堆分配",
-                                                telemetry.decodeMs,
-                                                telemetry.forwardSteps,
-                                                telemetry.usedANE ? "ANE" : "视觉",
-                                                telemetry.visionEncodeMs,
-                                                telemetry.dirtyRamMB,
-                                                telemetry.decodeAllocs))
-                                        .font(Font.system(size: 12, weight: .regular).monospacedDigit())
-                                        .foregroundColor(AppColors.onSurfaceVariant)
+                        // Quiet Execution Toggles
+                        let optIdx = (ablationResult != nil ? 1 : 0) + ((!(jsonResult.isEmpty && !engine.isRunning)) ? 1 : 0) + 1
+                        VStack(alignment: .leading, spacing: 0) {
+                            AppSectionHeader(title: "推理选项", index: String(format: "%02d", optIdx))
+                            AppCard(padding: AppSpacing.s4) {
+                                VStack(spacing: 0) {
+                                    Toggle("CoreML ANE 视觉加速", isOn: $engine.useANE)
+                                        .font(AppType.label)
+                                        .foregroundColor(AppColors.onSurface)
+                                        .tint(AppColors.primary)
+                                        .padding(.horizontal, AppSpacing.s12)
+                                        .frame(minHeight: 46)
+                                    AppDivider().padding(.horizontal, AppSpacing.s12)
+                                    Toggle("Jump-Ahead 跳步状态机", isOn: $engine.useJumpAhead)
+                                        .font(AppType.label)
+                                        .foregroundColor(AppColors.onSurface)
+                                        .tint(AppColors.primary)
+                                        .padding(.horizontal, AppSpacing.s12)
+                                        .frame(minHeight: 46)
                                 }
                             }
                         }
-                        .id("extracted_output_card")
                     }
-
-                    // Execution Options
-                    VStack(alignment: .leading, spacing: 0) {
-                        AppSectionHeader(title: "推理选项")
-                        AppCard(padding: AppSpacing.s8) {
-                            VStack(spacing: 0) {
-                                Toggle("CoreML ANE 视觉加速", isOn: $engine.useANE)
-                                    .font(AppType.body)
-                                    .foregroundColor(AppColors.onSurface)
-                                    .tint(AppColors.primary)
-                                    .padding(.horizontal, AppSpacing.s8)
-                                    .frame(minHeight: 48)
-                                AppDivider()
-                                Toggle("Jump-Ahead 跳步状态机", isOn: $engine.useJumpAhead)
-                                    .font(AppType.body)
-                                    .foregroundColor(AppColors.onSurface)
-                                    .tint(AppColors.primary)
-                                    .padding(.horizontal, AppSpacing.s8)
-                                    .frame(minHeight: 48)
-                            }
-                        }
+                    .padding(.horizontal, AppSpacing.s16)
+                    .padding(.top, AppSpacing.s16)
+                    .padding(.bottom, 84)
+                }
+                .background(AppColors.bg.ignoresSafeArea())
+                .onChange(of: ablationResult) { val in
+                    if val != nil {
+                        withAnimation(.easeOut(duration: 0.25)) { proxy.scrollTo("ablation_card", anchor: .top) }
                     }
                 }
-                .padding(.horizontal, AppSpacing.s16)
-                .padding(.top, AppSpacing.s16)
-                .padding(.bottom, 84)
-            }
-            .background(AppColors.bg.ignoresSafeArea())
-            .onChange(of: ablationResult) { val in
-                if val != nil {
-                    withAnimation(.easeOut(duration: 0.25)) { proxy.scrollTo("ablation_card", anchor: .top) }
+                .onChange(of: jsonResult) { val in
+                    if !val.isEmpty && ablationResult == nil {
+                        withAnimation(.easeOut(duration: 0.25)) { proxy.scrollTo("extracted_output_card", anchor: .top) }
+                    }
                 }
-            }
-            .onChange(of: jsonResult) { val in
-                if !val.isEmpty && ablationResult == nil {
-                    withAnimation(.easeOut(duration: 0.25)) { proxy.scrollTo("extracted_output_card", anchor: .top) }
-                }
-            }
             }
             .toolbar(.hidden, for: .navigationBar)
             .onAppear {
@@ -756,14 +686,14 @@ struct ReceiptExtractorView: View {
                 passed: ok,
                 refStatusCode: r1.statusCode,
                 unionStatusCode: r2.statusCode,
-                detail: "$ref → 返回 \(r1.statusCode) (\(r1.message)) · [\"string\",\"number\"] → 返回 \(r2.statusCode)，绝不静默退化为 {}"
+                detail: "$ref → \(r1.statusCode) · [\"string\",\"number\"] → \(r2.statusCode)，未支持约束严格拒绝，绝不静默退化为 {}"
             )
             isTestingFailClosed = false
         }
     }
 
     private func ablationBarRow(label: String, value: String, ratio: Double, tint: Color) -> some View {
-        VStack(alignment: .leading, spacing: AppSpacing.s4) {
+        VStack(alignment: .leading, spacing: 5) {
             HStack {
                 Text(label)
                     .font(AppType.caption)
@@ -774,6 +704,15 @@ struct ReceiptExtractorView: View {
                     .foregroundColor(AppColors.onSurface)
             }
             AppRatioBar(ratio: ratio, tint: tint)
+        }
+    }
+
+    private func modeLink(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(Font.system(size: 12, weight: active ? .semibold : .regular))
+                .foregroundColor(active ? AppColors.onSurface : AppColors.muted)
+                .underline(active, color: AppColors.primary)
         }
     }
 
@@ -809,18 +748,6 @@ struct ReceiptExtractorView: View {
             images.append(img)
         }
         return images
-    }
-
-    private func modeChip(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title)
-                .font(AppType.caption)
-                .foregroundColor(active ? AppColors.onSurface : AppColors.onSurfaceVariant)
-                .padding(.horizontal, AppSpacing.s8)
-                .frame(height: 28)
-                .background(active ? AppColors.surface : Color.clear)
-                .clipShape(RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous))
-        }
     }
 
     private func parsedFields(_ raw: String) -> [(key: String, value: String)] {
