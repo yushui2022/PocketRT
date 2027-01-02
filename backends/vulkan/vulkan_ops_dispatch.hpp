@@ -1,7 +1,14 @@
     bool probe_and_init() {
         const char* candidates[] = {"libvulkan.so", "libvulkan.so.1"};
+        // Keep the Vulkan loader/ICD mapped for the process lifetime when supported:
+        // repeated dlopen/dlclose cycles on Mesa Lavapipe (libvulkan_lvp + LLVM) can
+        // trigger intermittent SIGSEGV during driver/LLVM teardown.
+        int dl_flags = RTLD_NOW | RTLD_LOCAL;
+#ifdef RTLD_NODELETE
+        dl_flags |= RTLD_NODELETE;
+#endif
         for (const char* soname : candidates) {
-            vk_lib_ = ::dlopen(soname, RTLD_NOW | RTLD_LOCAL);
+            vk_lib_ = ::dlopen(soname, dl_flags);
             if (vk_lib_) break;
         }
         if (!vk_lib_) return false;

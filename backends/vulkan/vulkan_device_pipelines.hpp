@@ -1271,7 +1271,9 @@
             instance_ = VK_NULL_HANDLE;
         }
         if (vk_lib_) {
+#if !defined(RTLD_NODELETE)
             ::dlclose(vk_lib_);
+#endif
             vk_lib_ = nullptr;
         }
     }

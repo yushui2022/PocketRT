@@ -37,6 +37,12 @@ raw log that proved (or disproved) the claim.
 - **Archive**: `docs/benchmarks/raw/apple_m5_max/ministral3_3b_mincore_recheck.log`.
 - **Follow-up**: Chunked/growing Metal KV `MTLBuffer` binding (deferred until after CI stabilizes).
 
+### Bug Escape #7: Intermittent Linux Lavapipe `exit 139` (`SIGSEGV`) on `SmolLM2` Vulkan E2E (`5881eb3`)
+- **Caught by**: Linux `ubuntu-24.04` CI (`run 53279957854`) on docs-only commit `5881eb3` (exact same C++/Python/shader code passed `run 53278583517` 4/4 green in 22.4s; `53279957854` crashed at 23.2s with buffered stdout).
+- **Investigation**: Audited `TURBO3_2ZONE` / `Quest` / `kv_write_turbo3` / `gqa_2zone_quest` / `argmax_f32` / `session_kvsnap` bounds and ran the exact `SmolLM2-135M` 7/9–9/9 sequence under macOS ASan+UBSan (`0` errors). Identified a real teardown hazard: `run_real_model_e2e_ci.py --secondary-only` performed 3 `dlopen("libvulkan.so.1")` / `dlclose()` cycles (`probe_capabilities()`, Engine 1, Engine 2) against Mesa Lavapipe (`libvulkan_lvp` + LLVM) inside one process.
+- **Fix**: Pin `libvulkan.so` with `RTLD_NODELETE` (skipping `::dlclose` while still destroying every `VkDevice`/`VkInstance` and GPU buffer cleanly) and enable `PYTHONFAULTHANDLER=1 python3 -u` in the CI step so any future signal prints the exact step and stack trace.
+- **Honest caveat**: Because the original failure was intermittent and lacked a core dump, treat `dlclose`/Lavapipe teardown as the primary mitigated cause rather than a proven sole cause until confirmed across multiple Linux CI runs.
+
 ### Scope & Governance Decisions
 - **Froze new model families**; created tiered [`docs/SUPPORT_MATRIX.md`](SUPPORT_MATRIX.md).
 - **Tightened iOS `arm64` binary delta CI gate** from `6.0 MB` to **`800 KB` (`819,200` B)** (`audit_binary_size.sh`); reconciled `+609.6 KB` everywhere (live CI `run 53274432019`).
