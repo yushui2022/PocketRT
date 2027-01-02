@@ -560,7 +560,7 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
             gd.mtp_layer.index_k_norm        = ref(ml.index_k_norm);
         }
 
-        const uint32_t max_chunk = (hp_.gemma4_ple_dim > 0u || mem_policy_.tier == PRT_MEM_TIER_4GB_STRICT) ? 128u : 256u;
+        const uint32_t max_chunk = recommended_prefill_chunk_limit();
         const uint32_t graph_batch = enable_metal_graph
             ? std::min<uint32_t>(resolved_max_context_tokens_, max_chunk)
             : 64u;
@@ -632,6 +632,23 @@ void EngineImpl::notify_app_foreground(bool fg) noexcept {
     }
 }
 
+
+uint32_t EngineImpl::recommended_prefill_chunk_limit() const noexcept {
+    // Keep 4GB mobile strict tier & large-PLE Gemma-4 at 128 to protect Jetsam phys_footprint;
+    // scale 8GB+ / desktop Apple Silicon dense/hybrid models up to 512 to halve long-prefill submits!
+    if (hp_.gemma4_ple_dim > 0u || mem_policy_.tier == PRT_MEM_TIER_4GB_STRICT) {
+        return 128u;
+    }
+    uint32_t chunk = (mem_policy_.tier == PRT_MEM_TIER_8GB_PRO &&
+                      !hp_.is_qwen4 && !hp_.is_moe &&
+                      query_total_physical_ram_bytes() >= (8ULL * 1024ULL * 1024ULL * 1024ULL))
+        ? 512u
+        : 256u;
+    while (chunk > 128u && recommended_session_arena_bytes(chunk) > (mem_policy_.max_dirty_ram_bytes / 4ULL)) {
+        chunk /= 2u;
+    }
+    return chunk;
+}
 
 size_t EngineImpl::recommended_session_arena_bytes(uint32_t max_batch_tokens) const noexcept {
     const size_t h = hp_.hidden_dim;

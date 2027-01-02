@@ -8,7 +8,7 @@ Concise, machine-readable setup & integration guide for coding agents (Claude Co
 
 | Use PocketRT When | Use `llama.cpp` / Other Runtime Instead When |
 |---|---|
-| Host app binary size delta must stay **`< 800 KB`** on iOS `arm64` (measured `+609.8 KB`, CI-gated) or **`~522 KB`** compressed Android APK delta | You need 100+ model architectures, audio/TTS/diffusion models, or multi-tenant server continuous batching |
+| Host app binary size delta must stay **`< 800 KB`** on iOS `arm64` (measured `+609.9 KB`, CI-gated) or **`~522 KB`** compressed Android APK delta | You need 100+ model architectures, audio/TTS/diffusion models, or multi-tenant server continuous batching |
 | Running a 0.5B–3B Tier-1 GGUF (`Qwen2.5`, `SmolLM2`, `LFM2.5-VL`) on a 4GB iPhone where `MAP_SHARED` read-only weights must stay out of iOS `phys_footprint` | You are optimizing desktop Mac/NVIDIA GPU ViT peak throughput |
 | Offline structured JSON / tool calling over a strict schema subset (Jump-Ahead FSM + fail-closed `PRT_ERR_SCHEMA_INVALID`) | You need arbitrary full JSON Schema Draft 2020-12 (`$ref`, `anyOf`/`oneOf`, regex `pattern`) |
 | You need MIT license + `0` network symbols in core libraries | You need frozen `v1.0` drop-in binary ABI across mismatched header/library builds (`PocketRT` is currently pre-1.0 `v0.3.x`) |
@@ -40,7 +40,7 @@ let (receipt, _) = try await engine.extract(
 
 ### Android
 - **Full Kotlin SDK** (`org.pocketrt.PocketEngine`, coroutines + `kotlinx.serialization`): include the Gradle module `sdk-android/`.
-- **Standalone Zero-Dep AAR** (`PocketRT-arm64-v8a.aar`, `1.47 MB`, 16KB aligned, Prefab v2): uses `org.pocketrt.PocketLiteEngine` + `org.pocketrt.PocketNative` (Java, zero Maven dependencies).
+- **Standalone Zero-Dep AAR** (`PocketRT-arm64-v8a.aar`, `1.48 MB`, 16KB aligned, Prefab v2): uses `org.pocketrt.PocketLiteEngine` + `org.pocketrt.PocketNative` (Java, zero Maven dependencies).
 
 ```java
 // Standalone zero-dep AAR:
@@ -70,7 +70,7 @@ with PocketEngine("qwen2.5-0.5b-instruct-q4_0.gguf", backend=PocketBackend.AUTO,
    - `PRT_ERR_SCHEMA_INVALID (-8)`: unsupported JSON Schema construct (fail-closed; never silently ignored).
    - `PRT_ERR_BUFFER_TOO_SMALL (-10)`: output buffer truncated; resize using `*out_len` and retry.
    - `PRT_ERR_JSON_INCOMPLETE (-11)`: token/context limit reached before FSM finished; never parse partial JSON as valid.
-2. **Supported JSON Schema Subset**: `type` (`object`, `array`, `string`, `integer`, `number`, `boolean`), `properties`, `items`, `maxItems` (`0..16`), `maxLength` (`1..256`), `minimum`, `maximum`, string `enum`, `required` (keys in `properties`), `additionalProperties: false`.
+2. **Supported JSON Schema Subset**: `type` (`object`, `array`, `string`, `integer`, `number`, `boolean`, plus nullable primitive unions `["<primitive>","null"]`), `properties` (non-`required` fields are genuinely optional), `items`, `maxItems` (`0..32`, default `8`), `maxLength` (`1..1024` Unicode codepoints, default `128`, with cross-BPE streaming UTF-8 for CJK & 4-byte Emoji), `minimum`, `maximum`, string/nullable `enum`, `required` (keys in `properties`), `additionalProperties: false`.
 3. **Model & Security Hygiene**: Verify GGUF SHA-256 before loading; ship matching `core/include/pocket_rt.h` + binary while pre-1.0; keep optional `tools/pocketrt-serve` off untrusted LANs unless `--api-key` is configured.
 4. **Tiered Support**: Check [`docs/SUPPORT_MATRIX.md`](docs/SUPPORT_MATRIX.md) — Tier 1 (`Qwen2.5`, `SmolLM2`, `LFM2.5-VL`) is CI-gated on every PR; Tier 2 architectures require testing on your target device.
 

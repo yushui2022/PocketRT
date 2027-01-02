@@ -132,17 +132,19 @@ int main() {
     const std::string seeds[] = {
         mk("\x00{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\",\"minimum\":0,\"maximum\":99}}}}}}"),
         mk("\x00{\"type\":\"array\",\"items\":{\"type\":\"string\",\"maxLength\":4},\"maxItems\":0}"),
-        mk("\x00{\"type\":[\"string\",\"null\"],\"$ref\":\"#/$defs/x\",\"anyOf\":[{\"type\":\"string\"}]}"),
-        mk("\x00[{\"name\":\"pay\",\"parameters\":{\"type\":\"object\",\"properties\":{\"amt\":{\"type\":\"integer\"}}}}]"),
+        mk("\x00{\"type\":\"object\",\"properties\":{\"opt\":{\"type\":[\"string\",\"null\"],\"maxLength\":16},\"req\":{\"type\":[\"number\",\"null\"]},\"flag\":{\"type\":[\"boolean\",\"null\"]}},\"required\":[\"req\"]}"),
+        mk("\x00{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"},\"b\":{\"type\":\"integer\"}},\"required\":[]}"),
+        mk("\x00{\"type\":[\"string\",\"number\"],\"$ref\":\"#/$defs/x\",\"anyOf\":[{\"type\":\"string\"}]}"),
+        mk("\x00[{\"name\":\"pay\",\"parameters\":{\"type\":\"object\",\"properties\":{\"amt\":{\"type\":\"integer\"},\"memo\":{\"type\":[\"string\",\"null\"]}},\"required\":[\"amt\"]}}]"),
         std::string("\x00", 1) + std::string(80, '[') + std::string(80, ']'),
         mk("\x01GGUF\x03\x00\x00\x00\xff\xff\xff\xff\x01\x00\x00\x00\xff\xff\xff\xff\x01\x00\x00\x00"),
-        mk("\x02<|im_start|>user\n[INST]hello\x00\xff\xfe[/INST]"),
+        mk("\x02<|im_start|>user\n[INST]hello\x00\xff\xfe\xE9\xBE\x8D\xF0\x9F\x8E\x89[/INST]"),
         mk("\x03\x10\x00\x10\x00\x03\x08\x04\x7f"),
     };
     for (const auto& s : seeds) {
         LLVMFuzzerTestOneInput(reinterpret_cast<const uint8_t*>(s.data()), s.size());
     }
-    std::puts("PASS standalone fuzz smoke (2008 hostile inputs across JSON/FSM, GGUF, Tokenizer & Image, 0 crashes).");
+    std::puts("PASS standalone fuzz smoke (2010 hostile inputs across JSON/FSM, GGUF, Tokenizer & Image, 0 crashes).");
     return 0;
 }
 #endif

@@ -3,12 +3,12 @@
 > Small, MIT-licensed C++20 embedded multimodal & structured-JSON inference runtime for iOS, macOS, Android, and Linux behind one C header (`core/include/pocket_rt.h`). Independent implementation (not forked from `llama.cpp`). Pre-1.0 (`v0.3.x`).
 
 ## Key Facts (Verified & Scoped)
-- Linked iOS `arm64` Mach-O delta: `+609.8 KB` (CI gate `< 800 KB` in `scripts/audit_binary_size.sh`).
-- Android standalone zero-dep Prefab-v2 AAR: `1.47 MB` (`1,506.1 KB`, `libpocketrt_jni.so = 1,812.7 KB` stripped, `PocketLiteEngine` + `PocketNative`, 16KB aligned). Full Kotlin `PocketEngine` lives in `sdk-android/` Gradle module.
+- Linked iOS `arm64` Mach-O delta: `+609.9 KB` (CI gate `< 800 KB` in `scripts/audit_binary_size.sh`).
+- Android standalone zero-dep Prefab-v2 AAR: `1.48 MB` (`1,511.1 KB`, `libpocketrt_jni.so = 1,816.7 KB` stripped, `PocketLiteEngine` + `PocketNative`, 16KB aligned). Full Kotlin `PocketEngine` lives in `sdk-android/` Gradle module.
 - Core libraries (`core/`, `backends/`) contain `0` network symbols; `libvulkan.so` and QNN plugins load via `dlopen`.
 - Read-only `MAP_SHARED` weights stay clean and outside iOS `phys_footprint` on Metal `newBufferWithBytesNoCopy`.
 - Allocation tracking: `prt_memory_stats_t.decode_heap_alloc_count` counts `StaticArena` overflows inside `DecodeNoMallocGuard`; Suite 38D interposes global `operator new` to assert `fwd=0, fsm_select=0` across both forward decode steps and JSON FSM candidate selection.
-- Constrained JSON Schema subset (fail-closed): supports `type` (`object`/`array`/`string`/`integer`/`number`/`boolean`), `properties`, `items`, `maxItems` (`0..16`), `maxLength` (`1..256`), `minimum`, `maximum`, string `enum`, `required` (subset of `properties`), `additionalProperties: false`. Unsupported keywords (`$ref`, `anyOf`/`oneOf`/`allOf`, union `type`, `pattern`, `uniqueItems`, `minItems > 0`) return `PRT_ERR_SCHEMA_INVALID (-8)`.
+- Constrained JSON Schema subset (fail-closed): supports `type` (`object`/`array`/`string`/`integer`/`number`/`boolean` plus nullable primitive unions `["<primitive>","null"]`), `properties` (genuine optional non-`required` fields), `items`, `maxItems` (`0..32`, default `8`), `maxLength` (`1..1024` Unicode codepoints, default `128`, streaming cross-BPE UTF-8 for CJK & 4-byte Emoji), `minimum`, `maximum`, string/nullable `enum`, `required` (subset of `properties`), `additionalProperties: false`. Unsupported keywords (`$ref`, `anyOf`/`oneOf`/`allOf`, non-null or composite unions like `["string","number"]`/`["object","null"]`, bare `"null"`, `pattern`, `uniqueItems`, `minItems > 0`, `minLength > 0`) return `PRT_ERR_SCHEMA_INVALID (-8)`.
 
 ## Where to Look
 - [AI_QUICKSTART.md](AI_QUICKSTART.md): 60-second machine-readable integration snippets & hard contracts for coding agents.

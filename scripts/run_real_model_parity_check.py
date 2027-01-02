@@ -35,13 +35,15 @@ RECEIPT_SCHEMA = {
         "total": {"type": "number", "minimum": 0},
         "currency": {"enum": ["CNY", "USD"]},
         "paid": {"type": "boolean"},
+        "discount_code": {"type": ["string", "null"], "maxLength": 16},
     },
     "required": ["merchant", "total", "currency", "paid"],
     "additionalProperties": False,
 }
 
 BAD_SCHEMAS = [
-    '{"type":["string","null"]}',
+    '{"type":["string","number"]}',
+    '{"type":["object","null"],"properties":{"x":{"type":"string"}}}',
     '{"$ref":"#/$defs/x","$defs":{"x":{"type":"string"}}}',
     '{"type":"string","pattern":"^[a-z]+$"}',
 ]
@@ -68,6 +70,12 @@ def validate_against_schema(obj: Any, schema: dict[str, Any]) -> list[str]:
                 errs.append(f"{k}={v!r} not in enum {rule['enum']}")
             continue
         t = rule["type"]
+        nullable = False
+        if isinstance(t, list) and "null" in t:
+            nullable = True
+            t = next(x for x in t if x != "null")
+        if nullable and v is None:
+            continue
         if t == "string":
             if not isinstance(v, str):
                 errs.append(f"{k}: expected str, got {type(v).__name__}")

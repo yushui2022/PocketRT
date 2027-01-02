@@ -121,7 +121,7 @@ prt_status_t SessionImpl::init() {
         }
     }
 
-    const uint32_t max_chunk = (pol.tier == PRT_MEM_TIER_4GB_STRICT) ? 128u : 256u;
+    const uint32_t max_chunk = engine_.recommended_prefill_chunk_limit();
     prefill_chunk_limit_ = std::min<uint32_t>(ctx_tokens, max_chunk);
     const size_t arena_cap = engine_.recommended_session_arena_bytes(prefill_chunk_limit_);
     // Auto-sized context must fit worst-case reservation + arena inside max_dirty_ram_bytes.

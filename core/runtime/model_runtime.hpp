@@ -366,6 +366,7 @@ public:
         return gguf_.tensor_data_bytes() + mmproj_gguf_.tensor_data_bytes();
     }
     size_t recommended_session_arena_bytes(uint32_t max_batch_tokens) const noexcept;
+    uint32_t recommended_prefill_chunk_limit() const noexcept;
 
     void notify_app_foreground(bool fg) noexcept;
     void register_session_kv(QuantizedKVCache* kv) noexcept;

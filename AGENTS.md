@@ -44,7 +44,7 @@ To prevent surface-area drift, model × backend support is explicitly tiered in
    - Official HuggingFace GGUF end-to-end checks run in `scripts/run_real_model_e2e_ci.py`; multi-model cross-backend greedy parity + soak checks live in `scripts/run_real_model_parity_check.py`.
 
 5. **Fail-Closed Structured Output & Pre-1.0 ABI Discipline**:
-   - `JumpAheadJsonDecoder` supports a documented JSON Schema subset only. Any unsupported keyword (`$ref`, `anyOf`/`oneOf`/`allOf`, union `type`, `pattern`, `uniqueItems`, `minItems > 0`, `additionalProperties != false`, etc.) **must fail closed** with `PRT_ERR_SCHEMA_INVALID (-8)` — never silently ignore constraints.
+   - `JumpAheadJsonDecoder` supports a documented JSON Schema subset (including nullable primitive unions `["<primitive>","null"]`, genuine optional non-`required` fields, streaming cross-BPE UTF-8, `maxLength` `1..1024` codepoints, and `maxItems` `0..32`). Any unsupported keyword (`$ref`, `anyOf`/`oneOf`/`allOf`, non-null/composite union `type`, bare `"null"`, `pattern`, `uniqueItems`, `minItems > 0`, `minLength > 0`, `additionalProperties != false`, etc.) **must fail closed** with `PRT_ERR_SCHEMA_INVALID (-8)` — never silently ignore constraints.
    - Public C option structs must preserve prefix field order and negotiate layout via `struct_size` and `prt_abi_version()` until `1.0.0`.
 
 6. **Evidence Traceability & Zero-Drift Documentation Rule (Enforced in CI)**:
