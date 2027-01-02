@@ -1559,15 +1559,26 @@ prt_status_t EngineImpl::encode_image_qwen3vl(
     (void)out_patches_cached;
     const uint32_t ps = hp_.vis_patch_size;   // 16
     const uint32_t merge = std::max(1u, hp_.vis_spatial_merge); // 2
-    // Fixed 448x448 (28x28=784 patches -> 14x14=196 visual tokens) balances crisp receipt OCR,
-    // ANE compatibility, and <200 MB Dirty RAM on 4GB iPhones.
-    const uint32_t tile_sz = 448u;
-    const uint32_t pos_w = tile_sz / ps;      // 28
-    const uint32_t pos_h = tile_sz / ps;      // 28
-    const uint32_t n_pos = pos_w * pos_h;     // 784
-    const uint32_t out_w = pos_w / merge;     // 14
-    const uint32_t out_h = pos_h / merge;     // 14
-    const uint32_t n_out = out_w * out_h;     // 196
+    // Adaptive high-res single-tile encoding for Qwen3-VL (align_corners pos_embd + 2D Vision RoPE):
+    // - Fixed 448x448 (196 visual tokens) when a fixed-shape CoreML/QNN NPU bundle is active or on 4GB Strict tier.
+    // - Dynamic 768x768 (576 visual tokens, 2.94x detail) on 8GB+/desktop when max_image_slices >= 4 for crisp receipt OCR.
+    const bool fixed_npu_active = (vision_accel_ && vision_accel_->is_available());
+    const bool strict_4gb = (mem_policy_.tier == PRT_MEM_TIER_4GB_STRICT);
+    const uint32_t max_src_dim = std::max(img.width, img.height);
+    uint32_t tile_sz = 448u;
+    if (!fixed_npu_active && !strict_4gb && max_src_dim > 512u) {
+        if (config_.max_image_slices >= 6u && max_src_dim >= 900u) {
+            tile_sz = 768u;
+        } else if (config_.max_image_slices >= 4u) {
+            tile_sz = 640u;
+        }
+    }
+    const uint32_t pos_w = tile_sz / ps;      // 28 / 40 / 48
+    const uint32_t pos_h = tile_sz / ps;      // 28 / 40 / 48
+    const uint32_t n_pos = pos_w * pos_h;     // 784 / 1600 / 2304
+    const uint32_t out_w = pos_w / merge;     // 14 / 20 / 24
+    const uint32_t out_h = pos_h / merge;     // 14 / 20 / 24
+    const uint32_t n_out = out_w * out_h;     // 196 / 400 / 576
     const uint32_t n_ds  = hp_.n_deepstack_layers;
 
     out_num_visual_tokens = n_out;

@@ -1,0 +1,13 @@
+=== PocketRT Real-Receipt Benchmark (Qwen3VL-2B-Instruct-Q4_K_M.gguf, 11 images) ===
+  [asprise_mcdonalds.jpg] valid=True  total=OK (gt=  5.35) merch=OK | 1235ms vtok=576 jump=9 | {"merchant":"McDonald's Toa Payoh Central","date":"13/01/2016","total":5.35}
+  [sroie_000.jpg        ] valid=True  total=OK (gt=  9.00) merch=XX |  587ms vtok=576 jump=9 | {"merchant":"tan woon yann","date":"25/12/2018 8:13:39 PM","total":9.0}
+  [sroie_001.jpg        ] valid=True  total=OK (gt= 60.30) merch=OK |  567ms vtok=576 jump=9 | {"merchant":"INDAH GIFT & HOME DECO","date":"19/10/2018","total":60.31}
+  [sroie_002.jpg        ] valid=True  total=OK (gt= 33.90) merch=XX |  546ms vtok=576 jump=9 | {"merchant":"tan woon yann","date":"12-01-19","total":33.90}
+  [sroie_003.jpg        ] valid=True  total=OK (gt= 80.90) merch=OK |  565ms vtok=576 jump=9 | {"merchant":"YONGFATT ENTERPRISE","date":"25/12/2018","total":80.91}
+  [sroie_004.jpg        ] valid=True  total=OK (gt= 30.90) merch=OK |  575ms vtok=576 jump=9 | {"merchant":"MR D.I.Y. (M) SDN BHD","date":"18-11-18","total":30.90}
+  [sroie_005.jpg        ] valid=True  total=OK (gt= 31.00) merch=XX |  401ms vtok=400 jump=9 | {"merchant":"tan chay yee","date":"09/01/2019","total":31.00}
+  [sroie_006.jpg        ] valid=True  total=OK (gt=327.00) merch=XX |  559ms vtok=576 jump=9 | {"merchant":"tan chay yee","date":"11/01/2019","total":327.0}
+  [sroie_007.jpg        ] valid=True  total=OK (gt= 20.00) merch=OK |  518ms vtok=400 jump=9 | {"merchant":"tan chay yee S.H.H. MOTOR ( SUNGAI RENGIT ) SDN.","date":"23-01-2019 13:14:15 PM","total":20.00}
+  [sroie_008.jpg        ] valid=True  total=XX (gt=112.45) merch=OK |  575ms vtok=576 jump=9 | {"merchant":"Perniagaan Zheng Hui","date":"12/02/2018","total":106.10}
+  [sroie_009.jpg        ] valid=True  total=OK (gt= 26.60) merch=OK |  596ms vtok=576 jump=9 | {"merchant":"Gerbang Alaf Restaurants Sdn Bhd (65351-M)","date":"18/01/2018","total":26.6}
+SUMMARY: ValidJSON=11/11 | ExactTotal=10/11 | MerchantHit=7/11 | WarmAvg=549ms
