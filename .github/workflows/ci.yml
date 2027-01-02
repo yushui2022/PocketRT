@@ -94,7 +94,7 @@ jobs:
           python3 ./scripts/check_abi_layout.py --lib build-shared/libpocketrt.so
           ! nm -D build-shared/libpocketrt.so | grep -E " (socket|connect|getaddrinfo)(@|$)"
           ! ldd build-shared/libpocketrt.so | grep -q "libvulkan"
-          python3 -c 'import sys; sys.path.insert(0, "sdk-python"); import pocketrt; assert pocketrt.version("build-shared/libpocketrt.so") == "0.3.1"; assert pocketrt.abi_version("build-shared/libpocketrt.so") == 0x000301; caps = pocketrt.probe_capabilities("build-shared/libpocketrt.so"); assert caps["has_vulkan_compute"] is True, f"Expected live Lavapipe Vulkan in CI, got {caps}"; print("Linux Python SDK + Live Lavapipe Vulkan probe OK:", caps)'
+          python3 -c 'import sys; sys.path.insert(0, "sdk-python"); import pocketrt; assert pocketrt.version("build-shared/libpocketrt.so") == "0.3.2"; assert pocketrt.abi_version("build-shared/libpocketrt.so") == 0x000302; caps = pocketrt.probe_capabilities("build-shared/libpocketrt.so"); assert caps["has_vulkan_compute"] is True, f"Expected live Lavapipe Vulkan in CI, got {caps}"; print("Linux Python SDK + Live Lavapipe Vulkan probe OK:", caps)'
 
       - name: Cache Official Llama Q4_K_M GGUF Checkpoint for Live Linux Vulkan E2E Gate
         uses: actions/cache@v4

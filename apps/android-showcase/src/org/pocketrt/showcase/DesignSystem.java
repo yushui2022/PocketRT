@@ -828,7 +828,7 @@ public final class DesignSystem {
         sheet.addView(hint);
 
         EditText et = new EditText(ctx);
-        et.setHint("{\"version\":\"0.3.1\", ...}");
+        et.setHint("{\"version\":\"0.3.2\", ...}");
         et.setTextColor(AppColors.ON_SURFACE);
         et.setHintTextColor(AppColors.ON_SURFACE_VARIANT);
         et.setTextSize(TypedValue.COMPLEX_UNIT_SP, AppType.CAPTION);

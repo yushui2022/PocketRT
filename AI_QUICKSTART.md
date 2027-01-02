@@ -20,7 +20,7 @@ Concise, machine-readable setup & integration guide for coding agents (Claude Co
 ### iOS / macOS (Swift Package Manager)
 ```swift
 // Package.swift dependency:
-// .package(url: "https://github.com/yushui2022/PocketRT.git", from: "0.3.1")
+// .package(url: "https://github.com/yushui2022/PocketRT.git", from: "0.3.2")
 import PocketRT
 
 let engine = try PocketEngine(

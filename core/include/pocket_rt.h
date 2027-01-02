@@ -35,7 +35,7 @@ extern "C" {
 
 #define PRT_ABI_VERSION_MAJOR 0
 #define PRT_ABI_VERSION_MINOR 3
-#define PRT_ABI_VERSION_PATCH 1
+#define PRT_ABI_VERSION_PATCH 2
 
 #define PRT_ABI_VERSION_PACK(maj, min, pat) \
     ((((uint32_t)(maj)) << 16) | (((uint32_t)(min)) << 8) | ((uint32_t)(pat)))

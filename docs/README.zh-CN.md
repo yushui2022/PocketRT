@@ -10,7 +10,7 @@
 
 <p>
   <a href="../LICENSE"><img src="https://img.shields.io/badge/开源协议-MIT-16a34a?style=flat-square" alt="MIT"></a>
-  <a href="https://github.com/yushui2022/PocketRT/releases/latest"><img src="https://img.shields.io/badge/Releases-v0.3.1_(APK_%7C_IPA_%7C_SDK_%7C_Whl)-2563eb?style=flat-square" alt="Releases"></a>
+  <a href="https://github.com/yushui2022/PocketRT/releases/latest"><img src="https://img.shields.io/badge/Releases-v0.3.2_(APK_%7C_IPA_%7C_SDK_%7C_Whl)-2563eb?style=flat-square" alt="Releases"></a>
   <a href="BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/iOS_arm64_增量-+609.8_KB_(门禁<800KB)-b04322?style=flat-square" alt="iOS 增量"></a>
   <a href="BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/Android_AAR-1.48_MB_(~522KB_APK)-0d9488?style=flat-square" alt="Android AAR 体积"></a>
   <a href="https://github.com/yushui2022/PocketRT/actions/workflows/ci.yml"><img src="https://github.com/yushui2022/PocketRT/actions/workflows/ci.yml/badge.svg?style=flat-square" alt="CI 状态"></a>
@@ -60,7 +60,7 @@
 | 实测任务（同一份 GGUF 文件） | 引擎 / 后端模式 | 冷加载 | 视觉编码 | 热 Prefill | Decode 速度 | 脏内存 (`phys_footprint`) | CPU 映射 RSS (`resident_size`) |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
 | **iOS `arm64` 链接后二进制增量** *(dead-strip)* | `llama.cpp` (LLM + `mtmd`，100+ 架构) | — | — | — | — | **`+11.72 MB`** *(仅 LLM 为 +10.55 MB)* | — |
-| | **PocketRT `v0.3.1` (`main`)** (约 15 个端侧家族) | — | — | — | — | **`+609.8 KB`（小 `19.7×`）** *(v0.1 核心为 +415.8 KB)* | — |
+| | **PocketRT `v0.3.2` (`main`)** (约 15 个端侧家族) | — | — | — | — | **`+609.8 KB`（小 `19.7×`）** *(v0.1 核心为 +415.8 KB)* | — |
 | **`Qwen2.5-0.5B Q4_0`** · 纯文本问答 | `llama.cpp` Metal (`ngl=99`) | `720 ms` | — | **`49.4 ms`** | `52.5 tok/s` | `101.5 MB` | `520.5 MB` |
 | | **PocketRT** (统一 Metal 图) | `103–891 ms` | — | `51.8 ms` | **`78.7 tok/s`** *(`1.50×`)* | **`31.6 MB`** | **`68.0 MB`** |
 | **`Qwen2.5-0.5B Q4_0`** · 小票强约束 JSON | `llama.cpp` Metal + GBNF | `147 ms` | — | `131.8 ms` | `24.2 tok/s` (`1,650 ms`) | `74.2 MB` | `543.6 MB` |
@@ -153,7 +153,7 @@ python3 ./scripts/run_real_model_e2e_ci.py --auto-download
 # 3. 编译 Apple Silicon 通用 PocketRT.xcframework（ios-arm64 + ios-arm64-simulator + macos-arm64）并审计 iOS arm64 体积净增量 (+609.8 KB，<800 KB 门禁)：
 ./scripts/build_xcframework.sh && ./scripts/audit_binary_size.sh
 
-# 4. 一键编译安装 SwiftUI 真机展示 App 到 USB iPhone（或编译 v0.3.1 无签名 IPA 用于 Release）：
+# 4. 一键编译安装 SwiftUI 真机展示 App 到 USB iPhone（或编译 v0.3.2 无签名 IPA 用于 Release）：
 ./scripts/run_showcase_ios.sh <DEVICE_UDID>
 ./scripts/build_ios_showcase_ipa.sh
 

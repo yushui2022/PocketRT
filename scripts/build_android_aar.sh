@@ -175,7 +175,7 @@ cat > "${AAR_STAGE}/prefab/prefab.json" <<'EOF'
 {
   "schema_version": 2,
   "name": "PocketRT",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "dependencies": []
 }
 EOF
@@ -205,8 +205,8 @@ PLATFORM_JAR="$(ls -d "${ANDROID_SDK_DIR}/platforms"/android-*/android.jar 2>/de
 mkdir -p "${AAR_CLASSES}/META-INF"
 cat > "${AAR_CLASSES}/META-INF/pocketrt-sdk.properties" <<'EOF'
 artifact=pocketrt-lite-zero-dep
-abi=0x000301
-version=0.3.1
+abi=0x000302
+version=0.3.2
 java_classes=org.pocketrt.PocketNative,org.pocketrt.PocketLiteEngine
 kotlin_module=sdk-android/
 EOF

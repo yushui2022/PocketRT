@@ -26,9 +26,9 @@ LAYOUT_CHECK_CPP = r"""
 #include <cstdint>
 #include <cstdio>
 
-// Snapshot baseline: PocketRT ABI 0x000301 (64-bit LP64 arm64/x86_64)
+// Snapshot baseline: PocketRT ABI 0x000302 (64-bit LP64 arm64/x86_64)
 static_assert(sizeof(void*) == 8, "64-bit LP64 baseline expected");
-static_assert(PRT_ABI_VERSION_CURRENT == 0x000301u, "Update check_abi_layout.py when bumping ABI version");
+static_assert(PRT_ABI_VERSION_CURRENT == 0x000302u, "Update check_abi_layout.py when bumping ABI version");
 
 static_assert(sizeof(prt_capabilities_t) == 152, "prt_capabilities_t size drifted");
 static_assert(offsetof(prt_capabilities_t, cpu_logical_cores) == 12, "prt_capabilities_t.cpu_logical_cores drifted");

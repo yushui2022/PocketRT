@@ -70,8 +70,8 @@ jobs:
           ver = pocketrt.version()
           caps = pocketrt.probe_capabilities()
           print("Verified wheel:", ver, caps)
-          assert ver == "0.3.1", f"Unexpected version: {ver}"
-          assert pocketrt.abi_version() == 0x000301
+          assert ver == "0.3.2", f"Unexpected version: {ver}"
+          assert pocketrt.abi_version() == 0x000302
           assert caps["cpu_logical_cores"] >= 1
           PY
 

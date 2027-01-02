@@ -1927,8 +1927,8 @@ void test_qnn_vtable_direct_neon_and_hybrid_qwen35_2zone_gpu_oracle() {
 void test_abi_v030_struct_size_negotiation_and_sdk_parity_oracle() {
     std::printf("\n[Suite 34] C ABI v0.3.x struct_size Prefix Negotiation, prt_abi_version() & Quest C ABI Parity...\n");
 
-    CHECK(std::strcmp(prt_version_string(), "0.3.1") == 0, "Expected prt_version_string()==0.3.1, got %s", prt_version_string());
-    CHECK(prt_abi_version() == PRT_ABI_VERSION_PACK(0, 3, 1), "Expected prt_abi_version()==0x000301, got 0x%06X", prt_abi_version());
+    CHECK(std::strcmp(prt_version_string(), "0.3.2") == 0, "Expected prt_version_string()==0.3.2, got %s", prt_version_string());
+    CHECK(prt_abi_version() == PRT_ABI_VERSION_PACK(0, 3, 2), "Expected prt_abi_version()==0x000302, got 0x%06X", prt_abi_version());
     CHECK((prt_abi_version() >> 8) == (PRT_ABI_VERSION_PACK(0, 3, 0) >> 8), "Expected 0.3.x minor ABI compatibility");
     static_assert(static_cast<int>(PRT_BACKEND_ARM_NEON) == static_cast<int>(PRT_BACKEND_KLEIDIAI_CPU),
                   "PRT_BACKEND_ARM_NEON must alias PRT_BACKEND_KLEIDIAI_CPU");
@@ -2016,7 +2016,7 @@ void test_abi_v030_struct_size_negotiation_and_sdk_parity_oracle() {
         prt_engine_destroy(eng);
     }
 
-    std::printf("  PASS ABI-v0.3.1    | prt_abi_version=0x%06X | struct_size prefix negotiation & bounds guard | ARM_NEON + Quest C ABI | Allocs=0\n",
+    std::printf("  PASS ABI-v0.3.2    | prt_abi_version=0x%06X | struct_size prefix negotiation & bounds guard | ARM_NEON + Quest C ABI | Allocs=0\n",
                 prt_abi_version());
     ::unlink(p.c_str());
 }

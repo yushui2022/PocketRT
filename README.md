@@ -10,7 +10,7 @@
 
 <p>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-16a34a?style=flat-square" alt="MIT License"></a>
-  <a href="https://github.com/yushui2022/PocketRT/releases/latest"><img src="https://img.shields.io/badge/Releases-v0.3.1_(APK_%7C_IPA_%7C_SDK_%7C_Whl)-2563eb?style=flat-square" alt="Releases"></a>
+  <a href="https://github.com/yushui2022/PocketRT/releases/latest"><img src="https://img.shields.io/badge/Releases-v0.3.2_(APK_%7C_IPA_%7C_SDK_%7C_Whl)-2563eb?style=flat-square" alt="Releases"></a>
   <a href="docs/BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/iOS_arm64_Delta-+609.8_KB_(gate_<800KB)-b04322?style=flat-square" alt="iOS Binary Delta"></a>
   <a href="docs/BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/Android_AAR-1.48_MB_(~522KB_APK)-0d9488?style=flat-square" alt="Android AAR Size"></a>
   <a href="https://github.com/yushui2022/PocketRT/actions/workflows/ci.yml"><img src="https://github.com/yushui2022/PocketRT/actions/workflows/ci.yml/badge.svg?style=flat-square" alt="CI Status"></a>
@@ -59,7 +59,7 @@ Measured live on the same physical **4GB iPhone 13 (`iPhone14,5`, Apple A15, iOS
 | Workload (Same GGUF File) | Engine / Mode | Cold Load | Vision | Warm Prefill | Decode | Dirty (`phys_footprint`) | CPU-Mapped RSS (`resident_size`) |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
 | **iOS `arm64` Linked Binary Delta** *(dead-stripped)* | `llama.cpp` (LLM + `mtmd`, 100+ archs) | — | — | — | — | **`+11.72 MB`** *(+10.55 MB LLM-only)* | — |
-| | **PocketRT `v0.3.1` (`main`)** (~15 mobile families) | — | — | — | — | **`+609.8 KB` (`19.7×` smaller)** *(v0.1 core: +415.8 KB)* | — |
+| | **PocketRT `v0.3.2` (`main`)** (~15 mobile families) | — | — | — | — | **`+609.8 KB` (`19.7×` smaller)** *(v0.1 core: +415.8 KB)* | — |
 | **`Qwen2.5-0.5B Q4_0`** · Text Q&A | `llama.cpp` Metal (`ngl=99`) | `720 ms` | — | **`49.4 ms`** | `52.5 tok/s` | `101.5 MB` | `520.5 MB` |
 | | **PocketRT** (Unified Metal) | `103–891 ms` | — | `51.8 ms` | **`78.7 tok/s`** *(`1.50×`)* | **`31.6 MB`** | **`68.0 MB`** |
 | **`Qwen2.5-0.5B Q4_0`** · Strict Receipt JSON | `llama.cpp` Metal + GBNF | `147 ms` | — | `131.8 ms` | `24.2 tok/s` (`1,650 ms`) | `74.2 MB` | `543.6 MB` |
@@ -213,7 +213,7 @@ python3 ./scripts/run_real_model_e2e_ci.py --auto-download
 # 3. Build universal Apple Silicon .xcframework (ios-arm64 + ios-arm64-simulator + macos-arm64) & audit iOS arm64 binary delta (+609.8 KB, < 800 KB gate):
 ./scripts/build_xcframework.sh && ./scripts/audit_binary_size.sh
 
-# 4. Build & install the SwiftUI Showcase App on USB iPhone (or build unsigned v0.3.1 IPA for Releases):
+# 4. Build & install the SwiftUI Showcase App on USB iPhone (or build unsigned v0.3.2 IPA for Releases):
 ./scripts/run_showcase_ios.sh <DEVICE_UDID>
 ./scripts/build_ios_showcase_ipa.sh
 
