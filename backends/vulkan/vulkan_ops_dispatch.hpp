@@ -257,8 +257,8 @@
                 fallback_->matmul(w_type, w_data, x, y, batch_m, out_dim, in_dim, scratch);
                 return;
             }
-            const uint32_t fgx = (out_dim + 3u) / 4u;
-            const uint32_t fgy = (batch_m + 3u) / 4u;
+            const uint32_t fgx = (out_dim + 31u) / 32u;
+            const uint32_t fgy = (batch_m + 31u) / 32u;
             if (fgx > max_wg_count_[0] || fgy > max_wg_count_[1]) {
                 fallback_->matmul(w_type, w_data, x, y, batch_m, out_dim, in_dim, scratch);
                 return;

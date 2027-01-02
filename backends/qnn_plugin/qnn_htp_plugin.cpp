@@ -17,6 +17,7 @@
 
 #if defined(__ANDROID__)
 #  include <sys/system_properties.h>
+#  include <unistd.h>
 #endif
 
 namespace pocketrt {
@@ -110,7 +111,21 @@ uint64_t max_safe_htp_context_bytes() noexcept {
     }
     // Xiaomi HyperOS enforces ~1.5 GB total NPU FastRPC mapping; cap HTP mapping budget at 900 MB
     // to leave safe headroom for HTP scratch / VTCM spill buffers.
-    return (is_xiaomi_hyperos() ? 900ULL : 1200ULL) * 1024ULL * 1024ULL;
+    // On <= 12 GB Android devices, pinning 900-1200 MB of non-pageable ION rpcmem evicts the
+    // mmap'd GGUF out of Linux page cache and stalls M=1 CPU decode; cap default pool at 384 MB
+    // (override anytime via `POCKETRT_QNN_MAX_MB=<N>`).
+    uint64_t cap_mb = is_xiaomi_hyperos() ? 900ULL : 1200ULL;
+#if defined(__ANDROID__)
+    const long pages = ::sysconf(_SC_PHYS_PAGES);
+    const long psize = ::sysconf(_SC_PAGESIZE);
+    if (pages > 0 && psize > 0) {
+        const uint64_t phys_bytes = static_cast<uint64_t>(pages) * static_cast<uint64_t>(psize);
+        if (phys_bytes <= 13ULL * 1024ULL * 1024ULL * 1024ULL) {
+            cap_mb = std::min<uint64_t>(cap_mb, 384ULL);
+        }
+    }
+#endif
+    return cap_mb * 1024ULL * 1024ULL;
 }
 
 bool ends_with_icase(const std::string& s, const char* suffix) noexcept {
@@ -394,15 +409,20 @@ public:
 
     void register_mmap_weights(const void* base_ptr, size_t byte_len) override {
         inner_->register_mmap_weights(base_ptr, byte_len);
-        registered_model_bytes_ = byte_len;
+        registered_model_bytes_ += byte_len;
         if (!fn_reg_ || !base_ptr || byte_len == 0 || tripped_.load(std::memory_order_acquire)) return;
 
         // Xiaomi HyperOS / OEM FastRPC Mapping Budget Guard:
         // Never map a multi-GB GGUF monolithically into FastRPC; enforce segmented expert DMA slots!
+        // Size the rpcmem working-set window for dequantized weights (up to 4x 4-bit GGUF size, strictly
+        // bounded by `fastrpc_budget_bytes_`) so registering a smaller `mmproj` never shrinks the pool!
         const uint32_t mode = (static_cast<uint64_t>(byte_len) <= fastrpc_budget_bytes_)
             ? uint32_t(PRT_QNN_MAP_FULL_MMAP)
             : uint32_t(PRT_QNN_MAP_SEGMENTED_EXPERT_SLOTS);
-        const uint64_t win_bytes = std::min<uint64_t>(static_cast<uint64_t>(byte_len), fastrpc_budget_bytes_);
+        const uint64_t expanded_est = (registered_model_bytes_ <= (UINT64_MAX / 4ULL))
+            ? (static_cast<uint64_t>(registered_model_bytes_) * 4ULL)
+            : fastrpc_budget_bytes_;
+        const uint64_t win_bytes = std::min<uint64_t>(expanded_est, fastrpc_budget_bytes_);
         if (fn_reg_(base_ptr, byte_len, mode, win_bytes) != 0) {
             tripped_.store(true, std::memory_order_release);
         }
@@ -462,6 +482,33 @@ public:
     ) override {
         if (try_htp_matmul(w_type, w_data, x, y, batch_m, out_dim, in_dim)) return;
         inner_->matmul(w_type, w_data, x, y, batch_m, out_dim, in_dim, scratch);
+    }
+
+    void matmul_pair(
+        TensorType w_type,
+        const void* w_a,
+        const void* w_b,
+        const float* x,
+        float* y_a,
+        float* y_b,
+        uint32_t batch_m,
+        uint32_t out_a,
+        uint32_t out_b,
+        uint32_t in_dim,
+        StaticArena& scratch
+    ) override {
+        if (fn_matmul_pair_ && try_htp_matmul_pair(w_type, w_a, w_b, x, y_a, y_b, batch_m, out_a, out_b, in_dim)) {
+            return;
+        }
+        if (can_offload_type(w_type, std::min(out_a, out_b), in_dim) && fn_matmul_) {
+            if (try_htp_matmul(w_type, w_a, x, y_a, batch_m, out_a, in_dim)) {
+                if (!try_htp_matmul(w_type, w_b, x, y_b, batch_m, out_b, in_dim)) {
+                    inner_->matmul(w_type, w_b, x, y_b, batch_m, out_b, in_dim, scratch);
+                }
+                return;
+            }
+        }
+        inner_->matmul_pair(w_type, w_a, w_b, x, y_a, y_b, batch_m, out_a, out_b, in_dim, scratch);
     }
 
     bool matvec_moe_routed(

@@ -1003,6 +1003,17 @@
         };
         auto emit_lin = [&](VkDescriptorSet ds, TensorType t, uint32_t eff_m,
                             uint32_t out_d, uint32_t in_d, uint32_t x_off_e, uint32_t y_off_e = 0u) {
+            if ((t == TensorType::F16 || t == TensorType::BF16) && pipe_f16_bf16_gemm_ != VK_NULL_HANDLE) {
+                FloatGemmPushHost fpc {
+                    0u, eff_m, out_d, in_d, x_off_e, y_off_e, 0u,
+                    (t == TensorType::F16) ? 0u : 1u, 0u
+                };
+                fn_.cmd_bind_pipe(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_f16_bf16_gemm_);
+                fn_.cmd_bind_ds(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 1, &ds, 0, nullptr);
+                fn_.cmd_push_consts(cmd_buf_, pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(fpc), &fpc);
+                fn_.cmd_dispatch(cmd_buf_, (out_d + 31u) / 32u, (eff_m + 31u) / 32u, 1);
+                return;
+            }
             uint32_t rows_wg = 4u;
             uint32_t gy = eff_m;
             VkPipeline p = VK_NULL_HANDLE;

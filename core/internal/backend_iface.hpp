@@ -313,6 +313,25 @@ public:
         matvec(w_type, w_b, x, y_b, out_b, in_dim, scratch);
     }
 
+    // Fused dual-output batched prefill matmul sharing one activation matrix `x[batch_m, in_dim]`
+    // (cuts FastRPC roundtrips in half on Qualcomm QNN HTP for Gate+Up and K+V projections).
+    virtual void matmul_pair(
+        TensorType w_type,
+        const void* w_a,
+        const void* w_b,
+        const float* x,
+        float* y_a,
+        float* y_b,
+        uint32_t batch_m,
+        uint32_t out_a,
+        uint32_t out_b,
+        uint32_t in_dim,
+        StaticArena& scratch
+    ) {
+        matmul(w_type, w_a, x, y_a, batch_m, out_a, in_dim, scratch);
+        matmul(w_type, w_b, x, y_b, batch_m, out_b, in_dim, scratch);
+    }
+
     // Sparse row-subset M = 1 matvec for FSM-constrained LM Head:
     // computes y_sparse_by_id[row_ids[k]] = W[row_ids[k], :] * x ONLY for k in [0, num_rows).
     virtual void matvec_rows(

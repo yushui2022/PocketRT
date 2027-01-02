@@ -2,7 +2,8 @@
 
 // PocketRT Vulkan 1.0+ Wave-Agnostic Tiled Bidirectional ViT FlashAttention
 // - Supports any `head_dim <= 128` (including `hd = 64`, `hd = 72` SigLIP-SO400M, `hd = 80`, `hd = 128`).
-// - BQ = 8, BKV = 8, 256 threads (8 logical 32-lane warps), 9.0 KB shared FP32 SRAM (< 16 KB Vulkan 1.0 min!).
+// - BQ = 8, BKV = 8, 256 threads (8 logical 32-lane warps), 12.0 KB shared FP32 SRAM (< 16 KB Vulkan 1.0 min!).
+// - Vectorized 8-score parallel tree reduction + overlapped K/V SRAM reuse cuts barriers 7.25x (58 -> 8 / tile).
 // - Zero `O(N^2)` DRAM score materialization and 100% uniform barriers across Wave16/32/64/128 Mali & Adreno.
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
@@ -19,9 +20,9 @@ layout(push_constant) uniform VitAttnPush {
     float scale;
 } pc;
 
-shared float sk[8 * 128];
-shared float sv[8 * 128];
-shared float s_red[256];
+shared float skv[8 * 128];
+shared vec4  s_red0[256];
+shared vec4  s_red1[256];
 
 void main() {
     uint h = gl_WorkGroupID.x;
@@ -52,13 +53,13 @@ void main() {
 
     for (uint k0 = 0u; k0 < pc.n_tok; k0 += 8u) {
         uint kt = k0 + sgitg;
+        uint sb_load = sgitg * 128u;
         if (kt < pc.n_tok) {
             uint kb = kt * vh + hoff;
-            uint sb = sgitg * 128u;
-            if (tiisg +  0u < hd) { sk[sb + tiisg +  0u] = k_data[kb + tiisg +  0u]; sv[sb + tiisg +  0u] = v_data[kb + tiisg +  0u]; }
-            if (tiisg + 32u < hd) { sk[sb + tiisg + 32u] = k_data[kb + tiisg + 32u]; sv[sb + tiisg + 32u] = v_data[kb + tiisg + 32u]; }
-            if (tiisg + 64u < hd) { sk[sb + tiisg + 64u] = k_data[kb + tiisg + 64u]; sv[sb + tiisg + 64u] = v_data[kb + tiisg + 64u]; }
-            if (tiisg + 96u < hd) { sk[sb + tiisg + 96u] = k_data[kb + tiisg + 96u]; sv[sb + tiisg + 96u] = v_data[kb + tiisg + 96u]; }
+            if (tiisg +  0u < hd) skv[sb_load + tiisg +  0u] = k_data[kb + tiisg +  0u];
+            if (tiisg + 32u < hd) skv[sb_load + tiisg + 32u] = k_data[kb + tiisg + 32u];
+            if (tiisg + 64u < hd) skv[sb_load + tiisg + 64u] = k_data[kb + tiisg + 64u];
+            if (tiisg + 96u < hd) skv[sb_load + tiisg + 96u] = k_data[kb + tiisg + 96u];
         }
         barrier();
 
@@ -68,33 +69,44 @@ void main() {
             float acc = 0.0;
             if (q_valid && j < k_end) {
                 uint sb = j * 128u;
-                if (tiisg +  0u < hd) acc = fma(qv0, sk[sb + tiisg +  0u], acc);
-                if (tiisg + 32u < hd) acc = fma(qv1, sk[sb + tiisg + 32u], acc);
-                if (tiisg + 64u < hd) acc = fma(qv2, sk[sb + tiisg + 64u], acc);
-                if (tiisg + 96u < hd) acc = fma(qv3, sk[sb + tiisg + 96u], acc);
+                if (tiisg +  0u < hd) acc = fma(qv0, skv[sb + tiisg +  0u], acc);
+                if (tiisg + 32u < hd) acc = fma(qv1, skv[sb + tiisg + 32u], acc);
+                if (tiisg + 64u < hd) acc = fma(qv2, skv[sb + tiisg + 64u], acc);
+                if (tiisg + 96u < hd) acc = fma(qv3, skv[sb + tiisg + 96u], acc);
             }
             dp[j] = acc;
         }
 
-        float sc[8];
-        for (uint j = 0u; j < 8u; ++j) {
-            s_red[tid] = dp[j];
-            barrier();
-            if (tiisg < 16u) s_red[tid] += s_red[tid + 16u];
-            barrier();
-            if (tiisg < 8u)  s_red[tid] += s_red[tid + 8u];
-            barrier();
-            if (tiisg < 4u)  s_red[tid] += s_red[tid + 4u];
-            barrier();
-            if (tiisg < 2u)  s_red[tid] += s_red[tid + 2u];
-            barrier();
-            if (tiisg == 0u) s_red[tid] = (s_red[tid] + s_red[tid + 1u]) * pc.scale;
-            barrier();
-            sc[j] = s_red[sgitg * 32u];
-            barrier();
+        // Parallel 8-way tree reduction across all 32 lanes (only 5 barriers instead of 56!)
+        s_red0[tid] = vec4(dp[0], dp[1], dp[2], dp[3]);
+        s_red1[tid] = vec4(dp[4], dp[5], dp[6], dp[7]);
+        barrier();
+        if (tiisg < 16u) { s_red0[tid] += s_red0[tid + 16u]; s_red1[tid] += s_red1[tid + 16u]; }
+        barrier();
+        if (tiisg < 8u)  { s_red0[tid] += s_red0[tid + 8u];  s_red1[tid] += s_red1[tid + 8u];  }
+        barrier();
+        if (tiisg < 4u)  { s_red0[tid] += s_red0[tid + 4u];  s_red1[tid] += s_red1[tid + 4u];  }
+        barrier();
+        if (tiisg < 2u)  { s_red0[tid] += s_red0[tid + 2u];  s_red1[tid] += s_red1[tid + 2u];  }
+        barrier();
+        if (tiisg == 0u) {
+            s_red0[tid] = (s_red0[tid] + s_red0[tid + 1u]) * pc.scale;
+            s_red1[tid] = (s_red1[tid] + s_red1[tid + 1u]) * pc.scale;
         }
+        // Overlap loading V tile into `skv` with final lane-0 reduction before a single shared barrier
+        if (kt < pc.n_tok) {
+            uint vb = kt * vh + hoff;
+            if (tiisg +  0u < hd) skv[sb_load + tiisg +  0u] = v_data[vb + tiisg +  0u];
+            if (tiisg + 32u < hd) skv[sb_load + tiisg + 32u] = v_data[vb + tiisg + 32u];
+            if (tiisg + 64u < hd) skv[sb_load + tiisg + 64u] = v_data[vb + tiisg + 64u];
+            if (tiisg + 96u < hd) skv[sb_load + tiisg + 96u] = v_data[vb + tiisg + 96u];
+        }
+        barrier();
 
         if (q_valid) {
+            vec4 sc0 = s_red0[sgitg * 32u];
+            vec4 sc1 = s_red1[sgitg * 32u];
+            float sc[8] = float[8](sc0.x, sc0.y, sc0.z, sc0.w, sc1.x, sc1.y, sc1.z, sc1.w);
             float blk_max = -3.402823e38;
             for (uint j = 0u; j < k_end; ++j) {
                 blk_max = max(blk_max, sc[j]);
@@ -107,10 +119,10 @@ void main() {
                 float w = exp(sc[j] - new_m);
                 l_i += w;
                 uint sb = j * 128u;
-                if (tiisg +  0u < hd) ov0 = fma(w, sv[sb + tiisg +  0u], ov0);
-                if (tiisg + 32u < hd) ov1 = fma(w, sv[sb + tiisg + 32u], ov1);
-                if (tiisg + 64u < hd) ov2 = fma(w, sv[sb + tiisg + 64u], ov2);
-                if (tiisg + 96u < hd) ov3 = fma(w, sv[sb + tiisg + 96u], ov3);
+                if (tiisg +  0u < hd) ov0 = fma(w, skv[sb + tiisg +  0u], ov0);
+                if (tiisg + 32u < hd) ov1 = fma(w, skv[sb + tiisg + 32u], ov1);
+                if (tiisg + 64u < hd) ov2 = fma(w, skv[sb + tiisg + 64u], ov2);
+                if (tiisg + 96u < hd) ov3 = fma(w, skv[sb + tiisg + 96u], ov3);
             }
             m_i = new_m;
         }
