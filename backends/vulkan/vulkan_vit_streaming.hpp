@@ -274,10 +274,17 @@
             if (pipe == VK_NULL_HANDLE) return false;
             const uint32_t gx = (op.out_dim + rows_per_wg - 1u) / rows_per_wg;
             if (gx > max_wg_count_[0] || gy > max_wg_count_[1]) return false;
-            MatmulPushHost mpc { 0u, m_cnt, op.out_dim, op.in_dim, 0u, 0u };
-            fn_.cmd_bind_pipe(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
-            fn_.cmd_bind_ds(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 1, &op.ds_main, 0, nullptr);
-            fn_.cmd_push_consts(cmd_buf_, pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(mpc), &mpc);
+            if (is_extra_quant_type(op.w.type)) {
+                QuantExtraPushHost xpc { 0u, m_cnt, op.out_dim, op.in_dim, 0u, 0u, static_cast<uint32_t>(op.w.type) };
+                fn_.cmd_bind_pipe(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+                fn_.cmd_bind_ds(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 1, &op.ds_main, 0, nullptr);
+                fn_.cmd_push_consts(cmd_buf_, pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(xpc), &xpc);
+            } else {
+                MatmulPushHost mpc { 0u, m_cnt, op.out_dim, op.in_dim, 0u, 0u };
+                fn_.cmd_bind_pipe(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+                fn_.cmd_bind_ds(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 1, &op.ds_main, 0, nullptr);
+                fn_.cmd_push_consts(cmd_buf_, pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(mpc), &mpc);
+            }
             fn_.cmd_dispatch(cmd_buf_, gx, gy, 1);
             const uint32_t tot = m_cnt * op.out_dim;
             const uint32_t wg1d = (tot + 127u) / 128u;

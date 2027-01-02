@@ -381,13 +381,18 @@
         flush_buffer(in_buf_, 0, x_bytes);
 
         MatmulPushHost pc {w_byte_off, batch_m, out_dim, in_dim, 0u, 0u};
+        QuantExtraPushHost xpc {w_byte_off, batch_m, out_dim, in_dim, 0u, 0u, static_cast<uint32_t>(w_type)};
         update_desc_set(0,
             w_buf, bind_off, bind_range,
             in_buf_.buf, 0, align4_up(x_bytes),
             out_buf_.buf, 0, align4_up(y_bytes),
             dummy_buf_.buf, 0, dummy_buf_.size);
 
-        if (!submit_single(pipe, 0, &pc, sizeof(pc), gx, gy, 1)) {
+        const bool is_extra_q = is_extra_quant_type(w_type);
+        const bool ok_sub = is_extra_q
+            ? submit_single(pipe, 0, &xpc, sizeof(xpc), gx, gy, 1)
+            : submit_single(pipe, 0, &pc, sizeof(pc), gx, gy, 1);
+        if (!ok_sub) {
             fallback_->matmul(w_type, w_data, x, y, batch_m, out_dim, in_dim, scratch);
             return;
         }

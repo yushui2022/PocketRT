@@ -1,0 +1,205 @@
+#version 450
+
+// PocketRT Vulkan 1.0 QSA Sparse Grouped-Query Attention (Q8_0/Q4_0/Turbo3/K8V3 KV)
+// Strictly 4 bindings:
+//   binding 0: k_cache words
+//   binding 1: v_cache words
+//   binding 2: sel_buf (u32[batch_m] sel_count at 0, u32[batch_m * n_top_pool] sel_pools at sel_off)
+//   binding 3: q_and_out float buffer (q at 0, attn_out at out_float_off)
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer KCacheBuf { uint k_words[]; };
+layout(std430, binding = 1) readonly buffer VCacheBuf { uint v_words[]; };
+layout(std430, binding = 2) readonly buffer SelBuf    { uint sel_u[]; };
+layout(std430, binding = 3) buffer QOutBuf            { float q_out[]; };
+
+layout(push_constant) uniform QsaGqaPush {
+    uint  batch_m;
+    uint  start_pos;
+    uint  n_heads;
+    uint  n_kv_heads;
+    uint  head_dim;
+    uint  blocks_per_head;
+    uint  kv_mode;
+    uint  kpool;
+    uint  n_top_pool;
+    uint  sel_off;
+    uint  out_float_off;
+    float scale;
+} pc;
+
+shared float s_red[128];
+shared float s_rht[512];
+shared float s_score;
+
+const float kTurbo3Centroids[8] = float[8](
+    -2.1519927, -1.3439093, -0.7560052, -0.2450942,
+     0.2450942,  0.7560052,  1.3439093,  2.1519927
+);
+
+float turbo3_rht_sign(uint i) {
+    uint h = (i + 0x9E3779B9u) * 0x85EBCA6Bu;
+    h ^= h >> 13;
+    h *= 0xC2B2AE35u;
+    h ^= h >> 16;
+    return ((h & 1u) != 0u) ? -1.0 : 1.0;
+}
+
+void rht_sram_128(uint tid, uint hd, bool inverse) {
+    if (!inverse) {
+        for (uint d = tid; d < hd; d += 128u) s_rht[d] *= turbo3_rht_sign(d);
+    }
+    memoryBarrierShared();
+    barrier();
+    bool pow2 = ((hd & (hd - 1u)) == 0u);
+    uint lim = pow2 ? hd : 32u;
+    uint pairs = hd >> 1;
+    for (uint st = 1u; st < lim; st <<= 1) {
+        for (uint p = tid; p < pairs; p += 128u) {
+            uint blk = p / st, j = p % st, i0 = blk * (st << 1) + j, i1 = i0 + st;
+            float a = s_rht[i0], b = s_rht[i1];
+            s_rht[i0] = a + b; s_rht[i1] = a - b;
+        }
+        memoryBarrierShared();
+        barrier();
+    }
+    float inv_s = inversesqrt(float(lim));
+    for (uint d = tid; d < hd; d += 128u) {
+        s_rht[d] *= inverse ? (inv_s * turbo3_rht_sign(d)) : inv_s;
+    }
+    memoryBarrierShared();
+    barrier();
+}
+
+uint rk8(uint bo) { return (k_words[bo >> 2] >> ((bo & 3u) * 8u)) & 0xFFu; }
+uint rv8(uint bo) { return (v_words[bo >> 2] >> ((bo & 3u) * 8u)) & 0xFFu; }
+uint rk16(uint bo) {
+    uint sh = (bo & 3u) * 8u, w0 = k_words[bo >> 2];
+    if (sh <= 16u) return (w0 >> sh) & 0xFFFFu;
+    return ((w0 >> sh) | (k_words[(bo >> 2) + 1u] << (32u - sh))) & 0xFFFFu;
+}
+uint rv16(uint bo) {
+    uint sh = (bo & 3u) * 8u, w0 = v_words[bo >> 2];
+    if (sh <= 16u) return (w0 >> sh) & 0xFFFFu;
+    return ((w0 >> sh) | (v_words[(bo >> 2) + 1u] << (32u - sh))) & 0xFFFFu;
+}
+
+float dequant_k(uint rb, uint d) {
+    if (pc.kv_mode == 2u) {
+        uint bo = rb + (d >> 5) * 14u, e = d & 31u, b = bo + 2u + (e >> 3) * 3u;
+        uint u24 = rk8(b) | (rk8(b + 1u) << 8) | (rk8(b + 2u) << 16);
+        return unpackHalf2x16(rk16(bo)).x * kTurbo3Centroids[(u24 >> ((e & 7u) * 3u)) & 7u];
+    } else if (pc.kv_mode == 1u) {
+        uint bo = rb + (d >> 5) * 18u, j = d & 31u, b = rk8(bo + 2u + (j & 15u));
+        return float(int((j < 16u) ? (b & 0xFu) : (b >> 4)) - 8) * unpackHalf2x16(rk16(bo)).x;
+    }
+    uint bo = rb + (d >> 5) * 34u;
+    int q = int(rk8(bo + 2u + (d & 31u)));
+    return float((q >= 128) ? (q - 256) : q) * unpackHalf2x16(rk16(bo)).x;
+}
+
+float dequant_v(uint rb, uint d) {
+    if (pc.kv_mode == 2u || pc.kv_mode == 3u) {
+        uint bo = rb + (d >> 5) * 14u, e = d & 31u, b = bo + 2u + (e >> 3) * 3u;
+        uint u24 = rv8(b) | (rv8(b + 1u) << 8) | (rv8(b + 2u) << 16);
+        return unpackHalf2x16(rv16(bo)).x * kTurbo3Centroids[(u24 >> ((e & 7u) * 3u)) & 7u];
+    } else if (pc.kv_mode == 1u) {
+        uint bo = rb + (d >> 5) * 18u, j = d & 31u, b = rv8(bo + 2u + (j & 15u));
+        return float(int((j < 16u) ? (b & 0xFu) : (b >> 4)) - 8) * unpackHalf2x16(rv16(bo)).x;
+    }
+    uint bo = rb + (d >> 5) * 34u;
+    int q = int(rv8(bo + 2u + (d & 31u)));
+    return float((q >= 128) ? (q - 256) : q) * unpackHalf2x16(rv16(bo)).x;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint h = gl_WorkGroupID.x, m = gl_WorkGroupID.y;
+    if (h >= pc.n_heads || m >= pc.batch_m) return;
+
+    uint kvh = h / (pc.n_heads / pc.n_kv_heads);
+    uint causal_len = pc.start_pos + m + 1u;
+    uint n_sel = sel_u[m];
+    uint tail_start = (causal_len / pc.kpool) * pc.kpool;
+    uint pooled_cells = n_sel * pc.kpool;
+    uint total_cells = (n_sel == 0u) ? causal_len : (pooled_cells + (causal_len - tail_start));
+    uint sel_base = pc.sel_off + m * pc.n_top_pool;
+
+    uint q_base = (m * pc.n_heads + h) * pc.head_dim;
+    uint k_bb = (pc.kv_mode == 2u) ? 14u : ((pc.kv_mode == 1u) ? 18u : 34u);
+    uint v_bb = (pc.kv_mode >= 2u) ? 14u : ((pc.kv_mode == 1u) ? 18u : 34u);
+    uint k_hb = pc.blocks_per_head * k_bb, v_hb = pc.blocks_per_head * v_bb;
+    uint k_ps = pc.n_kv_heads * k_hb, v_ps = pc.n_kv_heads * v_hb;
+
+    float q_reg[4], o_reg[4];
+    if (pc.kv_mode == 2u) {
+        for (int k = 0; k < 4; ++k) {
+            uint d = tid + uint(k) * 128u;
+            if (d < pc.head_dim) s_rht[d] = q_out[q_base + d];
+        }
+        rht_sram_128(tid, pc.head_dim, false);
+        for (int k = 0; k < 4; ++k) {
+            uint d = tid + uint(k) * 128u;
+            q_reg[k] = (d < pc.head_dim) ? s_rht[d] : 0.0;
+            o_reg[k] = 0.0;
+        }
+    } else {
+        for (int k = 0; k < 4; ++k) {
+            uint d = tid + uint(k) * 128u;
+            q_reg[k] = (d < pc.head_dim) ? q_out[q_base + d] : 0.0;
+            o_reg[k] = 0.0;
+        }
+    }
+
+    float m_prev = 0.0, l_acc = 0.0;
+    for (uint ci = 0u; ci < total_cells; ++ci) {
+        uint t = (n_sel == 0u) ? ci : ((ci < pooled_cells)
+            ? (sel_u[sel_base + (ci / pc.kpool)] * pc.kpool + (ci % pc.kpool))
+            : (tail_start + (ci - pooled_cells)));
+        uint k_rb = t * k_ps + kvh * k_hb, v_rb = t * v_ps + kvh * v_hb;
+        float dp = 0.0;
+        for (int k = 0; k < 4; ++k) {
+            uint d = tid + uint(k) * 128u;
+            if (d < pc.head_dim) dp = fma(q_reg[k], dequant_k(k_rb, d), dp);
+        }
+        s_red[tid] = dp;
+        barrier();
+        for (uint s = 64u; s > 0u; s >>= 1) { if (tid < s) s_red[tid] += s_red[tid + s]; barrier(); }
+        if (tid == 0u) s_score = s_red[0] * pc.scale;
+        barrier();
+
+        float sc = s_score, corr = 0.0, p = 1.0;
+        if (ci == 0u) { m_prev = sc; l_acc = 1.0; }
+        else {
+            float mn = max(m_prev, sc);
+            corr = exp(m_prev - mn);
+            p = exp(sc - mn);
+            l_acc = l_acc * corr + p;
+            m_prev = mn;
+        }
+        for (int k = 0; k < 4; ++k) {
+            uint d = tid + uint(k) * 128u;
+            if (d < pc.head_dim) o_reg[k] = o_reg[k] * corr + p * dequant_v(v_rb, d);
+        }
+    }
+
+    float inv_l = (l_acc > 0.0) ? (1.0 / l_acc) : 0.0;
+    uint o_base = pc.out_float_off + q_base;
+    if (pc.kv_mode >= 2u) {
+        for (int k = 0; k < 4; ++k) {
+            uint d = tid + uint(k) * 128u;
+            if (d < pc.head_dim) s_rht[d] = o_reg[k] * inv_l;
+        }
+        rht_sram_128(tid, pc.head_dim, true);
+        for (int k = 0; k < 4; ++k) {
+            uint d = tid + uint(k) * 128u;
+            if (d < pc.head_dim) q_out[o_base + d] = s_rht[d];
+        }
+    } else {
+        for (int k = 0; k < 4; ++k) {
+            uint d = tid + uint(k) * 128u;
+            if (d < pc.head_dim) q_out[o_base + d] = o_reg[k] * inv_l;
+        }
+    }
+}

@@ -8,6 +8,7 @@
 #include "suite_37_kquant_vlm_vk_lastkv.hpp"
 #include "suite_38_production_audit_hardening.hpp"
 #include "suite_39_gemma4_and_bpe.hpp"
+#include "suite_40_vulkan_quants_moe_qwen4.hpp"
 
 
 int main() {
@@ -51,9 +52,10 @@ int main() {
     test_qnn_kquants_wholetile_vlm_argmax_and_vk_lastkv_oracle();
     test_external_audit_security_and_json_contract_oracle();
     test_gemma4_unified_metal_and_bpe_oracle();
+    test_vulkan_extra_quants_moe_and_qwen4_oracle();
 
     if (g_failures == 0) {
-        std::printf("\nALL 39 POCKETRT OPERATOR & RUNTIME DIFFERENTIAL SUITES PASSED (0 failures).\n");
+        std::printf("\nALL 40 POCKETRT OPERATOR & RUNTIME DIFFERENTIAL SUITES PASSED (0 failures).\n");
         return 0;
     }
     std::fprintf(stderr, "\nFAILED with %d error(s).\n", g_failures);

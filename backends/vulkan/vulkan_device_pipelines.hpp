@@ -408,6 +408,12 @@
         BUILD_PIPE(pipe_argmax_,          k_argmax_f32)
         BUILD_PIPE(pipe_lkv_store_,       k_lastkv_consumer_store)
         BUILD_PIPE(pipe_lkv_gqa_,         k_lastkv_consumer_gqa)
+        BUILD_PIPE(pipe_q_extra_32_,      k_q_extra_32_matmul)
+        BUILD_PIPE(pipe_q_extra_256_,     k_q_extra_256_matmul)
+        BUILD_PIPE(pipe_moe_routed_,      k_moe_routed)
+        BUILD_PIPE(pipe_hc_ple_,          k_hc_ple_ops)
+        BUILD_PIPE(pipe_qsa_,             k_qsa_ops)
+        BUILD_PIPE(pipe_qsa_gqa_,         k_qsa_gqa_attn)
         #undef BUILD_PIPE
 
         if (!pipe_rope_k_kv_w_) {
@@ -1162,6 +1168,9 @@
                 graph_desc_pool_ = VK_NULL_HANDLE;
             }
             destroy_buffer(graph_ds_buf_);
+            destroy_buffer(graph_qsa_pool_buf_);
+            destroy_buffer(graph_qsa_raw_buf_);
+            destroy_buffer(graph_ple_state_buf_);
             destroy_buffer(graph_sc_state_buf_);
             destroy_buffer(graph_lkv_cons_buf_);
             destroy_buffer(graph_2zone_buf_);
@@ -1243,6 +1252,12 @@
             kill_pipe(pipe_argmax_);
             kill_pipe(pipe_lkv_store_);
             kill_pipe(pipe_lkv_gqa_);
+            kill_pipe(pipe_q_extra_32_);
+            kill_pipe(pipe_q_extra_256_);
+            kill_pipe(pipe_moe_routed_);
+            kill_pipe(pipe_hc_ple_);
+            kill_pipe(pipe_qsa_);
+            kill_pipe(pipe_qsa_gqa_);
             if (pipe_layout_) fn_.destroy_pipe_layout(device_, pipe_layout_, nullptr);
             if (desc_pool_) fn_.destroy_desc_pool(device_, desc_pool_, nullptr);
             if (ds_layout_) fn_.destroy_ds_layout(device_, ds_layout_, nullptr);

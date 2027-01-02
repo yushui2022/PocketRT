@@ -1,0 +1,174 @@
+#version 450
+
+// PocketRT Vulkan 1.0 Extra 256-elem Super-Block MatMul / GEMV
+// Supports: Q2_K (w_type=10, 84B), Q3_K (w_type=11, 110B), Q5_K (w_type=13, 176B), IQ4_XS (w_type=23, 136B).
+// Subgroup-agnostic 128-thread workgroup: 4 rows/WG, 32 lanes/row.
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer WeightsBuf { uint w_words[]; };
+layout(std430, binding = 1) readonly buffer InputBuf   { float x_data[]; };
+layout(std430, binding = 2) writeonly buffer OutputBuf { float y_data[]; };
+
+layout(push_constant) uniform QuantExtraPush {
+    uint w_byte_off;
+    uint batch_m;
+    uint out_dim;
+    uint in_dim;
+    uint x_elem_off;
+    uint y_elem_off;
+    uint w_type;
+} pc;
+
+const float kIQ4NL[16] = float[16](
+    -127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0,
+       1.0,   13.0,  25.0,  38.0,  53.0,  69.0,  89.0, 113.0
+);
+
+shared float s_sum[128];
+
+uint read_u8(uint byte_off) {
+    return (w_words[byte_off >> 2] >> ((byte_off & 3u) * 8u)) & 0xFFu;
+}
+
+uint read_u16(uint byte_off) {
+    uint sh = (byte_off & 3u) * 8u;
+    uint w0 = w_words[byte_off >> 2];
+    if (sh <= 16u) return (w0 >> sh) & 0xFFFFu;
+    uint w1 = w_words[(byte_off >> 2) + 1u];
+    return ((w0 >> sh) | (w1 << (32u - sh))) & 0xFFFFu;
+}
+
+float read_f16(uint byte_off) {
+    return unpackHalf2x16(read_u16(byte_off)).x;
+}
+
+void unpack_k_scale_min(uint j, uint sc_base, out uint sc, out uint m) {
+    if (j < 4u) {
+        sc = read_u8(sc_base + j) & 63u;
+        m  = read_u8(sc_base + j + 4u) & 63u;
+    } else {
+        sc = (read_u8(sc_base + j + 4u) & 0x0Fu) | ((read_u8(sc_base + j - 4u) >> 6) << 4);
+        m  = (read_u8(sc_base + j + 4u) >> 4)    | ((read_u8(sc_base + j)      >> 6) << 4);
+    }
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint grp = tid >> 5;
+    uint l = tid & 31u;
+    uint row = gl_WorkGroupID.x * 4u + grp;
+    uint m = gl_WorkGroupID.y;
+    bool is_active = (row < pc.out_dim) && (m < pc.batch_m);
+
+    float sum = 0.0;
+    if (is_active) {
+        uint nb = pc.in_dim >> 8;
+        uint bsz = (pc.w_type == 10u) ? 84u : ((pc.w_type == 11u) ? 110u : ((pc.w_type == 13u) ? 176u : 136u));
+        uint rbase = pc.w_byte_off + row * nb * bsz;
+        uint xbase = pc.x_elem_off + m * pc.in_dim;
+
+        if (pc.w_type == 10u) {
+            uint s = l >> 1;
+            uint j0 = (l & 1u) * 8u;
+            uint hi = s >> 3;
+            uint sh = ((s >> 1) & 3u) * 2u;
+            uint l0 = (s & 1u) * 16u + j0;
+            for (uint b = 0u; b < nb; ++b) {
+                uint boff = rbase + b * 84u;
+                float d = read_f16(boff + 80u);
+                float dm = read_f16(boff + 82u);
+                uint sc = read_u8(boff + s);
+                uint qp = boff + 16u + hi * 32u + l0;
+                uint xb = xbase + (b << 8) + (s << 4) + j0;
+                float dp = 0.0, sx = 0.0;
+                for (uint k = 0u; k < 8u; ++k) {
+                    float xv = x_data[xb + k];
+                    uint q = (read_u8(qp + k) >> sh) & 3u;
+                    dp = fma(float(q), xv, dp);
+                    sx += xv;
+                }
+                sum = fma(d * float(sc & 0x0Fu), dp, fma(-dm * float(sc >> 4), sx, sum));
+            }
+        } else if (pc.w_type == 11u) {
+            uint s = l >> 1;
+            uint j0 = (l & 1u) * 8u;
+            uint hi = s >> 3;
+            uint sh = ((s >> 1) & 3u) * 2u;
+            uint l0 = (s & 1u) * 16u + j0;
+            uint hm_m = 1u << (s >> 1);
+            for (uint b = 0u; b < nb; ++b) {
+                uint boff = rbase + b * 110u;
+                float d = read_f16(boff + 108u);
+                uint lo = (s < 8u) ? (read_u8(boff + 96u + s) & 0x0Fu) : (read_u8(boff + 96u + s - 8u) >> 4);
+                uint hsc = (read_u8(boff + 104u + (s & 3u)) >> ((s >> 2) * 2u)) & 3u;
+                float sc = float(int(lo | (hsc << 4)) - 32);
+                uint qp = boff + 32u + hi * 32u + l0;
+                uint hp = boff + l0;
+                uint xb = xbase + (b << 8) + (s << 4) + j0;
+                float dp = 0.0;
+                for (uint k = 0u; k < 8u; ++k) {
+                    int q = int((read_u8(qp + k) >> sh) & 3u);
+                    int sub = ((read_u8(hp + k) & hm_m) != 0u) ? 0 : 4;
+                    dp = fma(float(q - sub), x_data[xb + k], dp);
+                }
+                sum = fma(d * sc, dp, sum);
+            }
+        } else if (pc.w_type == 13u) {
+            uint s = l >> 2;
+            uint sub = (l & 3u) * 8u;
+            uint grp_s = s >> 1;
+            uint hi = s & 1u;
+            for (uint b = 0u; b < nb; ++b) {
+                uint boff = rbase + b * 176u;
+                float d = read_f16(boff);
+                float dm = read_f16(boff + 2u);
+                uint sc, mn;
+                unpack_k_scale_min(s, boff + 4u, sc, mn);
+                uint qp = boff + 48u + grp_s * 32u + sub;
+                uint hp = boff + 16u + sub;
+                uint xb = xbase + (b << 8) + (s << 5) + sub;
+                float dp = 0.0, sx = 0.0;
+                for (uint k = 0u; k < 8u; ++k) {
+                    uint ql = read_u8(qp + k);
+                    uint qh = read_u8(hp + k);
+                    uint q5 = ((hi != 0u) ? (ql >> 4) : (ql & 0x0Fu)) | (((qh >> s) & 1u) << 4);
+                    float xv = x_data[xb + k];
+                    dp = fma(float(q5), xv, dp);
+                    sx += xv;
+                }
+                sum = fma(d * float(sc), dp, fma(-dm * float(mn), sx, sum));
+            }
+        } else {
+            // IQ4_XS (23, 136B)
+            uint ib = l >> 2;
+            uint sl = (l & 3u) * 4u;
+            for (uint b = 0u; b < nb; ++b) {
+                uint boff = rbase + b * 136u;
+                float d = read_f16(boff);
+                uint sh = read_u16(boff + 2u);
+                uint ls = ((read_u8(boff + 4u + (ib >> 1)) >> (4u * (ib & 1u))) & 0x0Fu)
+                        | (((sh >> (2u * ib)) & 3u) << 4);
+                uint qp = boff + 8u + ib * 16u + sl;
+                uint xb = xbase + (b << 8) + (ib << 5) + sl;
+                float dp = 0.0;
+                for (uint k = 0u; k < 4u; ++k) {
+                    uint q = read_u8(qp + k);
+                    dp = fma(kIQ4NL[q & 0x0Fu], x_data[xb + k], dp);
+                    dp = fma(kIQ4NL[q >> 4],    x_data[xb + 16u + k], dp);
+                }
+                sum = fma(d * float(int(ls) - 32), dp, sum);
+            }
+        }
+    }
+
+    s_sum[tid] = sum;
+    barrier();
+    for (uint s = 16u; s > 0u; s >>= 1) {
+        if (l < s) s_sum[tid] += s_sum[tid + s];
+        barrier();
+    }
+    if (l == 0u && is_active) {
+        y_data[pc.y_elem_off + m * pc.out_dim + row] = s_sum[tid];
+    }
+}

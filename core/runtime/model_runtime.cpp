@@ -342,11 +342,11 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
     const bool prefer_vk_graph = (cfg.backend == PRT_BACKEND_VULKAN) ||
                                  backend_->supports_zero_copy_weights() ||
                                  !hw_caps.has_arm_dotprod;
-    const bool enable_vulkan_graph = (!hp_.is_gemma4 && !hp_.is_moe && !hp_.is_qwen4 &&
+    const bool enable_vulkan_graph = (!hp_.is_gemma4 &&
                                       cfg.sliding_window_sink_tokens == 0 &&
                                       backend_->type() == PRT_BACKEND_VULKAN &&
                                       prefer_vk_graph &&
-                                      output_norm_ && output_weight_ && !llm_layers_.empty());
+                                      has_out_norm && output_weight_ && !llm_layers_.empty());
     if (enable_metal_graph || enable_vulkan_graph) {
         std::vector<LlmLayerGraphDesc> gl(hp_.n_layers);
         for (uint32_t l = 0; l < hp_.n_layers; ++l) {

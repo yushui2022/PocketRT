@@ -242,7 +242,7 @@ void test_qnn_kquants_wholetile_vlm_argmax_and_vk_lastkv_oracle() {
         }
     }
 
-    // 37B. 52-Shader SPIR-V Audit + Multi-Row Parallel/NEON Bicubic Resize (`RGB888`/`RGBA8888`/`BGRA8888`)
+    // 37B. 58-Shader SPIR-V Audit + Multi-Row Parallel/NEON Bicubic Resize (`RGB888`/`RGBA8888`/`BGRA8888`)
     //      + Whole-Tile 1-CmdBuf GPU ViT (`MiniCPM-V 4.7` 2x2 Window Attn Merger + `GELU_ERF` Projector & `Qwen3-VL` `patch_w+w1`)
     {
         static_assert(vk_spv::k_vit_spatial_win[0]       == 0x07230203u, "Invalid SPIR-V magic on k_vit_spatial_win");

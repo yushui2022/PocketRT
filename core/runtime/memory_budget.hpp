@@ -194,6 +194,10 @@ public:
         return reinterpret_cast<float*>(qsa_mmap_ + static_cast<size_t>(qsa_slot) * qsa_raw_layer_stride_) +
                static_cast<size_t>(pos & (kQsaRawRingCap - 1u)) * qsa_idx_dim_;
     }
+    const float* qsa_k_raw(uint32_t qsa_slot, uint32_t pos) const noexcept {
+        return reinterpret_cast<const float*>(qsa_mmap_ + static_cast<size_t>(qsa_slot) * qsa_raw_layer_stride_) +
+               static_cast<size_t>(pos & (kQsaRawRingCap - 1u)) * qsa_idx_dim_;
+    }
     uint16_t* qsa_k_pool_f16(uint32_t qsa_slot, uint32_t pool_idx) noexcept {
         return reinterpret_cast<uint16_t*>(qsa_mmap_ + qsa_pool_base_off_ + static_cast<size_t>(qsa_slot) * qsa_pool_layer_stride_) +
                static_cast<size_t>(pool_idx) * qsa_idx_dim_;

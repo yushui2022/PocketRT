@@ -36,6 +36,15 @@
                 return (pipe_q6_k_ != VK_NULL_HANDLE && (in_dim % 256u) == 0u);
             case TensorType::IQ4_NL:
                 return (pipe_iq4_nl_ != VK_NULL_HANDLE && (in_dim % 32u) == 0u);
+            case TensorType::Q4_1:
+            case TensorType::Q5_0:
+            case TensorType::Q5_1:
+                return (pipe_q_extra_32_ != VK_NULL_HANDLE && (in_dim % 32u) == 0u);
+            case TensorType::Q2_K:
+            case TensorType::Q3_K:
+            case TensorType::Q5_K:
+            case TensorType::IQ4_XS:
+                return (pipe_q_extra_256_ != VK_NULL_HANDLE && (in_dim % 256u) == 0u);
             default:
                 return false;
         }
@@ -929,10 +938,17 @@
             const uint32_t gx = (op.out_dim + rows_per_wg - 1u) / rows_per_wg;
             if (gx > max_wg_count_[0] || gy > max_wg_count_[1]) return false;
 
-            MatmulPushHost mpc { op.w.inner_off, m_cnt, op.out_dim, op.in_dim, 0u, 0u };
-            fn_.cmd_bind_pipe(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
-            fn_.cmd_bind_ds(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 1, &op.ds_main, 0, nullptr);
-            fn_.cmd_push_consts(cmd_buf_, pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(mpc), &mpc);
+            if (is_extra_quant_type(op.w.type)) {
+                QuantExtraPushHost xpc { op.w.inner_off, m_cnt, op.out_dim, op.in_dim, 0u, 0u, static_cast<uint32_t>(op.w.type) };
+                fn_.cmd_bind_pipe(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+                fn_.cmd_bind_ds(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 1, &op.ds_main, 0, nullptr);
+                fn_.cmd_push_consts(cmd_buf_, pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(xpc), &xpc);
+            } else {
+                MatmulPushHost mpc { op.w.inner_off, m_cnt, op.out_dim, op.in_dim, 0u, 0u };
+                fn_.cmd_bind_pipe(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+                fn_.cmd_bind_ds(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 1, &op.ds_main, 0, nullptr);
+                fn_.cmd_push_consts(cmd_buf_, pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(mpc), &mpc);
+            }
             fn_.cmd_dispatch(cmd_buf_, gx, gy, 1);
 
             const uint32_t tot = m_cnt * op.out_dim;

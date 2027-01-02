@@ -142,6 +142,12 @@ private:
     VkPipeline pipe_argmax_ = VK_NULL_HANDLE;
     VkPipeline pipe_lkv_store_ = VK_NULL_HANDLE;
     VkPipeline pipe_lkv_gqa_ = VK_NULL_HANDLE;
+    VkPipeline pipe_q_extra_32_ = VK_NULL_HANDLE;
+    VkPipeline pipe_q_extra_256_ = VK_NULL_HANDLE;
+    VkPipeline pipe_moe_routed_ = VK_NULL_HANDLE;
+    VkPipeline pipe_hc_ple_ = VK_NULL_HANDLE;
+    VkPipeline pipe_qsa_ = VK_NULL_HANDLE;
+    VkPipeline pipe_qsa_gqa_ = VK_NULL_HANDLE;
 
     GpuBuffer in_buf_ {};
     GpuBuffer in2_buf_ {};
@@ -183,6 +189,22 @@ private:
     GpuBuffer graph_lkv_cons_buf_ {};
     GpuBuffer graph_sc_state_buf_ {};
     GpuBuffer graph_ds_buf_ {};
+    GpuBuffer graph_ple_state_buf_ {};
+    GpuBuffer graph_qsa_raw_buf_ {};
+    GpuBuffer graph_qsa_pool_buf_ {};
+    SlabSlice g_hc_head_norm_ {}, g_hc_head_down_ {}, g_hc_head_up_ {};
+    VkDescriptorSet g_ds_hc_init_ = VK_NULL_HANDLE;
+    VkDescriptorSet g_ds_hc_h_norm_ = VK_NULL_HANDLE, g_ds_hc_h_down_ = VK_NULL_HANDLE;
+    VkDescriptorSet g_ds_hc_h_silu_ = VK_NULL_HANDLE, g_ds_hc_h_up_ = VK_NULL_HANDLE;
+    VkDescriptorSet g_ds_hc_h_col_ = VK_NULL_HANDLE;
+    VkDeviceSize g_moe_logits_off_ = 0, g_moe_meta_off_ = 0, g_moe_gate_off_ = 0, g_moe_up_off_ = 0, g_moe_act_off_ = 0;
+    VkDeviceSize g_moe_sh_g_off_ = 0, g_moe_sh_u_off_ = 0, g_moe_sh_a_off_ = 0, g_moe_sh_o_off_ = 0, g_moe_sh_sg_off_ = 0;
+    uint32_t g_moe_w_meta_word_off_ = 0;
+    VkDeviceSize g_res_hc_off_ = 0, g_hc_xn_off_ = 0, g_hc_gate_off_ = 0, g_hc_raw_off_ = 0, g_hc_lo_off_ = 0, g_hc_inj_off_ = 0;
+    VkDeviceSize g_ple_emb_off_ = 0, g_ple_k_off_ = 0, g_ple_q_off_ = 0, g_ple_v_off_ = 0, g_ple_gv_off_ = 0, g_ple_cn_off_ = 0;
+    VkDeviceSize g_qsa_kraw_off_ = 0, g_qsa_qidx_off_ = 0, g_qsa_scores_off_ = 0, g_qsa_sel_off_ = 0;
+    VkDeviceSize graph_ple_state_bytes_ = 0, graph_qsa_raw_layer_bytes_ = 0, graph_qsa_pool_layer_bytes_ = 0;
+    uint32_t g_qsa_sel_word_off_ = 0, graph_qsa_max_pools_ = 0, graph_qsa_top_pools_ = 0;
     VkDeviceSize g_x_off_ = 0, g_x_norm_off_ = 0, g_q_off_ = 0, g_q_pre_off_ = 0, g_k_off_ = 0, g_k_pre_off_ = 0, g_v_off_ = 0;
     VkDeviceSize g_attn_out_off_ = 0, g_pin_map_off_ = 0, g_cons_pin_map_off_ = 0, g_proj_out_off_ = 0, g_post_norm_off_ = 0, g_gate_off_ = 0, g_up_off_ = 0, g_act_off_ = 0;
     VkDeviceSize g_pos_off_ = 0, g_logits_off_ = 0, g_am_val_off_ = 0, g_am_idx_off_ = 0, g_am_out_off_ = 0, g_bcx_off_ = 0, g_conv_y_off_ = 0;

@@ -1,5 +1,11 @@
 namespace {
 
+inline bool is_extra_quant_type(TensorType t) noexcept {
+    return t == TensorType::Q4_1 || t == TensorType::Q5_0 || t == TensorType::Q5_1 ||
+           t == TensorType::Q2_K || t == TensorType::Q3_K || t == TensorType::Q5_K ||
+           t == TensorType::IQ4_XS;
+}
+
 constexpr uint32_t kNumDescSets = 4;
 constexpr VkDeviceSize kPushConstBytes = 64;
 constexpr VkDeviceSize kMinStorageAlignFallback = 256;
@@ -85,6 +91,80 @@ struct MatmulPushHost {
     uint32_t x_elem_off;
     uint32_t y_elem_off;
 };
+
+struct QuantExtraPushHost {
+    uint32_t w_byte_off;
+    uint32_t batch_m;
+    uint32_t out_dim;
+    uint32_t in_dim;
+    uint32_t x_elem_off;
+    uint32_t y_elem_off;
+    uint32_t w_type;
+};
+static_assert(sizeof(QuantExtraPushHost) <= kPushConstBytes, "QuantExtraPushHost > 64B");
+
+struct MoePushHost {
+    uint32_t mode;
+    uint32_t w_byte_off;
+    uint32_t exp_stride;
+    uint32_t row_stride;
+    uint32_t w_type;
+    uint32_t batch_m;
+    uint32_t dim_a;
+    uint32_t dim_b;
+    uint32_t top_k;
+    uint32_t meta_w_off;
+    uint32_t y_elem_off;
+    uint32_t src_row_off;
+    float    scale;
+};
+static_assert(sizeof(MoePushHost) <= kPushConstBytes, "MoePushHost > 64B");
+
+struct HcPlePushHost {
+    uint32_t op;
+    uint32_t batch_m;
+    uint32_t hc;
+    uint32_t h;
+    uint32_t hc_lr;
+    uint32_t extra0;
+    uint32_t extra1;
+    float    scale;
+};
+static_assert(sizeof(HcPlePushHost) <= kPushConstBytes, "HcPlePushHost > 64B");
+
+struct QsaPushHost {
+    uint32_t op;
+    uint32_t batch_m;
+    uint32_t start_pos;
+    uint32_t idx_nh;
+    uint32_t idx_dim;
+    uint32_t rope_dims;
+    uint32_t extra0;
+    uint32_t extra1;
+    uint32_t sel_off;
+    float    theta;
+    float    eps;
+    uint32_t scaling_type;
+    float    scaling_factor;
+    uint32_t orig_ctx;
+};
+static_assert(sizeof(QsaPushHost) <= kPushConstBytes, "QsaPushHost > 64B");
+
+struct QsaGqaPushHost {
+    uint32_t batch_m;
+    uint32_t start_pos;
+    uint32_t n_heads;
+    uint32_t n_kv_heads;
+    uint32_t head_dim;
+    uint32_t blocks_per_head;
+    uint32_t kv_mode;
+    uint32_t kpool;
+    uint32_t n_top_pool;
+    uint32_t sel_off;
+    uint32_t out_float_off;
+    float    scale;
+};
+static_assert(sizeof(QsaGqaPushHost) <= kPushConstBytes, "QsaGqaPushHost > 64B");
 
 struct NormPushHost {
     uint32_t batch_m;
@@ -311,6 +391,26 @@ struct GraphLayerState {
     SlabSlice sc_in_proj, sc_conv, sc_out_proj;
     SlabSlice ssm_qkv, ssm_z, ssm_qkv_gate, ssm_beta, ssm_alpha, ssm_beta_alpha, ssm_dt_a, ssm_conv1d, ssm_norm, ssm_out;
     SlabSlice ffn_norm, w_gate, w_up, w_down, post_ffn_norm;
+    // Sparse MoE + Gated Shared Expert
+    bool has_moe = false;
+    bool moe_merged_gu = false;
+    bool moe_has_shared = false;
+    uint32_t moe_gate_rel_off = 0, moe_up_rel_off = 0, moe_down_rel_off = 0;
+    uint32_t moe_gate_exp_stride = 0, moe_up_exp_stride = 0, moe_down_exp_stride = 0;
+    uint32_t moe_gate_row_stride = 0, moe_up_row_stride = 0, moe_down_row_stride = 0;
+    TensorType moe_gate_type = TensorType::F32, moe_up_type = TensorType::F32, moe_down_type = TensorType::F32;
+    SlabSlice moe_router, moe_gate_exps, moe_up_exps, moe_down_exps;
+    SlabSlice moe_sh_gate_inp, moe_sh_gate, moe_sh_up, moe_sh_down;
+    // Qwen4 Hyper-Connections, PLE Engram, & QSA Sparse Indexer
+    bool hc_attn_merged = false, hc_ffn_merged = false;
+    SlabSlice hc_attn_norm, hc_attn_down, hc_attn_up, hc_attn_inj;
+    SlabSlice hc_ffn_norm, hc_ffn_down, hc_ffn_up, hc_ffn_inj;
+    bool has_ple = false;
+    SlabSlice ple_key, ple_value, ple_norm_key, ple_norm_query, ple_norm_conv, ple_conv_f32;
+    bool has_qsa = false;
+    SlabSlice idx_k_proj, idx_q_proj, idx_k_norm, idx_q_norm;
+    VkDeviceSize qsa_raw_off = 0, qsa_raw_range = 0;
+    VkDeviceSize qsa_pool_off = 0, qsa_pool_range = 0;
     VkDeviceSize kv_layer_off = 0;
     VkDeviceSize kv_layer_range = 0;
     VkDeviceSize kv_v_layer_off = 0;
@@ -388,6 +488,36 @@ struct GraphLayerState {
     VkDescriptorSet ds_swiglu_q8 = VK_NULL_HANDLE;
     VkDescriptorSet ds_w_down_dp4a = VK_NULL_HANDLE;
     VkDescriptorSet ds_res2_next_rms_q8 = VK_NULL_HANDLE;
+    // MoE descriptor sets
+    VkDescriptorSet ds_moe_router = VK_NULL_HANDLE;
+    VkDescriptorSet ds_moe_topk = VK_NULL_HANDLE;
+    VkDescriptorSet ds_moe_gate = VK_NULL_HANDLE;
+    VkDescriptorSet ds_moe_up = VK_NULL_HANDLE;
+    VkDescriptorSet ds_moe_swiglu = VK_NULL_HANDLE;
+    VkDescriptorSet ds_moe_down = VK_NULL_HANDLE;
+    VkDescriptorSet ds_moe_sh_ginp = VK_NULL_HANDLE;
+    VkDescriptorSet ds_moe_sh_gate = VK_NULL_HANDLE;
+    VkDescriptorSet ds_moe_sh_up = VK_NULL_HANDLE;
+    VkDescriptorSet ds_moe_sh_swiglu = VK_NULL_HANDLE;
+    VkDescriptorSet ds_moe_sh_down = VK_NULL_HANDLE;
+    VkDescriptorSet ds_moe_sh_add = VK_NULL_HANDLE;
+    // Qwen4 HC / PLE / QSA descriptor sets
+    VkDescriptorSet ds_hc_a_norm = VK_NULL_HANDLE, ds_hc_a_down = VK_NULL_HANDLE;
+    VkDescriptorSet ds_hc_a_split = VK_NULL_HANDLE, ds_hc_a_inj = VK_NULL_HANDLE;
+    VkDescriptorSet ds_hc_a_up = VK_NULL_HANDLE, ds_hc_a_col = VK_NULL_HANDLE;
+    VkDescriptorSet ds_hc_a_comb = VK_NULL_HANDLE;
+    VkDescriptorSet ds_hc_f_norm = VK_NULL_HANDLE, ds_hc_f_down = VK_NULL_HANDLE;
+    VkDescriptorSet ds_hc_f_split = VK_NULL_HANDLE, ds_hc_f_inj = VK_NULL_HANDLE;
+    VkDescriptorSet ds_hc_f_up = VK_NULL_HANDLE, ds_hc_f_col = VK_NULL_HANDLE;
+    VkDescriptorSet ds_hc_f_comb = VK_NULL_HANDLE;
+    VkDescriptorSet ds_ple_k = VK_NULL_HANDLE, ds_ple_v = VK_NULL_HANDLE;
+    VkDescriptorSet ds_ple_nk = VK_NULL_HANDLE, ds_ple_nq = VK_NULL_HANDLE;
+    VkDescriptorSet ds_ple_gate = VK_NULL_HANDLE, ds_ple_nc = VK_NULL_HANDLE;
+    VkDescriptorSet ds_ple_gv_add = VK_NULL_HANDLE, ds_ple_conv = VK_NULL_HANDLE;
+    VkDescriptorSet ds_qsa_kproj = VK_NULL_HANDLE, ds_qsa_kstore = VK_NULL_HANDLE;
+    VkDescriptorSet ds_qsa_kpool = VK_NULL_HANDLE, ds_qsa_qproj = VK_NULL_HANDLE;
+    VkDescriptorSet ds_qsa_qnr = VK_NULL_HANDLE, ds_qsa_topk = VK_NULL_HANDLE;
+    VkDescriptorSet ds_qsa_gqa = VK_NULL_HANDLE;
 };
 
 struct MappedHostRegion {

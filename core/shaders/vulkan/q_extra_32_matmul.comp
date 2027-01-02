@@ -1,0 +1,112 @@
+#version 450
+
+// PocketRT Vulkan 1.0 Extra 32-elem Quantized Batched MatMul / GEMV
+// Supports: Q4_1 (w_type=3, 20B/32), Q5_0 (w_type=6, 22B/32), Q5_1 (w_type=7, 24B/32).
+// Subgroup-agnostic 128-thread workgroup: 4 rows/WG, 32 lanes/row, 8 lanes/block.
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer WeightsBuf { uint w_words[]; };
+layout(std430, binding = 1) readonly buffer InputBuf   { float x_data[]; };
+layout(std430, binding = 2) writeonly buffer OutputBuf { float y_data[]; };
+
+layout(push_constant) uniform QuantExtraPush {
+    uint w_byte_off;
+    uint batch_m;
+    uint out_dim;
+    uint in_dim;
+    uint x_elem_off;
+    uint y_elem_off;
+    uint w_type;
+} pc;
+
+shared float s_sum[128];
+
+uint read_u16(uint byte_off) {
+    uint sh = (byte_off & 3u) * 8u;
+    uint w0 = w_words[byte_off >> 2];
+    if (sh <= 16u) return (w0 >> sh) & 0xFFFFu;
+    uint w1 = w_words[(byte_off >> 2) + 1u];
+    return ((w0 >> sh) | (w1 << (32u - sh))) & 0xFFFFu;
+}
+
+uint read_u32_unaligned(uint byte_off) {
+    uint sh = (byte_off & 3u) * 8u;
+    uint w0 = w_words[byte_off >> 2];
+    if (sh == 0u) return w0;
+    uint w1 = w_words[(byte_off >> 2) + 1u];
+    return (w0 >> sh) | (w1 << (32u - sh));
+}
+
+float read_f16(uint byte_off) {
+    return unpackHalf2x16(read_u16(byte_off)).x;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint grp = tid >> 5;
+    uint lane = tid & 31u;
+    uint row = gl_WorkGroupID.x * 4u + grp;
+    uint m = gl_WorkGroupID.y;
+    bool is_active = (row < pc.out_dim) && (m < pc.batch_m);
+
+    float sum = 0.0;
+    if (is_active) {
+        uint nb = pc.in_dim >> 5;
+        uint bsz = (pc.w_type == 3u) ? 20u : ((pc.w_type == 6u) ? 22u : 24u);
+        uint rbase = pc.w_byte_off + row * nb * bsz;
+        uint xbase = pc.x_elem_off + m * pc.in_dim;
+
+        uint blk_lane = lane >> 3;
+        uint q_off = (lane & 7u) * 2u;
+
+        for (uint b = blk_lane; b < nb; b += 4u) {
+            uint boff = rbase + b * bsz;
+            uint xb = xbase + (b << 5) + q_off;
+            vec2 x_lo = vec2(x_data[xb], x_data[xb + 1u]);
+            vec2 x_hi = vec2(x_data[xb + 16u], x_data[xb + 17u]);
+            float d = read_f16(boff);
+
+            if (pc.w_type == 3u) {
+                float mn = read_f16(boff + 2u);
+                uint u = read_u16(boff + 4u + q_off);
+                vec2 w_lo = vec2(float(u & 0x0Fu), float((u >> 8) & 0x0Fu));
+                vec2 w_hi = vec2(float((u >> 4) & 0x0Fu), float(u >> 12));
+                float sx = x_lo.x + x_lo.y + x_hi.x + x_hi.y;
+                sum = fma(d, dot(w_lo, x_lo) + dot(w_hi, x_hi), fma(mn, sx, sum));
+            } else if (pc.w_type == 6u) {
+                uint qh = read_u32_unaligned(boff + 2u);
+                uint u = read_u16(boff + 6u + q_off);
+                uint h0 = (qh >> q_off) & 3u;
+                uint h1 = (qh >> (q_off + 16u)) & 3u;
+                vec2 w_lo = vec2(float(u & 0x0Fu) + (((h0 & 1u) != 0u) ? 0.0 : -16.0),
+                                 float((u >> 8) & 0x0Fu) + (((h0 & 2u) != 0u) ? 0.0 : -16.0));
+                vec2 w_hi = vec2(float((u >> 4) & 0x0Fu) + (((h1 & 1u) != 0u) ? 0.0 : -16.0),
+                                 float(u >> 12) + (((h1 & 2u) != 0u) ? 0.0 : -16.0));
+                sum = fma(d, dot(w_lo, x_lo) + dot(w_hi, x_hi), sum);
+            } else {
+                float mn = read_f16(boff + 2u);
+                uint qh = read_u32_unaligned(boff + 4u);
+                uint u = read_u16(boff + 8u + q_off);
+                uint h0 = (qh >> q_off) & 3u;
+                uint h1 = (qh >> (q_off + 16u)) & 3u;
+                vec2 w_lo = vec2(float(u & 0x0Fu) + (((h0 & 1u) != 0u) ? 16.0 : 0.0),
+                                 float((u >> 8) & 0x0Fu) + (((h0 & 2u) != 0u) ? 16.0 : 0.0));
+                vec2 w_hi = vec2(float((u >> 4) & 0x0Fu) + (((h1 & 1u) != 0u) ? 16.0 : 0.0),
+                                 float(u >> 12) + (((h1 & 2u) != 0u) ? 16.0 : 0.0));
+                float sx = x_lo.x + x_lo.y + x_hi.x + x_hi.y;
+                sum = fma(d, dot(w_lo, x_lo) + dot(w_hi, x_hi), fma(mn, sx, sum));
+            }
+        }
+    }
+
+    s_sum[tid] = sum;
+    barrier();
+    for (uint s = 16u; s > 0u; s >>= 1) {
+        if (lane < s) s_sum[tid] += s_sum[tid + s];
+        barrier();
+    }
+    if (lane == 0u && is_active) {
+        y_data[pc.y_elem_off + m * pc.out_dim + row] = s_sum[tid];
+    }
+}

@@ -1,0 +1,209 @@
+#version 450
+
+// PocketRT Vulkan 1.0 Qwen4 QSA 32K Sparse Attention Indexer
+//   op = 0: kraw_store   (b0=k_raw, b3=qsa_raw_ring)
+//   op = 1: kpool_build  (b0=qsa_raw_ring, b1=kn_w, b3=qsa_pool_f16), grid=(n_new, 1, 1)
+//   op = 2: qnorm_rope   (b1=qn_w, b3=q_idx_inout), grid=(idx_nh, batch_m, 1)
+//   op = 3: score_topk   (b0=q_idx, b1=qsa_pool_f16, b2=scores_u32, b3=sel_buf), grid=(batch_m, 1, 1)
+//           sel_buf layout: [0..batch_m-1] = sel_count, [sel_off..] = sel_pools[batch_m * n_top_pool]
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer B0 { uint b0_u[]; };
+layout(std430, binding = 1) readonly buffer B1 { uint b1_u[]; };
+layout(std430, binding = 2) buffer B2          { uint b2_u[]; };
+layout(std430, binding = 3) buffer B3          { uint b3_u[]; };
+
+layout(push_constant) uniform QsaPush {
+    uint  op;
+    uint  batch_m;
+    uint  start_pos;     // op 1: p_first; op 2: rope_base
+    uint  idx_nh;        // op 1: kpool
+    uint  idx_dim;       // <= 256, even
+    uint  rope_dims;     // op 3: n_top_pool
+    uint  extra0;        // op 1: rope_delta (signed bitcast); op 3: max_pools
+    uint  extra1;        // op 3: kpool
+    uint  sel_off;       // op 3: word offset of sel_pools inside b3_u
+    float theta;         // op 3: inv_sqrt_dim
+    float eps;
+    uint  scaling_type;
+    float scaling_factor;
+    uint  orig_ctx;
+} pc;
+
+shared float s_vec[256];
+shared float s_q[1024];
+shared float s_red[128];
+shared uint  s_hist[256];
+shared uint  s_mask;
+shared uint  s_match;
+shared uint  s_rem;
+
+float rope_inv_freq(uint i) {
+    float freq = 1.0 / pow(pc.theta, float(2u * i) / float(pc.rope_dims));
+    if (pc.scaling_type != 0u && pc.scaling_factor > 1.0) {
+        if (pc.scaling_type == 1u) {
+            freq /= pc.scaling_factor;
+        } else {
+            float l_orig = float(pc.orig_ctx > 0u ? pc.orig_ctx : 4096u);
+            float log_base = 2.0 * log(pc.theta);
+            float d_f = float(pc.rope_dims);
+            float low = max(0.0, floor(d_f * log(l_orig / (32.0 * 6.2831853071795865)) / log_base));
+            float high = min(d_f - 1.0, ceil(d_f * log(l_orig / 6.2831853071795865) / log_base));
+            float ramp = clamp((float(i) - low) / max(high - low, 1e-3), 0.0, 1.0);
+            freq = freq * (1.0 - ramp) + (freq / pc.scaling_factor) * ramp;
+        }
+    }
+    return freq;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint gid = gl_GlobalInvocationID.x;
+
+    if (pc.op == 0u) {
+        if (gid >= pc.batch_m * pc.idx_dim) return;
+        uint m = gid / pc.idx_dim, d = gid % pc.idx_dim;
+        b3_u[((pc.start_pos + m) & 511u) * pc.idx_dim + d] = b0_u[gid];
+    } else if (pc.op == 1u) {
+        uint pid = pc.start_pos + gl_WorkGroupID.x;
+        uint kpool = pc.idx_nh;
+        float inv_kp = 1.0 / float(kpool);
+        float ss = 0.0;
+        for (uint i = tid; i < pc.idx_dim; i += 128u) {
+            float s = 0.0;
+            for (uint k = 0u; k < kpool; ++k) {
+                s += uintBitsToFloat(b0_u[((pid * kpool + k) & 511u) * pc.idx_dim + i]);
+            }
+            float v = s * inv_kp;
+            s_vec[i] = v;
+            ss = fma(v, v, ss);
+        }
+        s_red[tid] = ss;
+        barrier();
+        for (uint st = 64u; st > 0u; st >>= 1) { if (tid < st) s_red[tid] += s_red[tid + st]; barrier(); }
+        float inv = inversesqrt(s_red[0] / float(pc.idx_dim) + pc.eps);
+        for (uint i = tid; i < pc.idx_dim; i += 128u) s_vec[i] *= inv * uintBitsToFloat(b1_u[i]);
+        barrier();
+        uint half_r = pc.rope_dims >> 1;
+        float pos = float(int(pid * kpool) + int(pc.extra0));
+        for (uint i = tid; i < half_r; i += 128u) {
+            float ang = pos * rope_inv_freq(i);
+            float c = cos(ang), sn = sin(ang);
+            float x0 = s_vec[i], x1 = s_vec[i + half_r];
+            s_vec[i] = x0 * c - x1 * sn;
+            s_vec[i + half_r] = x0 * sn + x1 * c;
+        }
+        barrier();
+        uint pairs = pc.idx_dim >> 1;
+        uint base_w = pid * pairs;
+        for (uint p = tid; p < pairs; p += 128u) {
+            b3_u[base_w + p] = packHalf2x16(vec2(s_vec[p * 2u], s_vec[p * 2u + 1u]));
+        }
+    } else if (pc.op == 2u) {
+        uint ih = gl_WorkGroupID.x, m = gl_WorkGroupID.y;
+        if (ih >= pc.idx_nh || m >= pc.batch_m) return;
+        uint base = (m * pc.idx_nh + ih) * pc.idx_dim;
+        float ss = 0.0;
+        for (uint i = tid; i < pc.idx_dim; i += 128u) {
+            float v = uintBitsToFloat(b3_u[base + i]);
+            s_vec[i] = v;
+            ss = fma(v, v, ss);
+        }
+        s_red[tid] = ss;
+        barrier();
+        for (uint st = 64u; st > 0u; st >>= 1) { if (tid < st) s_red[tid] += s_red[tid + st]; barrier(); }
+        float inv = inversesqrt(s_red[0] / float(pc.idx_dim) + pc.eps);
+        for (uint i = tid; i < pc.idx_dim; i += 128u) s_vec[i] *= inv * uintBitsToFloat(b1_u[i]);
+        barrier();
+        uint half_r = pc.rope_dims >> 1;
+        float pos = float(pc.start_pos + m);
+        for (uint i = tid; i < half_r; i += 128u) {
+            float ang = pos * rope_inv_freq(i);
+            float c = cos(ang), sn = sin(ang);
+            float x0 = s_vec[i], x1 = s_vec[i + half_r];
+            s_vec[i] = x0 * c - x1 * sn;
+            s_vec[i + half_r] = x0 * sn + x1 * c;
+        }
+        barrier();
+        for (uint i = tid; i < pc.idx_dim; i += 128u) b3_u[base + i] = floatBitsToUint(s_vec[i]);
+    } else {
+        // op == 3: score_topk
+        uint m = gl_WorkGroupID.x;
+        if (m >= pc.batch_m) return;
+        uint kpool = pc.extra1;
+        uint sel_off = pc.sel_off;
+        uint n_top_pool = pc.rope_dims;
+        uint causal_len = pc.start_pos + m + 1u;
+        uint n_pool = causal_len / kpool;
+        if (n_pool <= n_top_pool) {
+            if (tid == 0u) b3_u[m] = 0u;
+            return;
+        }
+        uint q_tot = pc.idx_nh * pc.idx_dim;
+        uint q_base = m * q_tot;
+        for (uint i = tid; i < q_tot; i += 128u) s_q[i] = uintBitsToFloat(b0_u[q_base + i]);
+        barrier();
+
+        uint sc_base = m * pc.extra0;
+        uint pairs = pc.idx_dim >> 1;
+        for (uint pid = tid; pid < n_pool; pid += 128u) {
+            uint pw_base = pid * pairs;
+            float sc = 0.0;
+            for (uint ih = 0u; ih < pc.idx_nh; ++ih) {
+                uint qb = ih * pc.idx_dim;
+                float dl = 0.0;
+                for (uint p = 0u; p < pairs; ++p) {
+                    vec2 kv = unpackHalf2x16(b1_u[pw_base + p]);
+                    dl = fma(s_q[qb + p * 2u], kv.x, fma(s_q[qb + p * 2u + 1u], kv.y, dl));
+                }
+                if (dl > 0.0) sc += dl;
+            }
+            float v = sc * pc.theta;
+            b2_u[sc_base + pid] = (v > 0.0) ? floatBitsToUint(v) : 0u;
+        }
+        memoryBarrierBuffer();
+        barrier();
+
+        if (tid == 0u) { s_match = 0u; s_mask = 0u; s_rem = n_top_pool; }
+        barrier();
+        for (int shift = 24; shift >= 0; shift -= 8) {
+            s_hist[tid] = 0u;
+            s_hist[tid + 128u] = 0u;
+            barrier();
+            uint cmask = s_mask, cmatch = s_match;
+            for (uint k = tid; k < n_pool; k += 128u) {
+                uint bv = b2_u[sc_base + k];
+                if ((bv & cmask) == cmatch) atomicAdd(s_hist[(bv >> uint(shift)) & 0xFFu], 1u);
+            }
+            barrier();
+            if (tid == 0u) {
+                uint acc = 0u, b_cut = 0u;
+                for (int b = 255; b >= 0; --b) {
+                    uint c = s_hist[b];
+                    if (acc + c >= s_rem) { b_cut = uint(b); break; }
+                    acc += c;
+                }
+                s_rem -= acc;
+                s_match |= (b_cut << uint(shift));
+                s_mask |= (0xFFu << uint(shift));
+            }
+            barrier();
+        }
+        // Deterministic ascending-index emission on thread 0 (zero subgroup ops, matches CPU tie-break!)
+        if (tid == 0u) {
+            uint threshold = s_match, eq_rem = s_rem, out_n = 0u;
+            uint dst = sel_off + m * n_top_pool;
+            for (uint k = 0u; k < n_pool && out_n < n_top_pool; ++k) {
+                uint bv = b2_u[sc_base + k];
+                if (bv > threshold) {
+                    b3_u[dst + out_n++] = k;
+                } else if (bv == threshold && eq_rem > 0u) {
+                    b3_u[dst + out_n++] = k;
+                    --eq_rem;
+                }
+            }
+            b3_u[m] = out_n;
+        }
+    }
+}

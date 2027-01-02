@@ -1,0 +1,314 @@
+#version 450
+
+// PocketRT Vulkan 1.0 Sparse MoE Routed Kernel (all GGUF quant types + les.moe.layout expert stride!)
+//   mode = 0: topk_softmax     (b0=logits, b1=topk_ids, b2=topk_w), grid=(batch_m, 1, 1)
+//   mode = 1: routed_proj      (b0=w_exps, b1=x, b2=topk_ids, b3=y), grid=((out_d+3)/4, top_k, batch_m)
+//   mode = 2: routed_down_acc  (b0=w_down, b1=moe_act, b2=ids+w, b3=out), grid=((h+3)/4, batch_m, 1)
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer B0 { uint b0_u[]; };
+layout(std430, binding = 1) buffer B1          { uint b1_u[]; };
+layout(std430, binding = 2) buffer B2          { uint b2_u[]; };
+layout(std430, binding = 3) buffer B3          { float b3_f[]; };
+
+layout(push_constant) uniform MoePush {
+    uint  mode;
+    uint  w_byte_off;
+    uint  exp_stride;
+    uint  row_stride;
+    uint  w_type;
+    uint  batch_m;
+    uint  dim_a;        // mode 0: n_exp, mode 1: out_dim, mode 2: h
+    uint  dim_b;        // mode 0: top_k, mode 1: in_dim,  mode 2: e_ffn
+    uint  top_k;
+    uint  meta_w_off;   // mode 2: word offset of topk_w inside b2_u
+    uint  y_elem_off;   // mode 1: output elem base (0)
+    uint  src_row_off;  // mode 1: expert row start (e.g. e_ffn for merged gate_up upper half)
+    float scale;        // mode 0: expert_weights_scale
+} pc;
+
+const float kIQ4NL[16] = float[16](
+    -127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0,
+       1.0,   13.0,  25.0,  38.0,  53.0,  69.0,  89.0, 113.0
+);
+
+shared float s_probs[512];
+shared float s_red[128];
+shared uint  s_idx[128];
+
+uint read_u8(uint boff) {
+    return (b0_u[boff >> 2] >> ((boff & 3u) * 8u)) & 0xFFu;
+}
+int read_s8(uint boff) {
+    return bitfieldExtract(int(b0_u[boff >> 2]), int((boff & 3u) * 8u), 8);
+}
+uint read_u16(uint boff) {
+    uint sh = (boff & 3u) * 8u;
+    uint w0 = b0_u[boff >> 2];
+    if (sh <= 16u) return (w0 >> sh) & 0xFFFFu;
+    uint w1 = b0_u[(boff >> 2) + 1u];
+    return ((w0 >> sh) | (w1 << (32u - sh))) & 0xFFFFu;
+}
+uint read_u32u(uint boff) {
+    uint sh = (boff & 3u) * 8u;
+    uint w0 = b0_u[boff >> 2];
+    if (sh == 0u) return w0;
+    uint w1 = b0_u[(boff >> 2) + 1u];
+    return (w0 >> sh) | (w1 << (32u - sh));
+}
+float read_f16(uint boff) { return unpackHalf2x16(read_u16(boff)).x; }
+float read_bf16(uint boff) { return uintBitsToFloat(read_u16(boff) << 16); }
+
+void unpack_k_sm(uint j, uint sc_base, out uint sc, out uint mn) {
+    if (j < 4u) {
+        sc = read_u8(sc_base + j) & 63u;
+        mn = read_u8(sc_base + j + 4u) & 63u;
+    } else {
+        sc = (read_u8(sc_base + j + 4u) & 0x0Fu) | ((read_u8(sc_base + j - 4u) >> 6) << 4);
+        mn = (read_u8(sc_base + j + 4u) >> 4)    | ((read_u8(sc_base + j)      >> 6) << 4);
+    }
+}
+
+float xf(uint idx) { return uintBitsToFloat(b1_u[idx]); }
+
+float dot_row_moe(uint rbase, uint xbase, uint in_dim, uint wt, uint l) {
+    float acc = 0.0;
+    if (wt == 0u) {
+        uint wb = rbase >> 2;
+        for (uint i = l; i < in_dim; i += 32u) acc = fma(uintBitsToFloat(b0_u[wb + i]), xf(xbase + i), acc);
+    } else if (wt == 1u) {
+        for (uint i = l; i < in_dim; i += 32u) acc = fma(read_f16(rbase + i * 2u), xf(xbase + i), acc);
+    } else if (wt == 30u) {
+        for (uint i = l; i < in_dim; i += 32u) acc = fma(read_bf16(rbase + i * 2u), xf(xbase + i), acc);
+    } else if (wt == 2u || wt == 20u) {
+        uint nb = in_dim >> 5, bl = l >> 3, qoff = (l & 7u) * 2u;
+        for (uint b = bl; b < nb; b += 4u) {
+            uint bo = rbase + b * 18u, xb = xbase + (b << 5) + qoff;
+            float d = read_f16(bo);
+            uint u = read_u16(bo + 2u + qoff);
+            vec2 xlo = vec2(xf(xb), xf(xb + 1u)), xhi = vec2(xf(xb + 16u), xf(xb + 17u));
+            vec2 wlo = (wt == 2u) ? (vec2(float(u & 0xFu), float((u >> 8) & 0xFu)) - 8.0)
+                                  : vec2(kIQ4NL[u & 0xFu], kIQ4NL[(u >> 8) & 0xFu]);
+            vec2 whi = (wt == 2u) ? (vec2(float((u >> 4) & 0xFu), float(u >> 12)) - 8.0)
+                                  : vec2(kIQ4NL[(u >> 4) & 0xFu], kIQ4NL[u >> 12]);
+            acc = fma(d, dot(wlo, xlo) + dot(whi, xhi), acc);
+        }
+    } else if (wt == 3u) {
+        uint nb = in_dim >> 5, bl = l >> 3, qoff = (l & 7u) * 2u;
+        for (uint b = bl; b < nb; b += 4u) {
+            uint bo = rbase + b * 20u, xb = xbase + (b << 5) + qoff;
+            float d = read_f16(bo), mn = read_f16(bo + 2u);
+            uint u = read_u16(bo + 4u + qoff);
+            vec2 xlo = vec2(xf(xb), xf(xb + 1u)), xhi = vec2(xf(xb + 16u), xf(xb + 17u));
+            float sx = xlo.x + xlo.y + xhi.x + xhi.y;
+            acc = fma(d, dot(vec2(float(u & 0xFu), float((u >> 8) & 0xFu)), xlo) +
+                         dot(vec2(float((u >> 4) & 0xFu), float(u >> 12)), xhi), fma(mn, sx, acc));
+        }
+    } else if (wt == 6u || wt == 7u) {
+        uint nb = in_dim >> 5, bl = l >> 3, qoff = (l & 7u) * 2u;
+        uint bsz = (wt == 6u) ? 22u : 24u, ho = (wt == 6u) ? 2u : 4u, qo = (wt == 6u) ? 6u : 8u;
+        float miss = (wt == 6u) ? -16.0 : 0.0, hit = (wt == 6u) ? 0.0 : 16.0;
+        for (uint b = bl; b < nb; b += 4u) {
+            uint bo = rbase + b * bsz, xb = xbase + (b << 5) + qoff;
+            float d = read_f16(bo), mn = (wt == 7u) ? read_f16(bo + 2u) : 0.0;
+            uint qh = read_u32u(bo + ho), u = read_u16(bo + qo + qoff);
+            uint h0 = (qh >> qoff) & 3u, h1 = (qh >> (qoff + 16u)) & 3u;
+            vec2 xlo = vec2(xf(xb), xf(xb + 1u)), xhi = vec2(xf(xb + 16u), xf(xb + 17u));
+            vec2 wlo = vec2(float(u & 0xFu) + (((h0 & 1u) != 0u) ? hit : miss),
+                            float((u >> 8) & 0xFu) + (((h0 & 2u) != 0u) ? hit : miss));
+            vec2 whi = vec2(float((u >> 4) & 0xFu) + (((h1 & 1u) != 0u) ? hit : miss),
+                            float(u >> 12) + (((h1 & 2u) != 0u) ? hit : miss));
+            float sx = xlo.x + xlo.y + xhi.x + xhi.y;
+            acc = fma(d, dot(wlo, xlo) + dot(whi, xhi), fma(mn, sx, acc));
+        }
+    } else if (wt == 8u) {
+        uint nb = in_dim >> 5, bl = l >> 3, qoff = (l & 7u) * 4u;
+        for (uint b = bl; b < nb; b += 4u) {
+            uint bo = rbase + b * 34u, xb = xbase + (b << 5) + qoff;
+            float d = read_f16(bo), bs = 0.0;
+            for (uint k = 0u; k < 4u; ++k) bs = fma(float(read_s8(bo + 2u + qoff + k)), xf(xb + k), bs);
+            acc = fma(d, bs, acc);
+        }
+    } else if (wt == 10u) {
+        uint nb = in_dim >> 8, s = l >> 1, j0 = (l & 1u) * 8u, hi = s >> 3, sh = ((s >> 1) & 3u) * 2u, l0 = (s & 1u) * 16u + j0;
+        for (uint b = 0u; b < nb; ++b) {
+            uint bo = rbase + b * 84u, sc = read_u8(bo + s), qp = bo + 16u + hi * 32u + l0, xb = xbase + (b << 8) + (s << 4) + j0;
+            float d = read_f16(bo + 80u), dm = read_f16(bo + 82u), dp = 0.0, sx = 0.0;
+            for (uint k = 0u; k < 8u; ++k) { float v = xf(xb + k); dp = fma(float((read_u8(qp + k) >> sh) & 3u), v, dp); sx += v; }
+            acc = fma(d * float(sc & 0xFu), dp, fma(-dm * float(sc >> 4), sx, acc));
+        }
+    } else if (wt == 11u) {
+        uint nb = in_dim >> 8, s = l >> 1, j0 = (l & 1u) * 8u, hi = s >> 3, sh = ((s >> 1) & 3u) * 2u, l0 = (s & 1u) * 16u + j0, hm = 1u << (s >> 1);
+        for (uint b = 0u; b < nb; ++b) {
+            uint bo = rbase + b * 110u, qp = bo + 32u + hi * 32u + l0, hp = bo + l0, xb = xbase + (b << 8) + (s << 4) + j0;
+            float d = read_f16(bo + 108u);
+            uint lo = (s < 8u) ? (read_u8(bo + 96u + s) & 0xFu) : (read_u8(bo + 96u + s - 8u) >> 4);
+            uint hs = (read_u8(bo + 104u + (s & 3u)) >> ((s >> 2) * 2u)) & 3u;
+            float sc = float(int(lo | (hs << 4)) - 32), dp = 0.0;
+            for (uint k = 0u; k < 8u; ++k) dp = fma(float(int((read_u8(qp + k) >> sh) & 3u) - (((read_u8(hp + k) & hm) != 0u) ? 0 : 4)), xf(xb + k), dp);
+            acc = fma(d * sc, dp, acc);
+        }
+    } else if (wt == 12u) {
+        uint nb = in_dim >> 8;
+        for (uint b = 0u; b < nb; ++b) {
+            uint bo = rbase + b * 144u, xb = xbase + (b << 8);
+            float d = read_f16(bo), dm = read_f16(bo + 2u);
+            for (uint g = 0u; g < 4u; ++g) {
+                uint s0, m0, s1, m1;
+                unpack_k_sm(g * 2u, bo + 4u, s0, m0);
+                unpack_k_sm(g * 2u + 1u, bo + 4u, s1, m1);
+                uint qb = read_u8(bo + 16u + g * 32u + l);
+                acc = fma(fma(d * float(s0), float(qb & 0xFu), -dm * float(m0)), xf(xb + g * 64u + l), acc);
+                acc = fma(fma(d * float(s1), float(qb >> 4),    -dm * float(m1)), xf(xb + g * 64u + 32u + l), acc);
+            }
+        }
+    } else if (wt == 13u) {
+        uint nb = in_dim >> 8, s = l >> 2, sub = (l & 3u) * 8u, grps = s >> 1, hi = s & 1u;
+        for (uint b = 0u; b < nb; ++b) {
+            uint bo = rbase + b * 176u, qp = bo + 48u + grps * 32u + sub, hp = bo + 16u + sub, xb = xbase + (b << 8) + (s << 5) + sub;
+            float d = read_f16(bo), dm = read_f16(bo + 2u), dp = 0.0, sx = 0.0;
+            uint sc, mn; unpack_k_sm(s, bo + 4u, sc, mn);
+            for (uint k = 0u; k < 8u; ++k) {
+                uint ql = read_u8(qp + k), qh = read_u8(hp + k);
+                float v = xf(xb + k);
+                dp = fma(float(((hi != 0u) ? (ql >> 4) : (ql & 0xFu)) | (((qh >> s) & 1u) << 4)), v, dp);
+                sx += v;
+            }
+            acc = fma(d * float(sc), dp, fma(-dm * float(mn), sx, acc));
+        }
+    } else if (wt == 14u) {
+        uint nb = in_dim >> 8, sub = l >> 4;
+        for (uint b = 0u; b < nb; ++b) {
+            uint bo = rbase + b * 210u, xb = xbase + (b << 8);
+            float d = read_f16(bo + 208u), bs = 0.0;
+            for (uint h = 0u; h < 2u; ++h) {
+                uint qlb = bo + h * 64u, qhb = bo + 128u + h * 32u, scb = bo + 192u + h * 8u, xh = xb + h * 128u;
+                uint ql0 = read_u8(qlb + l), ql1 = read_u8(qlb + 32u + l), qh0 = read_u8(qhb + l);
+                bs = fma(float(read_s8(scb + sub) * (int((ql0 & 0xFu) | ((qh0 & 3u) << 4)) - 32)), xf(xh + l), bs);
+                bs = fma(float(read_s8(scb + 2u + sub) * (int((ql1 & 0xFu) | (((qh0 >> 2) & 3u) << 4)) - 32)), xf(xh + 32u + l), bs);
+                bs = fma(float(read_s8(scb + 4u + sub) * (int((ql0 >> 4) | (((qh0 >> 4) & 3u) << 4)) - 32)), xf(xh + 64u + l), bs);
+                bs = fma(float(read_s8(scb + 6u + sub) * (int((ql1 >> 4) | ((qh0 >> 6) << 4)) - 32)), xf(xh + 96u + l), bs);
+            }
+            acc = fma(d, bs, acc);
+        }
+    } else if (wt == 23u) {
+        uint nb = in_dim >> 8, ib = l >> 2, sl = (l & 3u) * 4u;
+        for (uint b = 0u; b < nb; ++b) {
+            uint bo = rbase + b * 136u, sh = read_u16(bo + 2u);
+            uint ls = ((read_u8(bo + 4u + (ib >> 1)) >> (4u * (ib & 1u))) & 0xFu) | (((sh >> (2u * ib)) & 3u) << 4);
+            uint qp = bo + 8u + ib * 16u + sl, xb = xbase + (b << 8) + (ib << 5) + sl;
+            float d = read_f16(bo), dp = 0.0;
+            for (uint k = 0u; k < 4u; ++k) {
+                uint q = read_u8(qp + k);
+                dp = fma(kIQ4NL[q & 0xFu], xf(xb + k), fma(kIQ4NL[q >> 4], xf(xb + 16u + k), dp));
+            }
+            acc = fma(d * float(int(ls) - 32), dp, acc);
+        }
+    }
+    return acc;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    if (pc.mode == 0u) {
+        // topk_softmax: b0=logits, b1=topk_ids, b2=topk_w
+        uint m = gl_WorkGroupID.x;
+        if (m >= pc.batch_m) return;
+        uint n_exp = pc.dim_a, top_k = pc.dim_b, lbase = m * n_exp;
+
+        float lmax = -3.402823466e+38;
+        for (uint e = tid; e < n_exp; e += 128u) lmax = max(lmax, uintBitsToFloat(b0_u[lbase + e]));
+        s_red[tid] = lmax;
+        barrier();
+        for (uint s = 64u; s > 0u; s >>= 1) { if (tid < s) s_red[tid] = max(s_red[tid], s_red[tid + s]); barrier(); }
+        float max_l = s_red[0];
+
+        float lsum = 0.0;
+        for (uint e = tid; e < n_exp; e += 128u) {
+            float v = exp(uintBitsToFloat(b0_u[lbase + e]) - max_l);
+            s_probs[e] = v;
+            lsum += v;
+        }
+        s_red[tid] = lsum;
+        barrier();
+        for (uint s = 64u; s > 0u; s >>= 1) { if (tid < s) s_red[tid] += s_red[tid + s]; barrier(); }
+        float inv_s = (s_red[0] > 0.0) ? (1.0 / s_red[0]) : 0.0;
+        for (uint e = tid; e < n_exp; e += 128u) s_probs[e] *= inv_s;
+        barrier();
+
+        float w_sum = 0.0;
+        uint sel_id[16];
+        float sel_wt[16];
+        for (uint k = 0u; k < top_k; ++k) {
+            float bm = -2.0; uint bi = 0xFFFFFFFFu;
+            for (uint e = tid; e < n_exp; e += 128u) {
+                float v = s_probs[e];
+                if (v > bm || (v == bm && e < bi)) { bm = v; bi = e; }
+            }
+            s_red[tid] = bm; s_idx[tid] = bi;
+            barrier();
+            for (uint s = 64u; s > 0u; s >>= 1) {
+                if (tid < s) {
+                    float rv = s_red[tid + s]; uint ri = s_idx[tid + s];
+                    if (rv > s_red[tid] || (rv == s_red[tid] && ri < s_idx[tid])) { s_red[tid] = rv; s_idx[tid] = ri; }
+                }
+                barrier();
+            }
+            if (tid == 0u) {
+                uint gi = s_idx[0]; float gm = s_red[0];
+                sel_id[k] = gi; sel_wt[k] = gm; s_probs[gi] = -2.0; w_sum += gm;
+            }
+            barrier();
+        }
+        if (tid == 0u) {
+            float inv_w = pc.scale / max(w_sum, 6.103515625e-5);
+            uint ob = m * top_k;
+            for (uint k = 0u; k < top_k; ++k) {
+                b1_u[ob + k] = sel_id[k];
+                b2_u[ob + k] = floatBitsToUint(sel_wt[k] * inv_w);
+            }
+        }
+        return;
+    }
+
+    uint grp = tid >> 5, l = tid & 31u;
+    if (pc.mode == 1u) {
+        // routed_proj: grid=((out_d+3)/4, top_k, batch_m)
+        uint row = gl_WorkGroupID.x * 4u + grp;
+        uint k = gl_WorkGroupID.y, m = gl_WorkGroupID.z;
+        bool is_active = (row < pc.dim_a) && (k < pc.top_k) && (m < pc.batch_m);
+        float sum = 0.0;
+        if (is_active) {
+            uint eid = b2_u[m * pc.top_k + k];
+            uint rbase = pc.w_byte_off + eid * pc.exp_stride + (pc.src_row_off + row) * pc.row_stride;
+            sum = dot_row_moe(rbase, m * pc.dim_b, pc.dim_b, pc.w_type, l);
+        }
+        s_red[tid] = sum;
+        barrier();
+        for (uint s = 16u; s > 0u; s >>= 1) { if (l < s) s_red[tid] += s_red[tid + s]; barrier(); }
+        if (l == 0u && is_active) b3_f[pc.y_elem_off + (m * pc.top_k + k) * pc.dim_a + row] = s_red[tid];
+    } else {
+        // routed_down_accum: grid=((h+3)/4, batch_m, 1)
+        uint row = gl_WorkGroupID.x * 4u + grp, m = gl_WorkGroupID.y;
+        bool is_active = (row < pc.dim_a) && (m < pc.batch_m);
+        float total = 0.0;
+        for (uint k = 0u; k < pc.top_k; ++k) {
+            float sum = 0.0;
+            if (is_active) {
+                uint eid = b2_u[m * pc.top_k + k];
+                uint rbase = pc.w_byte_off + eid * pc.exp_stride + row * pc.row_stride;
+                sum = dot_row_moe(rbase, (m * pc.top_k + k) * pc.dim_b, pc.dim_b, pc.w_type, l);
+            }
+            s_red[tid] = sum;
+            barrier();
+            for (uint s = 16u; s > 0u; s >>= 1) { if (l < s) s_red[tid] += s_red[tid + s]; barrier(); }
+            if (l == 0u && is_active) {
+                float wt = uintBitsToFloat(b2_u[pc.meta_w_off + m * pc.top_k + k]);
+                total = fma(wt, s_red[tid], total);
+            }
+            barrier();
+        }
+        if (l == 0u && is_active) b3_f[m * pc.dim_a + row] = total;
+    }
+}

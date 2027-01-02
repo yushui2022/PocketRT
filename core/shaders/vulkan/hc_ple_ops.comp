@@ -1,0 +1,126 @@
+#version 450
+
+// PocketRT Vulkan 1.0 Qwen4 Hyper-Connections, PLE Engram & Shared-Expert Gating
+//   op = 0: hc_init              (b0=x, b3=res_hc)
+//   op = 1: hc_norm              (b0=x, b1=w[hc,h], b3=y), grid=(hc, batch_m, 1)
+//   op = 2: hc_split_silu        (b0=raw, b2=lo, b3=inj)
+//   op = 3: hc_gate_collapse     (b0=hc_xn, b1=hc_gate, b3=out_mixed)
+//   op = 4: hc_combine           (b0=blk_out, b1=inj, b3=res_hc)
+//   op = 5: hc_scale_silu        (b0=raw, b3=lo)
+//   op = 6: ple_gate             (b0=ple_k, b1=ple_q, b2=ple_v, b3=ple_gv), grid=(hc, batch_m, 1)
+//   op = 7: ple_dilated_conv_add (b0=ple_cn, b1=cw_f32, b2=ple_state, b3=res_hc)
+//   op = 8: add_sigmoid_scaled   (b0=sh_out, b1=sh_gate, b3=out_ffn)
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer B0 { float b0_f[]; };
+layout(std430, binding = 1) readonly buffer B1 { float b1_f[]; };
+layout(std430, binding = 2) buffer B2          { float b2_f[]; };
+layout(std430, binding = 3) buffer B3          { float b3_f[]; };
+
+layout(push_constant) uniform HcPlePush {
+    uint  op;
+    uint  batch_m;
+    uint  hc;
+    uint  h;
+    uint  hc_lr;      // op 2/5: hc_lr; op 7: kern
+    uint  extra0;     // op 2: has_inj; op 4: inj_stride; op 7: dil
+    uint  extra1;     // op 4: inj_col_off; op 7: hist
+    float scale;      // op 1: eps; op 2/3/5: inv_hc; op 6: inv_sqrt_h
+} pc;
+
+shared float s_red[128];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint gid = gl_GlobalInvocationID.x;
+    uint hc_dim = pc.hc * pc.h;
+
+    if (pc.op == 0u) {
+        if (gid >= pc.batch_m * hc_dim) return;
+        uint d = gid % pc.h;
+        uint m = gid / hc_dim;
+        b3_f[gid] = b0_f[m * pc.h + d];
+    } else if (pc.op == 1u) {
+        uint s = gl_WorkGroupID.x, m = gl_WorkGroupID.y;
+        if (s >= pc.hc || m >= pc.batch_m) return;
+        uint off = (m * pc.hc + s) * pc.h, wo = s * pc.h;
+        float ss = 0.0;
+        for (uint i = tid; i < pc.h; i += 128u) { float v = b0_f[off + i]; ss = fma(v, v, ss); }
+        s_red[tid] = ss;
+        barrier();
+        for (uint st = 64u; st > 0u; st >>= 1) { if (tid < st) s_red[tid] += s_red[tid + st]; barrier(); }
+        float inv = inversesqrt(s_red[0] / float(pc.h) + pc.scale);
+        for (uint i = tid; i < pc.h; i += 128u) b3_f[off + i] = b0_f[off + i] * inv * b1_f[wo + i];
+    } else if (pc.op == 2u) {
+        uint stride = pc.hc_lr + ((pc.extra0 != 0u) ? pc.hc : 0u);
+        if (gid >= pc.batch_m * stride) return;
+        uint m = gid / stride, c = gid % stride;
+        float v = b0_f[gid] * pc.scale;
+        if (c < pc.hc_lr) {
+            b2_f[m * pc.hc_lr + c] = v / (1.0 + exp(-v));
+        } else if (pc.extra0 != 0u) {
+            b3_f[m * pc.hc + (c - pc.hc_lr)] = v;
+        }
+    } else if (pc.op == 3u) {
+        if (gid >= pc.batch_m * pc.h) return;
+        uint m = gid / pc.h, d = gid % pc.h;
+        float acc = 0.0;
+        for (uint s = 0u; s < pc.hc; ++s) {
+            uint idx = (m * pc.hc + s) * pc.h + d;
+            acc += b0_f[idx] / (1.0 + exp(-b1_f[idx]));
+        }
+        b3_f[gid] = acc * pc.scale;
+    } else if (pc.op == 4u) {
+        if (gid >= pc.batch_m * hc_dim) return;
+        uint d = gid % pc.h, tmp = gid / pc.h, s = tmp % pc.hc, m = tmp / pc.hc;
+        float w = 2.0 / (1.0 + exp(-b1_f[m * pc.extra0 + pc.extra1 + s]));
+        b3_f[gid] = fma(w, b0_f[m * pc.h + d], b3_f[gid]);
+    } else if (pc.op == 5u) {
+        if (gid >= pc.batch_m * pc.hc_lr) return;
+        float v = b0_f[gid] * pc.scale;
+        b3_f[gid] = v / (1.0 + exp(-v));
+    } else if (pc.op == 6u) {
+        uint s = gl_WorkGroupID.x, m = gl_WorkGroupID.y;
+        if (s >= pc.hc || m >= pc.batch_m) return;
+        uint off = (m * pc.hc + s) * pc.h, vo = m * pc.h;
+        float dp = 0.0;
+        for (uint i = tid; i < pc.h; i += 128u) dp = fma(b0_f[off + i], b1_f[off + i], dp);
+        s_red[tid] = dp;
+        barrier();
+        for (uint st = 64u; st > 0u; st >>= 1) { if (tid < st) s_red[tid] += s_red[tid + st]; barrier(); }
+        float sv = s_red[0] * pc.scale;
+        float mag = sqrt(max(abs(sv), 1e-6));
+        float sgn = (sv > 0.0) ? 1.0 : ((sv < 0.0) ? -1.0 : 0.0);
+        float gate = 1.0 / (1.0 + exp(-(sgn * mag)));
+        for (uint i = tid; i < pc.h; i += 128u) b3_f[off + i] = b2_f[vo + i] * gate;
+    } else if (pc.op == 7u) {
+        uint c = gid;
+        if (c >= hc_dim) return;
+        uint kern = pc.hc_lr, dil = pc.extra0, hist = pc.extra1;
+        float wc[8];
+        for (uint k = 0u; k < kern; ++k) wc[k] = b1_f[c * kern + k];
+        float hs[16];
+        for (uint k = 0u; k < hist; ++k) hs[k] = b2_f[k * hc_dim + c];
+        for (uint t = 0u; t < pc.batch_m; ++t) {
+            uint idx = t * hc_dim + c;
+            float nt = b0_f[idx];
+            float acc = wc[kern - 1u] * nt;
+            for (uint k = 0u; k + 1u < kern; ++k) {
+                uint tap = hist - (kern - 1u - k) * dil;
+                acc = fma(wc[k], hs[tap], acc);
+            }
+            b3_f[idx] += acc / (1.0 + exp(-acc));
+            if (hist > 0u) {
+                for (uint k = 0u; k + 1u < hist; ++k) hs[k] = hs[k + 1u];
+                hs[hist - 1u] = nt;
+            }
+        }
+        for (uint k = 0u; k < hist; ++k) b2_f[k * hc_dim + c] = hs[k];
+    } else if (pc.op == 8u) {
+        if (gid >= pc.batch_m * pc.h) return;
+        uint m = gid / pc.h;
+        float sc = (pc.extra0 != 0u) ? (1.0 / (1.0 + exp(-b1_f[m]))) : 1.0;
+        b3_f[gid] = fma(sc, b0_f[gid], b3_f[gid]);
+    }
+}

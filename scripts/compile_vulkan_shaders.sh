@@ -83,6 +83,12 @@ SHADERS=(
   argmax_f32:vulkan1.0
   lastkv_consumer_store:vulkan1.0
   lastkv_consumer_gqa:vulkan1.0
+  q_extra_32_matmul:vulkan1.0
+  q_extra_256_matmul:vulkan1.0
+  moe_routed:vulkan1.0
+  hc_ple_ops:vulkan1.0
+  qsa_ops:vulkan1.0
+  qsa_gqa_attn:vulkan1.0
 )
 
 {

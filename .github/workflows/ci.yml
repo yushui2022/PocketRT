@@ -35,7 +35,7 @@ jobs:
         run: python3 ./scripts/run_real_model_e2e_ci.py --auto-download --with-vlm --lib build-host/libpocketrt.dylib
 
   linux-cmake-and-oracle:
-    name: Linux C++20 CMake, Live Mesa Lavapipe Vulkan, ASan/UBSan, Fuzz & 39-Suite Oracle
+    name: Linux C++20 CMake, Live Mesa Lavapipe Vulkan, ASan/UBSan, Fuzz & 40-Suite Oracle
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -57,10 +57,10 @@ jobs:
             -o build-host/libfake_qnn_htp.so
           ln -sfn ../build-host build/build-host
 
-      - name: Run Live Mesa Lavapipe Vulkan + QNN Dynamic Plugin 39-Suite Oracle
+      - name: Run Live Mesa Lavapipe Vulkan + QNN Dynamic Plugin 40-Suite Oracle
         run: ctest --test-dir build --output-on-failure -V
 
-      - name: Run AddressSanitizer + UndefinedBehaviorSanitizer Memory-Safety Gate (39 Suites)
+      - name: Run AddressSanitizer + UndefinedBehaviorSanitizer Memory-Safety Gate (40 Suites)
         run: |
           cmake -B build-asan \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
