@@ -10,6 +10,7 @@
         VkDescriptorPool old_pool = s.desc_pool;
         s = VitGraphSlot{};
         if (device_) {
+            if (fn_.device_wait_idle) fn_.device_wait_idle(device_);
             if (old_pool) fn_.destroy_desc_pool(device_, old_pool, nullptr);
             destroy_buffer(old_act);
             for (auto& sb : old_slabs) destroy_buffer(sb);

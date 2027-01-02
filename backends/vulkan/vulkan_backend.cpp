@@ -29,6 +29,8 @@ namespace pocketrt {
 
 #include "vulkan_types.hpp"
 
+namespace {
+
 class VulkanDynamicBackend final : public ComputeBackend {
 public:
     explicit VulkanDynamicBackend(ComputeBackend* cpu_fallback)
@@ -75,6 +77,7 @@ private:
     bool has_subgroup_shuffle_ = false;
     bool has_int_dot_prod_ = false;
     bool has_shader_fp16_ = false;
+    bool is_software_icd_ = false;
     uint32_t subgroup_size_ = 0;
     VkDeviceSize max_storage_buffer_range_ = 128ULL * 1024ULL * 1024ULL;
     uint32_t max_wg_count_[3] = {65535u, 65535u, 65535u};
@@ -228,6 +231,8 @@ private:
     const uint8_t* cached_w_ptr_ = nullptr;
     VkDeviceSize cached_w_bytes_ = 0;
 };
+
+} // namespace
 
 std::unique_ptr<ComputeBackend> create_vulkan_backend(ComputeBackend* cpu_fallback) {
     auto b = std::make_unique<VulkanDynamicBackend>(cpu_fallback);

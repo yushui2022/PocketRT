@@ -660,9 +660,18 @@ private:
             if (sr == VK_ERROR_DEVICE_LOST) device_lost_.store(true, std::memory_order_relaxed);
             return false;
         }
-        VkResult wr = fn_.wait_for_fences(device_, 1, &fence_, VK_TRUE, 5000000000ULL);
+        // Software Vulkan ICDs (e.g., Mesa Lavapipe / SwiftShader) can exceed 5 s on a single
+        // 30-layer TURBO3_2ZONE prefill submit; hardware GPUs can also exceed 5 s on large
+        // prefill/ViT chunks or cold pipeline compilation. Never return while cmd_buf_ is still
+        // in flight without quarantining the GPU and draining the queue, or subsequent
+        // vkResetCommandBuffer / cleanup() violates VUID-vkResetCommandBuffer-commandBuffer-00045.
+        const uint64_t timeout_ns = is_software_icd_ ? 120000000000ULL : 30000000000ULL;
+        VkResult wr = fn_.wait_for_fences(device_, 1, &fence_, VK_TRUE, timeout_ns);
         if (wr != VK_SUCCESS) {
-            if (wr == VK_ERROR_DEVICE_LOST) device_lost_.store(true, std::memory_order_relaxed);
+            device_lost_.store(true, std::memory_order_relaxed);
+            if (wr == VK_TIMEOUT && fn_.device_wait_idle) {
+                fn_.device_wait_idle(device_);
+            }
             return false;
         }
         return true;

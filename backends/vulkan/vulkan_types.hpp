@@ -37,6 +37,7 @@ struct VkFnTable {
 
     // Device-level
     PFN_vkDestroyDevice destroy_device = nullptr;
+    PFN_vkDeviceWaitIdle device_wait_idle = nullptr;
     PFN_vkGetDeviceQueue get_device_queue = nullptr;
     PFN_vkCreateCommandPool create_cmd_pool = nullptr;
     PFN_vkDestroyCommandPool destroy_cmd_pool = nullptr;

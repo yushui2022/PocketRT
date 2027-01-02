@@ -35,6 +35,7 @@
                 best_score = score;
                 phys_dev_ = d;
                 queue_family_ = chosen_qf;
+                is_software_icd_ = (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU);
                 timestamp_valid_bits_ = qprops[chosen_qf].timestampValidBits;
                 timestamp_period_ns_ = props.limits.timestampPeriod;
                 min_storage_align_ = std::max<VkDeviceSize>(props.limits.minStorageBufferOffsetAlignment, 4);
@@ -231,6 +232,7 @@
             !load_dev(fn_.cmd_barrier, "vkCmdPipelineBarrier")) {
             return false;
         }
+        load_dev(fn_.device_wait_idle, "vkDeviceWaitIdle");
         load_dev(fn_.flush_mem_ranges, "vkFlushMappedMemoryRanges");
         load_dev(fn_.invalidate_mem_ranges, "vkInvalidateMappedMemoryRanges");
         load_dev(fn_.create_query_pool, "vkCreateQueryPool");
@@ -1163,6 +1165,7 @@
         graph_layers_.clear();
         g_out_chunks_.clear();
         if (device_) {
+            if (fn_.device_wait_idle) fn_.device_wait_idle(device_);
             if (graph_desc_pool_) {
                 fn_.destroy_desc_pool(device_, graph_desc_pool_, nullptr);
                 graph_desc_pool_ = VK_NULL_HANDLE;
@@ -1183,7 +1186,9 @@
     }
 
     void cleanup() noexcept {
+        std::lock_guard<std::mutex> lk(gpu_mu_);
         if (device_) {
+            if (fn_.device_wait_idle) fn_.device_wait_idle(device_);
             destroy_vit_graphs();
             destroy_llm_graph();
             destroy_buffer(xm_buf_);
