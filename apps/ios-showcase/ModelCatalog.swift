@@ -433,7 +433,8 @@ final class EngineManager: ObservableObject {
             ("smolvlm2", "SmolVLM2-500M", "500M · 99 tok/s", "SmolVLM2-500M-Video-Instruct-Q8_0.gguf", "mmproj-SmolVLM2-500M-Video-Instruct-f16.gguf", "SmolVLM2_ViT_512_ANE.mlmodelc"),
             ("minicpmv47", "MiniCPM-V-4.7-1B", "1B · up to 128K OCR", "MiniCPM-V-4_7-1B-Q4_0.gguf", "mmproj-model-f16.gguf", "MiniCPMV47_ViT_448_ANE.mlmodelc"),
             ("qwen3vl2b", "Qwen3-VL-2B", "2B · Q4 KV 4K", "Qwen3VL-2B-Instruct-Q4_K_M.gguf", "mmproj-Qwen3VL-2B-Instruct-F16.gguf", "Qwen3VL_2B_ViT_448_ANE.mlmodelc"),
-            ("qwen25-05b", "Qwen2.5-0.5B", "0.5B Text", "qwen2.5-0.5b-instruct-q4_0.gguf", nil, nil),
+            ("qwen3-17b", "Qwen3-1.7B", "1.7B · 中文与逻辑推理", "Qwen_Qwen3-1.7B-Q4_K_M.gguf", nil, nil),
+            ("qwen25-05b", "Qwen2.5-0.5B", "0.5B 轻量文本", "qwen2.5-0.5b-instruct-q4_0.gguf", nil, nil),
             ("qwen3-06b", "Qwen3-0.6B", "0.6B Text", "Qwen3-0.6B-Q8_0.gguf", nil, nil),
             ("minicpm5-1b", "MiniCPM5-1B", "1B Text", "MiniCPM5-1B-Q8_0.gguf", nil, nil),
             ("qwen35-35b-q2", "Qwen3.5-35B-A3B", "35B MoE · Q2_K", "Qwen_Qwen3.5-35B-A3B-Q2_K.gguf", nil, nil),
@@ -451,8 +452,8 @@ final class EngineManager: ObservableObject {
             let mmURL = k.mmproj.map { docs.appendingPathComponent($0) }.flatMap { fm.fileExists(atPath: $0.path) ? $0 : nil }
             if let mm = k.mmproj { seenFiles.insert(mm) }
             let aneURL = k.ane.map { docs.appendingPathComponent($0) }.flatMap { fm.fileExists(atPath: $0.path) ? $0 : nil }
-            let mBytes = (try? fm.attributesOfItem(atPath: mURL.path)[.size] as? NSNumber)?.doubleValue ?? 0
-            let mmBytes = mmURL.flatMap { (try? fm.attributesOfItem(atPath: $0.path)[.size] as? NSNumber)?.doubleValue } ?? 0
+            let mBytes = (try? fm.attributesOfItem(atPath: mURL.resolvingSymlinksInPath().path)[.size] as? NSNumber)?.doubleValue ?? 0
+            let mmBytes = mmURL.flatMap { (try? fm.attributesOfItem(atPath: $0.resolvingSymlinksInPath().path)[.size] as? NSNumber)?.doubleValue } ?? 0
             found.append(LocalModelEntry(
                 id: k.id, displayName: k.name, badge: k.badge,
                 modelURL: mURL, mmprojURL: mmURL, aneBundleURL: aneURL,
@@ -515,8 +516,8 @@ final class EngineManager: ObservableObject {
                        (low.contains("lfm2") && ml.contains("lfm2")) ||
                        (low.contains("smolvlm") && ml.contains("smolvlm"))
             }
-            let bytes = (try? fm.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.doubleValue ?? 0
-            let mmBytes = pairedMM.flatMap { (try? fm.attributesOfItem(atPath: $0.path)[.size] as? NSNumber)?.doubleValue } ?? 0
+            let bytes = (try? fm.attributesOfItem(atPath: url.resolvingSymlinksInPath().path)[.size] as? NSNumber)?.doubleValue ?? 0
+            let mmBytes = pairedMM.flatMap { (try? fm.attributesOfItem(atPath: $0.resolvingSymlinksInPath().path)[.size] as? NSNumber)?.doubleValue } ?? 0
             found.append(LocalModelEntry(
                 id: fname, displayName: url.deletingPathExtension().lastPathComponent,
                 badge: pairedMM != nil ? "Custom VLM GGUF" : "Custom GGUF",
@@ -538,8 +539,8 @@ final class EngineManager: ObservableObject {
                        (low.contains("lfm2") && ml.contains("lfm2")) ||
                        (low.contains("smolvlm") && ml.contains("smolvlm"))
             }
-            let bytes = (try? fm.attributesOfItem(atPath: extURL.path)[.size] as? NSNumber)?.doubleValue ?? 0
-            let mmBytes = pairedMM.flatMap { (try? fm.attributesOfItem(atPath: $0.path)[.size] as? NSNumber)?.doubleValue } ?? 0
+            let bytes = (try? fm.attributesOfItem(atPath: extURL.resolvingSymlinksInPath().path)[.size] as? NSNumber)?.doubleValue ?? 0
+            let mmBytes = pairedMM.flatMap { (try? fm.attributesOfItem(atPath: $0.resolvingSymlinksInPath().path)[.size] as? NSNumber)?.doubleValue } ?? 0
             found.append(LocalModelEntry(
                 id: "ext:" + fname,
                 displayName: extURL.deletingPathExtension().lastPathComponent,
@@ -832,6 +833,60 @@ final class EngineManager: ObservableObject {
         return (res.0, res.1)
     }
 
+    func probeFailClosedSchema(_ badSchema: String) async -> (statusCode: Int32, message: String) {
+        guard let model = selectedModel else {
+            return (Int32(PRT_ERR_INVALID_ARGUMENT.rawValue), "请先选择本地 GGUF 模型")
+        }
+        guard await ensureLoaded(model) else {
+            return (Int32(PRT_ERR_INTERNAL.rawValue), statusLine)
+        }
+        let holder = native
+        return await withCheckedContinuation { cont in
+            worker.async {
+                guard let sess = holder.sessionPtr else {
+                    cont.resume(returning: (Int32(PRT_ERR_INTERNAL.rawValue), "Session unavailable"))
+                    return
+                }
+                var outBuf = [CChar](repeating: 0, count: 256)
+                var outLen: Int = 0
+                let st = badSchema.withCString { sC in
+                    "Test".withCString { pC in
+                        prt_extract_json(sess, nil, pC, sC, &outBuf, outBuf.count, &outLen, nil)
+                    }
+                }
+                cont.resume(returning: (Int32(st.rawValue), String(cString: prt_status_message(st))))
+            }
+        }
+    }
+
+    func probeBufferContract() async -> (statusCode: Int32, requiredBytes: Int, message: String) {
+        guard let model = selectedModel else {
+            return (Int32(PRT_ERR_INVALID_ARGUMENT.rawValue), 0, "请先选择本地 GGUF 模型")
+        }
+        guard await ensureLoaded(model) else {
+            return (Int32(PRT_ERR_INTERNAL.rawValue), 0, statusLine)
+        }
+        let holder = native
+        return await withCheckedContinuation { cont in
+            worker.async {
+                guard let eng = holder.enginePtr else {
+                    cont.resume(returning: (Int32(PRT_ERR_INTERNAL.rawValue), 0, "Engine unavailable"))
+                    return
+                }
+                let roleC = strdup("user")
+                let textC = strdup("PocketRT buffer truncation contract verification payload")
+                defer { free(roleC); free(textC) }
+                var msg = prt_chat_message_t(role: roleC, content: textC)
+                var tinyBuf = [CChar](repeating: 0, count: 6)
+                var reqLen: Int = 0
+                let st = withUnsafePointer(to: &msg) { ptr in
+                    prt_format_chat_prompt(eng, PRT_CHAT_TEMPLATE_AUTO, ptr, 1, true, false, &tinyBuf, tinyBuf.count, &reqLen)
+                }
+                cont.resume(returning: (Int32(st.rawValue), reqLen, String(cString: prt_status_message(st))))
+            }
+        }
+    }
+
     func runInference(
         image: UIImage?,
         images: [UIImage] = [],
@@ -843,6 +898,7 @@ final class EngineManager: ObservableObject {
         streamToUI: Bool = true,
         continueConversation: Bool = false,
         allowPrefixReuse: Bool = false,
+        jumpAheadOverride: Bool? = nil,
         temperatureOverride: Float? = nil,
         topKOverride: UInt32? = nil,
         topPOverride: Float? = nil,
@@ -863,7 +919,7 @@ final class EngineManager: ObservableObject {
         }
         kvOwnedByChatSessionID = ownerChatSessionID
         streamedText = ""
-        let jumpAhead = useJumpAhead
+        let jumpAhead = jumpAheadOverride ?? useJumpAhead
         let skipThink = skipThinking
         let useSpec = enableSpeculative
         let temp = temperatureOverride ?? temperature

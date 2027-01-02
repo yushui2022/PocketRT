@@ -419,43 +419,107 @@ struct ChatView: View {
     }
 
     private var welcomeView: some View {
-        VStack(spacing: AppSpacing.s24) {
+        VStack(spacing: AppSpacing.s16) {
             hardwareChipBanner
-                .padding(.top, AppSpacing.s8)
+                .padding(.top, AppSpacing.s4)
 
-            VStack(spacing: AppSpacing.s12) {
-                AppBrandLogo(size: 48)
-                Text("PocketRT 端侧智能助手")
+            VStack(spacing: AppSpacing.s8) {
+                AppBrandLogo(size: 40)
+                Text("PocketRT 端侧推理工作台")
                     .font(AppType.headline)
                     .foregroundColor(AppColors.onSurface)
                 Text(engine.selectedModel != nil
-                     ? "已就绪：\(engine.selectedModel?.displayName ?? "") · 全程断网本地运行，支持深度思考、多图对比、语音对讲、一句话离线指令与酒馆角色演绎。"
-                     : "请点击顶部「Models」导入本地 .gguf 模型开始离线对话。")
-                    .font(AppType.body)
+                     ? "全程断网运行 · MAP_SHARED 零脏页权重 · 跳步 JSON 与多模态本地推理"
+                     : "点击右上角「选择模型」导入本地 .gguf 文件开始离线推理。")
+                    .font(AppType.caption)
                     .foregroundColor(AppColors.onSurfaceVariant)
                     .multilineTextAlignment(.center)
-                    .padding(.horizontal, AppSpacing.s12)
+                    .padding(.horizontal, AppSpacing.s8)
             }
 
-            // Quick Jump to On-Device Tavern Roleplay Cards
-            AppCard(padding: AppSpacing.s12) {
-                HStack(spacing: AppSpacing.s12) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: AppSpacing.s8) {
-                            Text("端侧酒馆角色扮演")
+            // Live 3-Column Engine Status Strip
+            AppStatStrip(items: [
+                AppStatStripItem(
+                    label: "只读 mmap 权重",
+                    value: engine.selectedModel != nil
+                        ? String(format: "%.0f MB", engine.mmapWeightMB > 0 ? engine.mmapWeightMB : (engine.selectedModel?.sizeMB ?? 0))
+                        : "未加载",
+                    valueColor: AppColors.onSurface
+                ),
+                AppStatStripItem(
+                    label: "当前脏内存",
+                    value: String(format: "%.1f MB", engine.dirtyRamMB),
+                    valueColor: engine.dirtyRamMB < engine.budgetMB ? AppColors.success : AppColors.error
+                ),
+                AppStatStripItem(
+                    label: "Decode 堆分配",
+                    value: "\(engine.decodeAllocs) 次",
+                    valueColor: engine.decodeAllocs == 0 ? AppColors.success : AppColors.error
+                )
+            ])
+
+            // 2-Column Showcase Quick Jump: Tavern Roleplay + Live JSON / Engine Lab
+            HStack(spacing: AppSpacing.s8) {
+                Button {
+                    selectedAppTab = 1
+                } label: {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: AppSpacing.s4) {
+                            Image(systemName: "theatermasks")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundColor(AppColors.primary)
+                            Text("端侧酒馆")
                                 .font(AppType.label)
                                 .foregroundColor(AppColors.onSurface)
-                            AppTag(text: "\(tavern.cards.count) 张角色卡", fg: AppColors.primary, bg: AppColors.primaryContainer)
+                            Spacer()
+                            Text("\(tavern.cards.count)卡")
+                                .font(Font.system(size: 11, weight: .medium).monospacedDigit())
+                                .foregroundColor(AppColors.primary)
                         }
-                        Text("支持导入 SillyTavern V2 PNG/JSON 角色卡、世界书关键词触发与多分支重Roll")
-                            .font(AppType.caption)
+                        Text("V2 角色卡与世界书")
+                            .font(Font.system(size: 11, weight: .regular))
                             .foregroundColor(AppColors.onSurfaceVariant)
+                            .lineLimit(1)
                     }
-                    Spacer()
-                    Button("进酒馆") {
-                        selectedAppTab = 1
+                    .padding(AppSpacing.s12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(AppColors.surface)
+                    .clipShape(RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
+                            .stroke(AppColors.outline, lineWidth: 1)
+                    )
+                }
+
+                Button {
+                    selectedAppTab = 3
+                } label: {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: AppSpacing.s4) {
+                            Image(systemName: "bolt.horizontal.circle")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundColor(AppColors.success)
+                            Text("跳步提取")
+                                .font(AppType.label)
+                                .foregroundColor(AppColors.onSurface)
+                            Spacer()
+                            Text("FSM")
+                                .font(Font.system(size: 11, weight: .medium).monospacedDigit())
+                                .foregroundColor(AppColors.success)
+                        }
+                        Text("实时对比跳步 vs 逐词")
+                            .font(Font.system(size: 11, weight: .regular))
+                            .foregroundColor(AppColors.onSurfaceVariant)
+                            .lineLimit(1)
                     }
-                    .buttonStyle(AppButtonStyle(.tonal))
+                    .padding(AppSpacing.s12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(AppColors.surface)
+                    .clipShape(RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
+                            .stroke(AppColors.outline, lineWidth: 1)
+                    )
                 }
             }
 
@@ -479,12 +543,14 @@ struct ChatView: View {
                                     .font(AppType.label)
                                     .foregroundColor(AppColors.onSurface)
                                     .multilineTextAlignment(.leading)
+                                    .lineLimit(2)
                                 Spacer(minLength: AppSpacing.s4)
                                 Image(systemName: "arrow.up.right")
                                     .font(.system(size: 12, weight: .medium))
                                     .foregroundColor(AppColors.onSurfaceVariant)
                             }
-                            .padding(AppSpacing.s12)
+                            .padding(.horizontal, AppSpacing.s12)
+                            .padding(.vertical, AppSpacing.s12)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .background(AppColors.surface)
                             .clipShape(RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous))
@@ -498,7 +564,7 @@ struct ChatView: View {
                 }
             }
 
-            Spacer(minLength: AppSpacing.s16)
+            Spacer(minLength: AppSpacing.s8)
         }
         .padding(.horizontal, AppSpacing.s16)
         .frame(maxWidth: .infinity)
@@ -1002,13 +1068,15 @@ struct ChatView: View {
                     .foregroundColor(AppColors.error)
                     .frame(minHeight: 48)
                 } else {
+                    let canSend = engine.selectedModel != nil &&
+                        (!draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingImages.isEmpty)
                     Button("发送") {
                         if voice.isRecording { voice.stopRecording() }
                         sendMessage(draftText)
                     }
-                    .buttonStyle(AppButtonStyle(.filled))
-                    .disabled(engine.selectedModel == nil || (draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && pendingImages.isEmpty))
-                    .opacity((engine.selectedModel == nil || (draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && pendingImages.isEmpty)) ? 0.38 : 1.0)
+                    .buttonStyle(AppButtonStyle(canSend ? .filled : .tonal))
+                    .disabled(!canSend)
+                    .foregroundColor(canSend ? AppColors.onPrimary : AppColors.onSurfaceVariant)
                 }
             }
         }

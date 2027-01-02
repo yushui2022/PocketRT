@@ -944,7 +944,7 @@ struct AppEmptyState: View {
                 .font(AppType.body)
                 .foregroundColor(AppColors.onSurfaceVariant)
                 .multilineTextAlignment(.center)
-                .lineLimit(2)
+                .lineLimit(3)
             if let actionTitle, let action {
                 Button(actionTitle, action: action)
                     .buttonStyle(AppButtonStyle(.outlined))
@@ -953,5 +953,145 @@ struct AppEmptyState: View {
         }
         .frame(maxWidth: .infinity)
         .padding(AppSpacing.s24)
+    }
+}
+
+/// Compact 3-column tabular KPI strip with hairline dividers (no nested card clutter).
+struct AppStatStripItem: Identifiable {
+    let id = UUID()
+    let label: String
+    let value: String
+    var valueColor: Color = AppColors.onSurface
+}
+
+struct AppStatStrip: View {
+    let items: [AppStatStripItem]
+
+    var body: some View {
+        HStack(spacing: 0) {
+            ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
+                if idx > 0 {
+                    Rectangle()
+                        .fill(AppColors.outline)
+                        .frame(width: 1, height: 28)
+                }
+                VStack(spacing: 3) {
+                    Text(item.value)
+                        .font(Font.system(size: 14, weight: .semibold).monospacedDigit())
+                        .foregroundColor(item.valueColor)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                    Text(item.label)
+                        .font(Font.system(size: 11, weight: .regular))
+                        .foregroundColor(AppColors.onSurfaceVariant)
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity)
+            }
+        }
+        .padding(.vertical, AppSpacing.s12)
+        .background(AppColors.surface)
+        .clipShape(RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
+                .stroke(AppColors.outline, lineWidth: 1)
+        )
+    }
+}
+
+/// Programmatic high-DPI vector test image renderer for offline Simulator / no-camera VLM demos
+/// (zero bundled image assets, zero binary size bloat).
+enum AppOfflineSampleImage {
+    case cafeReceipt
+    case hardwareSpec
+
+    var title: String {
+        switch self {
+        case .cafeReceipt:  return "高清消费小票"
+        case .hardwareSpec: return "芯片规格参数卡"
+        }
+    }
+
+    var defaultQuestion: String {
+        switch self {
+        case .cafeReceipt:  return "识别这张小票的商户名称、日期、消费明细和实付总金额。"
+        case .hardwareSpec: return "对比图中两款移动端芯片的内存带宽和推荐量化方案，用两句话总结。"
+        }
+    }
+
+    func render() -> UIImage {
+        let size = CGSize(width: 640, height: 840)
+        let fmt = UIGraphicsImageRendererFormat()
+        fmt.scale = 1.0
+        fmt.opaque = true
+        return UIGraphicsImageRenderer(size: size, format: fmt).image { ctx in
+            let cg = ctx.cgContext
+            UIColor(AppColors.surface).setFill()
+            cg.fill(CGRect(origin: .zero, size: size))
+
+            let titleAttrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 34, weight: .bold),
+                .foregroundColor: UIColor(AppColors.onSurface)
+            ]
+            let subAttrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 22, weight: .medium),
+                .foregroundColor: UIColor(AppColors.onSurfaceVariant)
+            ]
+            let bodyAttrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.monospacedSystemFont(ofSize: 24, weight: .regular),
+                .foregroundColor: UIColor(AppColors.onSurface)
+            ]
+            let boldBodyAttrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.monospacedSystemFont(ofSize: 28, weight: .bold),
+                .foregroundColor: UIColor(AppColors.onSurface)
+            ]
+            let accentAttrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 24, weight: .semibold),
+                .foregroundColor: UIColor(AppColors.primary)
+            ]
+
+            func drawRule(y: CGFloat) {
+                UIColor(AppColors.outlineStrong).setStroke()
+                cg.setLineWidth(2)
+                cg.move(to: CGPoint(x: 44, y: y))
+                cg.addLine(to: CGPoint(x: size.width - 44, y: y))
+                cg.strokePath()
+            }
+
+            switch self {
+            case .cafeReceipt:
+                ("金龍茶室 · 上海静安店" as NSString).draw(at: CGPoint(x: 44, y: 48), withAttributes: titleAttrs)
+                ("JINLONG TEA HOUSE · 离线票据测试样本" as NSString).draw(at: CGPoint(x: 44, y: 98), withAttributes: subAttrs)
+                drawRule(y: 146)
+                ("日期 Date:   2027-01-02 14:25" as NSString).draw(at: CGPoint(x: 44, y: 170), withAttributes: bodyAttrs)
+                ("单号 Order:  JL-20270102-0819" as NSString).draw(at: CGPoint(x: 44, y: 210), withAttributes: bodyAttrs)
+                drawRule(y: 262)
+                ("1. 龍井冷萃茶 x1       CNY 32.00" as NSString).draw(at: CGPoint(x: 44, y: 290), withAttributes: bodyAttrs)
+                ("2. 鲜虾烧麦拼盘 x1     CNY 42.50" as NSString).draw(at: CGPoint(x: 44, y: 342), withAttributes: bodyAttrs)
+                ("3. 桂花糕 x1           CNY 11.00" as NSString).draw(at: CGPoint(x: 44, y: 394), withAttributes: bodyAttrs)
+                drawRule(y: 454)
+                ("优惠券 Coupon:         无 (null)" as NSString).draw(at: CGPoint(x: 44, y: 482), withAttributes: subAttrs)
+                ("实付总额 TOTAL:        CNY 85.50" as NSString).draw(at: CGPoint(x: 44, y: 534), withAttributes: boldBodyAttrs)
+                drawRule(y: 596)
+                ("支付方式: 线下扫码已付 (PAID)" as NSString).draw(at: CGPoint(x: 44, y: 626), withAttributes: accentAttrs)
+                ("感谢惠顾 · 请保留小票作为报销凭证" as NSString).draw(at: CGPoint(x: 44, y: 678), withAttributes: subAttrs)
+
+            case .hardwareSpec:
+                ("端侧推理芯片参数对比卡" as NSString).draw(at: CGPoint(x: 44, y: 48), withAttributes: titleAttrs)
+                ("PocketRT Offline Multimodal Test Card" as NSString).draw(at: CGPoint(x: 44, y: 98), withAttributes: subAttrs)
+                drawRule(y: 146)
+                ("芯片 A · Apple A15 (4GB RAM)" as NSString).draw(at: CGPoint(x: 44, y: 176), withAttributes: accentAttrs)
+                ("  内存带宽:  34.1 GB/s (LPDDR4X)" as NSString).draw(at: CGPoint(x: 44, y: 220), withAttributes: bodyAttrs)
+                ("  安全脏内存上限:  < 350 MB" as NSString).draw(at: CGPoint(x: 44, y: 262), withAttributes: bodyAttrs)
+                ("  推荐模型:  0.5B-2B Q4_0 / Q4_K_M" as NSString).draw(at: CGPoint(x: 44, y: 304), withAttributes: bodyAttrs)
+                drawRule(y: 368)
+                ("芯片 B · Snapdragon 8 Elite (12GB)" as NSString).draw(at: CGPoint(x: 44, y: 398), withAttributes: accentAttrs)
+                ("  内存带宽:  76.8 GB/s (LPDDR5X)" as NSString).draw(at: CGPoint(x: 44, y: 442), withAttributes: bodyAttrs)
+                ("  GPU / NPU: Adreno 830 + HTP v79" as NSString).draw(at: CGPoint(x: 44, y: 484), withAttributes: bodyAttrs)
+                ("  推荐模型:  1.7B-4B Q4_K_M / 35B Q2_K" as NSString).draw(at: CGPoint(x: 44, y: 526), withAttributes: bodyAttrs)
+                drawRule(y: 590)
+                ("关键机制: MAP_SHARED 只读权重零脏页" as NSString).draw(at: CGPoint(x: 44, y: 624), withAttributes: boldBodyAttrs)
+            }
+        }
     }
 }

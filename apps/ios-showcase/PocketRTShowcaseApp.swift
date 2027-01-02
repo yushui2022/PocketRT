@@ -11,7 +11,13 @@ struct PocketRTShowcaseApp: App {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @State private var showModelsSheet = false
-    @State private var selectedTab: Int = 0
+    @State private var selectedTab: Int = {
+        let args = ProcessInfo.processInfo.arguments
+        if let idx = args.firstIndex(of: "--tab"), idx + 1 < args.count, let t = Int(args[idx + 1]), (0...4).contains(t) {
+            return t
+        }
+        return 0
+    }()
 
     var body: some Scene {
         WindowGroup {
@@ -117,16 +123,16 @@ struct ModelPickerSheet: View {
             Group {
                 if engine.models.isEmpty {
                     AppEmptyState(
-                        title: "No Local Models",
-                        message: "Import a local .gguf checkpoint from Files to enable on-device inference.",
-                        actionTitle: "Import .gguf",
+                        title: "尚未发现本地模型",
+                        message: "从「文件」导入本地 .gguf 模型，或使用 Simulator 脚本挂载本地缓存目录即可离线推理。",
+                        actionTitle: "导入 .gguf 模型",
                         action: { showImporter = true }
                     )
                     .frame(maxHeight: .infinity)
                     .background(AppColors.bg)
                 } else {
                     List {
-                        Section("Local GGUF Models") {
+                        Section("本地 GGUF 模型（只读 mmap 零脏页）") {
                             ForEach(engine.models) { m in
                                 Button {
                                     engine.selectedModel = m
@@ -138,11 +144,14 @@ struct ModelPickerSheet: View {
                                                 Text(m.displayName)
                                                     .font(AppType.body)
                                                     .foregroundColor(AppColors.onSurface)
+                                                if m.isMultimodal {
+                                                    AppTag(text: "多模态", fg: AppColors.success, bg: AppColors.successContainer)
+                                                }
                                                 if m.hasANE {
                                                     AppTag(text: "ANE", fg: AppColors.primary, bg: AppColors.primaryContainer)
                                                 }
                                             }
-                                            Text(String(format: "%@ · %.0f MB mmap", m.badge, m.sizeMB))
+                                            Text(String(format: "%@ · %@ · %.0f MB mmap", m.badge, EngineManager.quantTag(from: m.modelURL), m.sizeMB))
                                                 .font(Font.system(size: 12, weight: .regular).monospacedDigit())
                                                 .foregroundColor(AppColors.onSurfaceVariant)
                                         }
@@ -163,7 +172,7 @@ struct ModelPickerSheet: View {
                             Button {
                                 showImporter = true
                             } label: {
-                                Label("Import Local .gguf from Files", systemImage: "folder.badge.plus")
+                                Label("从「文件」导入本地 .gguf 模型", systemImage: "folder.badge.plus")
                                     .font(AppType.label)
                                     .foregroundColor(AppColors.primary)
                             }
@@ -174,11 +183,11 @@ struct ModelPickerSheet: View {
                     .background(AppColors.bg)
                 }
             }
-            .navigationTitle("Models")
+            .navigationTitle("本地模型")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("Done") { dismiss() }
+                    Button("完成") { dismiss() }
                         .foregroundColor(AppColors.primary)
                 }
             }

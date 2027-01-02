@@ -43,80 +43,88 @@ struct TavernView: View {
 
                         AppDivider()
 
-                        HStack(spacing: AppSpacing.s8) {
-                            Button {
-                                showPersonaSheet = true
-                            } label: {
-                                HStack(spacing: AppSpacing.s4) {
-                                    Image(systemName: "person.text.rectangle")
-                                        .font(.system(size: 12, weight: .medium))
-                                    Text("玩家身份：\(tavern.persona.name)")
-                                        .font(AppType.caption)
-                                        .lineLimit(1)
+                        VStack(spacing: AppSpacing.s8) {
+                            HStack(spacing: AppSpacing.s8) {
+                                Button {
+                                    showPersonaSheet = true
+                                } label: {
+                                    HStack(spacing: AppSpacing.s4) {
+                                        Image(systemName: "person.text.rectangle")
+                                            .font(.system(size: 12, weight: .medium))
+                                        Text("玩家身份：\(tavern.persona.name)")
+                                            .font(AppType.caption)
+                                            .lineLimit(1)
+                                        Spacer(minLength: 4)
+                                        Image(systemName: "chevron.right")
+                                            .font(.system(size: 10, weight: .semibold))
+                                            .foregroundColor(AppColors.onSurfaceVariant)
+                                    }
+                                    .foregroundColor(AppColors.onSurface)
+                                    .padding(.horizontal, AppSpacing.s12)
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 36)
+                                    .background(AppColors.bg)
+                                    .clipShape(RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous)
+                                            .stroke(AppColors.outlineStrong, lineWidth: 1)
+                                    )
                                 }
-                                .foregroundColor(AppColors.onSurface)
-                                .padding(.horizontal, AppSpacing.s12)
-                                .frame(height: 34)
-                                .background(AppColors.bg)
-                                .clipShape(RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous)
-                                        .stroke(AppColors.outlineStrong, lineWidth: 1)
-                                )
+                                AppTag(text: "KV 前缀常驻", fg: AppColors.success, bg: AppColors.successContainer)
                             }
 
-                            Spacer()
-
-                            Button {
-                                showImporter = true
-                            } label: {
-                                HStack(spacing: AppSpacing.s4) {
-                                    Image(systemName: "square.and.arrow.down")
-                                        .font(.system(size: 12, weight: .medium))
-                                    Text("导入 PNG/JSON")
-                                        .font(AppType.caption)
+                            HStack(spacing: AppSpacing.s8) {
+                                Button {
+                                    showImporter = true
+                                } label: {
+                                    HStack(spacing: AppSpacing.s4) {
+                                        Image(systemName: "square.and.arrow.down")
+                                            .font(.system(size: 12, weight: .medium))
+                                        Text("导入 PNG / JSON")
+                                            .font(AppType.caption)
+                                    }
+                                    .foregroundColor(AppColors.primary)
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 36)
+                                    .background(AppColors.primaryContainer)
+                                    .clipShape(RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous)
+                                            .stroke(AppColors.primary.opacity(0.4), lineWidth: 1)
+                                    )
                                 }
-                                .foregroundColor(AppColors.primary)
-                                .padding(.horizontal, AppSpacing.s12)
-                                .frame(height: 34)
-                                .background(AppColors.primaryContainer)
-                                .clipShape(RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous)
-                                        .stroke(AppColors.primary, lineWidth: 1)
-                                )
-                            }
 
-                            Button {
-                                editingCard = TavernCharacterCard(
-                                    name: "新角色",
-                                    tagline: "自定义角色卡",
-                                    monogram: "角色",
-                                    description: "{{char}} 的背景与身份设定...",
-                                    personality: "冷静、鲜活",
-                                    scenario: "{{char}} 与 {{user}} 初次相遇。",
-                                    firstMessage: "*{{char}} 抬起头看向走近的 {{user}}。*\n\n「你好，{{user}}。」",
-                                    alternateGreetings: [],
-                                    mesExample: "",
-                                    systemPrompt: "",
-                                    authorNote: "",
-                                    tags: ["自定义"],
-                                    lorebook: [],
-                                    recommendedTemp: 0.72,
-                                    isBuiltIn: false
-                                )
-                            } label: {
-                                HStack(spacing: AppSpacing.s4) {
-                                    Image(systemName: "plus")
-                                        .font(.system(size: 12, weight: .semibold))
-                                    Text("新建")
-                                        .font(AppType.caption)
+                                Button {
+                                    editingCard = TavernCharacterCard(
+                                        name: "新角色",
+                                        tagline: "自定义角色卡",
+                                        monogram: "角色",
+                                        description: "{{char}} 的背景与身份设定...",
+                                        personality: "冷静、鲜活",
+                                        scenario: "{{char}} 与 {{user}} 初次相遇。",
+                                        firstMessage: "*{{char}} 抬起头看向走近的 {{user}}。*\n\n「你好，{{user}}。」",
+                                        alternateGreetings: [],
+                                        mesExample: "",
+                                        systemPrompt: "",
+                                        authorNote: "",
+                                        tags: ["自定义"],
+                                        lorebook: [],
+                                        recommendedTemp: 0.72,
+                                        isBuiltIn: false
+                                    )
+                                } label: {
+                                    HStack(spacing: AppSpacing.s4) {
+                                        Image(systemName: "plus")
+                                            .font(.system(size: 12, weight: .semibold))
+                                        Text("新建角色卡")
+                                            .font(AppType.caption)
+                                    }
+                                    .foregroundColor(AppColors.onPrimary)
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 36)
+                                    .background(AppColors.primary)
+                                    .clipShape(RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous))
                                 }
-                                .foregroundColor(AppColors.onPrimary)
-                                .padding(.horizontal, AppSpacing.s12)
-                                .frame(height: 34)
-                                .background(AppColors.primary)
-                                .clipShape(RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous))
                             }
                         }
 
@@ -133,7 +141,9 @@ struct TavernView: View {
                     characterCardRow(card)
                 }
             }
-            .padding(AppSpacing.s16)
+            .padding(.horizontal, AppSpacing.s16)
+            .padding(.top, AppSpacing.s16)
+            .padding(.bottom, 84)
         }
         .background(AppColors.bg.ignoresSafeArea())
         .fileImporter(
@@ -303,7 +313,9 @@ private struct TavernPersonaSheet: View {
                         }
                     }
                 }
-                .padding(AppSpacing.s16)
+                .padding(.horizontal, AppSpacing.s16)
+            .padding(.top, AppSpacing.s16)
+            .padding(.bottom, 84)
             }
             .background(AppColors.bg.ignoresSafeArea())
             .navigationTitle("玩家身份设定")
@@ -464,7 +476,9 @@ struct TavernCardEditorSheet: View {
                         .foregroundColor(AppColors.error)
                     }
                 }
-                .padding(AppSpacing.s16)
+                .padding(.horizontal, AppSpacing.s16)
+            .padding(.top, AppSpacing.s16)
+            .padding(.bottom, 84)
             }
             .background(AppColors.bg.ignoresSafeArea())
             .navigationTitle("编辑角色卡与世界书")
@@ -544,7 +558,9 @@ private struct TavernExportSheet: View {
                                 .stroke(AppColors.outline, lineWidth: 1)
                         )
                 }
-                .padding(AppSpacing.s16)
+                .padding(.horizontal, AppSpacing.s16)
+            .padding(.top, AppSpacing.s16)
+            .padding(.bottom, 84)
             }
             .background(AppColors.bg.ignoresSafeArea())
             .navigationTitle("导出 \(cardName) (V2)")

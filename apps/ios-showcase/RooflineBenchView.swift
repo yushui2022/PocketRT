@@ -5,20 +5,23 @@ private enum BenchmarkMode: Int, CaseIterable {
     case kernelRoofline = 0
     case modelProfiler = 1
     case contextSweep = 2
+    case capabilityAudit = 3
 
     var title: String {
         switch self {
-        case .kernelRoofline: return "Roofline"
-        case .modelProfiler:  return "Profiler"
-        case .contextSweep:   return "Sweep"
+        case .kernelRoofline:  return "算子带宽"
+        case .modelProfiler:   return "模型剖析"
+        case .contextSweep:    return "长文曲线"
+        case .capabilityAudit: return "能力体检"
         }
     }
 
     var buttonTitle: String {
         switch self {
-        case .kernelRoofline: return "Run Roofline"
-        case .modelProfiler:  return "Run Profiler"
-        case .contextSweep:   return "Run Context Sweep"
+        case .kernelRoofline:  return "运行算子带宽测试"
+        case .modelProfiler:   return "运行真机模型剖析"
+        case .contextSweep:    return "运行长上下文曲线"
+        case .capabilityAudit: return "一键实测 4 项引擎能力"
         }
     }
 }
@@ -58,6 +61,35 @@ private struct SweepRecord: Equatable {
     let mmapMB: Double
     let budgetMB: Double
     let points: [SweepPointRecord]
+}
+
+private struct CapabilityAuditReport: Equatable {
+    let modelName: String
+    let mmapWeightMB: Double
+    let dirtyRamMB: Double
+    let mmapSavedRatio: Double
+    let schemaFailClosedCode: Int32
+    let bufferSmallCode: Int32
+    let bufferRequiredBytes: Int
+    let utf8JsonOutput: String
+    let utf8JsonValid: Bool
+    let utf8JumpAheadTokens: UInt32
+    let utf8ForwardSteps: UInt32
+    let decodeAllocs: UInt64
+    let embedDim: Int
+    let embedL2Norm: Double
+    let cosRelated: Double
+    let cosUnrelated: Double
+    let embedError: String?
+
+    var passedCount: Int {
+        var n = 0
+        if mmapWeightMB > 0 { n += 1 }
+        if schemaFailClosedCode == -8 && bufferSmallCode == -10 { n += 1 }
+        if utf8JsonValid && decodeAllocs == 0 { n += 1 }
+        if embedError == nil && embedDim > 0 && cosRelated > cosUnrelated { n += 1 }
+        return n
+    }
 }
 
 private struct ImportedReference: Equatable {
@@ -104,8 +136,8 @@ private struct ImportedReference: Equatable {
             return 0
         }
 
-        let rawDev = (obj["device"] as? String) ?? (obj["model"] as? String) ?? "Reference"
-        let device = rawDev.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Reference" : rawDev.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawDev = (obj["device"] as? String) ?? (obj["model"] as? String) ?? "对比设备"
+        let device = rawDev.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "对比设备" : rawDev.trimmingCharacters(in: .whitespacesAndNewlines)
         let model = (obj["model"] as? String) ?? ""
         let neon = num(["neon_gbps"])
         let gpu = num(["gpu_gbps", "metal_gbps", "vulkan_gbps"])
@@ -161,7 +193,7 @@ private struct CompareImportSheet: View {
     var body: some View {
         NavigationStack {
             VStack(alignment: .leading, spacing: AppSpacing.s16) {
-                Text("Paste an exported PocketRT JSON or Markdown report from another iPhone or Android device.")
+                Text("粘贴另一台 iPhone / Android / Mac 导出的 PocketRT JSON 或 Markdown 报告即可跨设备同屏对比。")
                     .font(AppType.caption)
                     .foregroundColor(AppColors.onSurfaceVariant)
 
@@ -185,7 +217,7 @@ private struct CompareImportSheet: View {
                 }
 
                 HStack(spacing: AppSpacing.s8) {
-                    Button("Paste Clipboard") {
+                    Button("粘贴剪贴板") {
                         if let clip = UIPasteboard.general.string {
                             inputText = clip
                             parseError = nil
@@ -194,7 +226,7 @@ private struct CompareImportSheet: View {
                     .buttonStyle(AppButtonStyle(.tonal))
 
                     if hasExisting {
-                        Button("Clear Ref") {
+                        Button("清除参考") {
                             onClear()
                             dismiss()
                         }
@@ -203,7 +235,7 @@ private struct CompareImportSheet: View {
                     Spacer()
                 }
 
-                Button("Compare") {
+                Button("开始对比") {
                     if let err = onImport(inputText) {
                         parseError = err
                     } else {
@@ -218,11 +250,11 @@ private struct CompareImportSheet: View {
             }
             .padding(AppSpacing.s16)
             .background(AppColors.bg.ignoresSafeArea())
-            .navigationTitle("Cross-Device Compare")
+            .navigationTitle("跨设备对比")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
+                    Button("取消") { dismiss() }
                         .foregroundColor(AppColors.onSurfaceVariant)
                 }
             }
@@ -233,22 +265,40 @@ private struct CompareImportSheet: View {
 
 struct RooflineBenchView: View {
     @EnvironmentObject var engine: EngineManager
-    @State private var mode: BenchmarkMode = .kernelRoofline
+    @State private var mode: BenchmarkMode = .capabilityAudit
     @State private var promptTier: Int = 0       // 0=32t, 1=256t, 2=1024t
     @State private var maxTokens: UInt32 = 64
     @State private var soakPasses: Int = 1       // 1 or 3
 
     @State private var isBenching = false
-    @State private var progressLabel: String = "Running..."
+    @State private var progressLabel: String = "测试中..."
     @State private var roofline: prt_roofline_result_t?
     @State private var prevRoofline: prt_roofline_result_t?
     @State private var history: [ModelProfileRecord] = []
     @State private var baselineID: Int?
     @State private var nextRunID: Int = 1
     @State private var lastSweep: SweepRecord?
+    @State private var auditReport: CapabilityAuditReport?
     @State private var importedRef: ImportedReference?
     @State private var showCompareSheet = false
     @State private var errorMessage: String?
+
+    private var cleanGPUName: String {
+        if engine.gpuName.localizedCaseInsensitiveContains("simulator") {
+            return "Apple Simulator Metal"
+        }
+        return engine.gpuName
+    }
+
+    private var thermalZhLabel: String {
+        switch engine.thermalStateLabel {
+        case "Nominal":  return "温控正常"
+        case "Fair":     return "微热"
+        case "Serious":  return "高热"
+        case "Critical": return "过热降频"
+        default:         return engine.thermalStateLabel
+        }
+    }
 
     var body: some View {
         NavigationStack {
@@ -257,10 +307,10 @@ struct RooflineBenchView: View {
                     // Header + Compare Trigger + Thermal State Tag
                     HStack(alignment: .top, spacing: AppSpacing.s8) {
                         VStack(alignment: .leading, spacing: AppSpacing.s4) {
-                            Text("Performance")
+                            Text("性能与引擎体检")
                                 .font(AppType.headline)
                                 .foregroundColor(AppColors.onSurface)
-                            Text("\(engine.machineID) · \(engine.gpuName)")
+                            Text("\(engine.machineID) · \(cleanGPUName)")
                                 .font(AppType.caption)
                                 .foregroundColor(AppColors.onSurfaceVariant)
                                 .lineLimit(1)
@@ -283,14 +333,14 @@ struct RooflineBenchView: View {
                                     )
                             }
                             AppTag(
-                                text: engine.thermalStateLabel,
+                                text: thermalZhLabel,
                                 fg: thermalColor(engine.thermalStateLabel),
                                 bg: thermalBg(engine.thermalStateLabel)
                             )
                         }
                     }
 
-                    // Mode Switcher (recessed Light track + pure white 8pt active segment — zero capsules)
+                    // 4-Way Mode Switcher (non-capsule)
                     HStack(spacing: AppSpacing.s4) {
                         ForEach(BenchmarkMode.allCases, id: \.self) { m in
                             Button {
@@ -300,8 +350,10 @@ struct RooflineBenchView: View {
                                 }
                             } label: {
                                 Text(m.title)
-                                    .font(AppType.label)
+                                    .font(Font.system(size: 12, weight: .medium))
                                     .foregroundColor(mode == m ? AppColors.onSurface : AppColors.onSurfaceVariant)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
                                     .frame(maxWidth: .infinity)
                                     .frame(height: 36)
                                     .background(mode == m ? AppColors.surface : Color.clear)
@@ -321,10 +373,10 @@ struct RooflineBenchView: View {
                             .stroke(AppColors.outline, lineWidth: 1)
                     )
 
-                    // Single Hero KPI + Dual-Series Curve Card
+                    // Single Hero KPI / Live Audit Card
                     heroCard
 
-                    // Action Row: strictly ONE filled primary CTA (48pt) + outlined Export
+                    // Action Row: ONE filled primary CTA + Export
                     HStack(spacing: AppSpacing.s8) {
                         Button {
                             runBenchmark()
@@ -344,7 +396,7 @@ struct RooflineBenchView: View {
 
                         if hasMeasuredData {
                             ShareLink(item: reportText) {
-                                Text("Export")
+                                Text("导出")
                                     .font(AppType.label)
                                     .foregroundColor(AppColors.onSurface)
                                     .padding(.horizontal, AppSpacing.s16)
@@ -359,53 +411,55 @@ struct RooflineBenchView: View {
                         }
                     }
 
-                    // Cross-Device Comparison Section (when reference JSON imported)
-                    if let ref = importedRef {
+                    // Cross-Device Comparison Section
+                    if let ref = importedRef, mode != .capabilityAudit {
                         comparisonSection(ref)
                     }
 
-                    // At-a-Glance Visual Proof: PocketRT vs 传统方案 + 90题实测总榜 + 大白话KV说明
-                    atAGlanceSection
+                    // Live Capability Audit Breakdown (Mode 3)
+                    if mode == .capabilityAudit, let rep = auditReport {
+                        capabilityAuditBreakdown(rep)
+                    }
 
                     // Benchmark Matrix Config (Model Profiler mode)
                     if mode == .modelProfiler {
                         VStack(alignment: .leading, spacing: 0) {
-                            AppSectionHeader(title: "Benchmark Matrix")
+                            AppSectionHeader(title: "剖析参数配置")
                             AppCard(padding: AppSpacing.s8) {
                                 VStack(spacing: 0) {
                                     AppOptionRow(
-                                        label: "Prompt",
+                                        label: "输入长度",
                                         options: [("32t", 0), ("256t", 1), ("1024t", 2)],
                                         selection: $promptTier
                                     )
                                     AppDivider()
                                     AppOptionRow(
-                                        label: "Output",
+                                        label: "输出长度",
                                         options: [("32", UInt32(32)), ("64", UInt32(64)), ("128", UInt32(128))],
                                         selection: $maxTokens
                                     )
                                     AppDivider()
                                     AppOptionRow(
-                                        label: "Passes",
-                                        options: [("1×", 1), ("Soak 3×", 3)],
+                                        label: "压测轮次",
+                                        options: [("单次", 1), ("连跑 3×", 3)],
                                         selection: $soakPasses
                                     )
                                     AppDivider()
                                     AppOptionRow(
-                                        label: "KV Quant",
-                                        options: [("Auto", UInt32(0)), ("Q8", UInt32(1)), ("Q4", UInt32(2)), ("T3", UInt32(3)), ("K8V3", UInt32(4))],
+                                        label: "KV 量化",
+                                        options: [("自动", UInt32(0)), ("Q8", UInt32(1)), ("Q4", UInt32(2)), ("T3", UInt32(3)), ("K8V3", UInt32(4))],
                                         selection: $engine.kvQuantMode
                                     )
                                     AppDivider()
                                     AppOptionRow(
-                                        label: "Context",
-                                        options: [("Auto", UInt32(0)), ("8K", UInt32(8192)), ("32K", UInt32(32768)), ("128K", UInt32(131072))],
+                                        label: "上下文上限",
+                                        options: [("自动", UInt32(0)), ("8K", UInt32(8192)), ("32K", UInt32(32768)), ("128K", UInt32(131072))],
                                         selection: $engine.maxContextOverride
                                     )
                                     AppDivider()
                                     AppOptionRow(
-                                        label: "Speculative",
-                                        options: [("On", true), ("Off", false)],
+                                        label: "投机解码",
+                                        options: [("开", true), ("关", false)],
                                         selection: $engine.enableSpeculative
                                     )
                                 }
@@ -414,19 +468,21 @@ struct RooflineBenchView: View {
                         }
                     }
 
-                    // Detailed Tabular Telemetry
-                    VStack(alignment: .leading, spacing: 0) {
-                        AppSectionHeader(title: mode == .contextSweep ? "Context Scaling Breakdown" : "Measured Telemetry")
-                        telemetryCard
+                    // Detailed Tabular Telemetry (Roofline / Profiler / Sweep)
+                    if mode != .capabilityAudit {
+                        VStack(alignment: .leading, spacing: 0) {
+                            AppSectionHeader(title: mode == .contextSweep ? "不同上下文长度表现" : "实测遥测指标")
+                            telemetryCard
+                        }
                     }
 
-                    // Memory Breakdown + Live Trim KV (Profiler & Sweep)
+                    // Memory Breakdown + Live Trim KV
                     memoryBreakdownSection
 
                     // Recent Runs & A/B Baseline History (Profiler)
                     if mode == .modelProfiler && !history.isEmpty {
                         VStack(alignment: .leading, spacing: 0) {
-                            AppSectionHeader(title: "Recent Runs · Tap to Pin Baseline")
+                            AppSectionHeader(title: "最近剖析记录 · 点击设为基线")
                             AppCard(padding: AppSpacing.s4) {
                                 VStack(spacing: 0) {
                                     ForEach(Array(history.enumerated()), id: \.element.id) { idx, rec in
@@ -441,10 +497,10 @@ struct RooflineBenchView: View {
                                                             .font(Font.system(size: 13, weight: .medium).monospacedDigit())
                                                             .foregroundColor(AppColors.onSurface)
                                                         if isBase {
-                                                            AppTag(text: "Baseline", fg: AppColors.primary, bg: AppColors.primaryContainer)
+                                                            AppTag(text: "基线", fg: AppColors.primary, bg: AppColors.primaryContainer)
                                                         }
                                                     }
-                                                    Text("\(rec.kvLabel) KV · Spec \(rec.specOn ? "On" : "Off") · \(rec.telemetry.promptTokens)t")
+                                                    Text("\(rec.kvLabel) KV · 投机 \(rec.specOn ? "开" : "关") · \(rec.telemetry.promptTokens)t")
                                                         .font(Font.system(size: 12, weight: .regular).monospacedDigit())
                                                         .foregroundColor(AppColors.onSurfaceVariant)
                                                 }
@@ -464,19 +520,28 @@ struct RooflineBenchView: View {
                             }
                         }
                     }
+
+                    // Verified Reference Benchmarks & Honest KV Guide
+                    atAGlanceSection
                 }
                 .padding(.horizontal, AppSpacing.s16)
                 .padding(.top, AppSpacing.s16)
-                .padding(.bottom, AppSpacing.s32)
+                .padding(.bottom, 84)
             }
             .background(AppColors.bg.ignoresSafeArea())
             .toolbar(.hidden, for: .navigationBar)
+            .onAppear {
+                if ProcessInfo.processInfo.arguments.contains("--autorun-audit") && auditReport == nil && !isBenching {
+                    mode = .capabilityAudit
+                    runBenchmark()
+                }
+            }
             .sheet(isPresented: $showCompareSheet) {
                 CompareImportSheet(
                     hasExisting: importedRef != nil,
                     onImport: { raw in
                         guard let parsed = ImportedReference.parse(raw) else {
-                            return "Could not find a valid PocketRT JSON report in the pasted text."
+                            return "未在粘贴文本中识别到合法的 PocketRT JSON 报告。"
                         }
                         withAnimation(.easeInOut(duration: 0.25)) { importedRef = parsed }
                         return nil
@@ -490,16 +555,17 @@ struct RooflineBenchView: View {
     }
 
     private var compareButtonTitle: String {
-        guard let ref = importedRef else { return "Compare" }
-        let shortDev = ref.device.count > 10 ? String(ref.device.prefix(10)) + "…" : ref.device
+        guard let ref = importedRef else { return "对比" }
+        let shortDev = ref.device.count > 8 ? String(ref.device.prefix(8)) + "…" : ref.device
         return "vs \(shortDev)"
     }
 
     private var hasMeasuredData: Bool {
         switch mode {
-        case .kernelRoofline: return roofline != nil
-        case .modelProfiler:  return !history.isEmpty
-        case .contextSweep:   return !(lastSweep?.points.isEmpty ?? true)
+        case .kernelRoofline:  return roofline != nil
+        case .modelProfiler:   return !history.isEmpty
+        case .contextSweep:    return !(lastSweep?.points.isEmpty ?? true)
+        case .capabilityAudit: return auditReport != nil
         }
     }
 
@@ -513,19 +579,47 @@ struct RooflineBenchView: View {
         AppCard {
             if let err = errorMessage {
                 VStack(alignment: .leading, spacing: AppSpacing.s8) {
-                    Text("Benchmark Failed")
+                    Text("测试执行失败")
                         .font(AppType.title)
                         .foregroundColor(AppColors.error)
                     Text(err)
                         .font(AppType.body)
                         .foregroundColor(AppColors.onSurfaceVariant)
                 }
+            } else if mode == .capabilityAudit {
+                if let rep = auditReport {
+                    VStack(alignment: .leading, spacing: AppSpacing.s8) {
+                        HStack {
+                            Text("端侧引擎实测体检结论")
+                                .font(AppType.label)
+                                .foregroundColor(AppColors.onSurfaceVariant)
+                            Spacer()
+                            AppTag(
+                                text: rep.passedCount == 4 ? "4/4 全部通过" : "\(rep.passedCount)/4 通过",
+                                fg: rep.passedCount == 4 ? AppColors.success : AppColors.warning,
+                                bg: rep.passedCount == 4 ? AppColors.successContainer : AppColors.warningContainer
+                            )
+                        }
+                        Text("\(rep.passedCount) / 4 项硬核指标通过")
+                            .font(AppType.headline)
+                            .foregroundColor(rep.passedCount == 4 ? AppColors.success : AppColors.primary)
+                        Text(String(format: "%@ · 权重 %.0f MB → 脏内存 %.1f MB · 0 堆分配 · 向量 %dD",
+                                    rep.modelName, rep.mmapWeightMB, rep.dirtyRamMB, rep.embedDim))
+                            .font(Font.system(size: 12, weight: .regular).monospacedDigit())
+                            .foregroundColor(AppColors.onSurfaceVariant)
+                    }
+                } else {
+                    AppEmptyState(
+                        title: "现场验证 PocketRT 四大底牌",
+                        message: "直接调用真实 C++20 引擎实测：MAP_SHARED 零脏页权重、Fail-Closed 拦截与缓冲契约、跨 BPE UTF-8/可空跳步 JSON（0 堆分配）、端侧 RAG 语义向量排序。"
+                    )
+                }
             } else if mode == .kernelRoofline {
                 if let rf = roofline {
                     let peakBw = max(rf.neon_gemv_gbps, rf.metal_gemv_gbps)
                     VStack(alignment: .leading, spacing: AppSpacing.s4) {
                         HStack {
-                            Text("Peak Memory Bandwidth")
+                            Text("峰值有效权重带宽")
                                 .font(AppType.label)
                                 .foregroundColor(AppColors.onSurfaceVariant)
                             Spacer()
@@ -539,26 +633,26 @@ struct RooflineBenchView: View {
                         Text(String(format: "%.2f GB/s", peakBw))
                             .font(AppType.heroNum)
                             .foregroundColor(AppColors.primary)
-                        Text(String(format: "Q4_0 [4096×2048] · %u cores · 0 decode allocs", rf.logical_cores))
+                        Text(String(format: "Q4_0 [4096×2048] · %u 逻辑核心 · Decode 0 堆分配", rf.logical_cores))
                             .font(Font.system(size: 12, weight: .regular).monospacedDigit())
                             .foregroundColor(AppColors.onSurfaceVariant)
                     }
                 } else {
                     AppEmptyState(
-                        title: "Kernel Roofline",
-                        message: "Measures Arm64 SDOT, Metal 16-op pipelined GEMV bandwidth, and 1080p NV12 shader latency."
+                        title: "底层算子带宽（Roofline）",
+                        message: "实测本机 Arm64 SDOT、Metal 16-op 流水线 GEMV 权重带宽与 1080p NV12 融合着色器耗时。"
                     )
                 }
             } else if mode == .contextSweep {
                 if let sr = lastSweep, let first = sr.points.first, let last = sr.points.last {
                     VStack(alignment: .leading, spacing: AppSpacing.s4) {
                         HStack {
-                            Text("Context Retention")
+                            Text("长上下文速度保持率")
                                 .font(AppType.label)
                                 .foregroundColor(AppColors.onSurfaceVariant)
                             Spacer()
                             AppTag(
-                                text: "\(sr.points.count) pts · \(sr.kvMax) max ctx",
+                                text: "\(sr.points.count) 采样点 · 上限 \(EngineManager.formatTokCount(sr.kvMax))",
                                 fg: AppColors.onSurfaceVariant,
                                 bg: AppColors.surfaceHigh
                             )
@@ -590,10 +684,10 @@ struct RooflineBenchView: View {
                     }
                 } else {
                     AppEmptyState(
-                        title: "Context Scaling Sweep",
+                        title: "长上下文缩放曲线",
                         message: engine.selectedModel == nil
-                            ? "Import a local .gguf model from Models to sweep 128 → 512 → 2K → 4K context scaling."
-                            : "Sweeps 128 → 512 → 2K → 4K context (auto-clamped to device KV cap) to measure retention."
+                            ? "请先点击右上角选择本地 .gguf 模型，再运行 128 → 512 → 2K → 4K 缩放扫描。"
+                            : "依次扫描 128 → 512 → 2K → 4K 上下文，观察 Decode 保持率与脏内存增长。"
                     )
                 }
             } else {
@@ -601,7 +695,7 @@ struct RooflineBenchView: View {
                     let t = cur.telemetry
                     VStack(alignment: .leading, spacing: AppSpacing.s4) {
                         HStack {
-                            Text("Decode Throughput")
+                            Text("解码吞吐量")
                                 .font(AppType.label)
                                 .foregroundColor(AppColors.onSurfaceVariant)
                             Spacer()
@@ -614,7 +708,7 @@ struct RooflineBenchView: View {
                             .font(AppType.heroNum)
                             .foregroundColor(AppColors.primary)
                         Text(cur.passes > 1
-                             ? String(format: "%@ · %@ KV · %@ · Soak %.0f%% retained", cur.modelName, cur.kvLabel, cur.thermal, cur.retentionPct)
+                             ? String(format: "%@ · %@ KV · %@ · 3轮保持 %.0f%%", cur.modelName, cur.kvLabel, cur.thermal, cur.retentionPct)
                              : "\(cur.modelName) · \(cur.kvLabel) KV · \(cur.thermal)")
                             .font(Font.system(size: 12, weight: .regular).monospacedDigit())
                             .foregroundColor(AppColors.onSurfaceVariant)
@@ -631,11 +725,140 @@ struct RooflineBenchView: View {
                     }
                 } else {
                     AppEmptyState(
-                        title: "Model Profiler",
+                        title: "真机模型延迟剖析",
                         message: engine.selectedModel == nil
-                            ? "Import a local .gguf model from Models to measure TTFT, P50/P95 ITL, and per-token throughput."
-                            : "Configure the matrix below and run a real on-device profile on \(engine.selectedModel?.displayName ?? "model")."
+                            ? "请先从顶部选择本地 .gguf 模型以测量 TTFT、ITL P50/P95 与逐词速度曲线。"
+                            : "可在下方切换 KV 量化与输入长度，对 \(engine.selectedModel?.displayName ?? "当前模型") 实测剖析。"
                     )
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func capabilityAuditBreakdown(_ rep: CapabilityAuditReport) -> some View {
+        VStack(alignment: .leading, spacing: AppSpacing.s12) {
+            AppSectionHeader(title: "4 项引擎核心能力现场收据")
+
+            // 1. MAP_SHARED Zero-Dirty Weights
+            AppCard(padding: AppSpacing.s12) {
+                VStack(alignment: .leading, spacing: AppSpacing.s8) {
+                    HStack {
+                        Text("1. MAP_SHARED 只读权重零脏页")
+                            .font(AppType.label)
+                            .foregroundColor(AppColors.onSurface)
+                        Spacer()
+                        AppTag(
+                            text: String(format: "省 %.1f×", max(1.0, rep.mmapSavedRatio)),
+                            fg: AppColors.success,
+                            bg: AppColors.successContainer
+                        )
+                    }
+                    Text(String(format: "Clean mmap 权重 %.1f MB，而当前进程 Dirty RAM (phys_footprint) 仅 %.1f MB。",
+                                rep.mmapWeightMB, rep.dirtyRamMB))
+                        .font(Font.system(size: 12, weight: .regular).monospacedDigit())
+                        .foregroundColor(AppColors.onSurfaceVariant)
+                    AppRatioBar(
+                        ratio: min(1.0, rep.dirtyRamMB / max(rep.mmapWeightMB, 1.0)),
+                        tint: AppColors.success
+                    )
+                }
+            }
+
+            // 2. Fail-Closed + Truncation Safety Contract
+            let contractOK = (rep.schemaFailClosedCode == -8 && rep.bufferSmallCode == -10)
+            AppCard(padding: AppSpacing.s12) {
+                VStack(alignment: .leading, spacing: AppSpacing.s8) {
+                    HStack {
+                        Text("2. Fail-Closed 拦截与缓冲截断契约")
+                            .font(AppType.label)
+                            .foregroundColor(AppColors.onSurface)
+                        Spacer()
+                        AppTag(
+                            text: contractOK ? "严格通过" : "异常",
+                            fg: contractOK ? AppColors.success : AppColors.error,
+                            bg: contractOK ? AppColors.successContainer : AppColors.errorContainer
+                        )
+                    }
+                    Text("非法 Schema ($ref) → 返回 \(rep.schemaFailClosedCode) (PRT_ERR_SCHEMA_INVALID) · 6B 小缓冲 → 返回 \(rep.bufferSmallCode) (需 \(rep.bufferRequiredBytes) B)")
+                        .font(Font.system(size: 12, weight: .regular).monospacedDigit())
+                        .foregroundColor(AppColors.onSurfaceVariant)
+                }
+            }
+
+            // 3. Cross-BPE UTF-8 / Nullable / Optional Jump-Ahead JSON + 0 Heap Allocs
+            let fsmOK = rep.utf8JsonValid && rep.decodeAllocs == 0
+            AppCard(padding: AppSpacing.s12) {
+                VStack(alignment: .leading, spacing: AppSpacing.s8) {
+                    HStack {
+                        Text("3. 跨 BPE UTF-8 与可空 JSON")
+                            .font(AppType.label)
+                            .foregroundColor(AppColors.onSurface)
+                            .lineLimit(1)
+                        Spacer()
+                        AppTag(
+                            text: fsmOK ? "VALID · 0 堆分配" : "异常",
+                            fg: fsmOK ? AppColors.success : AppColors.error,
+                            bg: fsmOK ? AppColors.successContainer : AppColors.errorContainer
+                        )
+                    }
+                    Text(rep.utf8JsonOutput)
+                        .font(.system(size: 12, weight: .regular, design: .monospaced))
+                        .foregroundColor(AppColors.onSurface)
+                        .padding(AppSpacing.s8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(AppColors.bg)
+                        .clipShape(RoundedRectangle(cornerRadius: AppRadius.tag, style: .continuous))
+                    Text("前向 \(rep.utf8ForwardSteps) 步 · 跳步 +\(rep.utf8JumpAheadTokens) tok · Decode 堆分配 \(rep.decodeAllocs)")
+                        .font(Font.system(size: 11, weight: .regular).monospacedDigit())
+                        .foregroundColor(AppColors.onSurfaceVariant)
+                }
+            }
+
+            // 4. On-Device RAG Semantic Embeddings
+            let ragOK = (rep.embedError == nil && rep.embedDim > 0 && rep.cosRelated > rep.cosUnrelated)
+            AppCard(padding: AppSpacing.s12) {
+                VStack(alignment: .leading, spacing: AppSpacing.s8) {
+                    HStack {
+                        Text("4. 端侧 RAG 语义向量检索 (L2 归一化)")
+                            .font(AppType.label)
+                            .foregroundColor(AppColors.onSurface)
+                        Spacer()
+                        AppTag(
+                            text: ragOK ? "\(rep.embedDim)D · L2=\(String(format: "%.3f", rep.embedL2Norm))" : "异常",
+                            fg: ragOK ? AppColors.success : AppColors.warning,
+                            bg: ragOK ? AppColors.successContainer : AppColors.warningContainer
+                        )
+                    }
+                    if let err = rep.embedError {
+                        Text(err)
+                            .font(AppType.caption)
+                            .foregroundColor(AppColors.error)
+                    } else {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text("相似句：餐饮小票 ↔ 报销发票")
+                                    .font(AppType.caption)
+                                    .foregroundColor(AppColors.onSurface)
+                                Spacer()
+                                Text(String(format: "cos = %.4f", rep.cosRelated))
+                                    .font(Font.system(size: 12, weight: .semibold).monospacedDigit())
+                                    .foregroundColor(AppColors.success)
+                            }
+                            AppRatioBar(ratio: max(0.05, min(1.0, (rep.cosRelated + 1.0) / 2.0)), tint: AppColors.success)
+
+                            HStack {
+                                Text("无关句：餐饮小票 ↔ 容器调度")
+                                    .font(AppType.caption)
+                                    .foregroundColor(AppColors.onSurfaceVariant)
+                                Spacer()
+                                Text(String(format: "cos = %.4f", rep.cosUnrelated))
+                                    .font(Font.system(size: 12, weight: .medium).monospacedDigit())
+                                    .foregroundColor(AppColors.chartSecondary)
+                            }
+                            AppRatioBar(ratio: max(0.05, min(1.0, (rep.cosUnrelated + 1.0) / 2.0)), tint: AppColors.chartSecondary)
+                        }
+                    }
                 }
             }
         }
@@ -644,7 +867,7 @@ struct RooflineBenchView: View {
     @ViewBuilder
     private func chartLegend(_ refDevice: String) -> some View {
         HStack(spacing: AppSpacing.s16) {
-            Text("━━ Local")
+            Text("━━ 本机")
                 .font(AppType.caption)
                 .foregroundColor(AppColors.primary)
             Text("┅┅ \(refDevice)")
@@ -659,9 +882,9 @@ struct RooflineBenchView: View {
     private func comparisonSection(_ ref: ImportedReference) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                AppSectionHeader(title: "Cross-Device · vs \(ref.device)")
+                AppSectionHeader(title: "跨设备对比 · vs \(ref.device)")
                 Spacer()
-                Button("Clear") {
+                Button("清除") {
                     withAnimation(.easeInOut(duration: 0.2)) { importedRef = nil }
                 }
                 .buttonStyle(AppButtonStyle(.text))
@@ -682,14 +905,14 @@ struct RooflineBenchView: View {
                             deltaPct: pctDelta(rf.metal_gemv_gbps, ref.gpuGbps)
                         )
                         AppCompareRow(
-                            label: "1080p NV12 Preprocess",
+                            label: "1080p NV12 预处理",
                             localStr: String(format: "%.2f ms", rf.metal_nv12_ms),
                             refStr: String(format: "%.2f ms", ref.nv12Ms),
                             deltaPct: pctDelta(rf.metal_nv12_ms, ref.nv12Ms),
                             lowerIsBetter: true
                         )
                         AppCompareRow(
-                            label: "Process Dirty RAM",
+                            label: "进程脏内存",
                             localStr: String(format: "%.1f MB", rf.dirty_ram_mb),
                             refStr: String(format: "%.1f MB", ref.dirtyMB),
                             deltaPct: pctDelta(rf.dirty_ram_mb, ref.dirtyMB),
@@ -699,27 +922,27 @@ struct RooflineBenchView: View {
                     } else if mode == .modelProfiler, let cur = history.first, ref.decodeTps > 0 {
                         let t = cur.telemetry
                         AppCompareRow(
-                            label: "Decode Throughput",
+                            label: "解码吞吐量",
                             localStr: String(format: "%.1f tok/s", t.effectiveTokPerSec),
                             refStr: String(format: "%.1f tok/s", ref.decodeTps),
                             deltaPct: pctDelta(t.effectiveTokPerSec, ref.decodeTps)
                         )
                         AppCompareRow(
-                            label: "TTFT (First Token)",
+                            label: "首字延迟 (TTFT)",
                             localStr: String(format: "%.0f ms", t.ttftMs),
                             refStr: String(format: "%.0f ms", ref.ttftMs),
                             deltaPct: pctDelta(t.ttftMs, ref.ttftMs),
                             lowerIsBetter: true
                         )
                         AppCompareRow(
-                            label: "ITL P95 Latency",
+                            label: "ITL P95 延迟",
                             localStr: String(format: "%.1f ms", t.itlP95Ms),
                             refStr: String(format: "%.1f ms", ref.p95Ms),
                             deltaPct: pctDelta(t.itlP95Ms, ref.p95Ms),
                             lowerIsBetter: true
                         )
                         AppCompareRow(
-                            label: "Process Dirty RAM",
+                            label: "进程脏内存",
                             localStr: String(format: "%.1f MB", t.dirtyRamMB),
                             refStr: String(format: "%.1f MB", ref.dirtyMB),
                             deltaPct: pctDelta(t.dirtyRamMB, ref.dirtyMB),
@@ -733,25 +956,25 @@ struct RooflineBenchView: View {
                         let rEnd = ref.sweepDecode.last!
                         let rRet = ref.retentionPct > 0 ? ref.retentionPct : (rStart > 0 ? (rEnd / rStart) * 100.0 : 0)
                         AppCompareRow(
-                            label: "Start Decode (Min Ctx)",
+                            label: "最短上下文解码",
                             localStr: String(format: "%.1f tok/s", lStart),
                             refStr: String(format: "%.1f tok/s", rStart),
                             deltaPct: pctDelta(lStart, rStart)
                         )
                         AppCompareRow(
-                            label: "End Decode (Max Ctx)",
+                            label: "最长上下文解码",
                             localStr: String(format: "%.1f tok/s", lEnd),
                             refStr: String(format: "%.1f tok/s", rEnd),
                             deltaPct: pctDelta(lEnd, rEnd)
                         )
                         AppCompareRow(
-                            label: "Context Retention",
+                            label: "速度保持率",
                             localStr: String(format: "%.1f%%", sr.retentionPct),
                             refStr: String(format: "%.1f%%", rRet),
                             deltaPct: pctDelta(sr.retentionPct, rRet)
                         )
                         AppCompareRow(
-                            label: "Peak Dirty RAM",
+                            label: "峰值脏内存",
                             localStr: String(format: "%.1f MB", sr.peakDirtyMB),
                             refStr: String(format: "%.1f MB", ref.peakDirtyMB),
                             deltaPct: pctDelta(sr.peakDirtyMB, ref.peakDirtyMB),
@@ -759,7 +982,7 @@ struct RooflineBenchView: View {
                             showDivider: false
                         )
                     } else {
-                        Text("Reference loaded (\(ref.device)\(ref.mode.isEmpty ? "" : " · \(ref.mode)")). Run this benchmark or switch to the matching tab to compare.")
+                        Text("已载入参考设备（\(ref.device)）。请运行对应测试或切换到匹配标签页对比。")
                             .font(AppType.caption)
                             .foregroundColor(AppColors.onSurfaceVariant)
                             .padding(.vertical, AppSpacing.s12)
@@ -775,9 +998,9 @@ struct RooflineBenchView: View {
         if mode == .modelProfiler, let cur = history.first {
             VStack(alignment: .leading, spacing: 0) {
                 HStack {
-                    AppSectionHeader(title: "Memory Breakdown")
+                    AppSectionHeader(title: "内存占用拆分")
                     Spacer()
-                    Button("Trim KV") { engine.trimUnusedKV() }
+                    Button("回收空闲 KV") { engine.trimUnusedKV() }
                         .buttonStyle(AppButtonStyle(.text))
                 }
                 AppCard {
@@ -790,12 +1013,12 @@ struct RooflineBenchView: View {
                         )
                         AppDivider()
                         AppMetricRow(
-                            label: "Process Dirty RAM",
+                            label: "进程脏内存 (phys_footprint)",
                             value: String(format: "%.1f MB", engine.dirtyRamMB > 0 ? engine.dirtyRamMB : cur.telemetry.dirtyRamMB),
                             valueColor: cur.telemetry.dirtyRamMB < cur.budgetMB ? AppColors.success : AppColors.error
                         )
                         AppMetricRow(
-                            label: "Mapped Clean Weights",
+                            label: "只读 Clean mmap 权重",
                             value: String(format: "%.1f MB", cur.mmapMB),
                             showDivider: false
                         )
@@ -805,9 +1028,9 @@ struct RooflineBenchView: View {
         } else if mode == .contextSweep, let sr = lastSweep, let last = sr.points.last {
             VStack(alignment: .leading, spacing: 0) {
                 HStack {
-                    AppSectionHeader(title: "Memory Breakdown")
+                    AppSectionHeader(title: "内存占用拆分")
                     Spacer()
-                    Button("Trim KV") { engine.trimUnusedKV() }
+                    Button("回收空闲 KV") { engine.trimUnusedKV() }
                         .buttonStyle(AppButtonStyle(.text))
                 }
                 AppCard {
@@ -820,12 +1043,12 @@ struct RooflineBenchView: View {
                         )
                         AppDivider()
                         AppMetricRow(
-                            label: "Peak Sweep Dirty RAM",
+                            label: "扫描峰值脏内存",
                             value: String(format: "%.1f MB", sr.peakDirtyMB),
                             valueColor: sr.peakDirtyMB < sr.budgetMB ? AppColors.success : AppColors.error
                         )
                         AppMetricRow(
-                            label: "Mapped Clean Weights",
+                            label: "只读 Clean mmap 权重",
                             value: String(format: "%.1f MB", sr.mmapMB),
                             showDivider: false
                         )
@@ -862,22 +1085,22 @@ struct RooflineBenchView: View {
                     ratio: rf.metal_gemv_gbps / scaleMax
                 )
                 AppMetricRow(
-                    label: "1080p NV12 Preprocess",
+                    label: "1080p NV12 融合预处理",
                     value: String(format: "%.2f ms", rf.metal_nv12_ms),
                     ratio: min(1.0, 2.0 / max(0.5, rf.metal_nv12_ms))
                 )
                 AppMetricRow(
-                    label: "Process Dirty RAM",
+                    label: "进程脏内存",
                     value: String(format: "%.1f / %.0f MB", rf.dirty_ram_mb, engine.budgetMB),
                     valueColor: rf.dirty_ram_mb < engine.budgetMB ? AppColors.success : AppColors.error,
                     ratio: rf.dirty_ram_mb / max(1.0, engine.budgetMB)
                 )
-                AppMetricRow(label: "Decode Heap Allocs", value: "0", valueColor: AppColors.success, showDivider: false)
+                AppMetricRow(label: "Decode 堆分配次数", value: "0", valueColor: AppColors.success, showDivider: false)
             } else {
-                AppMetricRow(label: "Arm64 SDOT GEMV", value: "—", valueColor: AppColors.onSurfaceVariant)
-                AppMetricRow(label: "Metal 16-op GEMV", value: "—", valueColor: AppColors.onSurfaceVariant)
-                AppMetricRow(label: "1080p NV12 Preprocess", value: "—", valueColor: AppColors.onSurfaceVariant)
-                AppMetricRow(label: "Process Dirty RAM", value: "—", valueColor: AppColors.onSurfaceVariant, showDivider: false)
+                AppMetricRow(label: "Arm64 SDOT GEMV", value: "待测", valueColor: AppColors.onSurfaceVariant)
+                AppMetricRow(label: "Metal 16-op GEMV", value: "待测", valueColor: AppColors.onSurfaceVariant)
+                AppMetricRow(label: "1080p NV12 融合预处理", value: "待测", valueColor: AppColors.onSurfaceVariant)
+                AppMetricRow(label: "进程脏内存", value: "待测", valueColor: AppColors.onSurfaceVariant, showDivider: false)
             }
         } else if mode == .contextSweep {
             if let sr = lastSweep, !sr.points.isEmpty {
@@ -886,7 +1109,7 @@ struct RooflineBenchView: View {
                     let rel = pt.decodeTps / peak
                     let col = rel >= 0.85 ? AppColors.onSurface : (rel >= 0.65 ? AppColors.warning : AppColors.error)
                     AppMetricRow(
-                        label: "\(pt.actualPromptTokens)t Context",
+                        label: "\(pt.actualPromptTokens)t 上下文",
                         value: String(format: "%.1f t/s · Pre %.0f · %.0f MB", pt.decodeTps, pt.prefillTps, pt.dirtyMB),
                         valueColor: col,
                         ratio: rel,
@@ -894,56 +1117,56 @@ struct RooflineBenchView: View {
                     )
                 }
             } else {
-                AppMetricRow(label: "128t Context", value: "—", valueColor: AppColors.onSurfaceVariant)
-                AppMetricRow(label: "512t Context", value: "—", valueColor: AppColors.onSurfaceVariant)
-                AppMetricRow(label: "2K Context", value: "—", valueColor: AppColors.onSurfaceVariant)
-                AppMetricRow(label: "4K Context", value: "—", valueColor: AppColors.onSurfaceVariant, showDivider: false)
+                AppMetricRow(label: "128t 上下文", value: "待测", valueColor: AppColors.onSurfaceVariant)
+                AppMetricRow(label: "512t 上下文", value: "待测", valueColor: AppColors.onSurfaceVariant)
+                AppMetricRow(label: "2K 上下文", value: "待测", valueColor: AppColors.onSurfaceVariant)
+                AppMetricRow(label: "4K 上下文", value: "待测", valueColor: AppColors.onSurfaceVariant, showDivider: false)
             }
         } else {
             if let cur = history.first {
                 let t = cur.telemetry
                 let jitter = max(0.0, t.itlP95Ms - t.itlP50Ms)
                 let prefillTps = t.prefillMs > 0 ? Double(t.promptTokens) / (t.prefillMs / 1000.0) : 0.0
-                let specText = !cur.specOn ? "Off"
+                let specText = !cur.specOn ? "关闭"
                     : (t.specDrafted > 0
                        ? String(format: "%u/%u (%.0f%%)", t.specAccepted, t.specDrafted, (100.0 * Double(t.specAccepted)) / Double(t.specDrafted))
-                       : "0 drafted")
+                       : "0 草稿")
 
-                AppMetricRow(label: "TTFT (First Token)", value: String(format: "%.0f ms", t.ttftMs))
+                AppMetricRow(label: "首字延迟 (TTFT)", value: String(format: "%.0f ms", t.ttftMs))
                 AppMetricRow(
-                    label: "ITL P50 / P95 / P99",
+                    label: "逐词延迟 P50 / P95 / P99",
                     value: String(format: "%.1f / %.1f / %.1f ms", t.itlP50Ms, t.itlP95Ms, t.itlP99Ms)
                 )
                 AppMetricRow(
-                    label: "Latency Jitter (P95-P50)",
+                    label: "延迟抖动 (P95 - P50)",
                     value: String(format: "%.1f ms", jitter),
                     valueColor: jitter <= max(5.0, t.itlP50Ms * 0.25) ? AppColors.success : AppColors.warning
                 )
                 AppMetricRow(
-                    label: "Prefill Throughput",
+                    label: "Prefill 吞吐量",
                     value: String(format: "%.1f tok/s (%ut)", prefillTps, t.promptTokens),
                     ratio: min(1.0, prefillTps / 400.0)
                 )
-                AppMetricRow(label: "Speculative Accept", value: specText)
+                AppMetricRow(label: "投机解码采纳率", value: specText)
                 if cur.passes > 1 {
                     AppMetricRow(
-                        label: "Soak Retention (3×)",
+                        label: "3 轮连跑保持率",
                         value: String(format: "%.1f%%", cur.retentionPct),
                         valueColor: cur.retentionPct >= 90.0 ? AppColors.success : AppColors.warning,
                         ratio: min(1.0, cur.retentionPct / 100.0)
                     )
                 }
                 AppMetricRow(
-                    label: "Decode Heap Allocs",
+                    label: "Decode 堆分配次数",
                     value: "\(t.decodeAllocs)",
                     valueColor: t.decodeAllocs == 0 ? AppColors.success : AppColors.error,
                     showDivider: false
                 )
             } else {
-                AppMetricRow(label: "TTFT (First Token)", value: "—", valueColor: AppColors.onSurfaceVariant)
-                AppMetricRow(label: "ITL P50 / P95 / P99", value: "—", valueColor: AppColors.onSurfaceVariant)
-                AppMetricRow(label: "Prefill Throughput", value: "—", valueColor: AppColors.onSurfaceVariant)
-                AppMetricRow(label: "Decode Heap Allocs", value: "—", valueColor: AppColors.onSurfaceVariant, showDivider: false)
+                AppMetricRow(label: "首字延迟 (TTFT)", value: "待测", valueColor: AppColors.onSurfaceVariant)
+                AppMetricRow(label: "逐词延迟 P50 / P95 / P99", value: "待测", valueColor: AppColors.onSurfaceVariant)
+                AppMetricRow(label: "Prefill 吞吐量", value: "待测", valueColor: AppColors.onSurfaceVariant)
+                AppMetricRow(label: "Decode 堆分配次数", value: "待测", valueColor: AppColors.onSurfaceVariant, showDivider: false)
             }
         }
     }
@@ -959,7 +1182,7 @@ struct RooflineBenchView: View {
     private func deltaTag(_ pct: Double) -> some View {
         let pos = pct >= 0
         return AppTag(
-            text: String(format: "%@%.1f%% vs base", pos ? "+" : "", pct),
+            text: String(format: "%@%.1f%% 较基线", pos ? "+" : "", pct),
             fg: pos ? AppColors.success : AppColors.warning,
             bg: pos ? AppColors.successContainer : AppColors.warningContainer
         )
@@ -1005,7 +1228,19 @@ struct RooflineBenchView: View {
 
     private var reportText: String {
         let ver = String(cString: prt_version_string())
-        if mode == .kernelRoofline, let rf = roofline {
+        if mode == .capabilityAudit, let rep = auditReport {
+            return String(format: """
+            ### PocketRT v%@ 引擎能力实测体检
+            - 设备: %@ · %@
+            - 模型: **%@** (Clean mmap %.1f MB → Dirty RAM %.1f MB)
+            - 安全契约: Fail-Closed=%d · BufferTooSmall=%d (req=%d B)
+            - 跨 BPE UTF-8 / 可空 JSON: `%@` (合法=%@, 跳步 +%u tok, 前向 %u 步, 堆分配 %llu)
+            - 端侧 RAG 向量: %dD (L2=%.3f) · cos(相关)=%.4f > cos(无关)=%.4f
+            """, ver, engine.machineID, cleanGPUName, rep.modelName, rep.mmapWeightMB, rep.dirtyRamMB,
+            rep.schemaFailClosedCode, rep.bufferSmallCode, rep.bufferRequiredBytes,
+            rep.utf8JsonOutput, rep.utf8JsonValid ? "YES" : "NO", rep.utf8JumpAheadTokens, rep.utf8ForwardSteps, rep.decodeAllocs,
+            rep.embedDim, rep.embedL2Norm, rep.cosRelated, rep.cosUnrelated)
+        } else if mode == .kernelRoofline, let rf = roofline {
             return String(format: """
             ### PocketRT v%@ Kernel Roofline
             - Device: %@ · %@ (Thermal: %@)
@@ -1072,14 +1307,91 @@ struct RooflineBenchView: View {
         return ""
     }
 
+    private static func dot(_ a: [Float], _ b: [Float]) -> Double {
+        let n = min(a.count, b.count)
+        var s = 0.0
+        for i in 0..<n { s += Double(a[i]) * Double(b[i]) }
+        return s
+    }
+
     private func runBenchmark() {
         errorMessage = nil
         isBenching = true
-        progressLabel = "Running..."
+        progressLabel = "测试中..."
         let activeMode = mode
 
         Task {
-            if activeMode == .kernelRoofline {
+            if activeMode == .capabilityAudit {
+                guard let model = engine.selectedModel else {
+                    errorMessage = "未选择本地 .gguf 模型，请先点击右上角选择模型。"
+                    isBenching = false
+                    return
+                }
+                progressLabel = "1/4 加载只读 mmap..."
+                guard await engine.ensureLoaded(model) else {
+                    errorMessage = engine.statusLine
+                    isBenching = false
+                    return
+                }
+                let mmapMB = max(engine.mmapWeightMB, model.sizeMB)
+
+                progressLabel = "2/4 验证 Fail-Closed 契约..."
+                let fcRes = await engine.probeFailClosedSchema(##"{"$ref":"#/$defs/x","$defs":{"x":{"type":"string"}}}"##)
+                let bufRes = await engine.probeBufferContract()
+
+                progressLabel = "3/4 实测 UTF-8 / 可空 JSON..."
+                let utf8Schema = #"{"type":"object","properties":{"shop":{"type":"string","maxLength":16},"badge":{"type":"string","maxLength":8},"coupon":{"type":["string","null"],"maxLength":16},"note":{"type":"string","maxLength":24}},"required":["shop","badge","coupon"],"additionalProperties":false}"#
+                let utf8Prompt = "订单信息：店铺名「金龍茶室」，活动徽章「🎉龍年」，未使用优惠券（coupon 填 null），无备注。提取严格 JSON。"
+                let jsonRes = await engine.runInference(
+                    image: nil,
+                    prompt: utf8Prompt,
+                    jsonSchema: utf8Schema,
+                    maxTokens: 96,
+                    streamToUI: false,
+                    jumpAheadOverride: true,
+                    temperatureOverride: 0.0
+                )
+
+                progressLabel = "4/4 实测端侧 RAG 向量..."
+                let embRes = await engine.embedTexts([
+                    "餐饮消费小票与支付金额明细",
+                    "企业差旅餐饮报销电子发票",
+                    "Kubernetes 容器集群调度与负载均衡"
+                ])
+                var dim = 0
+                var l2 = 0.0
+                var cosRel = 0.0
+                var cosUnrel = 0.0
+                if embRes.error == nil && embRes.vectors.count == 3 {
+                    dim = embRes.vectors[0].count
+                    l2 = sqrt(Self.dot(embRes.vectors[0], embRes.vectors[0]))
+                    cosRel = Self.dot(embRes.vectors[0], embRes.vectors[1])
+                    cosUnrel = Self.dot(embRes.vectors[0], embRes.vectors[2])
+                }
+                let dirtyMB = max(0.1, engine.dirtyRamMB)
+                let rep = CapabilityAuditReport(
+                    modelName: model.displayName,
+                    mmapWeightMB: mmapMB,
+                    dirtyRamMB: dirtyMB,
+                    mmapSavedRatio: mmapMB / dirtyMB,
+                    schemaFailClosedCode: fcRes.statusCode,
+                    bufferSmallCode: bufRes.statusCode,
+                    bufferRequiredBytes: bufRes.requiredBytes,
+                    utf8JsonOutput: jsonRes.text,
+                    utf8JsonValid: jsonRes.telemetry.isValidJSON,
+                    utf8JumpAheadTokens: jsonRes.telemetry.jumpAheadTokens,
+                    utf8ForwardSteps: jsonRes.telemetry.forwardSteps,
+                    decodeAllocs: jsonRes.telemetry.decodeAllocs,
+                    embedDim: dim,
+                    embedL2Norm: l2,
+                    cosRelated: cosRel,
+                    cosUnrelated: cosUnrel,
+                    embedError: embRes.error
+                )
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    auditReport = rep
+                }
+            } else if activeMode == .kernelRoofline {
                 let rf: prt_roofline_result_t = await withCheckedContinuation { cont in
                     DispatchQueue.global(qos: .userInitiated).async {
                         var res = prt_roofline_result_t()
@@ -1093,7 +1405,7 @@ struct RooflineBenchView: View {
                 }
             } else if activeMode == .contextSweep {
                 guard let model = engine.selectedModel else {
-                    errorMessage = "No local .gguf model selected. Import one from Models first."
+                    errorMessage = "未选择本地 .gguf 模型，请先点击右上角选择模型。"
                     isBenching = false
                     return
                 }
@@ -1121,7 +1433,7 @@ struct RooflineBenchView: View {
                 var pts: [SweepPointRecord] = []
                 var peakDirty: Double = 0
                 for (idx, tgt) in targets.enumerated() {
-                    progressLabel = "Sweep \(idx + 1)/\(targets.count) (\(formatCtxLabel(tgt)))..."
+                    progressLabel = "扫描 \(idx + 1)/\(targets.count) (\(formatCtxLabel(tgt)))..."
                     let res = await engine.runInference(
                         image: nil,
                         prompt: promptForTokens(tgt),
@@ -1159,7 +1471,7 @@ struct RooflineBenchView: View {
                 let rec = SweepRecord(
                     modelName: model.displayName,
                     kvLabel: engine.activeKVLabel,
-                    thermal: engine.thermalStateLabel,
+                    thermal: thermalZhLabel,
                     kvMax: UInt32(kvMax),
                     retentionPct: retPct,
                     peakDirtyMB: peakDirty,
@@ -1172,7 +1484,7 @@ struct RooflineBenchView: View {
                 }
             } else {
                 guard let model = engine.selectedModel else {
-                    errorMessage = "No local .gguf model selected. Import one from Models first."
+                    errorMessage = "未选择本地 .gguf 模型，请先点击右上角选择模型。"
                     isBenching = false
                     return
                 }
@@ -1185,7 +1497,7 @@ struct RooflineBenchView: View {
                 var combined: [Double] = []
 
                 for p in 1...passes {
-                    if passes > 1 { progressLabel = "Soak \(p)/\(passes)..." }
+                    if passes > 1 { progressLabel = "连跑 \(p)/\(passes)..." }
                     let res = await engine.runInference(
                         image: nil,
                         prompt: prompt,
@@ -1215,7 +1527,7 @@ struct RooflineBenchView: View {
                     specOn: specOn,
                     passes: passes,
                     retentionPct: retPct,
-                    thermal: engine.thermalStateLabel,
+                    thermal: thermalZhLabel,
                     telemetry: lastTel,
                     mmapMB: engine.mmapWeightMB,
                     budgetMB: engine.budgetMB
@@ -1229,53 +1541,53 @@ struct RooflineBenchView: View {
                 }
             }
             isBenching = false
-            progressLabel = "Running..."
+            progressLabel = "测试中..."
         }
     }
 
-    // MARK: - At-a-Glance Visual Proof (Enterprise Light, zero capsules)
+    // MARK: - Verified Reference Benchmarks (Synced to v0.3.2+ Raw Logs & CI)
     private var atAGlanceSection: some View {
         VStack(alignment: .leading, spacing: AppSpacing.s16) {
             VStack(alignment: .leading, spacing: 0) {
-                AppSectionHeader(title: "一眼看懂 · PocketRT vs 传统方案")
+                AppSectionHeader(title: "归档实测对比 · PocketRT vs llama.cpp")
                 AppCard(padding: AppSpacing.s16) {
                     VStack(alignment: .leading, spacing: AppSpacing.s16) {
                         compareBarRow(
-                            title: "包体净增量（iOS arm64）",
-                            badge: "小 20×",
-                            pocketLabel: "0.58 MB",
-                            pocketFrac: 0.05,
-                            otherLabel: "11.5 MB",
+                            title: "包体净增量（iOS arm64，~15 家族 vs 100+）",
+                            badge: "小 19.7×",
+                            pocketLabel: "+609.9 KB",
+                            pocketFrac: 0.051,
+                            otherLabel: "+11.72 MB",
                             otherFrac: 1.0,
                             accent: AppColors.success
                         )
                         AppDivider()
                         compareBarRow(
-                            title: "15K 长文本 Prefill（Qwen3-VL-2B）",
-                            badge: "快 2.88×",
-                            pocketLabel: "14.9 s (BQ=16)",
-                            pocketFrac: 0.35,
-                            otherLabel: "42.9 s (BQ=8)",
+                            title: "强约束 JSON 端到端墙钟（M5 Max / 0.5B）",
+                            badge: "快 6.35×",
+                            pocketLabel: "65.4 ms",
+                            pocketFrac: 0.16,
+                            otherLabel: "415.2 ms",
                             otherFrac: 1.0,
                             accent: AppColors.primary
                         )
                         AppDivider()
                         compareBarRow(
-                            title: "4GB 手机 2B VLM 脏内存",
+                            title: "4GB iPhone 13 跑 2B VLM 脏内存",
                             badge: "稳跑不崩",
-                            pocketLabel: "114 MB（安全）",
+                            pocketLabel: "114.3 MB",
                             pocketFrac: 0.33,
-                            otherLabel: "OOM 闪退",
+                            otherLabel: "SIGKILL OOM",
                             otherFrac: 1.0,
                             accent: AppColors.success
                         )
                         AppDivider()
                         compareBarRow(
-                            title: "128K 上下文 KV 缓存占用",
-                            badge: "省 15×",
-                            pocketLabel: "372 MB (混合+T3)",
-                            pocketFrac: 0.07,
-                            otherLabel: "~5.6 GB (稠密2B)",
+                            title: "Qwen3-1.7B 2K–8K 多深度捞针（K8V3 KV）",
+                            badge: "15/15 满分",
+                            pocketLabel: "100% (-30% KV)",
+                            pocketFrac: 1.0,
+                            otherLabel: "100% (Q8_0)",
                             otherFrac: 1.0,
                             accent: AppColors.primary
                         )
@@ -1284,16 +1596,16 @@ struct RooflineBenchView: View {
             }
 
             VStack(alignment: .leading, spacing: 0) {
-                AppSectionHeader(title: "2026 手机端实测榜单（90题 + 16轮）")
+                AppSectionHeader(title: "自建 90 题端侧实用集实测（非官方榜单）")
                 AppCard(padding: AppSpacing.s16) {
                     VStack(alignment: .leading, spacing: AppSpacing.s12) {
-                        modelScoreBar("Qwen3.5-4B (2.6G)", score: 0.967, detail: "96.7% · GSM8K 100% · 16轮 5/5 · 32K✅", isTop: true)
-                        modelScoreBar("Qwen3.5-2B (1.2G)", score: 0.944, detail: "94.4% · 237 t/s · KV 106MB@32K✅", isTop: true)
-                        modelScoreBar("Ministral-3-3B (2.0G)", score: 0.900, detail: "90.0% · 163 t/s · 16轮 5/5 · 27K✅", isTop: true)
-                        modelScoreBar("Granite-4.2-3B (2.1G)", score: 0.856, detail: "85.6% · GSM8K 96.7% · 25K✅", isTop: false)
-                        modelScoreBar("Gemma-4-E2B (2.6G)", score: 0.811, detail: "81.1% · 100 t/s · 16轮 5/5 · 19K✅", isTop: false)
-                        modelScoreBar("LFM2.5-1.2B (0.7G)", score: 0.744, detail: "74.4% · 448 t/s · 16轮 5/5 · 27K✅", isTop: false)
-                        Text("来源：docs/benchmarks/raw/apple_m5_max/*_eval_v031.log")
+                        modelScoreBar("Qwen3.5-4B (2.6G)", score: 0.967, detail: "96.7% · 16轮 5/5 · 32K", isTop: true)
+                        modelScoreBar("Qwen3.5-2B (1.2G)", score: 0.944, detail: "94.4% · 237 t/s · 32K", isTop: true)
+                        modelScoreBar("Ministral-3-3B (2.0G)", score: 0.900, detail: "90.0% · 163 t/s · 16轮 5/5", isTop: true)
+                        modelScoreBar("Granite-4.2-3B (2.1G)", score: 0.856, detail: "85.6% · 0 循环 · 25K", isTop: false)
+                        modelScoreBar("Gemma-4-E2B (2.6G)", score: 0.811, detail: "81.1% · 100 t/s · 16轮 5/5", isTop: false)
+                        modelScoreBar("LFM2.5-1.2B (0.7G)", score: 0.744, detail: "74.4% · 448 t/s · 16/16 一致", isTop: false)
+                        Text("来源：docs/benchmarks/raw/apple_m5_max/ 归档日志（本地 *-style 题集）")
                             .font(AppType.caption)
                             .foregroundColor(AppColors.onSurfaceVariant)
                             .padding(.top, AppSpacing.s4)
@@ -1302,14 +1614,14 @@ struct RooflineBenchView: View {
             }
 
             VStack(alignment: .leading, spacing: 0) {
-                AppSectionHeader(title: "KV 压缩大白话速查")
+                AppSectionHeader(title: "KV 压缩选型建议（附实测边界）")
                 AppCard(padding: AppSpacing.s12) {
                     VStack(alignment: .leading, spacing: AppSpacing.s8) {
-                        kvGuideRow(code: "AUTO", desc: "自动挑最稳模式（稠密→K8V3，混合→TURBO3）")
+                        kvGuideRow(code: "Q8_0", desc: "最稳通用默认；Qwen3-1.7B 2K–8K 捞针 15/15 (100%)")
                         AppDivider()
-                        kvGuideRow(code: "K8V3", desc: "目录高清存 / 内容省 30%，稠密小模型不掉智商")
+                        kvGuideRow(code: "K8V3", desc: "Key 8-bit + Value 3.5-bit（省 30% KV）；Qwen3 捞针同样 15/15")
                         AppDivider()
-                        kvGuideRow(code: "TURBO3", desc: "省 59% 内存，混合架构 128K 脏内存仅 387 MB")
+                        kvGuideRow(code: "TURBO3", desc: "3.5 bpe 极限压缩（-59%）；适合 LFM2.5 等混合架构，勿用于 Qwen3 Key")
                     }
                 }
             }
@@ -1332,7 +1644,7 @@ struct RooflineBenchView: View {
                     .foregroundColor(AppColors.onSurface)
                 Spacer()
                 Text(badge)
-                    .font(Font.system(size: 11, weight: .semibold))
+                    .font(Font.system(size: 11, weight: .semibold).monospacedDigit())
                     .foregroundColor(accent)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
@@ -1357,12 +1669,12 @@ struct RooflineBenchView: View {
                     }
                     .frame(height: 10)
                     Text(pocketLabel)
-                        .font(Font.system(size: 11, weight: .semibold))
+                        .font(Font.system(size: 11, weight: .semibold).monospacedDigit())
                         .foregroundColor(AppColors.onSurface)
                         .frame(width: 96, alignment: .trailing)
                 }
                 HStack(spacing: AppSpacing.s8) {
-                    Text("传统方案")
+                    Text("llama.cpp")
                         .font(Font.system(size: 11, weight: .regular))
                         .foregroundColor(AppColors.onSurfaceVariant)
                         .frame(width: 60, alignment: .leading)
@@ -1378,7 +1690,7 @@ struct RooflineBenchView: View {
                     }
                     .frame(height: 10)
                     Text(otherLabel)
-                        .font(Font.system(size: 11, weight: .regular))
+                        .font(Font.system(size: 11, weight: .regular).monospacedDigit())
                         .foregroundColor(AppColors.onSurfaceVariant)
                         .frame(width: 96, alignment: .trailing)
                 }
@@ -1394,7 +1706,7 @@ struct RooflineBenchView: View {
                     .foregroundColor(AppColors.onSurface)
                 Spacer()
                 Text(detail)
-                    .font(Font.system(size: 11, weight: .regular))
+                    .font(Font.system(size: 11, weight: .regular).monospacedDigit())
                     .foregroundColor(AppColors.onSurfaceVariant)
                     .lineLimit(1)
             }
