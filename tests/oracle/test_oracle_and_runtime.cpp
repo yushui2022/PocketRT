@@ -1,6 +1,11 @@
 #include "../../core/shaders/vulkan/generated_spirv.hpp"
 #include <cstdlib>
 #include <new>
+#if defined(__linux__) && !defined(__ANDROID__)
+#  include <csignal>
+#  include <execinfo.h>
+#  include <unistd.h>
+#endif
 
 // Real C++ global operator new counter for Suite 38D (disabled under ASan, which interposes operator new itself).
 #if defined(__SANITIZE_ADDRESS__)
@@ -44,7 +49,24 @@ void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
 #include "suite_40_vulkan_quants_moe_qwen4.hpp"
 
 
+#if defined(__linux__) && !defined(__ANDROID__)
+static void prt_linux_crash_handler(int sig) {
+    const char msg[] = "\n=== PocketRT Linux Oracle Fatal Signal Backtrace ===\n";
+    (void)::write(STDERR_FILENO, msg, sizeof(msg) - 1);
+    void* frames[48];
+    const int n = ::backtrace(frames, 48);
+    ::backtrace_symbols_fd(frames, n, STDERR_FILENO);
+    std::_Exit(128 + sig);
+}
+#endif
+
 int main() {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+#if defined(__linux__) && !defined(__ANDROID__)
+    std::signal(SIGSEGV, prt_linux_crash_handler);
+    std::signal(SIGABRT, prt_linux_crash_handler);
+    std::signal(SIGBUS,  prt_linux_crash_handler);
+#endif
     std::printf("=== PocketRT v%s Verification & Numerical Oracle Suite ===\n", prt_version_string());
     test_kernel_differential_oracle();
     test_fused_image_preprocess_oracle();

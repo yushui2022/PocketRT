@@ -77,7 +77,40 @@ def main() -> int:
             if not resolved.exists():
                 fail(f"{rel} has broken relative link: {target}")
 
-    # 4. Check scripts/audit_binary_size.sh enforces < 800 KB (819200 B)
+    # 4. Check docs/ARCHITECTURE.md, llms.txt & skills/pocketrt/SKILL.md for stale counts/metrics/broken links
+    for rel in ("docs/ARCHITECTURE.md", "llms.txt", "skills/pocketrt/SKILL.md"):
+        fp = ROOT / rel
+        if not fp.exists():
+            fail(f"Missing required doc: {rel}")
+            continue
+        txt = fp.read_text(encoding="utf-8")
+        for forbidden, reason in [
+            ("593.6", "stale iOS arm64 delta (current is +609.6 KB)"),
+            ("20.2×", "stale ratio against 593.6 KB (current is 19.7×)"),
+            ("< 600 KB", "stale iOS gate ceiling (current CI gate is < 800 KB)"),
+            ("37/37", "stale suite count"),
+            ("38/38", "stale suite count"),
+            ("39/39", "stale suite count"),
+            ("52 spirv-val", "stale Vulkan shader count"),
+            ("52 GLSL", "stale Vulkan shader count"),
+        ]:
+            if forbidden in txt:
+                fail(f"{rel} contains '{forbidden}': {reason}")
+        for m in re.finditer(r"\]\(([^)#]+)\)", txt):
+            target = m.group(1)
+            if target.startswith(("http://", "https://", "mailto:", "file://")):
+                continue
+            resolved = (fp.parent / target).resolve()
+            if not resolved.exists():
+                fail(f"{rel} has broken relative link: {target}")
+
+    # 5. Check scripts/run_real_model_e2e_ci.py does not mix drifting [PASS N/M] denominators
+    e2e_py = (ROOT / "scripts/run_real_model_e2e_ci.py").read_text(encoding="utf-8")
+    bad_pass = re.findall(r"\[PASS \d+/\d+\]", e2e_py)
+    if bad_pass:
+        fail(f"scripts/run_real_model_e2e_ci.py has hardcoded /M denominators: {bad_pass[:3]} (use [PASS NN])")
+
+    # 6. Check scripts/audit_binary_size.sh enforces < 800 KB (819200 B)
     audit_sh = (ROOT / "scripts/audit_binary_size.sh").read_text(encoding="utf-8")
     if "assert ${DELTA_BYTES} < 819200" not in audit_sh:
         fail("scripts/audit_binary_size.sh is not enforcing the 800 KB (819200 B) hard ceiling")

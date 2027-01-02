@@ -272,6 +272,7 @@ std::shared_ptr<SchemaValueSpec> JumpAheadJsonDecoder::build_spec_from_node(cons
             for (const auto& kv : props->obj_fields) {
                 auto child = build_spec_from_node(kv.second);
                 if (!child) return nullptr;
+                spec->field_key_literals.push_back("\"" + escape_json_key(kv.first) + "\":");
                 spec->fields.emplace_back(kv.first, std::move(child));
             }
         }
@@ -360,6 +361,7 @@ bool JumpAheadJsonDecoder::compile_tool_catalog(const std::string& tools_json, c
         if (name.empty()) continue;
         ToolEntry te;
         te.name = name;
+        te.quoted_name = "\"" + escape_json_key(name) + "\"";
         if (const JsonNode* params = fn->find("parameters")) {
             auto pspec = build_spec_from_node(*params);
             if (!pspec) return false;
@@ -508,10 +510,15 @@ bool JumpAheadJsonDecoder::sparse_candidate_tokens(const uint32_t*& out_ids, uin
 
 void JumpAheadJsonDecoder::reset() {
     stack_.clear();
+    probe_stack_.clear();
+    probe_suffix_.clear();
     pending_literal_.clear();
+    pending_literal_.reserve(512);
     pending_literal_tokens_.clear();
+    pending_literal_tokens_.reserve(256);
     pending_tok_cursor_ = 0;
     emitted_json_.clear();
+    emitted_json_.reserve(4096);
     finished_ = false;
 
     if (is_tool_mode_) {
@@ -538,8 +545,8 @@ void JumpAheadJsonDecoder::reset() {
     advance_deterministic_transitions();
 }
 
-void JumpAheadJsonDecoder::enqueue_literal(const std::string& lit) {
-    pending_literal_ += lit;
+void JumpAheadJsonDecoder::enqueue_literal(std::string_view lit) {
+    pending_literal_.append(lit.data(), lit.size());
 }
 
 void JumpAheadJsonDecoder::advance_deterministic_transitions() {
@@ -606,7 +613,11 @@ void JumpAheadJsonDecoder::advance_deterministic_transitions() {
         }
         if (top.phase == Frame::Phase::OBJ_FIELD_PREFIX) {
             const auto& fld = sp.fields[top.field_idx];
-            enqueue_literal("\"" + escape_json_key(fld.first) + "\":");
+            if (top.field_idx < sp.field_key_literals.size()) {
+                enqueue_literal(sp.field_key_literals[top.field_idx]);
+            } else {
+                enqueue_literal("\"" + escape_json_key(fld.first) + "\":");
+            }
             top.phase = Frame::Phase::OBJ_AFTER_FIELD;
             Frame child;
             child.spec = fld.second.get();
@@ -676,29 +687,29 @@ std::vector<uint32_t> JumpAheadJsonDecoder::pop_jump_ahead_tokens(bool enable_ju
 }
 
 bool JumpAheadJsonDecoder::try_apply_char(
-    std::vector<Frame>& st,
-    std::string& out_auto_suffix,
+    FrameStack& st,
+    FixedStr<64>& out_auto_suffix,
     char c
-) const {
+) const noexcept {
     if (st.empty()) return false;
     Frame& top = st.back();
 
     // Multi-tool name selection: matches `"<tool_name>"`
     if (top.phase == Frame::Phase::TOOL_SELECT_NAME) {
-        top.prim_buf.push_back(c);
+        if (!top.prim_buf.push_back(c)) return false;
+        const std::string_view pv = top.prim_buf.view();
         bool any_prefix = false;
         for (const auto& te : tools_) {
-            const std::string quoted = "\"" + escape_json_key(te.name) + "\"";
-            if (quoted.rfind(top.prim_buf, 0) == 0) {
+            if (te.quoted_name.size() >= pv.size() &&
+                std::memcmp(te.quoted_name.data(), pv.data(), pv.size()) == 0) {
                 any_prefix = true;
-                if (top.prim_buf.size() == quoted.size()) {
+                if (pv.size() == te.quoted_name.size()) {
                     top.phase = Frame::Phase::TOOL_ARGS_VALUE;
-                    out_auto_suffix += ",\"arguments\":";
+                    out_auto_suffix.append(",\"arguments\":");
                     Frame arg_f;
                     arg_f.spec = te.params_spec.get();
                     arg_f.phase = Frame::Phase::ENTER;
-                    st.push_back(arg_f);
-                    return true;
+                    return st.push_back(arg_f);
                 }
             }
         }
@@ -716,8 +727,7 @@ bool JumpAheadJsonDecoder::try_apply_char(
             Frame child;
             child.spec = top.spec->array_item.get();
             child.phase = Frame::Phase::ENTER;
-            st.push_back(child);
-            return true;
+            return st.push_back(child);
         }
         return false;
     }
@@ -732,7 +742,7 @@ bool JumpAheadJsonDecoder::try_apply_char(
             if (top.str_escaped) {
                 if (c != '"' && c != '\\' && c != '/' && c != 'n' && c != 't' && c != 'r') return false;
                 top.str_escaped = false;
-                top.prim_buf.push_back(c);
+                if (!top.prim_buf.push_back(c)) return false;
                 return top.prim_buf.size() <= sp.max_length;
             }
             if (c == '\\') {
@@ -745,16 +755,16 @@ bool JumpAheadJsonDecoder::try_apply_char(
                 return true;
             }
             if (top.prim_buf.size() >= sp.max_length) return false;
-            top.prim_buf.push_back(c);
-            return true;
+            return top.prim_buf.push_back(c);
         }
         case SchemaValueSpec::Kind::ENUM_STRING: {
-            top.prim_buf.push_back(c);
+            if (!top.prim_buf.push_back(c)) return false;
+            const std::string_view pv = top.prim_buf.view();
             bool any_prefix = false;
             for (const auto& ev : sp.enum_values) {
-                if (ev.rfind(top.prim_buf, 0) == 0) {
+                if (ev.size() >= pv.size() && std::memcmp(ev.data(), pv.data(), pv.size()) == 0) {
                     any_prefix = true;
-                    if (top.prim_buf.size() == ev.size()) {
+                    if (pv.size() == ev.size()) {
                         st.pop_back();
                         return true;
                     }
@@ -763,14 +773,15 @@ bool JumpAheadJsonDecoder::try_apply_char(
             return any_prefix;
         }
         case SchemaValueSpec::Kind::BOOLEAN: {
-            top.prim_buf.push_back(c);
-            const std::string kTrue = "true", kFalse = "false";
-            if (kTrue.rfind(top.prim_buf, 0) == 0) {
-                if (top.prim_buf.size() == kTrue.size()) st.pop_back();
+            if (!top.prim_buf.push_back(c)) return false;
+            const std::string_view pv = top.prim_buf.view();
+            constexpr std::string_view kTrue = "true", kFalse = "false";
+            if (kTrue.size() >= pv.size() && kTrue.substr(0, pv.size()) == pv) {
+                if (pv.size() == kTrue.size()) st.pop_back();
                 return true;
             }
-            if (kFalse.rfind(top.prim_buf, 0) == 0) {
-                if (top.prim_buf.size() == kFalse.size()) st.pop_back();
+            if (kFalse.size() >= pv.size() && kFalse.substr(0, pv.size()) == pv) {
+                if (pv.size() == kFalse.size()) st.pop_back();
                 return true;
             }
             return false;
@@ -818,8 +829,7 @@ bool JumpAheadJsonDecoder::try_apply_char(
                         Frame child;
                         child.spec = p_mut.spec->array_item.get();
                         child.phase = Frame::Phase::ENTER;
-                        st.push_back(child);
-                        return true;
+                        return st.push_back(child);
                     }
                     return false;
                 }
@@ -831,36 +841,35 @@ bool JumpAheadJsonDecoder::try_apply_char(
             if (c == '-') {
                 if (!top.prim_buf.empty()) return false;
                 if (sp.has_min && sp.min_val >= 0.0) return false;
-                top.prim_buf.push_back(c);
-                return true;
+                return top.prim_buf.push_back(c);
             }
             if (c == '.') {
                 if (sp.kind == SchemaValueSpec::Kind::INTEGER || top.num_has_dot || !top.num_has_digit) return false;
                 top.num_has_dot = true;
-                top.prim_buf.push_back(c);
-                return true;
+                return top.prim_buf.push_back(c);
             }
             if (c >= '0' && c <= '9') {
                 // Disallow leading zeros like `01`
-                if (top.prim_buf == "0" || top.prim_buf == "-0") return false;
+                const std::string_view pv = top.prim_buf.view();
+                if (pv == "0" || pv == "-0") return false;
                 // Cap fractional precision at 6 digits & prevent runaway trailing zeros like `42.500000`
                 // (still permits `.05`, `.005`, `.50` currency decimals while forbidding `.500+`).
                 if (top.num_has_dot) {
-                    const size_t dot = top.prim_buf.find('.');
-                    if (dot != std::string::npos) {
-                        const size_t frac_len = top.prim_buf.size() - dot - 1;
+                    const size_t dot = pv.find('.');
+                    if (dot != std::string_view::npos) {
+                        const size_t frac_len = pv.size() - dot - 1;
                         if (frac_len >= 6) return false;
                         if (c == '0' && frac_len >= 2 && top.prim_buf.back() == '0') {
                             bool has_nz = false;
-                            for (size_t k = dot + 1; k < top.prim_buf.size(); ++k) {
-                                if (top.prim_buf[k] != '0') { has_nz = true; break; }
+                            for (size_t k = dot + 1; k < pv.size(); ++k) {
+                                if (pv[k] != '0') { has_nz = true; break; }
                             }
                             if (has_nz) return false;
                         }
                     }
                 }
                 top.num_has_digit = true;
-                top.prim_buf.push_back(c);
+                if (!top.prim_buf.push_back(c)) return false;
                 // Prune non-negative prefixes that already exceed schema maximum immediately!
                 if (sp.has_max && !top.prim_buf.empty() && top.prim_buf[0] != '-' && !top.num_has_dot) {
                     const double cur = std::strtod(top.prim_buf.c_str(), nullptr);
@@ -876,10 +885,10 @@ bool JumpAheadJsonDecoder::try_apply_char(
 }
 
 bool JumpAheadJsonDecoder::try_apply_piece(
-    std::vector<Frame>& st,
-    std::string& out_auto_suffix,
+    FrameStack& st,
+    FixedStr<64>& out_auto_suffix,
     const std::string& piece
-) const {
+) const noexcept {
     if (piece.empty()) return false;
     // Reject malformed/partial raw UTF-8 byte tokens inside JSON strings so output is 100% valid UTF-8
     for (size_t u = 0; u < piece.size();) {
@@ -1027,37 +1036,44 @@ bool JumpAheadJsonDecoder::select_next_value_token(
 ) {
     if (finished_ || !tokenizer_ || vocab_size == 0) return false;
 
-    struct ValidCandidate {
+    struct CandScore {
         uint32_t id;
         float logit;
-        std::vector<Frame> next_stack;
-        std::string auto_suffix;
     };
-    const size_t need_k = (temperature <= 1e-5f) ? 1 : 16;
-    std::vector<ValidCandidate> valid;
-    valid.reserve(need_k);
+    constexpr size_t kMaxCands = 16;
+    const size_t need_k = (temperature <= 1e-5f) ? 1 : kMaxCands;
+    CandScore valid[kMaxCands + 1];
+    size_t valid_n = 0;
+
+    auto insert_valid = [&](uint32_t id, float lv) noexcept {
+        size_t pos = valid_n;
+        while (pos > 0 && valid[pos - 1].logit < lv) {
+            if (pos < kMaxCands + 1) valid[pos] = valid[pos - 1];
+            --pos;
+        }
+        if (pos < need_k) {
+            valid[pos] = CandScore{id, lv};
+            if (valid_n < need_k) ++valid_n;
+        }
+    };
 
     // Fast Sparse Candidate Path: when the current FSM state has a precomputed vocab subset
     // (enum, boolean, integer, number, tool name, array delimiter), ONLY inspect those K IDs!
-    // Matches the Sparse LM Head (`matvec_rows`) bit-for-bit and avoids scanning 152k-248k floats.
+    // Matches the Sparse LM Head (`matvec_rows`) bit-for-bit with 0 heap allocations.
     const uint32_t* sparse_ids = nullptr;
     uint32_t sparse_cnt = 0;
     if (sparse_candidate_tokens(sparse_ids, sparse_cnt)) {
-        float worst_valid = -1e38f;
         for (uint32_t k = 0; k < sparse_cnt; ++k) {
             const uint32_t id = sparse_ids[k];
             if (id >= vocab_size) continue;
             const float lv = logits[id];
-            if (valid.size() >= need_k && lv <= worst_valid) continue;
+            if (valid_n >= need_k && lv <= valid[valid_n - 1].logit) continue;
             const std::string& piece = tokenizer_->decode_token(id);
             if (piece.empty()) continue;
-            std::vector<Frame> st_copy = stack_;
-            std::string auto_suffix;
-            if (try_apply_piece(st_copy, auto_suffix, piece)) {
-                valid.push_back(ValidCandidate{id, lv, std::move(st_copy), std::move(auto_suffix)});
-                std::sort(valid.begin(), valid.end(), [](const auto& a, const auto& b) { return a.logit > b.logit; });
-                if (valid.size() > need_k) valid.pop_back();
-                worst_valid = valid.back().logit;
+            probe_stack_.copy_from(stack_);
+            probe_suffix_.clear();
+            if (try_apply_piece(probe_stack_, probe_suffix_, piece)) {
+                insert_valid(id, lv);
             }
         }
     } else {
@@ -1088,43 +1104,39 @@ bool JumpAheadJsonDecoder::select_next_value_token(
             const uint32_t id = top_buf[i].second;
             const std::string& piece = tokenizer_->decode_token(id);
             if (piece.empty()) continue;
-            std::vector<Frame> st_copy = stack_;
-            std::string auto_suffix;
-            if (try_apply_piece(st_copy, auto_suffix, piece)) {
-                valid.push_back(ValidCandidate{id, top_buf[i].first, std::move(st_copy), std::move(auto_suffix)});
-                if (valid.size() >= need_k) break;
+            probe_stack_.copy_from(stack_);
+            probe_suffix_.clear();
+            if (try_apply_piece(probe_stack_, probe_suffix_, piece)) {
+                valid[valid_n++] = CandScore{id, top_buf[i].first};
+                if (valid_n >= need_k) break;
             }
         }
 
         // Fallback linear O(V) scan only if top-64 didn't satisfy need_k (no full vocab sort!)
-        if (valid.size() < need_k) {
-            valid.clear();
-            float worst_valid = -1e38f;
+        if (valid_n < need_k) {
+            valid_n = 0;
             for (uint32_t id = 0; id < vocab_size; ++id) {
                 const float lv = logits[id];
-                if (valid.size() >= need_k && lv <= worst_valid) continue;
+                if (valid_n >= need_k && lv <= valid[valid_n - 1].logit) continue;
                 const std::string& piece = tokenizer_->decode_token(id);
                 if (piece.empty()) continue;
-                std::vector<Frame> st_copy = stack_;
-                std::string auto_suffix;
-                if (try_apply_piece(st_copy, auto_suffix, piece)) {
-                    valid.push_back(ValidCandidate{id, lv, std::move(st_copy), std::move(auto_suffix)});
-                    std::sort(valid.begin(), valid.end(), [](const auto& a, const auto& b) { return a.logit > b.logit; });
-                    if (valid.size() > need_k) valid.pop_back();
-                    worst_valid = valid.back().logit;
+                probe_stack_.copy_from(stack_);
+                probe_suffix_.clear();
+                if (try_apply_piece(probe_stack_, probe_suffix_, piece)) {
+                    insert_valid(id, lv);
                 }
             }
         }
     }
 
-    if (valid.empty()) return false;
+    if (valid_n == 0) return false;
 
     size_t chosen = 0;
-    if (temperature > 1e-5f && valid.size() > 1) {
+    if (temperature > 1e-5f && valid_n > 1) {
         float max_l = valid[0].logit;
         float sum = 0.0f;
-        std::vector<float> probs(valid.size());
-        for (size_t i = 0; i < valid.size(); ++i) {
+        float probs[kMaxCands];
+        for (size_t i = 0; i < valid_n; ++i) {
             probs[i] = std::exp((valid[i].logit - max_l) / temperature);
             sum += probs[i];
         }
@@ -1133,17 +1145,19 @@ bool JumpAheadJsonDecoder::select_next_value_token(
         x ^= x << 13; x ^= x >> 17; x ^= x << 5;
         const float r = (static_cast<float>(x & 0xFFFFFFu) / static_cast<float>(0x1000000u)) * sum;
         float acc = 0.0f;
-        for (size_t i = 0; i < valid.size(); ++i) {
+        for (size_t i = 0; i < valid_n; ++i) {
             acc += probs[i];
             if (r <= acc) { chosen = i; break; }
         }
     }
 
     out_token_id = valid[chosen].id;
-    emitted_json_ += tokenizer_->decode_token(out_token_id);
-    stack_ = std::move(valid[chosen].next_stack);
-    if (!valid[chosen].auto_suffix.empty()) {
-        enqueue_literal(valid[chosen].auto_suffix);
+    const std::string& chosen_piece = tokenizer_->decode_token(out_token_id);
+    probe_suffix_.clear();
+    if (!try_apply_piece(stack_, probe_suffix_, chosen_piece)) return false;
+    emitted_json_ += chosen_piece;
+    if (!probe_suffix_.empty()) {
+        enqueue_literal(probe_suffix_.view());
     }
     advance_deterministic_transitions();
     return true;

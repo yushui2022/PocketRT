@@ -37,11 +37,16 @@ raw log that proved (or disproved) the claim.
 - **Archive**: `docs/benchmarks/raw/apple_m5_max/ministral3_3b_mincore_recheck.log`.
 - **Follow-up**: Chunked/growing Metal KV `MTLBuffer` binding (deferred until after CI stabilizes).
 
-### Bug Escape #7: Intermittent Linux Lavapipe `exit 139` (`SIGSEGV`) on `SmolLM2` Vulkan E2E (`5881eb3`)
-- **Caught by**: Linux `ubuntu-24.04` CI (`run 53279957854`) on docs-only commit `5881eb3` (exact same C++/Python/shader code passed `run 53278583517` 4/4 green in 22.4s; `53279957854` crashed at 23.2s with buffered stdout).
-- **Investigation**: Audited `TURBO3_2ZONE` / `Quest` / `kv_write_turbo3` / `gqa_2zone_quest` / `argmax_f32` / `session_kvsnap` bounds and ran the exact `SmolLM2-135M` 7/9–9/9 sequence under macOS ASan+UBSan (`0` errors). Identified a real teardown hazard: `run_real_model_e2e_ci.py --secondary-only` performed 3 `dlopen("libvulkan.so.1")` / `dlclose()` cycles (`probe_capabilities()`, Engine 1, Engine 2) against Mesa Lavapipe (`libvulkan_lvp` + LLVM) inside one process.
-- **Fix**: Pin `libvulkan.so` with `RTLD_NODELETE` (skipping `::dlclose` while still destroying every `VkDevice`/`VkInstance` and GPU buffer cleanly) and enable `PYTHONFAULTHANDLER=1 python3 -u` in the CI step so any future signal prints the exact step and stack trace.
-- **Honest caveat**: Because the original failure was intermittent and lacked a core dump, treat `dlclose`/Lavapipe teardown as the primary mitigated cause rather than a proven sole cause until confirmed across multiple Linux CI runs.
+### Bug Escape #7: Intermittent Linux Lavapipe `SIGSEGV` on `TURBO3_2ZONE` (`SmolLM2` Gate 9 & `Suite 31`)
+- **Caught by**: Linux `ubuntu-24.04` CI (`run 53279957854`, `run 53281851152`, `run 53283640892`) — identical C++/shader binaries passed `run 53278583517` 4/4 green, then hit intermittent `SIGSEGV` on Mesa Lavapipe (`LLVM 20.1.2`, 4 worker threads) during `TURBO3_2ZONE` (`eg2.chat` at `run_real_model_e2e_ci.py:292` and `Suite 31`), while Linux ASan+UBSan (non-Vulkan) and macOS ASan+UBSan (`SmolLM2` 7–9 probe + 40/40 Oracle) stayed 0-error.
+- **Diagnostics & Mitigation**:
+  1. Pinned `libvulkan.so` with `RTLD_NODELETE` (`88f83b8`) to avoid Lavapipe `dlclose` teardown hazards (strictly safer, but `run 53281851152` proved the crash occurs inside `eg2.chat()`, not `dlclose`).
+  2. Enabled `PYTHONFAULTHANDLER=1 python3 -u`, unbuffered `stdout` + Linux `SIGSEGV` `backtrace_symbols_fd` (`-rdynamic`) in `test_oracle_and_runtime.cpp`, and zero-apt ASan `handle_segv=1` fallback on `SmolLM2` failure to capture the exact native frame (PocketRT vs. `libvulkan_lvp.so` / `libLLVM-20`).
+
+### Structural Debt Reduction (Post-Audit Convergence)
+- **Zero-Alloc Constrained JSON FSM**: Replaced heap-allocated `std::vector<Frame>` / `std::string` candidate copies inside `JumpAheadJsonDecoder::select_next_value_token` with inline trivially-copyable `FixedStr<264>` + `FrameStack` + single-winner re-apply. `Suite 38D` global `operator new` interposition now asserts **`fwd=0, fsm_select=0 (verified)`** (down from `10`).
+- **Modularized 4 Backend/Plugin Monoliths (`+0.0 KB` binary delta)**: Split `arm_neon_cpu_backend.cpp` (`4,194 → 1,057 / 1,462 / 1,681`), `metal_backend.mm` (`4,118 → 1,659 / 1,427 / 1,037`), `vulkan_llm_graph.hpp` (`3,321 → 1,470 / 1,161 / 693`), and `pocketrt_qnn_htp_wrapper.cpp` (`2,993 → 1,572 / 548 / 879`).
+- **Expanded Safety, Fuzzing & Global Consistency**: Added `PRT_CAPI_TRY` to `prt_probe_capabilities`/`prt_session_reset`/`destroy` entrypoints, expanded standalone ASan+UBSan fuzzing to `2,008` inputs across 4 targets (JSON/FSM stepping, magic-seeded GGUF, Tokenizer, `ImagePipeline`), normalized `run_real_model_e2e_ci.py` labels (`[PASS 01]..[PASS 10]`), reconciled `docs/ARCHITECTURE.md` + GitHub Repo About (`+609.6 KB`, `<800 KB` gate), and extended `scripts/check_docs_consistency.py` across `ARCHITECTURE.md`, `llms.txt`, `SKILL.md`, and `run_real_model_e2e_ci.py`.
 
 ### Scope & Governance Decisions
 - **Froze new model families**; created tiered [`docs/SUPPORT_MATRIX.md`](SUPPORT_MATRIX.md).

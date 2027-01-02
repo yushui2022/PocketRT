@@ -57,10 +57,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Vulkan Headers, Mesa Lavapipe Software Vulkan 1.3 ICD, ccache & gdb
+      - name: Install Vulkan Headers, Mesa Lavapipe Software Vulkan 1.3 ICD & ccache
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libvulkan-dev mesa-vulkan-drivers ccache gdb
+          sudo apt-get install -y --no-install-recommends libvulkan-dev mesa-vulkan-drivers ccache
 
       - name: Restore Linux Build ccache
         uses: actions/cache@v4
@@ -71,8 +71,9 @@ jobs:
 
       - name: Configure & Build via CMake (POCKETRT_SLIM=ON + QNN Plugin + Fake HTP Provider)
         run: |
-          cmake -B build -DCMAKE_BUILD_TYPE=Release -DPOCKETRT_SLIM=ON -DPOCKETRT_BUILD_TESTS=ON -DPOCKETRT_BUILD_QNN_PLUGIN=ON \
-            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DPOCKETRT_SLIM=ON -DPOCKETRT_BUILD_TESTS=ON -DPOCKETRT_BUILD_QNN_PLUGIN=ON \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_EXE_LINKER_FLAGS="-rdynamic"
           cmake --build build -j$(nproc)
           mkdir -p build-host
           cp build/libpocketrt_qnn.so build-host/libpocketrt_qnn.so
@@ -106,9 +107,15 @@ jobs:
           PYTHONFAULTHANDLER: "1"
         run: |
           if ! python3 -u ./scripts/run_real_model_e2e_ci.py --auto-download --secondary-only --require-vulkan --lib build-shared/libpocketrt.so; then
-            echo "=== Capturing native backtrace via gdb ==="
-            gdb -batch -ex "set pagination off" -ex "run" -ex "bt" -ex "thread apply all bt 6" \
-              --args python3 -u ./scripts/run_real_model_e2e_ci.py --auto-download --secondary-only --require-vulkan --lib build-shared/libpocketrt.so || true
+            echo "=== Re-running under ASan+UBSan (zero extra apt pkgs) for exact native backtrace ==="
+            cmake -B build-shared-asan -DCMAKE_BUILD_TYPE=RelWithDebInfo -DPOCKETRT_SLIM=ON -DPOCKETRT_BUILD_SHARED=ON -DPOCKETRT_BUILD_TESTS=OFF \
+              -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+              -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+              -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=address,undefined"
+            cmake --build build-shared-asan -j$(nproc)
+            ASAN_SO=$(c++ -print-file-name=libasan.so)
+            LD_PRELOAD="$ASAN_SO" ASAN_OPTIONS=detect_leaks=0:handle_segv=1:print_stacktrace=1 UBSAN_OPTIONS=print_stacktrace=1 \
+              python3 -u ./scripts/run_real_model_e2e_ci.py --auto-download --secondary-only --require-vulkan --lib build-shared-asan/libpocketrt.so || true
             exit 1
           fi
 
@@ -145,11 +152,12 @@ jobs:
           UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
           ./build-asan/test_oracle_and_runtime
 
-      - name: Run ASan + UBSan Hostile Parser Fuzz Smoke (GGUF / JSON Schema / Tokenizer)
+      - name: Run ASan + UBSan Hostile Parser Fuzz Smoke (GGUF / JSON Schema / Tokenizer / Image)
         run: |
           c++ -std=c++20 -O1 -g -DPRT_FUZZ_STANDALONE=1 -fsanitize=address,undefined -fno-sanitize-recover=undefined \
             -I. -Icore/include -Icore/internal tests/fuzz/fuzz_pocketrt_parsers.cpp \
-            core/runtime/gguf_loader.cpp core/runtime/tokenizer.cpp core/structured/json_schema_fsm.cpp \
+            core/runtime/gguf_loader.cpp core/runtime/tokenizer.cpp \
+            core/structured/json_schema_fsm.cpp core/vision/image_pipeline.cpp \
             -o build-asan/fuzz_pocketrt_parsers
           ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
             ./build-asan/fuzz_pocketrt_parsers

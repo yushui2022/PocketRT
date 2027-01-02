@@ -2,7 +2,9 @@
 
 #include "../runtime/tokenizer.hpp"
 #include <cstdint>
+#include <cstring>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <memory>
 
@@ -38,6 +40,7 @@ struct SchemaValueSpec {
     std::vector<std::string> enum_values;
     std::vector<uint32_t> allowed_token_ids; // precomputed vocab subset for ENUM_STRING sparse LM head
     std::vector<std::pair<std::string, std::shared_ptr<SchemaValueSpec>>> fields;
+    std::vector<std::string> field_key_literals; // precomputed `"key":` literals (0 allocs during decode)
     std::shared_ptr<SchemaValueSpec> array_item;
 };
 
@@ -78,6 +81,34 @@ public:
     );
 
 private:
+    template <size_t Cap>
+    struct FixedStr {
+        char buf[Cap + 1] {};
+        uint16_t len = 0;
+
+        void clear() noexcept { len = 0; buf[0] = '\0'; }
+        bool empty() const noexcept { return len == 0; }
+        size_t size() const noexcept { return len; }
+        char back() const noexcept { return len > 0 ? buf[len - 1] : '\0'; }
+        char operator[](size_t i) const noexcept { return buf[i]; }
+        const char* c_str() const noexcept { return buf; }
+        std::string_view view() const noexcept { return std::string_view(buf, len); }
+        bool push_back(char c) noexcept {
+            if (len >= Cap) return false;
+            buf[len++] = c;
+            buf[len] = '\0';
+            return true;
+        }
+        void append(std::string_view sv) noexcept {
+            const size_t n = (sv.size() < Cap - len) ? sv.size() : (Cap - len);
+            if (n > 0) {
+                std::memcpy(buf + len, sv.data(), n);
+                len = static_cast<uint16_t>(len + n);
+                buf[len] = '\0';
+            }
+        }
+    };
+
     struct Frame {
         const SchemaValueSpec* spec = nullptr;
         enum class Phase {
@@ -96,15 +127,44 @@ private:
         size_t field_idx = 0;
         size_t elem_count = 0;
 
-        // Incremental character state for PRIMITIVE_ACTIVE
-        std::string prim_buf;
+        // Inline trivially-copyable character buffer (max_length <= 256 -> 0 heap allocs)
+        FixedStr<264> prim_buf {};
         bool str_escaped = false;
         bool num_has_dot = false;
         bool num_has_digit = false;
     };
 
+    struct FrameStack {
+        static constexpr size_t kMaxDepth = 64;
+        Frame items[kMaxDepth] {};
+        uint8_t count = 0;
+
+        void clear() noexcept { count = 0; }
+        bool empty() const noexcept { return count == 0; }
+        size_t size() const noexcept { return count; }
+        Frame& back() noexcept { return items[count - 1]; }
+        const Frame& back() const noexcept { return items[count - 1]; }
+        Frame& operator[](size_t i) noexcept { return items[i]; }
+        const Frame& operator[](size_t i) const noexcept { return items[i]; }
+        bool push_back(const Frame& f) noexcept {
+            if (count >= kMaxDepth) return false;
+            items[count++] = f;
+            return true;
+        }
+        void pop_back() noexcept {
+            if (count > 0) --count;
+        }
+        void copy_from(const FrameStack& other) noexcept {
+            count = other.count;
+            if (count > 0) {
+                std::memcpy(items, other.items, static_cast<size_t>(count) * sizeof(Frame));
+            }
+        }
+    };
+
     struct ToolEntry {
         std::string name;
+        std::string quoted_name; // precomputed `"name"` for zero-alloc prefix checks
         std::shared_ptr<SchemaValueSpec> params_spec;
     };
 
@@ -113,7 +173,9 @@ private:
     std::vector<ToolEntry> tools_;
     bool is_tool_mode_ = false;
 
-    std::vector<Frame> stack_;
+    FrameStack stack_;
+    FrameStack probe_stack_;
+    FixedStr<64> probe_suffix_;
     std::string pending_literal_;
     std::vector<uint32_t> pending_literal_tokens_;
     size_t pending_tok_cursor_ = 0;
@@ -131,11 +193,11 @@ private:
     void build_sparse_token_subsets();
     void collect_enum_subsets(SchemaValueSpec& spec);
     void advance_deterministic_transitions();
-    void enqueue_literal(const std::string& lit);
+    void enqueue_literal(std::string_view lit);
 
-    // Pure dry-run validator: checks whether appending `piece` to a copy of `stack_` is legal
-    bool try_apply_piece(std::vector<Frame>& st, std::string& out_auto_suffix, const std::string& piece) const;
-    bool try_apply_char(std::vector<Frame>& st, std::string& out_auto_suffix, char c) const;
+    // Pure zero-alloc dry-run validator: checks whether appending `piece` to `st` is legal
+    bool try_apply_piece(FrameStack& st, FixedStr<64>& out_auto_suffix, const std::string& piece) const noexcept;
+    bool try_apply_char(FrameStack& st, FixedStr<64>& out_auto_suffix, char c) const noexcept;
 };
 
 } // namespace pocketrt

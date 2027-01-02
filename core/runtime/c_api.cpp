@@ -345,7 +345,7 @@ const char* prt_status_message(prt_status_t status) {
 prt_status_t prt_probe_capabilities(prt_capabilities_t* out_caps) {
     if (!out_caps) return PRT_ERR_INVALID_ARGUMENT;
     std::memset(out_caps, 0, sizeof(*out_caps));
-
+    PRT_CAPI_TRY
     out_caps->total_physical_ram_bytes = pocketrt::query_total_physical_ram_bytes();
     out_caps->recommended_tier = pocketrt::recommend_memory_tier(out_caps->total_physical_ram_bytes);
     out_caps->cpu_logical_cores = pocketrt::query_logical_cpu_cores();
@@ -395,6 +395,7 @@ prt_status_t prt_probe_capabilities(prt_capabilities_t* out_caps) {
 #  endif
 #endif
     return PRT_OK;
+    PRT_CAPI_CATCH_STATUS
 }
 
 prt_engine_config_t prt_default_engine_config(void) {
@@ -496,7 +497,9 @@ prt_status_t prt_engine_create(
 }
 
 void prt_engine_destroy(prt_engine_t* engine) {
+    PRT_CAPI_TRY
     delete engine;
+    PRT_CAPI_CATCH_VOID
 }
 
 prt_model_family_t prt_engine_model_family(const prt_engine_t* engine) {
@@ -555,11 +558,15 @@ prt_status_t prt_session_create(prt_engine_t* engine, prt_session_t** out_sessio
 }
 
 void prt_session_reset(prt_session_t* session, bool keep_pinned_prefix) {
+    PRT_CAPI_TRY
     if (session && session->impl) session->impl->reset(keep_pinned_prefix);
+    PRT_CAPI_CATCH_VOID
 }
 
 void prt_session_destroy(prt_session_t* session) {
+    PRT_CAPI_TRY
     delete session;
+    PRT_CAPI_CATCH_VOID
 }
 
 void prt_session_cancel(prt_session_t* session) {

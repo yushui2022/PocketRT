@@ -7,7 +7,7 @@
 - Android standalone zero-dep Prefab-v2 AAR: `1.48 MB` (`PocketLiteEngine` + `PocketNative`, 16KB aligned). Full Kotlin `PocketEngine` lives in `sdk-android/` Gradle module.
 - Core libraries (`core/`, `backends/`) contain `0` network symbols; `libvulkan.so` and QNN plugins load via `dlopen`.
 - Read-only `MAP_SHARED` weights stay clean and outside iOS `phys_footprint` on Metal `newBufferWithBytesNoCopy`.
-- Allocation tracking: `prt_memory_stats_t.decode_heap_alloc_count` counts `StaticArena` overflows inside `DecodeNoMallocGuard`; Suite 38 interposes global `operator new` to verify `0` calls in forward decode steps (JSON FSM candidate selection still allocates small scratch vectors outside the guard).
+- Allocation tracking: `prt_memory_stats_t.decode_heap_alloc_count` counts `StaticArena` overflows inside `DecodeNoMallocGuard`; Suite 38D interposes global `operator new` to assert `fwd=0, fsm_select=0` across both forward decode steps and JSON FSM candidate selection.
 - Constrained JSON Schema subset (fail-closed): supports `type` (`object`/`array`/`string`/`integer`/`number`/`boolean`), `properties`, `items`, `maxItems` (`0..16`), `maxLength` (`1..256`), `minimum`, `maximum`, string `enum`, `required` (subset of `properties`), `additionalProperties: false`. Unsupported keywords (`$ref`, `anyOf`/`oneOf`/`allOf`, union `type`, `pattern`, `uniqueItems`, `minItems > 0`) return `PRT_ERR_SCHEMA_INVALID (-8)`.
 
 ## Where to Look

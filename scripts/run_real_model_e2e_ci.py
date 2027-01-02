@@ -122,7 +122,7 @@ def run_vlm_receipt_gate(
         assert eng.memory_stats().decode_heap_alloc_count == 0
         print(
             f"\nModel 3: {vlm_path.name} + {mmproj_path.name} ({bk_name})\n"
-            f"  [PASS 10/10] Real-Image VLM JSON | {w}x{h} -> {vm.visual_tokens} vis tok "
+            f"  [PASS 10] Real-Image VLM JSON | {w}x{h} -> {vm.visual_tokens} vis tok "
             f"(enc={vm.vision_encode_ms:.1f}ms) | {js} | Allocs=0"
         )
 
@@ -251,7 +251,7 @@ def run_secondary_llama_kquant_gates(
         )
         assert "paris" in ans_g.lower(), f"SmolLM2 {gpu_name} unexpected answer: {ans_g!r}"
         assert eng_g.memory_stats().decode_heap_alloc_count == 0
-        print(f"  [PASS 7/9] Llama Q4_K_M ({gpu_name:6s}) | EN={ans_g.strip()!r} | {m_g.single_step_tokens_per_sec:.1f} tok/s | Allocs=0")
+        print(f"  [PASS 07] Llama Q4_K_M ({gpu_name:6s}) | EN={ans_g.strip()!r} | {m_g.single_step_tokens_per_sec:.1f} tok/s | Allocs=0")
 
         # [Gate 8] Jump-Ahead Strict JSON on Second Architecture (`llama` + `Q4_K_M`)
         eng_g.reset()
@@ -271,7 +271,7 @@ def run_secondary_llama_kquant_gates(
         assert jm_g.jump_ahead_tokens_fast >= 4 and jm_g.model_forward_steps < jm_g.generated_tokens_total
         assert eng_g.memory_stats().decode_heap_alloc_count == 0
         print(
-            f"  [PASS 8/9] Llama Q4_K_M JSON    | {js_g} | Steps={jm_g.model_forward_steps}/{jm_g.generated_tokens_total} "
+            f"  [PASS 08] Llama Q4_K_M JSON    | {js_g} | Steps={jm_g.model_forward_steps}/{jm_g.generated_tokens_total} "
             f"(fast={jm_g.jump_ahead_tokens_fast}) | Allocs=0"
         )
 
@@ -310,7 +310,7 @@ def run_secondary_llama_kquant_gates(
             assert "4829" in r2, f"SmolLM2 2Zone .kvsnap missed 4829: {r2!r}"
             assert ec2.memory_stats().decode_heap_alloc_count == 0
         print(
-            f"  [PASS 9/9] Llama 2Zone+.kvsnap  | {gpu_name} -> ARM_NEON restore HIT ({r2.strip()!r}) | Allocs=0"
+            f"  [PASS 09] Llama 2Zone+.kvsnap  | {gpu_name} -> ARM_NEON restore HIT ({r2.strip()!r}) | Allocs=0"
         )
 
 
@@ -369,7 +369,7 @@ def main() -> int:
         assert "paris" in en_ans.lower(), f"Unexpected EN answer: {en_ans!r}"
         mem1 = eng.memory_stats()
         assert mem1.decode_heap_alloc_count == 0, f"Decode heap allocs != 0: {mem1}"
-        print(f"  [PASS 1/6] Bilingual Q&A        | ZH={zh_ans.strip()!r} | EN={en_ans.strip()!r} | Allocs=0")
+        print(f"  [PASS 01] Bilingual Q&A        | ZH={zh_ans.strip()!r} | EN={en_ans.strip()!r} | Allocs=0")
 
         # [Test 2] Strict Jump-Ahead JSON Extraction (Wall-Clock P50/P95, Forward Steps & Field Accuracy)
         schema = {
@@ -407,7 +407,7 @@ def main() -> int:
         mem2 = eng.memory_stats()
         assert mem2.decode_heap_alloc_count == 0
         print(
-            f"  [PASS 2/6] Jump-Ahead JSON      | {parsed} | E2E P50={p50_ms:.1f}ms P95={p95_ms:.1f}ms (mean={mean_ms:.1f}ms) | "
+            f"  [PASS 02] Jump-Ahead JSON      | {parsed} | E2E P50={p50_ms:.1f}ms P95={p95_ms:.1f}ms (mean={mean_ms:.1f}ms) | "
             f"Steps={last_m.model_forward_steps}/{last_m.generated_tokens_total} tok "
             f"(fast={last_m.jump_ahead_tokens_fast}, step={last_m.single_step_tokens_per_sec:.1f} tok/s, "
             f"eff={last_m.effective_tokens_per_sec:.1f} tok/s) | Dirty={mem2.os_phys_footprint_bytes/1048576.0:.1f}MB | Allocs=0"
@@ -442,7 +442,7 @@ def main() -> int:
         assert call_obj.get("tool") == "add_expense", f"Wrong routed tool: {call_obj}"
         assert call_obj.get("arguments", {}).get("category") == "dining", f"Wrong tool args: {call_obj}"
         print(
-            f"  [PASS 3/6] Offline Tool Router  | {call_obj} | "
+            f"  [PASS 03] Offline Tool Router  | {call_obj} | "
             f"Steps={tool_m.model_forward_steps}/{tool_m.generated_tokens_total} tok | Allocs=0"
         )
 
@@ -461,7 +461,7 @@ def main() -> int:
         sim_far = PocketEngine.cosine_similarity(vecs[0], vecs[2])
         assert sim_close > sim_far + 0.08, f"Expected semantic separation: close={sim_close:.4f} vs far={sim_far:.4f}"
         print(
-            f"  [PASS 4/6] RAG Embeddings       | dim={len(vecs[0])} L2={norm0:.5f} | "
+            f"  [PASS 04] RAG Embeddings       | dim={len(vecs[0])} L2={norm0:.5f} | "
             f"cos(receipt,invoice)={sim_close:.4f} > cos(receipt,k8s)={sim_far:.4f} | Allocs=0"
         )
 
@@ -523,7 +523,7 @@ def main() -> int:
                 f"K8V3 ARM_NEON vs AUTO/.kvsnap mismatch: {ans_neon!r} vs {ans_snap!r}"
             )
         print(
-            f"  [PASS 5/6] K8V3+.kvsnap+Parity  | ctx={ctx_k} tok (LCP prefill={m_snap.prefill_ms:.1f}ms) -> "
+            f"  [PASS 05] K8V3+.kvsnap+Parity  | ctx={ctx_k} tok (LCP prefill={m_snap.prefill_ms:.1f}ms) -> "
             f"Needle 7391 HIT & ARM_NEON==AUTO ({ans_snap.strip()!r}) | Allocs=0"
         )
 
@@ -570,7 +570,7 @@ def main() -> int:
             assert pinned_after >= 1, "Expected <tools> span to stay pinned after multi-turn LCP chat"
             assert eng_2z_res.memory_stats().decode_heap_alloc_count == 0
         print(
-            f"  [PASS 6/9] TURBO3_2ZONE+.kvsnap | pinned_spans={pinned_after}, "
+            f"  [PASS 06] TURBO3_2ZONE+.kvsnap | pinned_spans={pinned_after}, "
             f"quest_pages=6 -> Cross-Backend .kvsnap Restore HIT ({r_2z_f.strip()!r}) | Allocs=0"
         )
 

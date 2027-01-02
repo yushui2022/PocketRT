@@ -1,8 +1,8 @@
 # PocketRT System Architecture (`v0.3.x`)
 
-PocketRT is a clean-room, MIT-licensed C++20 inference runtime and multi-language SDK (`Swift Package` + `Android Prefab-v2 AAR` + zero-dependency `Python ctypes`) engineered from the ground up for **embedding multimodal VLMs, mainstream LLMs, RAG embeddings, and flash-streamed 35B sparse MoE models directly inside commercial mobile and desktop apps**.
+PocketRT is an independent, MIT-licensed C++20 inference runtime and multi-language SDK (`Swift Package` + `Android Prefab-v2 AAR` + zero-dependency `Python ctypes`) engineered from scratch for **embedding multimodal VLMs, mainstream LLMs, RAG embeddings, and flash-streamed 35B sparse MoE models directly inside commercial mobile and desktop apps**.
 
-Unlike general-purpose server/CLI frameworks or heavyweight AOT compiler stacks, PocketRT optimizes simultaneously for **tiny host binary delta (`< 600 KB` on iOS `arm64`, `~522 KB` compressed Android APK delta)**, **minimal OS dirty RAM (`O_RDONLY + MAP_SHARED` zero-copy weights + strictly `0` decode heap allocations)**, and **schema-guaranteed structured JSON / offline tool calling**.
+Unlike general-purpose server/CLI frameworks or heavyweight AOT compiler stacks, PocketRT optimizes simultaneously for **small host binary delta (`+609.6 KB` on iOS `arm64` under a `< 800 KB` CI gate; `~522 KB` compressed Android APK delta)**, **minimal OS dirty RAM (`O_RDONLY + MAP_SHARED` zero-copy weights + verified `0` `operator new` calls in forward decode & JSON FSM selection)**, and **fail-closed structured JSON / offline tool calling**.
 
 ---
 
@@ -26,8 +26,8 @@ flowchart TD
 
     subgraph L3["Layer 3: Multimodal Vision & Hybrid Model Graph Layer"]
         PREPROC["Zero-Copy NV12/RGBA/CVPixelBuffer Fused GPU Image Preprocess"]
-        VIT["Whole-Tile 1-CmdBuf GPU ViT (Metal MMA FlashAttn-2 & 52-Shader Tiled/Streaming Vulkan ViT)"]
-        ARCHS["12+ Model Families: Qwen2.5/3/3.5/4, Qwen3-VL, MiniCPM-V 4.7/5, LFM2.5-VL, SmolVLM2, Llama, Gemma-2/3, Phi-3.5/4, Mistral, DeepSeek"]
+        VIT["Whole-Tile 1-CmdBuf GPU ViT (Metal MMA FlashAttn-2 & 58-Shader Tiled/Streaming Vulkan ViT)"]
+        ARCHS["~15 Mobile Model Families: Qwen2.5/3/3.5/4, Qwen3-VL, MiniCPM-V 4.7/5, LFM2.5-VL, SmolVLM2, Llama, Gemma-2/3/4, Phi-3.5/4, Mistral/Ministral-3, Granite-4.2, DeepSeek"]
         MOE["Flash-Streaming Sparse MoE: Counting-Sort Grouped GEMM + Async L->L+1 LES Prefetch + Global Exact-LRU"]
     end
 
@@ -37,12 +37,12 @@ flowchart TD
         SPARSE["MIT Quest 16-Token Page Bounding-Box Sparsity + MFlashKV Compact 128K QSA + Native LastKV (N->1L)"]
     end
 
-    subgraph L1["Layer 1: Pluggable Clean-Room Hardware Backends"]
+    subgraph L1["Layer 1: Pluggable Hardware Backends"]
         METAL["Apple Metal Unified Graph (simdgroup_matrix MMA + zlib-packed MSL)"]
         ANE["Apple CoreML 16-Core ANE Async Fixed-Shape ViT Offload"]
-        VULKAN["Android/Linux Khronos Vulkan 1.1+ (52 spirv-val Shaders, On-GPU Argmax & LastKV, Live Lavapipe CI)"]
+        VULKAN["Android/Linux Khronos Vulkan 1.1+ (58 spirv-val Shaders, All 15 Quants, MoE/Qwen4, Argmax & LastKV, Live Lavapipe CI)"]
         QNN["Optional Qualcomm QNN Hexagon HTP v2.1 Plugin (libpocketrt_qnn.so: Zero Proprietary Headers, Fused Gate+Up, W8A16/FP16/W8A8 + rpcmem ION LRU)"]
-        NEON["Clean-Room MIT Arm64 NEON (Runtime AT_HWCAP SDOT & 8x8 BFMMLA + Apple Accelerate AMX)"]
+        NEON["Independent MIT Arm64 NEON (Runtime AT_HWCAP SDOT & 8x8 BFMMLA + Apple Accelerate AMX)"]
         REF["Scalar FP32 Reference Oracle (Differential Verification Ground Truth)"]
     end
 
@@ -63,13 +63,13 @@ PocketRT/
 │   ├── runtime/                   # GGUF mmap loader, 16KB paged KV cache, LastKV/Quest/QSA, MoE LES/LRU
 │   ├── structured/                # Jump-Ahead compressed JSON Schema FSM & BPE token trie
 │   ├── vision/                    # Safe image clamping, dynamic HD slicing, template patch hash cache
-│   └── shaders/vulkan/            # 52 GLSL compute shaders + spirv-val pre-compiled generated_spirv.hpp
+│   └── shaders/vulkan/            # 58 GLSL compute shaders + spirv-val pre-compiled generated_spirv.hpp
 ├── backends/
-│   ├── metal/                     # Unified-graph Metal backend + 4 modular .metal sources + zlib packer
+│   ├── metal/                     # Modular Metal backend (graph/forward/MTP+ViT) + 4 .metal sources + zlib packer
 │   ├── coreml_ane/                # Non-blocking async 16-Core CoreML ANE fixed-tile ViT accelerator
-│   ├── vulkan/                    # Dynamic dlopen("libvulkan.so") LLM + Whole-Graph ViT + 4GB budget guard
-│   ├── arm_neon_cpu/              # 100% clean-room MIT Arm64 NEON / SDOT / 8x8 BFMMLA + FP32 Reference
-│   └── qnn_plugin/                # Clean-room minimal QNN ABI & FastRPC bridge (excluded on iOS arm64)
+│   ├── vulkan/                    # Modular dlopen("libvulkan.so") LLM (prepare/forward/sync) + Whole-Graph ViT
+│   ├── arm_neon_cpu/              # Independent MIT Arm64 NEON / SDOT / 8x8 BFMMLA (split kernels/matmul/attn) + FP32 Ref
+│   └── qnn_plugin/                # Minimal QNN ABI & FastRPC bridge (excluded on iOS arm64)
 ├── tools/
 │   ├── qnn_htp_plugin/            # Standalone NDK-buildable libpocketrt_qnn.so (Vtable + rpcmem ION LRU)
 │   ├── repack_moe_gguf.py         # Lossless 16KB page-aligned & OpenBMB les.moe.layout (LCO-*) repacker
@@ -81,7 +81,8 @@ PocketRT/
 ├── sdk-python/                    # Zero-dependency ctypes SDK + prebuilt wheel packaging
 ├── apps/                          # iOS SwiftUI Showcase, Android Showcase, Device Benches & SSE Server
 └── tests/
-    ├── oracle/                    # 37 differential operator, ABI, security & zero-alloc test suites (Metal + Mesa Lavapipe Vulkan CI)
+    ├── oracle/                    # 40 differential operator, ABI, security & zero-alloc test suites (Metal + Mesa Lavapipe Vulkan CI)
+    ├── fuzz/                      # ASan+UBSan libFuzzer-compatible parser & image harness (2,008 CI smoke inputs)
     └── bench/                     # Micro-kernel Roofline, KV memory & Jump-Ahead ablation benchmarks
 ```
 
@@ -89,30 +90,30 @@ PocketRT/
 
 ## 3. Core Architectural Mechanisms
 
-### 3.1 Binary Size Discipline (`< 600 KB` iOS `arm64` Linked Delta)
+### 3.1 Binary Size Discipline (`+609.6 KB` iOS `arm64` Delta, `< 800 KB` CI Gate)
 1. **Split Optimization Tiers**: Runtime orchestration (`core/runtime/`, `core/structured/`, `core/vision/`) compiles with `-Oz -ffunction-sections -fdata-sections -fvisibility=hidden`, while compute-bound kernels (`backends/arm_neon_cpu/`, `backends/vulkan/`) compile with `-O3` and runtime `AT_HWCAP` / `sysctlbyname` dispatch (`+dotprod` and `+bf16+fp16` in isolated translation units so older ARMv8.0 devices never hit `SIGILL`).
-2. **Zlib-Compressed Embedded MSL**: All Apple Metal shaders (`~266 KB` raw MSL across `backends/metal/kernels/*.metal`) are comment-stripped, minified, and `zlib-9` compressed into `31.9 KB` inside `metal_kernels_packed.inc`, inflated once in memory via system `libz` at engine init.
-3. **Platform Dead-Code Elimination**: Optional Android Qualcomm FastRPC/QNN host glue is compiled out on `TARGET_OS_IPHONE`, keeping the linked iOS `arm64` Mach-O delta at **`+593.6 KB`** (`20.2×` smaller than `llama.cpp + libmtmd`'s `+11.72 MB`, targeting ~15 mobile model families vs. `llama.cpp`'s 100+ architectures).
+2. **Zlib-Compressed Embedded MSL**: All Apple Metal shaders (`~266 KB` raw MSL across `backends/metal/kernels/*.metal`) are comment-stripped, minified, and `zlib-9` compressed into `metal_kernels_packed.inc`, inflated once in memory via system `libz` at engine init.
+3. **Platform Dead-Code Elimination**: Optional Android Qualcomm FastRPC/QNN host glue is compiled out on `TARGET_OS_IPHONE`, keeping the linked iOS `arm64` Mach-O delta at **`+609.6 KB`** (`19.7×` smaller than `llama.cpp + libmtmd`'s `+11.72 MB`, scoped to ~15 mobile model families vs. `llama.cpp`'s 100+ architectures; hard CI gate `< 800 KB` in `scripts/audit_binary_size.sh`).
 
-### 3.2 Zero-Dirty-Weight `mmap` & Strict Zero-Alloc Decode
+### 3.2 Zero-Dirty-Weight `mmap` & Verified Zero-Alloc Decode
 - **iOS Jetsam Survival (`O_RDONLY + MAP_SHARED`)**: On iOS/XNU, mapping a GGUF with `MAP_PRIVATE` and passing it to `newBufferWithBytesNoCopy:` causes CPU-touched pages to be promoted into non-reclaimable `vm.internal` (`phys_footprint`) dirty pages, triggering Jetsam `SIGKILL` on 4GB iPhones. PocketRT maps GGUF checkpoints strictly read-only with `MAP_SHARED`, keeping all weight pages clean and OS-reclaimable.
 - **Android Smart Memory Routing**:
   - When `VK_EXT_external_memory_host` is available, `VulkanDynamicBackend::register_mmap_weights` imports multiple read-only `mmap` regions (`model.gguf` + `mmproj.gguf`) zero-copy into `VkBuffer`s.
   - On mobile GPUs without host-pointer import, `PRT_BACKEND_AUTO` enforces explicit `MemoryPolicy` dirty-RAM budgets (`gpu_budget_bytes`) on both LLM and Whole-Graph Vulkan ViT weight slabs: 8GB–24GB phones run Whole-Graph Resident Vulkan ViT at full GPU speed, while `PRT_MEM_TIER_4GB_STRICT` (`< 350 MB` dirty ceiling) automatically falls back to zero-copy `mmap` Arm64 `SDOT`/`BFMMLA` whenever non-zero-copy slab uploads would breach the budget.
-- **Zero-Heap-Alloc Decode Loop**: All per-step scratch tensors come from a pre-sized `StaticArena`; `DecodeAllocationTracker` intercepts allocations in tests and enforces **`0` heap allocations** during token generation across every backend.
+- **Zero-Heap-Alloc Decode Loop & Honest Telemetry**: All per-step scratch tensors come from a pre-sized `StaticArena`, and `JumpAheadJsonDecoder::select_next_value_token` uses fixed inline `FrameStack` / `FixedStr` scratch buffers. Runtime field `decode_heap_alloc_count` tracks `StaticArena` overflow violations inside `DecodeNoMallocGuard`, while `Suite 38D` interposes global `operator new` / `new[]` to assert **`fwd=0, fsm_select=0`** real heap allocations.
 
 ### 3.3 Heterogeneous Silicon Backends
 - **Apple Metal & CoreML ANE**:
-  - Single-`MTLCommandBuffer` unified graph covering dense Transformers, `Qwen3-VL` (`3D IMRoPE` + `DeepStack`), `LiquidAI LFM2.5` (`ShortConv`), `Qwen3.5` / `MiniCPM-V 4.7` (`Gated DeltaNet` + `4D IMRoPE`), Sparse MoE, `Qwen4` (`HC=4` + `PLE` + `blk.40` native MTP + Compact 128K QSA), on-GPU `TURBO3_2ZONE` + *Quest*, and on-GPU `LastKV`.
+  - Single-`MTLCommandBuffer` unified graph covering dense Transformers, `Qwen3-VL` (`3D IMRoPE` + `DeepStack`), `LiquidAI LFM2.5` (`ShortConv`), `Qwen3.5` / `MiniCPM-V 4.7` (`Gated DeltaNet` + `4D IMRoPE`), `Gemma-4`, Sparse MoE, `Qwen4` (`HC=4` + `PLE` + `blk.40` native MTP + Compact 128K QSA), on-GPU `TURBO3_2ZONE` + *Quest*, and on-GPU `LastKV`.
   - Whole-Graph Metal ViT combines `64×32` zero-spill `simdgroup_matrix` GEMMs with **4-simdgroup Matrix-Core Bidirectional FlashAttention-2 (`prt_vit_bidir_attn_mma`)** and reusable multi-slice scratch buffers (automatically freed on `UIApplicationDidEnterBackgroundNotification` while mid-flight decode transparently falls back to CPU NEON without crashing iOS background GPU guards).
-- **Android/Linux Khronos Vulkan 1.1+ (52 `spirv-val` Shaders, Live Mesa Lavapipe CI)**:
-  - Loaded dynamically via `dlopen("libvulkan.so")` with startup numerical self-tests against the CPU reference to quarantine buggy mobile drivers automatically, and continuously verified live in GitHub Actions CI against Mesa Lavapipe Vulkan 1.3 across all **37/37** Oracle suites.
-  - Wave-width-agnostic shaders (Wave8/16/32/64/128 portable, avoiding `gl_NumSubgroups` driver bugs on Adreno 740 and FP16 scale-accumulation overflow on Adreno 830) cover dense LLMs, `Qwen3.5` / `MiniCPM-V 4.7` Gated DeltaNet, `LFM2.5` ShortConv, `128K YaRN`, `Turbo3`/`K8V3`/`TURBO3_2ZONE` + *Quest*, **Unified-Graph On-GPU Native `LastKV` (`N → 1L` w/ `PartialRoPE`, SwiGLU `dynq/dyno`, `xhdual`, 2-Zone & `.kvsnap`)**, **On-GPU Two-Stage Greedy & Batched `M=2..4` Speculative-Verify Argmax (`argmax_f32`)**, and **Whole-Tile 1-`VkCommandBuffer` + 1-Layer Streaming (`> 256 MB` non-zero-copy) `32×32×16`-Tiled 4-VLM ViT**.
+- **Android/Linux Khronos Vulkan 1.1+ (58 `spirv-val` Shaders, Live Mesa Lavapipe CI)**:
+  - Loaded dynamically via `dlopen("libvulkan.so")` (pinned with `RTLD_NODELETE` when supported) with startup numerical self-tests against the CPU reference to quarantine buggy mobile drivers automatically, and continuously verified live in GitHub Actions CI against Mesa Lavapipe Vulkan 1.3 across all **40/40** Oracle suites.
+  - Wave-width-agnostic shaders (Wave8/16/32/64/128 portable, avoiding `gl_NumSubgroups` driver bugs on Adreno 740 and FP16 scale-accumulation overflow on Adreno 830) cover all 15 GGUF quant types (`Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/Q2_K/Q3_K/Q4_K/Q5_K/Q6_K/IQ4_NL/IQ4_XS/F16/BF16/F32`), dense LLMs, `Qwen3.5` / `MiniCPM-V 4.7` Gated DeltaNet, `LFM2.5` ShortConv, Sparse MoE, `Qwen4` (`HC`/`PLE`/`QSA`), `128K YaRN`, `Turbo3`/`K8V3`/`TURBO3_2ZONE` + *Quest*, **Unified-Graph On-GPU Native `LastKV` (`N → 1L` w/ `PartialRoPE`, SwiGLU `dynq/dyno`, `xhdual`, 2-Zone & `.kvsnap`)**, **On-GPU Two-Stage Greedy & Batched `M=2..4` Speculative-Verify Argmax (`argmax_f32`)**, and **Whole-Tile 1-`VkCommandBuffer` + 1-Layer Streaming (`> 256 MB` non-zero-copy) `32×32×16`-Tiled 4-VLM ViT**.
 - **Qualcomm QNN Hexagon HTP v2.1 Dynamic Plugin (`libpocketrt_qnn.so`)**:
-  - Built directly with standard Android NDK and clean-room minimal ABI declarations (`backends/qnn_plugin/qnn_minimal_abi.h` — **zero proprietary Qualcomm SDK headers required at build time**).
+  - Built directly with standard Android NDK and minimal ABI declarations (`backends/qnn_plugin/qnn_minimal_abi.h` — **zero proprietary Qualcomm SDK headers required at build time**; requires Qualcomm runtime libraries on device).
   - Binds `QnnInterface_getProviders` vtables (`QAIRT 2.x` `144 B` `Qnn_TensorV2_t` + `PowerMode=16` `DcvsV3` burst voting), single-pass register-resident Arm64 NEON direct unpackers for `Q4_0`/`Q8_0` and K-Quants (`Q4_K`/`Q6_K`/`Q2_K`/`Q3_K` → `W8A8`/`FP16`/`W8A16`), and `libcdsprpc.so` `rpcmem` segmented ION DMA LRU slots (respecting `<= 12 GB` `384 MB` / HyperOS `900 MB` FastRPC mapping caps).
   - Supports Hexagon v73 (`W8A8` INT8 HMX) and v75/v79/v81 (native `FP16` HMX, **row-chunked `prt_qnn_llm_matmul_pair` single-FastRPC `Gate+Up` dual-projection fusion across prefill & decode**, and **`POCKETRT_QNN_W8A16=1`** on-DSP `qti.aisw::Dequantize + FP16 MatMul` doubling resident weight capacity), with 2-strike SSR mid-decode fallback to Arm64 CPU.
-- **Clean-Room MIT Arm64 NEON (`PRT_BACKEND_ARM_NEON`)**:
+- **Independent MIT Arm64 NEON (`PRT_BACKEND_ARM_NEON`)**:
   - Self-contained MIT micro-kernels (`backends/arm_neon_cpu/`, keeping `PRT_BACKEND_KLEIDIAI_CPU` solely as a deprecated backward-compatibility enum alias without linking Arm's external KleidiAI library): 4-row `SDOT`, `ARMv8.6/v9 8×8 BFMMLA`, 2-barrier `Q2_K`/`Q3_K` MoE kernels, and Apple Accelerate AMX strip-dequant GEMM.
 
 ### 3.4 Orthogonal KV Cache Stack & Flash-Streaming 35B MoE

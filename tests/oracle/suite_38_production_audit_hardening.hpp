@@ -206,7 +206,8 @@ void test_external_audit_security_and_json_contract_oracle() {
         (void)dec.select_next_value_token(logits.data(), V_d, 0.0f, 0u, picked);
         prt_heap_probe::enabled = false;
         const uint64_t fsm_new = prt_heap_probe::new_calls;
-        std::printf("  PASS Schema+Heap   | 13 unsupported schemas rejected | maxItems:0 -> '[]' | real op new: fwd=%llu, fsm_select=%llu (honest)\n",
+        CHECK(fsm_new == 0, "Expected 0 real operator new calls during JSON FSM select_next_value_token, got %llu", (unsigned long long)fsm_new);
+        std::printf("  PASS Schema+Heap   | 13 unsupported schemas rejected | maxItems:0 -> '[]' | real op new: fwd=%llu, fsm_select=%llu (verified)\n",
                     (unsigned long long)fwd_new, (unsigned long long)fsm_new);
 #else
         std::printf("  PASS Schema+Heap   | 13 unsupported schemas rejected | maxItems:0 -> '[]' | real op new probe SKIP (ASan)\n");
