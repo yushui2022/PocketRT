@@ -98,5 +98,6 @@ print(f"2. Single-slice ios-arm64 libpocketrt.a      : {st_kb:.1f} KB")
 print(f"   Single-slice ios-arm64 libpocketrt.dylib  : {dy_kb:.1f} KB  (external .dSYM separated)")
 print(f"3. Linked iOS arm64 Mach-O App Binary Delta  : +{dl_kb:.1f} KB (+{dl_mb:.3f} MB)  [Blank={bl_kb:.1f} KB -> Linked={pr_kb:.1f} KB]")
 assert ${DELTA_BYTES} < 6000000, f"Binary size gate failed: {dl_mb:.2f} MB >= 6.0 MB"
-print("GATE PASSED: Linked iOS arm64 binary delta is well below the 6.0 MB ceiling!")
+status = "WITHIN 800 KB TARGET" if ${DELTA_BYTES} < 800 * 1024 else "OVER 800 KB TARGET (below 6.0 MB hard gate)"
+print(f"GATE PASSED: Linked iOS arm64 binary delta is {status} (hard ceiling 6.0 MB)!")
 EOF

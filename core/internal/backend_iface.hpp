@@ -39,7 +39,15 @@ struct LlmLayerGraphDesc {
     GraphTensorRef post_attn_norm;
     GraphTensorRef post_ffn_norm;
     float rope_theta = 0.0f; // optional per-layer RoPE theta override (Gemma-3 local/global layers)
-    uint32_t sliding_window = 0; // optional per-layer local causal window (0 = full causal; >0 = Gemma-2/3, Mistral)
+    uint32_t sliding_window = 0; // optional per-layer local causal window (0 = full causal; >0 = Gemma-2/3/4, Mistral)
+    uint32_t head_dim = 0;       // optional per-layer head_dim override (Gemma-4: 256 vs 512)
+    uint32_t ffn_dim = 0;        // optional per-layer FFN width override (Gemma-4: 6144 vs 12288)
+    uint32_t rope_dims = 0;      // optional per-layer rotary width override
+    int32_t kv_source_slot = -1; // >=0 reuses another layer's KV slot (Gemma-4 shared_kv_layers)
+    GraphTensorRef ple_inp_gate;       // Gemma-4 blk.l.inp_gate.weight
+    GraphTensorRef ple_proj;           // Gemma-4 blk.l.proj.weight
+    GraphTensorRef ple_post_norm;      // Gemma-4 blk.l.post_norm.weight
+    GraphTensorRef layer_output_scale; // Gemma-4 blk.l.layer_output_scale.weight
     GraphTensorRef ssm_qkv;
     GraphTensorRef ssm_z;
     GraphTensorRef ssm_qkv_gate;
@@ -135,6 +143,12 @@ struct LlmModelGraphDesc {
     bool hybrid_lfm2 = false;
     bool is_moe = false;
     bool is_qwen4 = false;
+    bool is_gemma4 = false;
+    uint32_t gemma4_ple_dim = 0;
+    uint32_t gemma4_kv_owned_layers = 0;
+    GraphTensorRef gemma4_ple_model_proj;
+    GraphTensorRef gemma4_ple_proj_norm;
+    GraphTensorRef gemma4_rope_freqs;
     bool has_lastkv = false;
     uint32_t lastkv_donor_slot = 0;
     uint32_t lastkv_rotary_dim = 0;

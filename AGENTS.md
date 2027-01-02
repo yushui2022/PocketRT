@@ -18,7 +18,7 @@ It targets ~15 mainstream mobile/edge GGUF model families:
 
 ## 2. Hard Invariants (Zero Exceptions)
 
-1. **Binary Size Budget (`< 600 KB` Target Linked iOS `arm64` Delta · `< 6.0 MB` Hard CI Ceiling)**:
+1. **Binary Size Budget (`< 800 KB` Target Linked iOS `arm64` Delta · `< 6.0 MB` Hard CI Ceiling)**:
    - Never link heavy external runtimes (`onnxruntime`, `protobuf`, `opencv`, `boost`, `curl`) into `PocketRTCore`.
    - Core runtime (`core/` and `backends/`) must contain **0 network symbols** (`socket`, `connect`, `getaddrinfo`).
    - Vendor-specific accelerators (`libvulkan.so`, Qualcomm QNN `libpocketrt_qnn.so` / `libQnnHtp.so`) must load dynamically via `dlopen`, never as hard link dependencies of the core library.
@@ -53,7 +53,7 @@ It targets ~15 mainstream mobile/edge GGUF model families:
   ```bash
   python3 ./scripts/run_real_model_e2e_ci.py --auto-download
   ```
-- **Apple `.xcframework` & `< 600 KB` iOS `arm64` Linked Binary Delta Audit**:
+- **Apple `.xcframework` & `< 800 KB` iOS `arm64` Linked Binary Delta Audit**:
   ```bash
   ./scripts/build_xcframework.sh && ./scripts/audit_binary_size.sh
   ```

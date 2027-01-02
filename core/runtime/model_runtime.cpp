@@ -337,7 +337,7 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
     const bool has_out_norm = hp_.is_qwen4
         ? (hc_head_norm_ && hc_head_down_ && hc_head_up_)
         : (output_norm_ != nullptr);
-    const bool enable_metal_graph = (!hp_.is_gemma4 && backend_->type() == PRT_BACKEND_METAL &&
+    const bool enable_metal_graph = (backend_->type() == PRT_BACKEND_METAL &&
                                      has_out_norm && output_weight_ && !llm_layers_.empty());
     const bool prefer_vk_graph = (cfg.backend == PRT_BACKEND_VULKAN) ||
                                  backend_->supports_zero_copy_weights() ||
@@ -374,6 +374,14 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
             gl[l].post_ffn_norm  = ref(lw.post_ffn_norm);
             gl[l].rope_theta     = lw.rope_theta;
             gl[l].sliding_window = lw.sliding_window;
+            gl[l].head_dim       = lw.head_dim;
+            gl[l].ffn_dim        = lw.ffn_dim;
+            gl[l].rope_dims      = lw.rope_dims;
+            gl[l].kv_source_slot = lw.kv_source_slot;
+            gl[l].ple_inp_gate       = ref(lw.ple_inp_gate);
+            gl[l].ple_proj           = ref(lw.ple_proj);
+            gl[l].ple_post_norm      = ref(lw.ple_post_norm);
+            gl[l].layer_output_scale = ref(lw.layer_output_scale);
             gl[l].ssm_qkv        = ref(lw.ssm_qkv);
             gl[l].ssm_z          = ref(lw.ssm_z);
             gl[l].ssm_qkv_gate   = ref(lw.ssm_qkv_gate);
@@ -459,6 +467,12 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
         gd.hybrid_lfm2        = hp_.hybrid_lfm2;
         gd.is_moe             = hp_.is_moe;
         gd.is_qwen4           = hp_.is_qwen4;
+        gd.is_gemma4          = hp_.is_gemma4;
+        gd.gemma4_ple_dim     = hp_.gemma4_ple_dim;
+        gd.gemma4_kv_owned_layers = hp_.gemma4_kv_owned_layers;
+        if (gemma4_ple_model_proj_) gd.gemma4_ple_model_proj = {gemma4_ple_model_proj_->type, gemma4_ple_model_proj_->data};
+        if (gemma4_ple_proj_norm_)  gd.gemma4_ple_proj_norm  = {gemma4_ple_proj_norm_->type, gemma4_ple_proj_norm_->data};
+        if (gemma4_rope_freqs_)     gd.gemma4_rope_freqs     = {gemma4_rope_freqs_->type, gemma4_rope_freqs_->data};
         gd.has_lastkv         = hp_.has_lastkv;
         gd.lastkv_donor_slot  = hp_.lastkv_donor_slot;
         gd.lastkv_rotary_dim  = hp_.lastkv_rotary_dim;
@@ -545,7 +559,7 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
             gd.mtp_layer.index_k_norm        = ref(ml.index_k_norm);
         }
 
-        const uint32_t max_chunk = (mem_policy_.tier == PRT_MEM_TIER_4GB_STRICT) ? 128u : 256u;
+        const uint32_t max_chunk = (hp_.gemma4_ple_dim > 0u || mem_policy_.tier == PRT_MEM_TIER_4GB_STRICT) ? 128u : 256u;
         const uint32_t graph_batch = enable_metal_graph
             ? std::min<uint32_t>(resolved_max_context_tokens_, max_chunk)
             : 64u;
@@ -773,6 +787,15 @@ prt_status_t EngineImpl::forward_llm_embeddings(
                 std::memcpy(saved_ple_prev, kv_cache.ple_prev_tokens(), sizeof(saved_ple_prev));
                 gather_ple_embeddings(batch_token_ids, batch_m, kv_cache, ple_tmp);
             }
+        } else if (hp_.is_gemma4 && hp_.gemma4_ple_dim > 0u && per_layer_tok_embd_) {
+            const uint32_t ple_all = hp_.n_layers * hp_.gemma4_ple_dim;
+            ple_tmp = arena.alloc_array<float>(static_cast<size_t>(batch_m) * ple_all);
+            if (ple_tmp) {
+                for (uint32_t m = 0; m < batch_m; ++m) {
+                    const uint32_t tid = (batch_token_ids && batch_token_ids[m] < hp_.vocab_size) ? batch_token_ids[m] : 0u;
+                    read_tensor_row_to_f32(*per_layer_tok_embd_, tid, ple_all, ple_tmp + static_cast<size_t>(m) * ple_all);
+                }
+            }
         }
         LlmGraphRunParams grp {};
         grp.kv_cache              = &kv_cache;
@@ -807,7 +830,7 @@ prt_status_t EngineImpl::forward_llm_embeddings(
             if (!pos_4d) kv_cache.advance_rope_pos(batch_m);
             return PRT_OK;
         }
-        if (ple_tmp) {
+        if (ple_tmp && hp_.has_ple) {
             std::memcpy(kv_cache.ple_prev_tokens(), saved_ple_prev, sizeof(saved_ple_prev));
         }
     }

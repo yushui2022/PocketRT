@@ -4705,7 +4705,7 @@ public final class MainActivity extends Activity {
         lbCard.addView(buildModelScoreBar("Qwen3.5-2B (1.2G)", 0.944f, "94.4% · 237 t/s · KV 106MB@32K", true));
         lbCard.addView(buildModelScoreBar("Ministral-3-3B (2.0G)", 0.900f, "90.0% · 163 t/s · 16轮 5/5 · 27K", true));
         lbCard.addView(buildModelScoreBar("Granite-4.2-3B (2.1G)", 0.856f, "85.6% · GSM8K 96.7% · 25K", false));
-        lbCard.addView(buildModelScoreBar("Gemma-4-E2B (2.6G)", 0.778f, "77.8% · 16轮 5/5 · NEON 48 t/s", false));
+        lbCard.addView(buildModelScoreBar("Gemma-4-E2B (2.6G)", 0.811f, "81.1% · 100 t/s · 16轮 5/5 · 19K", false));
         lbCard.addView(buildModelScoreBar("LFM2.5-1.2B (0.7G)", 0.744f, "74.4% · 448 t/s · 16轮 5/5 · 27K", false));
         TextView tvSrc = DesignSystem.text(this, "来源：docs/benchmarks/raw/apple_m5_max/*_eval_v031.log",
                 AppType.CAPTION, AppType.W_REGULAR, AppColors.ON_SURFACE_VARIANT, false);

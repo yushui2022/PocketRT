@@ -262,8 +262,10 @@ bool Tokenizer::load_from_gguf(const GGUFModelFile& gguf) {
     }
 
     const std::string model_kind = gguf.get_string("tokenizer.ggml.model", "gpt2");
-    if (model_kind == "llama" || model_kind == "spm" || model_kind == "gemma4") {
+    if (model_kind == "llama" || model_kind == "spm") {
         style_ = Style::SENTENCEPIECE;
+    } else if (model_kind == "gemma4") {
+        style_ = Style::GEMMA4_SP_BPE;
     } else if (model_kind == "gpt2" || model_kind == "qwen2" || model_kind == "bpe") {
         style_ = Style::GPT2_BYTE_BPE;
     } else {
@@ -304,15 +306,16 @@ bool Tokenizer::load_from_gguf(const GGUFModelFile& gguf) {
     max_piece_bytes_ = 1;
 
     // Temporary map raw BPE token -> id (only kept during merge table compilation, then freed!)
+    const bool has_merges_style = (style_ == Style::GPT2_BYTE_BPE || style_ == Style::GEMMA4_SP_BPE);
     std::unordered_map<std::string, uint32_t> raw_to_id;
-    if (style_ == Style::GPT2_BYTE_BPE) {
+    if (has_merges_style) {
         raw_to_id.reserve(n_vocab);
     }
 
     for (size_t i = 0; i < n_vocab; ++i) {
         const std::string& raw = (*tokens)[i];
         const uint32_t id = static_cast<uint32_t>(i);
-        if (style_ == Style::GPT2_BYTE_BPE) {
+        if (has_merges_style) {
             raw_to_id.emplace(raw, id);
         }
 
@@ -352,7 +355,7 @@ bool Tokenizer::load_from_gguf(const GGUFModelFile& gguf) {
 
         std::string dec;
         if (style_ == Style::GPT2_BYTE_BPE) dec = decode_gpt2_piece(raw);
-        else if (style_ == Style::SENTENCEPIECE) dec = decode_sp_piece(raw);
+        else if (style_ == Style::SENTENCEPIECE || style_ == Style::GEMMA4_SP_BPE) dec = decode_sp_piece(raw);
         else dec = raw;
 
         if (dec.size() == 1) {
@@ -371,7 +374,8 @@ bool Tokenizer::load_from_gguf(const GGUFModelFile& gguf) {
                 if (it == decoded_to_id_.end()) {
                     decoded_to_id_.emplace(dec, id);
                 }
-            } else if (style_ != Style::SENTENCEPIECE && decoded_to_id_.find(dec) == decoded_to_id_.end()) {
+            } else if (style_ != Style::SENTENCEPIECE && style_ != Style::GEMMA4_SP_BPE &&
+                       decoded_to_id_.find(dec) == decoded_to_id_.end()) {
                 decoded_to_id_.emplace(dec, id);
             }
             max_piece_bytes_ = std::max(max_piece_bytes_, dec.size());
@@ -384,7 +388,7 @@ bool Tokenizer::load_from_gguf(const GGUFModelFile& gguf) {
               [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
 
     // Compile compact uint64_t BPE merge lookup: (left_id << 32 | right_id) -> (rank << 32 | merged_id)
-    if (style_ == Style::GPT2_BYTE_BPE) {
+    if (has_merges_style) {
         if (const auto* merges = gguf.get_string_array("tokenizer.ggml.merges")) {
             bpe_merges_.reserve(merges->size());
             for (size_t r = 0; r < merges->size(); ++r) {
@@ -404,9 +408,9 @@ bool Tokenizer::load_from_gguf(const GGUFModelFile& gguf) {
         }
     }
 
-    // When true BPE merges are available (and ignore_merges is false), drop the redundant 151k-entry
+    // When true GPT-2 BPE merges are available (and ignore_merges is false), drop the redundant 151k-entry
     // string hash map to save ~18 MB Dirty RAM on 4GB devices!
-    if (!bpe_merges_.empty() && !ignore_merges_) {
+    if (!bpe_merges_.empty() && !ignore_merges_ && style_ == Style::GPT2_BYTE_BPE) {
         std::unordered_map<std::string, uint32_t>().swap(decoded_to_id_);
     }
     return true;
@@ -478,6 +482,52 @@ bool Tokenizer::has_special_token(const char* literal) const noexcept {
 }
 
 void Tokenizer::encode_bpe_segment(const std::string& seg, std::vector<uint32_t>& out) const {
+    if (style_ == Style::GEMMA4_SP_BPE) {
+        std::vector<uint32_t> syms;
+        for (size_t c0 = 0; c0 < seg.size();) {
+            size_t c1 = c0;
+            if (seg[c1] == ' ') ++c1;
+            while (c1 < seg.size() && seg[c1] != ' ' && seg[c1] != '\n') ++c1;
+            if (c1 == c0 && seg[c1] == '\n') {
+                while (c1 < seg.size() && seg[c1] == '\n') ++c1;
+            }
+            syms.clear();
+            for (size_t i = c0; i < c1;) {
+                const CodePoint cp = decode_utf8_at(seg, i);
+                auto it = decoded_to_id_.find(seg.substr(i, cp.len));
+                if (it != decoded_to_id_.end()) {
+                    syms.push_back(it->second);
+                } else {
+                    for (uint32_t k = 0; k < cp.len; ++k) {
+                        const uint8_t b = static_cast<uint8_t>(seg[i + k]);
+                        if (has_byte_to_id_[b]) syms.push_back(byte_to_id_[b]);
+                    }
+                }
+                i += cp.len;
+            }
+            while (syms.size() >= 2) {
+                uint32_t best_rank = 0xFFFFFFFFu, best_merged = 0;
+                size_t best_pos = syms.size();
+                for (size_t i = 0; i + 1 < syms.size(); ++i) {
+                    auto it = bpe_merges_.find((static_cast<uint64_t>(syms[i]) << 32) | syms[i + 1]);
+                    if (it != bpe_merges_.end()) {
+                        const uint32_t rank = static_cast<uint32_t>(it->second >> 32);
+                        if (rank < best_rank) {
+                            best_rank = rank;
+                            best_merged = static_cast<uint32_t>(it->second & 0xFFFFFFFFu);
+                            best_pos = i;
+                        }
+                    }
+                }
+                if (best_pos == syms.size()) break;
+                syms[best_pos] = best_merged;
+                syms.erase(syms.begin() + static_cast<ptrdiff_t>(best_pos + 1));
+            }
+            out.insert(out.end(), syms.begin(), syms.end());
+            c0 = c1;
+        }
+        return;
+    }
     auto chunks = pretokenize_bpe(seg, max_digit_group_);
     std::vector<uint32_t> syms;
     for (const auto& chunk : chunks) {

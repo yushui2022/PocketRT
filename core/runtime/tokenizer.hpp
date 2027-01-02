@@ -34,7 +34,8 @@ private:
     enum class Style {
         RAW_UTF8,
         SENTENCEPIECE,
-        GPT2_BYTE_BPE
+        GPT2_BYTE_BPE,
+        GEMMA4_SP_BPE
     };
 
     void encode_bpe_segment(const std::string& seg, std::vector<uint32_t>& out) const;

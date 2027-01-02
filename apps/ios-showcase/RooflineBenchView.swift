@@ -1291,7 +1291,7 @@ struct RooflineBenchView: View {
                         modelScoreBar("Qwen3.5-2B (1.2G)", score: 0.944, detail: "94.4% · 237 t/s · KV 106MB@32K✅", isTop: true)
                         modelScoreBar("Ministral-3-3B (2.0G)", score: 0.900, detail: "90.0% · 163 t/s · 16轮 5/5 · 27K✅", isTop: true)
                         modelScoreBar("Granite-4.2-3B (2.1G)", score: 0.856, detail: "85.6% · GSM8K 96.7% · 25K✅", isTop: false)
-                        modelScoreBar("Gemma-4-E2B (2.6G)", score: 0.778, detail: "77.8% · 16轮 5/5 · CPU NEON 48 t/s", isTop: false)
+                        modelScoreBar("Gemma-4-E2B (2.6G)", score: 0.811, detail: "81.1% · 100 t/s · 16轮 5/5 · 19K✅", isTop: false)
                         modelScoreBar("LFM2.5-1.2B (0.7G)", score: 0.744, detail: "74.4% · 448 t/s · 16轮 5/5 · 27K✅", isTop: false)
                         Text("来源：docs/benchmarks/raw/apple_m5_max/*_eval_v031.log")
                             .font(AppType.caption)

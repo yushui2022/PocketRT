@@ -1,0 +1,9 @@
+=== PocketRT Gemma-4-E2B-it-Q4_0 Metal Smoke + Long-Context Needle Verification (Apple M5 Max) ===
+[SMOKE Q8_0] q='What is 1+1? Answer concisely.' -> '2' (tok=1, pre=105.5ms, dec=112.5t/s)
+[SMOKE Q8_0] q='你好，用一句话介绍一下你自己。' -> '我是一个由 Google DeepMind 开发的开放权重的大型语言模型，可以理解和生成文本。' (tok=21, pre=30.1ms, dec=126.6t/s)
+[Gemma-4-E2B | Q8_0 | Metal] tok=3687  hit=True  out='882147' pre=5.89s dec=26.3t/s kv=57.7MB phys=285.7MB alloc=0
+[Gemma-4-E2B | Q8_0 | Metal] tok=9927  hit=True  out='882147' pre=29.20s dec=13.6t/s kv=154.7MB phys=344.0MB alloc=0
+[Gemma-4-E2B | Q8_0 | Metal] tok=16167 hit=True  out='882147' pre=69.22s dec=9.3t/s kv=251.7MB phys=438.8MB alloc=0
+[Gemma-4-E2B | Q8_0 | Metal] tok=19027 hit=True  out='882147' pre=93.04s dec=8.1t/s kv=296.2MB phys=550.4MB alloc=0
+[Gemma-4-E2B | K8V3 | Metal] tok=16167 hit=True  out='882147' pre=72.79s dec=10.2t/s kv=177.9MB phys=341.0MB alloc=0
+[Gemma-4-E2B | K8V3 | Metal] tok=19027 hit=True  out='882147' pre=97.45s dec=8.9t/s kv=209.3MB phys=454.4MB alloc=0

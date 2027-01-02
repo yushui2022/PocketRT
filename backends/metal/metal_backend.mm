@@ -58,6 +58,23 @@ struct GqaParamsHost {
     uint32_t batch_m, start_pos, n_heads, n_kv_heads, head_dim, is_q4;
     float scale;
 };
+struct G4PleCombineParamsHost {
+    uint64_t norm_off;
+    uint32_t batch_m, n_layers, ple_d;
+    float prj_eps, tok_sc, prj_sc;
+};
+struct G4PleGateParamsHost { uint32_t batch_m, n_layers, layer_idx, ple_d; };
+struct G4ScaleParamsHost { uint64_t scale_off; uint32_t n_el; };
+struct G4QkParamsHost {
+    uint64_t qn_off, kn_off, rf_off, k_layer_off, v_layer_off;
+    uint32_t batch_m, start_pos, nh, nkv, l_hd, slot_hd, rope_dims, rf_n, flags;
+    float theta, eps;
+};
+struct G4GqaParamsHost {
+    uint64_t k_layer_off, v_layer_off;
+    uint32_t batch_m, start_pos, n_heads, n_kv_heads, l_hd, slot_hd, kv_mode;
+    float scale;
+};
 struct TwoZoneWriteParamsHost {
     uint64_t k_layer_off, hot_k_layer_off, hot_v_layer_off, pin_k_layer_off, pin_v_layer_off, pos_to_pin_off, quest_layer_off;
     uint32_t batch_m, start_pos, n_kv_heads, head_dim, hot_ring_cap, first_page, num_pages;
@@ -344,7 +361,13 @@ public:
         const uint32_t hc = desc.is_qwen4 ? desc.hc_mult : 1u;
         const uint32_t hc_dim = hc * h;
         const uint32_t hc_lr = desc.hc_low_rank;
-        if ((hd % 32u) != 0 || hd > 256u) return false;
+        if ((hd % 32u) != 0 || hd > (desc.is_gemma4 ? 512u : 256u)) return false;
+        if (desc.is_gemma4 && (desc.has_lastkv || desc.kv_quant == PRT_KV_QUANT_TURBO3_2ZONE)) return false;
+        if (desc.is_gemma4 && desc.gemma4_ple_dim > 0u) {
+            if (!check_linear(desc.gemma4_ple_model_proj, h, true) ||
+                !check_ref(desc.gemma4_ple_proj_norm, true)) return false;
+        }
+        if (desc.is_gemma4 && desc.gemma4_rope_freqs.data && !check_ref(desc.gemma4_rope_freqs, false)) return false;
         if (!check_linear(desc.output_weight, h, true)) return false;
         if (desc.is_qwen4) {
             if (hc == 0 || hc > 8u || hc_lr == 0) return false;
@@ -391,6 +414,7 @@ public:
         std::vector<LlmLayerGraphDesc> layers_copy(desc.layers, desc.layers + desc.n_layers);
         mark_type(desc.output_weight);
         if (desc.is_qwen4) { mark_type(desc.hc_head_down); mark_type(desc.hc_head_up); }
+        if (desc.is_gemma4 && desc.gemma4_ple_dim > 0u) mark_type(desc.gemma4_ple_model_proj);
         bool any_merged_qkvz = false;
         for (uint32_t l = 0; l < desc.n_layers; ++l) {
             const auto& lw = layers_copy[l];
@@ -472,6 +496,26 @@ public:
                         mark_type(lw.index_k_proj); mark_type(lw.index_q_proj);
                     }
                 }
+            } else if (desc.is_gemma4) {
+                const uint32_t l_hd = lw.head_dim ? lw.head_dim : hd;
+                const uint32_t l_q_dim = nh * l_hd;
+                const uint32_t l_ffn = lw.ffn_dim ? lw.ffn_dim : ffn;
+                const bool need_kv = (lw.kv_source_slot < 0);
+                if ((l_hd % 32u) != 0 || l_hd > hd || l_ffn > ffn) return false;
+                if (!check_ref(lw.ffn_norm, true) ||
+                    !check_ref(lw.post_attn_norm, false) || !check_ref(lw.post_ffn_norm, false) ||
+                    !check_linear(lw.wq, h, true) ||
+                    (need_kv && (!check_linear(lw.wk, h, true) || !check_linear(lw.wv, h, true))) ||
+                    !check_ref(lw.q_norm, false) || (need_kv && !check_ref(lw.k_norm, false)) ||
+                    !check_linear(lw.wo, l_q_dim, true)) return false;
+                mark_type(lw.wq); if (need_kv) { mark_type(lw.wk); mark_type(lw.wv); } mark_type(lw.wo);
+                if (desc.gemma4_ple_dim > 0u) {
+                    if (!check_linear(lw.ple_inp_gate, h, false) ||
+                        !check_linear(lw.ple_proj, desc.gemma4_ple_dim, false) ||
+                        !check_ref(lw.ple_post_norm, false)) return false;
+                    mark_type(lw.ple_inp_gate); mark_type(lw.ple_proj);
+                }
+                if (!check_ref(lw.layer_output_scale, false)) return false;
             } else {
                 if (!check_ref(lw.ffn_norm, true) ||
                     !check_ref(lw.post_attn_norm, false) || !check_ref(lw.post_ffn_norm, false) ||
@@ -594,8 +638,18 @@ public:
         // Pre-warm ONLY the specialized PSOs actually needed by this model (0 allocs during decode!)
         {
             std::lock_guard<std::mutex> lk(gpu_mu_);
-            if (!get_gqa_pso(hd)) return false;
-            if (hd == 64u || hd == 128u || hd == 256u) get_gqa_flash_pso(hd);
+            if (!desc.is_gemma4 && !get_gqa_pso(hd)) return false;
+            if (!desc.is_gemma4 && (hd == 64u || hd == 128u || hd == 256u)) get_gqa_flash_pso(hd);
+            if (desc.is_gemma4) {
+                if (!pso_g4_qk_512_)      pso_g4_qk_512_      = make_pso(@"prt_g4_qk_norm_rope_kv_512");
+                if (!pso_g4_gqa_512_)     pso_g4_gqa_512_     = make_pso(@"prt_g4_gqa_attn_512");
+                if (!pso_g4_ple_combine_) pso_g4_ple_combine_ = make_pso(@"prt_g4_ple_combine");
+                if (!pso_g4_ple_gate_)    pso_g4_ple_gate_    = make_pso(@"prt_g4_ple_gate_mul");
+                if (!pso_g4_scale_)       pso_g4_scale_       = make_pso(@"prt_scale_inplace");
+                if (!pso_g4_qk_512_ || !pso_g4_gqa_512_ || !pso_g4_ple_combine_ || !pso_g4_ple_gate_ || !pso_g4_scale_) {
+                    return false;
+                }
+            }
             if (desc.kv_quant == PRT_KV_QUANT_TURBO3_2ZONE) {
                 if (!pso_2zone_store_) pso_2zone_store_ = make_pso(@"prt_2zone_hot_fp16_store");
                 if (!pso_quest_upd_)   pso_quest_upd_   = make_pso(@"prt_quest_update_pages");
@@ -735,6 +789,12 @@ public:
                 lay.mtp_eh_in = reserve(size_t(max_m) * hc * 2ULL * h * sizeof(float));
             }
         }
+        if (desc.is_gemma4 && desc.gemma4_ple_dim > 0u) {
+            const size_t ple_all = size_t(desc.n_layers) * desc.gemma4_ple_dim;
+            lay.g4_ple_in   = reserve(size_t(max_m) * ple_all * sizeof(float));
+            lay.g4_ple_proj = reserve(size_t(max_m) * ple_all * sizeof(float));
+            lay.g4_ple_g    = reserve(size_t(max_m) * desc.gemma4_ple_dim * sizeof(float));
+        }
         lay.pos4d    = reserve(desc.use_imrope ? (size_t(max_m) * 4ULL * sizeof(int32_t)) : 256ULL);
         lay.ds_buf   = reserve(desc.use_imrope ? (size_t(max_m) * 3ULL * h * sizeof(float)) : 256ULL);
         lay.row_ids  = reserve(size_t(desc.vocab_size) * sizeof(uint32_t));
@@ -864,6 +924,12 @@ public:
         if (gd.is_qwen4 && gd.has_ple && rp.ple_emb) {
             std::memcpy(sb_bytes + L.ple_emb, rp.ple_emb, size_t(M) * gd.ple_dim * sizeof(float));
         }
+        const bool has_g4_ple = (gd.is_gemma4 && gd.gemma4_ple_dim > 0u && rp.ple_emb &&
+                                 gd.gemma4_ple_model_proj.data && gd.gemma4_ple_proj_norm.data);
+        if (has_g4_ple) {
+            std::memcpy(sb_bytes + L.g4_ple_in, rp.ple_emb,
+                        size_t(M) * size_t(gd.n_layers) * gd.gemma4_ple_dim * sizeof(float));
+        }
         if (rp.pos_4d && gd.use_imrope) {
             std::memcpy(sb_bytes + L.pos4d, rp.pos_4d, size_t(M) * 4ULL * sizeof(int32_t));
         }
@@ -891,11 +957,11 @@ public:
                                         : (pso_lm_argmax_[lm_rms_idx][out_slot] != nil)));
         const bool need_logits = (rp.out_logits != nullptr) || do_gpu_argmax;
 
-        id<MTLComputePipelineState> gqa_pso = get_gqa_pso(hd);
-        id<MTLComputePipelineState> gqa_flash_pso = (hd == 64u || hd == 128u || hd == 256u) ? get_gqa_flash_pso(hd) : nil;
+        id<MTLComputePipelineState> gqa_pso = gd.is_gemma4 ? nil : get_gqa_pso(hd);
+        id<MTLComputePipelineState> gqa_flash_pso = (!gd.is_gemma4 && (hd == 64u || hd == 128u || hd == 256u)) ? get_gqa_flash_pso(hd) : nil;
         id<MTLComputePipelineState> gqa_qsa_pso = (qsa_buf != nil) ? get_gqa_qsa_pso(hd) : nil;
         id<MTLComputePipelineState> gqa_2zone_pso = is_2zone ? get_gqa_2zone_pso(hd) : nil;
-        if (!gqa_pso || (is_2zone && !gqa_2zone_pso)) return false;
+        if ((!gd.is_gemma4 && !gqa_pso) || (gd.is_gemma4 && (!pso_g4_qk_512_ || !pso_g4_gqa_512_)) || (is_2zone && !gqa_2zone_pso)) return false;
 
         auto woff = [&](const GraphTensorRef& ref) -> uint64_t {
             return ref.data ? static_cast<uint64_t>(static_cast<const uint8_t*>(ref.data) - graph_wbase_) : 0ULL;
@@ -1003,7 +1069,8 @@ public:
 
             const bool fuse_rms_decode = (M < 8u);
 
-            auto enc_ffn = [&](const LlmLayerGraphDesc& lw, const GraphTensorRef& norm_w, float res_scale) {
+            auto enc_ffn = [&](const LlmLayerGraphDesc& lw, const GraphTensorRef& norm_w, float res_scale, uint32_t layer_ffn = 0u) {
+                const uint32_t eff_ffn = layer_ffn ? layer_ffn : ffn;
                 const size_t ffn_in = fuse_rms_decode ? L.x : L.xn;
                 const GraphTensorRef ffn_rms = fuse_rms_decode ? norm_w : GraphTensorRef{};
                 if (!fuse_rms_decode) {
@@ -1014,7 +1081,7 @@ public:
                     (lw.w_gate.type == TensorType::Q4_0 || lw.w_gate.type == TensorType::Q8_0 || lw.w_gate.type == TensorType::Q4_K));
                 if (fused_gu) {
                     const int ri = fuse_rms_decode ? 1 : 0;
-                    GateUpParamsHost gp { woff(lw.w_gate), woff(lw.w_up), fuse_rms_decode ? woff(norm_w) : 0ULL, M, ffn, h, gd.rms_eps };
+                    GateUpParamsHost gp { woff(lw.w_gate), woff(lw.w_up), fuse_rms_decode ? woff(norm_w) : 0ULL, M, eff_ffn, h, gd.rms_eps };
                     id<MTLComputePipelineState> pso = (lw.w_gate.type == TensorType::Q4_0) ? pso_q4_0_gu_[ri]
                         : ((lw.w_gate.type == TensorType::Q8_0) ? pso_q8_0_gu_[ri] : pso_q4_k_gu_[ri]);
                     [enc setComputePipelineState:pso];
@@ -1022,14 +1089,14 @@ public:
                     [enc setBuffer:graph_scratch_ offset:ffn_in atIndex:1];
                     [enc setBuffer:graph_scratch_ offset:L.act  atIndex:2];
                     [enc setBytes:&gp length:sizeof(gp) atIndex:3];
-                    [enc dispatchThreadgroups:MTLSizeMake(ffn, M, 1)
+                    [enc dispatchThreadgroups:MTLSizeMake(eff_ffn, M, 1)
                         threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
                     barrier();
                 } else {
-                    enc_linear(lw.w_gate, ffn_in, L.gate, M, ffn, h, 0u, 1.0f, {}, ffn_rms);
-                    enc_linear(lw.w_up,   ffn_in, L.up,   M, ffn, h, 0u, 1.0f, {}, ffn_rms);
+                    enc_linear(lw.w_gate, ffn_in, L.gate, M, eff_ffn, h, 0u, 1.0f, {}, ffn_rms);
+                    enc_linear(lw.w_up,   ffn_in, L.up,   M, eff_ffn, h, 0u, 1.0f, {}, ffn_rms);
                     barrier();
-                    uint32_t n_el = M * ffn;
+                    uint32_t n_el = M * eff_ffn;
                     [enc setComputePipelineState:(gd.ffn_gelu ? pso_geglu_ : pso_swiglu_)];
                     [enc setBuffer:graph_scratch_ offset:L.gate atIndex:0];
                     [enc setBuffer:graph_scratch_ offset:L.up   atIndex:1];
@@ -1039,12 +1106,12 @@ public:
                     barrier();
                 }
                 if (lw.post_ffn_norm.data) {
-                    enc_linear(lw.w_down, L.act, L.xn, M, h, ffn, 0u, 1.0f);
+                    enc_linear(lw.w_down, L.act, L.xn, M, h, eff_ffn, 0u, 1.0f);
                     barrier();
                     enc_rmsnorm(L.xn, lw.post_ffn_norm, L.x, M, h, 1u, res_scale);
                     barrier();
                 } else {
-                    enc_linear(lw.w_down, L.act, L.x, M, h, ffn, 1u, res_scale);
+                    enc_linear(lw.w_down, L.act, L.x, M, h, eff_ffn, 1u, res_scale);
                     barrier();
                 }
             };
@@ -1776,6 +1843,133 @@ public:
                         barrier();
                     }
                     enc_hc_combine(L.xn, M, ffn_inj_raw);
+                }
+            } else if (gd.is_gemma4) {
+                if (has_g4_ple) {
+                    const uint32_t ple_d = gd.gemma4_ple_dim;
+                    const uint32_t ple_all = gd.n_layers * ple_d;
+                    enc_linear(gd.gemma4_ple_model_proj, L.x, L.g4_ple_proj, M, ple_all, h, 0u, 1.0f);
+                    barrier();
+                    G4PleCombineParamsHost pcp {
+                        woff(gd.gemma4_ple_proj_norm), M, gd.n_layers, ple_d,
+                        gd.rms_eps * float(h),
+                        std::sqrt(float(ple_d)) * 0.7071067811865475244f,
+                        0.7071067811865475244f
+                    };
+                    [enc setComputePipelineState:pso_g4_ple_combine_];
+                    [enc setBuffer:graph_scratch_ offset:L.g4_ple_in   atIndex:0];
+                    [enc setBuffer:graph_scratch_ offset:L.g4_ple_proj atIndex:1];
+                    [enc setBuffer:graph_wbuf_    offset:0             atIndex:2];
+                    [enc setBytes:&pcp length:sizeof(pcp) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(gd.n_layers, M, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    barrier();
+                }
+                for (uint32_t l = 0; l < gd.n_layers; ++l) {
+                    const auto& lw = graph_layers_[l];
+                    const uint32_t l_hd     = lw.head_dim ? lw.head_dim : hd;
+                    const uint32_t l_q_dim  = nh * l_hd;
+                    const uint32_t l_kv_dim = nkv * l_hd;
+                    const uint32_t l_ffn    = lw.ffn_dim ? lw.ffn_dim : ffn;
+                    const uint32_t l_rdims  = lw.rope_dims ? lw.rope_dims : (gd.rope_dims ? gd.rope_dims : l_hd);
+                    const bool share_kv     = (lw.kv_source_slot >= 0);
+                    const uint32_t kv_slot  = share_kv ? uint32_t(lw.kv_source_slot) : l;
+                    const float l_theta     = (lw.rope_theta > 0.0f) ? lw.rope_theta : gd.rope_theta;
+                    const size_t att_in     = fuse_rms_decode ? L.x : L.xn;
+                    const GraphTensorRef att_rms = fuse_rms_decode ? lw.attn_norm : GraphTensorRef{};
+                    if (!fuse_rms_decode) {
+                        enc_rmsnorm(L.x, lw.attn_norm, L.xn, M, h);
+                        barrier();
+                    }
+                    enc_linear(lw.wq, att_in, L.big, M, l_q_dim, h, 0u, 1.0f, {}, att_rms);
+                    if (!share_kv) {
+                        enc_linear(lw.wk, att_in, L.kbuf, M, l_kv_dim, h, 0u, 1.0f, {}, att_rms);
+                        enc_linear(lw.wv, att_in, L.vbuf, M, l_kv_dim, h, 0u, 1.0f, {}, att_rms);
+                    }
+                    barrier();
+
+                    const bool use_rf = (l_hd == hd && gd.gemma4_rope_freqs.data != nullptr);
+                    uint32_t flg = 1u | 4096u;
+                    if (lw.q_norm.data) flg |= 4u;
+                    if (!share_kv && lw.k_norm.data) flg |= 8u;
+                    if (kv_mode == 1u) flg |= 16u;
+                    else if (kv_mode == 2u) flg |= 64u;
+                    else if (kv_mode == 3u) flg |= 128u;
+                    if (use_rf) flg |= 1024u;
+                    if (share_kv) flg |= 2048u;
+
+                    const uint64_t kl_off = uint64_t(kv_slot) * kv_layer_stride;
+                    const uint64_t vl_off = kv_half_bytes + uint64_t(kv_slot) * kv_v_layer_stride;
+                    G4QkParamsHost qkp {
+                        woff(lw.q_norm), woff(lw.k_norm), woff(gd.gemma4_rope_freqs),
+                        kl_off, vl_off, M, rp.start_pos, nh, nkv, l_hd, hd, l_rdims, l_hd >> 1, flg, l_theta, gd.rms_eps
+                    };
+                    [enc setComputePipelineState:pso_g4_qk_512_];
+                    [enc setBuffer:graph_scratch_ offset:L.big  atIndex:0];
+                    [enc setBuffer:graph_scratch_ offset:L.big  atIndex:1];
+                    [enc setBuffer:graph_scratch_ offset:L.kbuf atIndex:2];
+                    [enc setBuffer:graph_scratch_ offset:L.vbuf atIndex:3];
+                    [enc setBuffer:graph_wbuf_    offset:0      atIndex:4];
+                    [enc setBuffer:kv_buf         offset:0      atIndex:5];
+                    [enc setBytes:&qkp length:sizeof(qkp) atIndex:6];
+                    [enc dispatchThreadgroups:MTLSizeMake(share_kv ? nh : (nh + 2u * nkv), M, 1)
+                        threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    barrier_kv();
+
+                    const uint32_t out_hd_g4 = (kv_mode == 2u || kv_mode == 3u) ? hd : l_hd;
+                    G4GqaParamsHost gqp {
+                        kl_off, vl_off, M, rp.start_pos, nh, nkv, l_hd, hd,
+                        kv_mode | (lw.sliding_window << 8), attn_scale
+                    };
+                    [enc setComputePipelineState:pso_g4_gqa_512_];
+                    [enc setBuffer:graph_scratch_ offset:L.big  atIndex:0];
+                    [enc setBuffer:kv_buf         offset:0      atIndex:1];
+                    [enc setBuffer:graph_scratch_ offset:L.mid1 atIndex:2];
+                    [enc setBytes:&gqp length:sizeof(gqp) atIndex:3];
+                    [enc setThreadgroupMemoryLength:(8u * out_hd_g4 * sizeof(float)) atIndex:0];
+                    [enc dispatchThreadgroups:MTLSizeMake(nh, M, 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    barrier();
+
+                    if (lw.post_attn_norm.data) {
+                        enc_linear(lw.wo, L.mid1, L.xn, M, h, l_q_dim, 0u, 1.0f);
+                        barrier();
+                        enc_rmsnorm(L.xn, lw.post_attn_norm, L.x, M, h, 1u, gd.scale_depth_factor);
+                        barrier();
+                    } else {
+                        enc_linear(lw.wo, L.mid1, L.x, M, h, l_q_dim, 1u, gd.scale_depth_factor);
+                        barrier();
+                    }
+                    enc_ffn(lw, lw.ffn_norm, gd.scale_depth_factor, l_ffn);
+
+                    if (has_g4_ple && lw.ple_inp_gate.data && lw.ple_proj.data && lw.ple_post_norm.data) {
+                        const uint32_t ple_d = gd.gemma4_ple_dim;
+                        enc_linear(lw.ple_inp_gate, L.x, L.g4_ple_g, M, ple_d, h, 0u, 1.0f);
+                        barrier();
+                        G4PleGateParamsHost pgp { M, gd.n_layers, l, ple_d };
+                        [enc setComputePipelineState:pso_g4_ple_gate_];
+                        [enc setBuffer:graph_scratch_ offset:L.g4_ple_g  atIndex:0];
+                        [enc setBuffer:graph_scratch_ offset:L.g4_ple_in atIndex:1];
+                        [enc setBytes:&pgp length:sizeof(pgp) atIndex:2];
+                        [enc dispatchThreadgroups:MTLSizeMake((M * ple_d + 255u) / 256u, 1, 1)
+                            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        barrier();
+                        enc_linear(lw.ple_proj, L.g4_ple_g, L.xn, M, h, ple_d, 0u, 1.0f);
+                        barrier();
+                        enc_rmsnorm(L.xn, lw.ple_post_norm, L.x, M, h, 1u, 1.0f);
+                        barrier();
+                    }
+                    if (lw.layer_output_scale.data) {
+                        const uint32_t n_el = M * h;
+                        G4ScaleParamsHost sp { woff(lw.layer_output_scale), n_el };
+                        [enc setComputePipelineState:pso_g4_scale_];
+                        [enc setBuffer:graph_scratch_ offset:L.x atIndex:0];
+                        [enc setBuffer:graph_wbuf_    offset:0   atIndex:1];
+                        [enc setBytes:&sp length:sizeof(sp) atIndex:2];
+                        [enc dispatchThreadgroups:MTLSizeMake((n_el + 255u) / 256u, 1, 1)
+                            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        barrier();
+                    }
                 }
             } else for (uint32_t l = 0; l < gd.n_layers; ++l) {
                 const auto& lw = graph_layers_[l];
@@ -3572,6 +3766,7 @@ private:
         size_t conv_out = 0, alpha = 0, beta = 0;
         size_t moe_logits = 0, moe_ids = 0, moe_w = 0, moe_act = 0, moe_sh_out = 0, moe_sh_gate = 0;
         size_t res_hc = 0, hc_xn = 0, hc_gate = 0, hc_lo_raw = 0, hc_lo = 0, hc_inj = 0, ple_emb = 0;
+        size_t g4_ple_in = 0, g4_ple_proj = 0, g4_ple_g = 0;
         size_t qsa_kraw = 0, qsa_q = 0, qsa_scores = 0, qsa_sel_pools = 0, qsa_sel_cnt = 0;
         size_t mtp_h_in = 0, mtp_eh_in = 0;
         size_t pos4d = 0, ds_buf = 0, row_ids = 0, logits = 0;
@@ -3854,6 +4049,11 @@ private:
     id<MTLComputePipelineState> pso_hc_up_collapse_q4_ = nil;
     id<MTLComputePipelineState> pso_ple_gate_         = nil;
     id<MTLComputePipelineState> pso_ple_conv_         = nil;
+    id<MTLComputePipelineState> pso_g4_ple_combine_   = nil;
+    id<MTLComputePipelineState> pso_g4_ple_gate_      = nil;
+    id<MTLComputePipelineState> pso_g4_scale_         = nil;
+    id<MTLComputePipelineState> pso_g4_qk_512_        = nil;
+    id<MTLComputePipelineState> pso_g4_gqa_512_       = nil;
     id<MTLComputePipelineState> pso_qsa_kraw_         = nil;
     id<MTLComputePipelineState> pso_qsa_kpool_        = nil;
     id<MTLComputePipelineState> pso_qsa_qnorm_        = nil;
