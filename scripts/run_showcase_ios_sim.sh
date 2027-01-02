@@ -130,6 +130,7 @@ xcrun swiftc -target "${TARGET}" -sdk "${SIM_SDK}" -O \
     -import-objc-header "${ROOT_DIR}/apps/ios-showcase/PocketRTBridge.h" \
     -I "${ROOT_DIR}/core/include" \
     "${ROOT_DIR}/apps/ios-showcase/DesignSystem.swift" \
+    "${ROOT_DIR}/apps/ios-showcase/MSComponents.swift" \
     "${ROOT_DIR}/apps/ios-showcase/ModelCatalog.swift" \
     "${ROOT_DIR}/apps/ios-showcase/ChatStore.swift" \
     "${ROOT_DIR}/apps/ios-showcase/TavernStore.swift" \
@@ -144,7 +145,7 @@ xcrun swiftc -target "${TARGET}" -sdk "${SIM_SDK}" -O \
     "${OBJ_DIR}/PocketRTBenchBridge.o" \
     "${SIM_LIB}" \
     -lc++ -lz -Xlinker -dead_strip \
-    -framework SwiftUI -framework UIKit -framework Foundation -framework Combine \
+    -framework SwiftUI -framework Charts -framework UIKit -framework Foundation -framework Combine \
     -framework AVFoundation -framework Speech -framework PhotosUI -framework UniformTypeIdentifiers -framework Network \
     -framework CoreGraphics -framework CoreVideo -framework Metal -framework CoreML -framework Accelerate \
     -o "${APP_DIR}/PocketRTShowcase"
