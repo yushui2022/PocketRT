@@ -117,7 +117,13 @@ void test_gemma4_unified_metal_and_bpe_oracle() {
         std::vector<float> logits[3];
         prt_backend_type_t bks[3] = { PRT_BACKEND_CPU_REF, PRT_BACKEND_ARM_NEON, PRT_BACKEND_METAL };
         uint64_t allocs = 0;
-        for (int bi = 0; bi < 3; ++bi) {
+        const int n_bks =
+#if defined(__APPLE__)
+            3;
+#else
+            2;
+#endif
+        for (int bi = 0; bi < n_bks; ++bi) {
             EngineImpl eng;
             prt_engine_config_t cfg = prt_default_engine_config();
             cfg.backend = bks[bi];
@@ -150,11 +156,20 @@ void test_gemma4_unified_metal_and_bpe_oracle() {
             allocs += (DecodeAllocationTracker::violation_count() - a0);
         }
         const double cos_rn = cosine_similarity(logits[0].data(), logits[1].data(), V);
+#if defined(__APPLE__)
         const double cos_rm = cosine_similarity(logits[0].data(), logits[2].data(), V);
+#else
+        const double cos_rm = 1.0;
+#endif
         CHECK(cos_rn >= 0.998 && cos_rm >= 0.9999 && allocs == 0,
               "s39 %s Ref/NEON=%.6f Ref/Metal=%.6f allocs=%llu", klabel, cos_rn, cos_rm, (unsigned long long)allocs);
+#if defined(__APPLE__)
         std::printf("  PASS Gemma4-%-6s | Ref==NEON cos=%.6f | Ref==Metal cos=%.6f | Allocs=%llu\n",
                     klabel, cos_rn, cos_rm, (unsigned long long)allocs);
+#else
+        std::printf("  PASS Gemma4-%-6s | Ref==NEON cos=%.6f | Metal=SKIP(non-Apple) | Allocs=%llu\n",
+                    klabel, cos_rn, (unsigned long long)allocs);
+#endif
     };
     run_kv_check(PRT_KV_QUANT_Q8_0, "Q8_0");
     run_kv_check(PRT_KV_QUANT_K8V3, "K8V3");
@@ -245,7 +260,13 @@ void test_gemma4_unified_metal_and_bpe_oracle() {
         const uint32_t pre16[16] = {2, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59};
         prt_backend_type_t bks[3] = { PRT_BACKEND_CPU_REF, PRT_BACKEND_ARM_NEON, PRT_BACKEND_METAL };
         uint64_t allocs = 0;
-        for (int bi = 0; bi < 3; ++bi) {
+        const int n_bks2 =
+#if defined(__APPLE__)
+            3;
+#else
+            2;
+#endif
+        for (int bi = 0; bi < n_bks2; ++bi) {
             EngineImpl eng;
             prt_engine_config_t cfg = prt_default_engine_config();
             cfg.backend = bks[bi];
@@ -273,12 +294,22 @@ void test_gemma4_unified_metal_and_bpe_oracle() {
             }
             allocs += (DecodeAllocationTracker::violation_count() - a0);
         }
+#if defined(__APPLE__)
         const double cp = cosine_similarity(l_pre[0].data(), l_pre[2].data(), V2);
         const double cd = cosine_similarity(l_dec[0].data(), l_dec[2].data(), V2);
+#else
+        const double cp = cosine_similarity(l_pre[0].data(), l_pre[1].data(), V2);
+        const double cd = cosine_similarity(l_dec[0].data(), l_dec[1].data(), V2);
+#endif
         CHECK(std::isfinite(cp) && std::isfinite(cd) && cp >= 0.999 && cd >= 0.999 && allocs == 0,
               "s39b HD512 M=16 pre=%.6f dec=%.6f allocs=%llu", cp, cd, (unsigned long long)allocs);
+#if defined(__APPLE__)
         std::printf("  PASS Gemma4-HD512  | M=16 Ref==Metal pre=%.6f dec=%.6f | Allocs=%llu\n",
                     cp, cd, (unsigned long long)allocs);
+#else
+        std::printf("  PASS Gemma4-HD512  | M=16 Ref==NEON pre=%.6f dec=%.6f | Metal=SKIP(non-Apple) | Allocs=%llu\n",
+                    cp, cd, (unsigned long long)allocs);
+#endif
         ::unlink(path_hi.c_str());
     }
 

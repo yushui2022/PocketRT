@@ -13,7 +13,7 @@
   <a href="https://github.com/yushui2022/PocketRT/releases/latest"><img src="https://img.shields.io/badge/Releases-v0.3.1_(APK_%7C_IPA_%7C_SDK_%7C_Whl)-2563eb?style=flat-square" alt="Releases"></a>
   <a href="BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/iOS_arm64_增量-+593.6_KB-b04322?style=flat-square" alt="iOS 增量"></a>
   <a href="BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/Android_APK_增量-~522_KB-0d9488?style=flat-square" alt="Android APK 增量"></a>
-  <img src="https://img.shields.io/badge/验证门禁-38%2F38_套件_%2B_ASan_%2B_Linux_Vulkan_%2B_双真模型CI-16a34a?style=flat-square" alt="38/38 套件 + ASan + Linux Vulkan + 双真模型CI">
+  <img src="https://img.shields.io/badge/验证门禁-40%2F40_套件_%2B_ASan_%2B_Linux_Vulkan_%2B_双真模型CI-16a34a?style=flat-square" alt="40/40 套件 + ASan + Linux Vulkan + 双真模型CI">
   <img src="https://img.shields.io/badge/平台-iOS_16%2B_%7C_Android_8%2B_%7C_macOS_%7C_Linux_%7C_Python-475569?style=flat-square" alt="支持平台">
 </p>
 
@@ -38,10 +38,10 @@
 
 全部能力收口在单一 C 头文件（[`core/include/pocket_rt.h`](../core/include/pocket_rt.h)）之后，重点针对移动端内嵌的四个工程约束设计：
 
-- **可控的宿主包体净增量**：通过分目录 `-Oz` / `-O3` 编译与 zlib 压缩内嵌着色器，iOS `arm64` 链接后 Mach-O 净增量为 **`+593.6 KB`**，Android 压缩 APK 净增量 **`~522 KB`**（Prefab-v2 AAR `1.35 MB`，满足 16KB 页对齐），架构范围聚焦于约 15 个主流端侧模型家族。
+- **可控的宿主包体净增量**：通过分目录 `-Oz` / `-O3` 编译与 zlib 压缩内嵌着色器，iOS `arm64` 链接后 Mach-O 净增量为 **`+593.6 KB`**，Android 压缩 APK 净增量 **`~522 KB`**（独立零依赖 Prefab-v2 AAR `1.48 MB`，满足 16KB 页对齐；Kotlin `PocketEngine` 走 `sdk-android/` 模块），架构范围聚焦于约 15 个主流端侧模型家族。
 - **低 iOS Jetsam 脏内存与解码期 0 堆分配**：使用只读 `O_RDONLY + MAP_SHARED` 映射 GGUF，使权重页保持干净可回收、不计入 `phys_footprint` 脏内存；配合 16KB 按需匿名分页 KV 池与预分配 `StaticArena`，生成解码循环保持 **`0` 次动态堆内存分配**。
 - **强约束结构化 JSON 与离线工具调用**：Jump-Ahead 压缩状态机将确定性 JSON 语法字面量合并为微批 Prefill，并在分叉处仅计算合法词表行，核心库（`core/` 与 `backends/`）`0` 网络符号。
-- **原生移动芯片异构后端**：Apple 端覆盖统一 Metal 计算图与异步 16 核 CoreML ANE；Android/Linux 端覆盖自研 MIT Arm64 NEON（`SDOT` / `8×8 BFMMLA`）、52 枚着色器的 Vulkan 1.1+ 计算图，以及可选 `dlopen` 加载的高通 QNN Hexagon HTP 动态算子插件（`libpocketrt_qnn.so`，`377 KB`）。
+- **原生移动芯片异构后端**：Apple 端覆盖统一 Metal 计算图与异步 16 核 CoreML ANE；Android/Linux 端覆盖自研 MIT Arm64 NEON（`SDOT` / `8×8 BFMMLA`）、58 枚着色器的 Vulkan 1.1+ 计算图（覆盖全部 15 种 GGUF 量化、稀疏 MoE 与 Qwen4 HC/PLE/QSA），以及可选 `dlopen` 加载的高通 QNN Hexagon HTP 动态算子插件（`libpocketrt_qnn.so`，`377 KB`）。
 
 ---
 
@@ -134,7 +134,7 @@ PocketRT 系统吸收并改编了 2023–2026 年各大实验室与大厂的高�
 ## 本地构建、展示 App 与复现测试
 
 ```bash
-# 1. 运行 38 组算子、安全边界与运行时差分测试（基于确定性合成 GGUF 对拍 FP32-Ref / Arm64 NEON / Metal / Vulkan 52 枚着色器 / QNN 仿真 Provider、JSON 完整性与截断状态契约、异常 GGUF 维度防护与 Decode 0 堆分配）、五段式带宽跑分、热衰减压测自检与 Swift XCTest：
+# 1. 运行 40 组算子、安全边界与运行时差分测试（基于确定性合成 GGUF 对拍 FP32-Ref / Arm64 NEON / Metal / Vulkan 58 枚着色器 / QNN 仿真 Provider、JSON 完整性与截断状态契约、异常 GGUF 维度防护与 Decode 0 堆分配）、五段式带宽跑分、热衰减压测自检与 Swift XCTest：
 ./scripts/run_tests_and_bench.sh
 
 # 1a. 运行真实官方 HuggingFace GGUF 端到端质量、P50/P95 JSON 墙钟延迟与 TURBO3_2ZONE 回归门禁（已同步接入 GitHub Actions CI）：
@@ -159,7 +159,7 @@ python3 tools/export_qnn_htp.py --mmproj mmproj.gguf --out build-qnn --htp-arch 
 python3 tools/convert_lastkv_to_gguf.py --base-gguf Qwen3.5-4B-Q4_K_M.gguf --lastkv-dir LastKV-Qwen3.5-4B --out LastKV-Qwen3.5-4B-Q4_K_M.gguf
 python3 tools/repack_moe_gguf.py --in Qwen_Qwen3.5-35B-A3B-Q2_K.gguf --out Qwen_Qwen3.5-35B-A3B-Q2_K-16k.gguf --mode standard
 
-# 6. 编译 Android arm64-v8a AAR（含 Prefab v2 + classes.jar，APK 净增量 ~522 KB，16KB 页对齐）+ 原生 Showcase APK 并跑真机 ADB 验证：
+# 6. 编译 Android arm64-v8a 独立零依赖 AAR（含 Prefab v2 + Java PocketLiteEngine/PocketNative，16KB 页对齐；高级 Kotlin PocketEngine 请直接引入 sdk-android/ Gradle 源码模块）+ 原生 Showcase APK 并跑真机 ADB 验证：
 ./scripts/build_android_aar.sh && ./scripts/build_android_showcase_apk.sh && ./scripts/run_on_android.sh --models-dir /path/to/ggufs
 
 # 7. 可选独立零依赖本地 OpenAI 兼容服务端（支持 /v1/chat/completions 多模态 image_url 与 /v1/embeddings，128K + Turbo3/K8V3 + Auto-LCP，严格位于零网络核心 SDK 之外）：
@@ -173,10 +173,10 @@ python3 tools/repack_moe_gguf.py --in Qwen_Qwen3.5-35B-A3B-Q2_K.gguf --out Qwen_
 
 为方便研发团队客观做技术评估与选型，明确以下工程边界：
 
-- **差分算子套件 vs. 真实模型与目标真机验收**：`tests/oracle/` 中的 `38/38` C++ 套件基于确定性微型合成 GGUF、云端 `ASan + UBSan` 内存消毒、Linux Mesa Lavapipe 软件 Vulkan 1.3 真执行与 QNN 仿真 Provider，持续回归跨后端算子数值等价（`CpuRef == ARM_NEON == Metal/Vulkan`）、JSON 完整性/截断错误码契约、异常 GGUF 维度上界与 Decode `0` 堆分配；真实官方权重质量由 CI 中的 [`scripts/run_real_model_e2e_ci.py`](../scripts/run_real_model_e2e_ci.py) 同时验证 **`Qwen2.5-0.5B-Instruct Q4_0`（`qwen2`）与 `SmolLM2-135M-Instruct Q4_K_M`（`llama` + `Q4_K`/`Q6_K`，含 Linux Vulkan 真执行）**。[BENCHMARK_REPORT.md](BENCHMARK_REPORT.md) 中的真机成绩为项目组实测报告——上线前应仅加载来源可信且校验过 SHA-256 的 GGUF，固定具体 Release 标签或 Commit，并在目标机型上完成长稳与准确率验收。
-- **零依赖运行时 SDK vs. 离线导出工具链**：核心 `libpocketrt`、`PocketRT.xcframework`、`PocketRT-arm64-v8a.aar` 以及 Python SDK（`sdk-python/pocketrt.py`）均**零第三方包依赖、零网络调用**。仅在开发机上运行 `tools/` 下的离线模型导出脚本（CoreML ANE / LastKV 叠加 / QNN 导出）时才需安装 `numpy`、`torch`、`coremltools`、`safetensors`（详见 [`tools/requirements-export.txt`](../tools/requirements-export.txt)）。
+- **差分算子套件 vs. 真实模型与目标真机验收**：`tests/oracle/` 中的 `40/40` C++ 套件基于确定性微型合成 GGUF、云端 `ASan + UBSan` 内存消毒、Linux Mesa Lavapipe 软件 Vulkan 1.3 真执行（含 58 枚 SPIR-V 着色器静态校验及新加 7 种量化 / MoE / Qwen4 统一图对拍）与 QNN 仿真 Provider，持续回归跨后端算子数值等价（`CpuRef == ARM_NEON == Metal/Vulkan`）、JSON 完整性/截断错误码契约、异常 GGUF 维度上界与 Decode `0` 堆分配；真实官方权重质量由 CI 中的 [`scripts/run_real_model_e2e_ci.py`](../scripts/run_real_model_e2e_ci.py) 同时验证 **`Qwen2.5-0.5B-Instruct Q4_0`（`qwen2`）与 `SmolLM2-135M-Instruct Q4_K_M`（`llama` + `Q4_K`/`Q6_K`）** 及 macOS **`LFM2.5-VL-450M` 真图 SROIE 小票提取（`--with-vlm`）**。`prt_memory_stats_t.kv_cache_allocated_bytes` 已切换为基于 OS `mincore()` 的真实常驻页字节数（区别于公式估算的逻辑高水位 `committed_bytes()`；在 Apple Metal 上，`IOGPU` 会在首次提交时将整块 no-copy KV `MTLBuffer` 标记为 `MINCORE_INCORE`，而 XNU 仍会压缩零页/低熵页，因此 `os_phys_footprint_bytes` 可低于 `kv_cache_allocated_bytes`）。[BENCHMARK_REPORT.md](BENCHMARK_REPORT.md) 中的真机成绩为项目组实测报告——上线前应仅加载来源可信且校验过 SHA-256 的 GGUF，固定具体 Release 标签或 Commit，并在目标机型上完成长稳与准确率验收。
+- **零依赖运行时 SDK vs. Kotlin 模块与离线导出工具链**：核心 `libpocketrt`、`PocketRT.xcframework`、独立 `PocketRT-arm64-v8a.aar`（内含 Prefab v2 + 零依赖 Java `org.pocketrt.PocketLiteEngine` / `PocketNative`）以及 Python SDK（`sdk-python/pocketrt.py`）均**零第三方包依赖、零网络调用**；如需协程与类型安全封装的高级 Kotlin **`PocketEngine`**，请使用仓库内的 [`sdk-android/`](../sdk-android/) Gradle 源码模块（依赖 `kotlinx-coroutines-android` 与 `kotlinx-serialization-json`）。仅在开发机上运行 `tools/` 下的离线模型导出脚本（CoreML ANE / LastKV 叠加 / QNN 导出）时才需安装 `numpy`、`torch`、`coremltools`、`safetensors`（详见 [`tools/requirements-export.txt`](../tools/requirements-export.txt)）。
 - **自研 Arm64 NEON 命名与骁龙 QNN 设备侧运行时**：`PRT_BACKEND_ARM_NEON`（保留 `PRT_BACKEND_KLEIDIAI_CPU` 兼容别名）是仓库内完全自研的 MIT 协议 Armv8.2/v8.6/v9 NEON（`SDOT`/`BFMMLA`）微内核，**并非链接 Arm 官方 KleidiAI 库**。同理，`libpocketrt_qnn.so` 编译期仅需标准 Android NDK（零专有头文件），但在骁龙手机真机上开启 Hexagon NPU 加速时，仍需加载对应的 Qualcomm QNN HTP 运行时库（`libQnnHtp.so` / `libQnnHtpV*Skel.so`）与系统 FastRPC 库（`libcdsprpc.so`）。
-- **Apple Silicon 架构切片、早期版本成熟度与 `0.x` C ABI 约定**：PocketRT 目前处于快速演进的 `v0.3.x`（`pre-1.0`）阶段（2026 年 12 月底开源，采用 AI 辅助工程开发并由 37 套差分对拍、Metal/Lavapipe-Vulkan CI 与真模型门禁持续校验）。预编译 `PocketRT.xcframework` 包含 `ios-arm64`、`ios-arm64-simulator` 与 `macos-arm64` 三个 Apple Silicon 切片（Intel `x86_64` Mac 请通过 CMake 源码编译）。在 `1.0.0` 正式冻结二进制 ABI 前，公开配置结构体通过首字段 `struct_size` 与 `prt_abi_version()` 协商兼容；商业项目集成时应固定具体 Release 标签或 Commit、保持头文件与库同版本配套，并在目标机型上完成长稳与业务准确率验收。
+- **Apple Silicon 架构切片、早期版本成熟度与 `0.x` C ABI 约定**：PocketRT 目前处于快速演进的 `v0.3.x`（`pre-1.0`）阶段（2026 年 12 月底开源，采用 AI 辅助工程开发并由 40 套差分对拍、Metal/Lavapipe-Vulkan CI 与真模型门禁持续校验）。预编译 `PocketRT.xcframework` 包含 `ios-arm64`、`ios-arm64-simulator` 与 `macos-arm64` 三个 Apple Silicon 切片（Intel `x86_64` Mac 请通过 CMake 源码编译）。在 `1.0.0` 正式冻结二进制 ABI 前，公开配置结构体通过首字段 `struct_size` 与 `prt_abi_version()` 协商兼容；商业项目集成时应固定具体 Release 标签或 Commit、保持头文件与库同版本配套，并在目标机型上完成长稳与业务准确率验收。
 - **MIT 代码协议 vs. 模型权重协议**：本仓库的 [MIT 协议](../LICENSE) 仅覆盖 PocketRT 源码、着色器、SDK 与工具脚本；用户自行下载的第三方 GGUF 模型权重仍遵循各自上游模型的原始许可证。
 
 更多信息见 [MODELS.md](MODELS.md)（官方模型清单）、[BENCHMARK_REPORT.md](BENCHMARK_REPORT.md)（完整报告）、[ARCHITECTURE.md](ARCHITECTURE.md)（系统架构设计）与 [../CONTRIBUTING.md](../CONTRIBUTING.md)（协作规范）。

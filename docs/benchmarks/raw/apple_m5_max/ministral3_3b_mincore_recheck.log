@@ -1,0 +1,6 @@
+=== Ministral-3-3B K8V3 Metal mincore() KV Telemetry Recheck ===
+[Ministral-3-3B | K8V3 | Metal] tok=31240 hit=True out='882147' wall=87.8s dec=21.3t/s kv_mincore=1248.0MB phys=605.0MB alloc=0
+[METAL ctx=4096]  ptok=538 kv_mincore=156.0MB phys=237.8MB
+[METAL ctx=32768] ptok=538 kv_mincore=1248.0MB phys=218.0MB
+[NEON  ctx=32768] ptok=538 kv_mincore=21.1MB phys=126.4MB
+# Note: On Apple Silicon, Metal newBufferWithBytesNoCopy causes IOGPU to mark all pages in the bound KV MTLBuffer MINCORE_INCORE on first GPU write (even for 4 bytes), while XNU phys_footprint compresses zero/low-entropy backing pages.

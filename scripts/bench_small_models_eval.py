@@ -198,19 +198,26 @@ def main() -> int:
             pred = m[-1] if m else (re.findall(r"-?\d+", out)[-1] if re.findall(r"-?\d+", out) else "")
             if pred == item["a"]:
                 g_ok += 1
+        def parse_mcq(txt: str) -> str:
+            # Prefer explicit final answer markers so verbose explanation models (e.g. LFM2.5-2.6B) aren't mis-scored.
+            up = txt.upper()
+            m_exp = re.findall(r"(?:ANSWER|答案|故选|选择)\s*[:：是为]?\s*\**\s*([ABCD])\b", up)
+            if m_exp:
+                return m_exp[-1]
+            m_last = re.findall(r"\b([ABCD])\b", up)
+            return m_last[-1] if m_last else ""
+
         for item in data["mmlu"]:
             lib.prt_session_reset(sess, False)
-            out, pm = run_one(lib, sess, [("user", item["q"] + "\nAnswer with ONLY one letter: A, B, C, or D.")], 8)
+            out, pm = run_one(lib, sess, [("user", item["q"] + "\nAnswer with ONLY one letter: A, B, C, or D.")], 160)
             spds.append(pm.single_step_tokens_per_sec)
-            m = re.search(r"\b([ABCD])\b", out.upper())
-            if m and m.group(1) == item["a"]:
+            if parse_mcq(out) == item["a"]:
                 m_ok += 1
         for item in data["ceval"]:
             lib.prt_session_reset(sess, False)
-            out, pm = run_one(lib, sess, [("user", item["q"] + "\n只回答一个字母：A、B、C 或 D。")], 8)
+            out, pm = run_one(lib, sess, [("user", item["q"] + "\n只回答一个字母：A、B、C 或 D。")], 160)
             spds.append(pm.single_step_tokens_per_sec)
-            m = re.search(r"([ABCD])", out.upper())
-            if m and m.group(1) == item["a"]:
+            if parse_mcq(out) == item["a"]:
                 c_ok += 1
         dt = time.time() - t0
         tot = g_ok + m_ok + c_ok

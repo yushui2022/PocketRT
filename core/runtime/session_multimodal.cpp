@@ -145,7 +145,7 @@ prt_status_t SessionImpl::init() {
     }
     cached_tokens_.clear();
     cached_tokens_.reserve(ctx_tokens);
-    engine_.record_session_mem_telemetry(kv_cache_.committed_bytes(), arena_.peak_used(), arena_.capacity());
+    engine_.record_session_mem_telemetry(kv_cache_.resident_bytes(), arena_.peak_used(), arena_.capacity());
     return PRT_OK;
 }
 
@@ -201,7 +201,7 @@ void SessionImpl::reset(bool keep_pinned_prefix) noexcept {
         }
     }
     arena_.reset();
-    engine_.record_session_mem_telemetry(kv_cache_.committed_bytes(), arena_.peak_used());
+    engine_.record_session_mem_telemetry(kv_cache_.resident_bytes(), arena_.peak_used());
 }
 
 prt_status_t SessionImpl::pin_system_prefix(const char* system_prompt_utf8) {
@@ -337,7 +337,7 @@ prt_status_t SessionImpl::generate(
         out_metrics,
         (canvas.projector != VisionProjectorType::None || canvas.is_minicpmv47_canvas) ? &canvas : nullptr
     );
-    engine_.record_session_mem_telemetry(kv_cache_.committed_bytes(), arena_.peak_used(), arena_.capacity());
+    engine_.record_session_mem_telemetry(kv_cache_.resident_bytes(), arena_.peak_used(), arena_.capacity());
     return st;
 }
 
@@ -603,7 +603,7 @@ prt_status_t SessionImpl::generate_images(
     out_metrics.prompt_tokens += acc_prompt_toks;
     out_metrics.visual_tokens += acc_vis_toks;
     out_metrics.prefill_ms += acc_prefill_ms;
-    engine_.record_session_mem_telemetry(kv_cache_.committed_bytes(), arena_.peak_used(), arena_.capacity());
+    engine_.record_session_mem_telemetry(kv_cache_.resident_bytes(), arena_.peak_used(), arena_.capacity());
     return st;
 }
 
@@ -694,7 +694,7 @@ prt_status_t SessionImpl::embed_text(
         }
     }
 
-    engine_.record_session_mem_telemetry(kv_cache_.committed_bytes(), arena_.peak_used(), arena_.capacity());
+    engine_.record_session_mem_telemetry(kv_cache_.resident_bytes(), arena_.peak_used(), arena_.capacity());
     reset(false);
 
     if (l2_normalize) {

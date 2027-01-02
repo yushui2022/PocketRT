@@ -645,7 +645,7 @@ public:
     void reset(bool keep_pinned_prefix) noexcept;
     void trim_unused_kv() noexcept {
         kv_cache_.trim_unused_pages();
-        engine_.record_session_mem_telemetry(kv_cache_.committed_bytes(), arena_.peak_used(), arena_.capacity());
+        engine_.record_session_mem_telemetry(kv_cache_.resident_bytes(), arena_.peak_used(), arena_.capacity());
     }
     void cancel() noexcept { cancel_requested_.store(true, std::memory_order_release); }
     void clear_cancel() noexcept { cancel_requested_.store(false, std::memory_order_release); }

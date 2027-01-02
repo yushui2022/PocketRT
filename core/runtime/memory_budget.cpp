@@ -1127,6 +1127,53 @@ size_t QuantizedKVCache::committed_bytes() const noexcept {
            recurrent_bytes() + ple_mmap_bytes_ + hot_active + cons_active + qsa_active + quest_active;
 }
 
+size_t QuantizedKVCache::resident_bytes() const noexcept {
+    if (num_layers_ == 0) return 0;
+#if defined(__APPLE__) || defined(__linux__) || defined(__ANDROID__)
+    const long os_pg_l = ::sysconf(_SC_PAGESIZE);
+    const size_t os_pg = (os_pg_l > 0) ? static_cast<size_t>(os_pg_l) : page_size_;
+    if (os_pg == 0) return committed_bytes();
+    auto count_region = [os_pg](const void* base_ptr, size_t len) noexcept -> size_t {
+        if (!base_ptr || len == 0) return 0;
+        const uintptr_t raw = reinterpret_cast<uintptr_t>(base_ptr);
+        const uintptr_t aligned = raw & ~(os_pg - 1);
+        const size_t prefix = static_cast<size_t>(raw - aligned);
+        const size_t total = (len + prefix + os_pg - 1) & ~(os_pg - 1);
+        const size_t n_pages = total / os_pg;
+        size_t resident_pages = 0;
+        constexpr size_t kChunk = 256;
+#if defined(__APPLE__)
+        char vec[kChunk];
+#else
+        unsigned char vec[kChunk];
+#endif
+        for (size_t off_p = 0; off_p < n_pages; off_p += kChunk) {
+            const size_t cnt = std::min(kChunk, n_pages - off_p);
+            const auto* addr = reinterpret_cast<const uint8_t*>(aligned) + off_p * os_pg;
+            if (::mincore(const_cast<uint8_t*>(addr), cnt * os_pg, vec) != 0) {
+                return len;
+            }
+            for (size_t i = 0; i < cnt; ++i) {
+                if ((static_cast<unsigned char>(vec[i]) & 1u) != 0u) ++resident_pages;
+            }
+        }
+        return resident_pages * os_pg;
+    };
+    size_t sum = 0;
+    if (k_mmap_ && half_mmap_bytes_ > 0) sum += count_region(k_mmap_, half_mmap_bytes_);
+    if (v_mmap_ && v_mmap_bytes_ > 0)    sum += count_region(v_mmap_, v_mmap_bytes_);
+    if (rec_mmap_ && rec_mmap_bytes_ > 0) sum += count_region(rec_mmap_, rec_mmap_bytes_);
+    if (ple_mmap_ && ple_mmap_bytes_ > 0) sum += count_region(ple_mmap_, ple_mmap_bytes_);
+    if (hot_mmap_ && hot_mmap_bytes_ > 0) sum += count_region(hot_mmap_, hot_mmap_bytes_);
+    if (cons_mmap_ && cons_mmap_bytes_ > 0) sum += count_region(cons_mmap_, cons_mmap_bytes_);
+    if (qsa_mmap_ && qsa_mmap_bytes_ > 0) sum += count_region(qsa_mmap_, qsa_mmap_bytes_);
+    if (quest_mmap_ && quest_mmap_bytes_ > 0) sum += count_region(quest_mmap_, quest_mmap_bytes_);
+    return sum;
+#else
+    return committed_bytes();
+#endif
+}
+
 void QuantizedKVCache::trim_unused_pages() noexcept {
     if (!k_mmap_ || !v_mmap_ || num_layers_ == 0) return;
 #if defined(__APPLE__) || defined(__linux__) || defined(__ANDROID__)

@@ -157,7 +157,7 @@ typedef struct prt_memory_stats_s {
     uint64_t mmap_clean_weight_bytes;   /* Clean read-only mapped GGUF pages      */
     uint64_t arena_capacity_bytes;      /* Static activation scratchpad capacity  */
     uint64_t arena_peak_used_bytes;     /* Peak scratchpad watermark              */
-    uint64_t kv_cache_allocated_bytes;  /* Logical high-water active KV bytes (may exceed compressed os_phys_footprint_bytes) */
+    uint64_t kv_cache_allocated_bytes;  /* OS-resident KV pages (mincore, 0 allocs); note: Metal IOGPU marks full no-copy MTLBuffer INCORE while phys_footprint stays compressed */
     uint64_t os_phys_footprint_bytes;   /* Kernel dirty RAM (iOS Jetsam metric!)  */
     uint64_t budget_limit_bytes;        /* Enforced dirty RAM ceiling             */
     uint64_t decode_heap_alloc_count;   /* Must remain 0 during decode loop       */

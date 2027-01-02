@@ -536,7 +536,8 @@ public:
                hot_mmap_bytes_ + cons_mmap_bytes_ + qsa_mmap_bytes_ + quest_mmap_bytes_;
     }
     size_t committed_bytes() const noexcept;
-    size_t allocated_bytes() const noexcept { return committed_bytes(); }
+    size_t resident_bytes() const noexcept;
+    size_t allocated_bytes() const noexcept { return resident_bytes(); }
 
     // Write K & V vectors for positions [start_pos .. start_pos + batch_m - 1]
     // Input layout: [batch_m, num_kv_heads, head_dim]

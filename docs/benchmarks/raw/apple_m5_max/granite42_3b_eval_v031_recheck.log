@@ -1,0 +1,3 @@
+=== PocketRT Small-Model Eval Suite (90-item + 16-turn chat) | backend=3 ===
+[Granite-4.2-3B-Q4_K_M    | Q8_0  ] GSM8K=29/30 ( 96.7%) | MMLU=28/30 ( 93.3%) | CEval=20/30 ( 66.7%) | TOTAL=77/90 ( 85.6%) | dec=158.0t/s | 24.6s | 16T: mem=3/5 greet_rep=0/15 loops=0/16 alloc=0
+  T16: 阿杰   职业：后端程序员   忌口：辣   最新总预算：120 元/天   周日新加的饮食偏好：想吃海鲜（不辣），清淡、轻度    简短条目总结已完成。
