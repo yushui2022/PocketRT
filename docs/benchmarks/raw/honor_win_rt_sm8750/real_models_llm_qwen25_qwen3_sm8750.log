@@ -1,0 +1,35 @@
+=== Qwen2.5-0.5B-Instruct-Q4_K_M (CPU / Vulkan On-GPU Argmax / HTP v79 FP16 & W8A16 K-Quant NEON) ===
+  [OK] Qwen2.5-0.5B-Q4KM      | CPU-KleidiAI       | Load=2726.8ms | Vis=   0.0ms | Pre= 319.6 tok/s (41tok) | Dec= 19.29 tok/s (28tok) | JSON=  25.1 eff (VALID) | Dirty=  52.9MB | Allocs=0
+       OUT:  Quantized on-device LLM inference reduces model size, improving privacy by minimizing data leakage. It optimizes inferen
+       JSON: {"merchant_name":"FamilyMart Shanghai Xuhui","order_id":88421,"total_amount":38.5,"currency":"CNY","verified":true}
+  [OK] Qwen2.5-0.5B-Q4KM      | Vulkan-Adreno830   | Load=4739.6ms | Vis=   0.0ms | Pre= 281.9 tok/s (41tok) | Dec= 19.73 tok/s (28tok) | JSON=  24.7 eff (VALID) | Dirty=  58.5MB | Allocs=0
+       OUT:  Quantized on-device LLM inference reduces model size, improving privacy by minimizing data leakage. It optimizes inferen
+       JSON: {"merchant_name":"FamilyMart Shanghai Xuhui","order_id":88421,"total_amount":38.5,"currency":"CNY","verified":true}
+ # LIBNATIVE: No alternate configuration present in libnative_tls.conf or from LIBNATIVE_CONFIG environment variable - using default thread-local behavior.
+  [OK] Qwen2.5-0.5B-Q4KM      | HTP-v79-FP16       | Load=2885.8ms | Vis=   0.0ms | Pre=  60.3 tok/s (41tok) | Dec= 19.63 tok/s (28tok) | JSON=  25.8 eff (VALID) | Dirty=  88.9MB | Allocs=0
+       OUT:  Quantized on-device LLM inference reduces model size, improving privacy by minimizing data leakage. It optimizes inferen
+       JSON: {"merchant_name":"FamilyMart Shanghai Xuhui","order_id":88421,"total_amount":38.5,"currency":"CNY","verified":true}
+       QNN_STATS: rpcmem_alloc=384.0MB peak=384.0MB cap=384MB | slots=64 hits=0 misses=720 evict=656 | graphs=7 execs=540 fused_pair=180 | neon_unpack=69120 | arch=v79
+ # LIBNATIVE: No alternate configuration present in libnative_tls.conf or from LIBNATIVE_CONFIG environment variable - using default thread-local behavior.
+  [OK] Qwen2.5-0.5B-Q4KM      | HTP-v79-W8A16      | Load=2886.5ms | Vis=   0.0ms | Pre=  70.3 tok/s (41tok) | Dec= 19.60 tok/s (31tok) | JSON=  24.7 eff (VALID) | Dirty=  92.8MB | Allocs=0
+       OUT:  Quantized on-device LLM inference reduces model size, improving privacy by minimizing data leakage. It mitigates latency
+       JSON: {"merchant_name":"FamilyMart Shanghai Xuhui","order_id":88421,"total_amount":38.5,"currency":"CNY","verified":true}
+       QNN_STATS: rpcmem_alloc=384.0MB peak=384.0MB cap=384MB | slots=64 hits=0 misses=504 evict=440 | graphs=5 execs=396 fused_pair=108 | neon_unpack=69120 | arch=v79
+
+=== Qwen3-0.6B-Q8_0 (CPU / Vulkan On-GPU Argmax / HTP v79 FP16 & W8A16) ===
+  [OK] Qwen3-0.6B-Q8_0        | CPU-KleidiAI       | Load=2480.7ms | Vis=   0.0ms | Pre= 186.8 tok/s (45tok) | Dec= 34.47 tok/s (33tok) | JSON=  63.9 eff (VALID) | Dirty=  56.1MB | Allocs=0
+       OUT:  Quantized on-device LLM inference benefits mobile privacy by reducing the amount of data and processing power required,
+       JSON: {"merchant_name":"FamilyMart Shanghai Xuhui","order_id":88421,"total_amount":38.5,"currency":"CNY","verified":true}
+  [OK] Qwen3-0.6B-Q8_0        | Vulkan-Adreno830   | Load=5420.0ms | Vis=   0.0ms | Pre= 206.0 tok/s (45tok) | Dec= 53.55 tok/s (31tok) | JSON=  81.6 eff (VALID) | Dirty= 666.9MB | Allocs=0
+       OUT:  Quantized on-device LLM inference benefits mobile privacy by reducing the amount of data and processing power required,
+       JSON: {"merchant_name":"FamilyMart Shanghai Xuhui","order_id":88421,"total_amount":38.5,"currency":"CNY","verified":true}
+ # LIBNATIVE: No alternate configuration present in libnative_tls.conf or from LIBNATIVE_CONFIG environment variable - using default thread-local behavior.
+  [OK] Qwen3-0.6B-Q8_0        | HTP-v79-FP16       | Load=2838.7ms | Vis=   0.0ms | Pre=  59.5 tok/s (45tok) | Dec= 33.55 tok/s (31tok) | JSON=  64.2 eff (VALID) | Dirty=  97.1MB | Allocs=0
+       OUT:  Quantized on-device LLM inference benefits mobile privacy by reducing the amount of data and processing power required,
+       JSON: {"merchant_name":"FamilyMart Shanghai Xuhui","order_id":88421,"total_amount":38.5,"currency":"CNY","verified":true}
+       QNN_STATS: rpcmem_alloc=384.0MB peak=384.0MB cap=384MB | slots=64 hits=0 misses=840 evict=776 | graphs=7 execs=588 fused_pair=252 | neon_unpack=1032192 | arch=v79
+ # LIBNATIVE: No alternate configuration present in libnative_tls.conf or from LIBNATIVE_CONFIG environment variable - using default thread-local behavior.
+  [OK] Qwen3-0.6B-Q8_0        | HTP-v79-W8A16      | Load=2894.3ms | Vis=   0.0ms | Pre=  71.2 tok/s (45tok) | Dec= 33.65 tok/s (27tok) | JSON=  70.1 eff (VALID) | Dirty=  97.9MB | Allocs=0
+       OUT:  Quantized on-device LLM inference benefits mobile privacy by reducing data usage and computational overhead, while also
+       JSON: {"merchant_name":"FamilyMart Shanghai Xuhui","order_id":88421,"total_amount":38.5,"currency":"CNY","verified":true}
+       QNN_STATS: rpcmem_alloc=384.0MB peak=384.0MB cap=384MB | slots=64 hits=0 misses=588 evict=524 | graphs=5 execs=420 fused_pair=168 | neon_unpack=1032192 | arch=v79

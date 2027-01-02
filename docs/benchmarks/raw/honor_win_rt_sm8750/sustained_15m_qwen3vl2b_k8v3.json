@@ -1,0 +1,19 @@
+{
+  "device": "AAK-AN00 (SM8750) / Vulkan (Adreno (TM) 830)",
+  "model": "Qwen3VL-2B-Instruct-Q4_K_M.gguf",
+  "backend": "auto",
+  "duration_sec": 1045.26,
+  "total_generated_tokens": 4672,
+  "cold_peak_tps": 2.86237,
+  "sustained_5m_tps": 2.09753,
+  "sustained_10m_tps": 10.1101,
+  "sustained_15m_tps": 0.374908,
+  "decode_tps": 0.374908,
+  "retention_pct": 13.0978,
+  "peak_battery_temp_c": 40,
+  "peak_soc_temp_c": 125,
+  "avg_watts": 6.28735,
+  "mah_per_1k_tokens": 95.8904,
+  "peak_dirty_mb": 55.3789,
+  "tps_series": [2.86237, 9.07257, 6.69242, 0.677314, 11.4426, 2.09753, 1.07152, 5.44854, 13.365, 13.2926, 11.2579, 15.6376, 13.4699, 10.1101, 1.15418, 15.539, 2.35847, 0.374908]
+}

@@ -1,0 +1,12 @@
+=== DEVICE PROFILE (HONOR WIN RT / SM8750) ===
+model: AAK-AN00
+marketname:
+soc: SM8750
+android_release: 17
+sdk: 37
+os: AAK-AN00 11.0.0.125(SP1C00E125R603P4)
+uname: Linux localhost 6.6.139-android15-8-g160d27909d27-abogki586174352-4k #1 SMP PREEMPT Sun Nov 15 12:00:48 UTC 2026 aarch64 Toybox
+MemTotal:       11508004 kB
+MemAvailable:    1936904 kB
+-rw-rw-rw- 1 shell shell 5124472 1980-02-01 00:00 /data/local/tmp/pocketrt/qnn/libQnnHtp.so
+-rw-r--r-- 1 root  root   497592 2018-08-08 00:01 /vendor/lib64/libcdsprpc.so

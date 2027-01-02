@@ -1,0 +1,201 @@
+=== PocketRT v0.3.1 Verification & Numerical Oracle Suite ===
+[1/5] Differential Kernel Oracle (FP32-Ref vs KleidiAI-NEON vs Vulkan)...
+  Active GPU: Vulkan (Adreno (TM) 830)
+  PASS F32    | NEON cos=1.000000 | Vulkan cos=1.000000 (max_err=7.63e-06)
+  PASS Q8_0   | NEON cos=1.000000 | Vulkan cos=1.000000 (max_err=1.53e-05)
+  PASS Q4_0   | NEON cos=1.000000 | Vulkan cos=1.000000 (max_err=7.63e-06)
+  PASS Q4_K   | NEON cos=1.000000 | Vulkan cos=1.000000 (max_err=7.63e-06)
+  PASS Q6_K   | NEON cos=0.999989 | Vulkan cos=1.000000 (max_err=1.14e-05)
+  PASS F16    | NEON cos=1.000000 | Vulkan cos=1.000000 (max_err=9.16e-05)
+  PASS BF16   | NEON cos=1.000000 | Vulkan cos=1.000000 (max_err=9.92e-05)
+  PASS Q4_0-M9-sg8    | Vulkan GEMM cos=1.000000
+  PASS Q4_0-M36-sg32  | Vulkan GEMM cos=1.000000
+  PASS Q4_K-M36-sg32  | Vulkan GEMM cos=1.000000
+  PASS Q6_K-M36-sg32  | Vulkan GEMM cos=1.000000
+  PASS F16-588-sg32   | Vulkan GEMM cos=1.000000
+  PASS Q4_0   M=1 | Vulkan cos=1.000000 (max_err=2.71e-02)
+  PASS Q8_0   M=1 | Vulkan cos=1.000000 (max_err=2.58e-02)
+  PASS rmsnorm   | Vulkan max_err=2.38e-07
+  PASS layernorm | Vulkan max_err=1.19e-07
+  PASS rope(1)   | Vulkan max_err=7.75e-07
+  PASS rope(0)   | Vulkan max_err=7.75e-07
+  PASS swiglu    | Vulkan max_err=2.38e-07
+  PASS gelu      | Vulkan max_err=2.38e-07
+  PASS gelu_erf  | Vulkan max_err=2.38e-07
+  PASS gqa_q8kv  | Vulkan cos=1.000000 (max_err=1.79e-07)
+  PASS gqa_d256  | Vulkan max_err=8.94e-08
+  PASS Fused/Sparse/DeltaNet/ViT-Attn Oracles (matvec_pair, matvec_rows, conv1d, gated_rmsnorm, vit_attn)
+[2/5] Fused Image Preprocess Shader Oracle (RGBA & NV12 Bi-Planar YUV)...
+  PASS NV12 160x120 -> 56x56 Vulkan Fused Shader | max_err=3.28e-05 | 16/16 patch hashes exact
+[3/5] End-to-End Multimodal GGUF mmap Parity & 4GB Strict Memory Gate...
+  PASS Greedy Parity (Ref == GPU) | Dirty RAM = 30.4 MB / 350.0 MB | Decode Heap Allocs = 0
+[4/5] Jump-Ahead Compressed FSM JSON Extraction & Offline Function Calling...
+  PASS Schema JSON: {"merchant_name":"CNYadd_expensep@","total_amount":21,"item_count":21,"currency":"CNY","is_verified":false}
+  PASS Jump-Ahead Forward Steps: 79 -> 18 (4.39x fewer weight reads, 67 tokens fast-forwarded)
+  PASS Offline Tool Call: {"tool":"add_expense","arguments":{"category":"dining","amount":21}}
+  PASS FSM Polish    : clean 42.50 (.500 blocked) & BPE closing tokens valid
+[5/5] Async NPU+GPU Overlapped Album Batch Pipeline & Template Patch Cache...
+  PASS 10/10 Batch Receipts Valid | Template Patch Cache Hits: 72 / 160 patches (45.0% reused)
+[6/6] Production Hardening (Q4_0 4-bit KV, Atomic Cancel, Oversized 4096x3072 Clamp, 20-Turn Isolation)...
+  PASS Q4_0 4-bit KV   | RAM 52.9% of Q8_0 (-47.1%) | Ref==NEON cos=1.000000 | vs Q8 cos=0.999496
+  PASS Atomic Cancel   | Aborted cleanly after 2 tokens -> recovered (len=8)
+  PASS Oversized Clamp | 4096x3072 RGBA safely clamped -> valid JSON={"ok":false}
+  PASS 20-Turn Isolation| 20/20 bit-identical deterministic turns | Decode Allocs = 0
+
+[7/7] Long-Context Demand-Paged KV, Adaptive Sizing & Sliding-Window Sink Test
+  PASS Demand-Paged KV | 32K reserved=108 MB | 64-tok committed=0.38 MB | post-trim=0 MB
+  PASS Sliding Sink    | Prompt=121 tok + Gen=36 tok inside 48-tok window (sink=8) | Active=44 | Decode Allocs=0
+
+[8/8] Lossless Speculative Decoding (M=4 Verify + Prompt-Lookup N-gram Draft)...
+  PASS Greedy Parity   | Exact Bit-Match (32 tok) | Steps: 31 -> 27 (1.15x fewer) | Accepted: 4/6 | Allocs=0
+  PASS Stochastic Spec | Temp=0.7f | Gen=24 tok | Drafted=0 Accepted=0 | Allocs=0
+
+[9/9] Incremental Multi-Turn Conversation (KV Continuity & Bit-Exact Parity)...
+  PASS Multi-Turn KV   | Turn 2 Bit-Exact vs Full Re-Prefill | Prefill: 28 vs 72 tok | KV: 43 -> 83 | Allocs=0
+
+[10/10] Sparse MoE (Qwen3.5-MoE & Qwen4-35B-A3B HC/PLE/DeltaNet) + Q4_1/Q5_0/Q5_K Oracle...
+  PASS Q4_1   | NEON cos=1.000000 | Vulkan MV cos=1.000000 | GEMM cos=1.000000
+  PASS Q5_0   | NEON cos=1.000000 | Vulkan MV cos=1.000000 | GEMM cos=1.000000
+  PASS Q5_K   | NEON cos=0.999866 | Vulkan MV cos=0.999866 | GEMM cos=0.999973
+  PASS qwen35moe E2E | Ref == NEON bit-exact (12 bytes) | Decode Allocs=0
+  PASS qwen4exp QSA  | Ref == NEON bit-exact (HC=4 + PLE + DeltaNet + QSA top-k=16 + MoE) | Allocs=0
+  PASS qwen4exp MTP  | K=1 Bit-Exact (CPU == Standard) | Drafted=9 | Allocs=0
+  PASS qwen4exp MTP  | K=2 Bit-Exact (CPU == Standard) | Drafted=17 | Allocs=0
+  PASS qwen4+Turbo3  | Ref == NEON bit-exact (QSA top-k=16 + Turbo3 3.5b KV) | Allocs=0
+  PASS qwen4+K8V3    | Ref == NEON bit-exact (QSA top-k=16 + K8V3 6.0b KV) | Allocs=0
+  PASS Q2_K Oracle   | MV cos: NEON=1.000000 | MM(M=17) cos: NEON=1.000000
+  PASS Q3_K Oracle   | MV cos: NEON=1.000000 | MM(M=17) cos: NEON=1.000000
+  PASS Batched MoE   | Q2_K/Q3_K 2-barrier CPU MoE cos=0.999947 | Allocs=0
+
+[11/11] Hostile & Corrupt GGUF Crash-Proofing Suite
+  PASS Corrupt GGUF  | 6/6 hostile GGUF payloads rejected cleanly (0 crashes, 0 OOM)
+
+[12/12] Turbo3 Hadamard-Rotated 3.5-bit Lloyd-Max KV Cache Oracle (RHT + Outlier Torture + Ref==NEON==Metal)...
+  PASS RHT Orthog    | hd=64/96/128/256 inner-product & inverse exact (<1e-5)
+  PASS Outlier Key   | 25x Outlier Dot RMSE: Q4_0=0.3516 -> Turbo3=0.1397 (2.52x lower error at -22% RAM!)
+  PASS Turbo3 GQA    | RAM 41.2% of Q8_0 (-58.8%) | Ref==NEON cos=1.000000 | vs Q8 cos=0.996335 | Allocs=0
+  PASS Turbo3 E2E    | Ref == NEON bit-exact | Allocs: NEON=0
+  PASS Qwen3VL+T3    | Ref == NEON bit-exact (QK-Norm + Turbo3) | Allocs=0
+
+[13/13] Persistent Compressed KV Snapshots (.kvsnap) & Instant Cross-Restart Resume...
+  PASS NEON+Q8_0      | Cold-Restart Turn 2 Bit-Exact | KV=60 tok | File=16.4 KB | Prefill=32 tok | Allocs=0
+  PASS NEON+Turbo3    | Cold-Restart Turn 2 Bit-Exact | KV=60 tok | File=7.1 KB | Prefill=32 tok | Allocs=0
+  PASS NEON+K8V3      | Cold-Restart Turn 2 Bit-Exact | KV=60 tok | File=11.8 KB | Prefill=32 tok | Allocs=0
+  PASS .kvsnap Guard | 4/4 mismatch/tamper/truncation payloads rejected cleanly
+
+[14/14] Automatic Longest-Common-Prefix (LCP) KV Reuse + .kvsnap Combo Oracle...
+  PASS Ref+Q8_0       | SysPfx: 42/223 tok | API+.kvsnap: 73/307 tok | Bit-Exact | Allocs=0
+  PASS NEON+Q8_0      | SysPfx: 42/223 tok | API+.kvsnap: 73/307 tok | Bit-Exact | Allocs=0
+  PASS NEON+Turbo3    | SysPfx: 42/223 tok | API+.kvsnap: 73/307 tok | Bit-Exact | Allocs=0
+
+[Suite 15/15] 128K (131,072-tok) Context + Auto-Turbo3 + YaRN RoPE Oracle...
+  PASS YaRN RoPE Math : f0=1.0000 (unscaled), f31=3.33e-05 (4x scaled), mscale=1.1386
+  PASS 128K Turbo3 KV : reserved=84.0 MB | pos=131,071 Ref==NEON cos=0.999997 | Allocs=0 | Reclaimed=0 B
+  PASS Ref-128K      : ctx=131072 | KV=K8V3 | YaRN 4x | Allocs=0 | out_len=7
+  PASS NEON-128K     : ctx=131072 | KV=K8V3 | YaRN 4x | Allocs=0 | out_len=41
+  PASS Ref-128K-T3   : ctx=131072 | KV=Turbo3 | YaRN 4x | Allocs=0 | out_len=31
+  PASS NEON-128K-T3  : ctx=131072 | KV=Turbo3 | YaRN 4x | Allocs=0 | out_len=31
+
+[Suite 16/16] Universal Chat Templates (7 Families) + Multi-Turn prt_session_chat Oracle...
+  PASS 7 Chat Templates : ChatML, Llama-3, Gemma-2/3, Phi-3/4, Mistral, DeepSeek-R1, SmolVLM2
+  PASS Ref-Chat      : Turn2 LCP=75/251 tok | Arena=10.09 MB | KV=128 KB | Allocs=0
+  PASS NEON-Chat     : Turn2 LCP=75/251 tok | Arena=10.09 MB | KV=128 KB | Allocs=0
+
+[Suite 17/22] Universal Open-Source Architectures (Gemma-3 GeGLU/4-Norm, Phi-4 Fused-QKV/GU, Mistral, DeepSeek)...
+  PASS Gemma-3 (Greedy)     : Family=7 | Tmpl=3 | Temp=0.0 | Ref==NEON==Metal (72 B) | Allocs=0
+  PASS Gemma-3 (Softcap)    : Family=7 | Tmpl=3 | Temp=0.7 | Ref==NEON==Metal (47 B) | Allocs=0
+  PASS Phi-4-mini (Fused)   : Family=8 | Tmpl=4 | Temp=0.0 | Ref==NEON==Metal (27 B) | Allocs=0
+  PASS Mistral (NORM)       : Family=6 | Tmpl=5 | Temp=0.0 | Ref==NEON==Metal (47 B) | Allocs=0
+  PASS DeepSeek-R1-Distill  : Family=9 | Tmpl=6 | Temp=0.0 | Ref==NEON==Metal (37 B) | Allocs=0
+
+[Suite 18/22] On-Device RAG Embeddings API (MEAN / CLS / LAST + Unit L2 + Ref==NEON==Metal)...
+  PASS Pooling=MEAN     : dim=128 | ||e||_2=1.0000 | Ref==NEON cos=0.999961 | Allocs=0
+  PASS Pooling=CLS      : dim=128 | ||e||_2=1.0000 | Ref==NEON cos=0.999941 | Allocs=0
+  PASS Pooling=LAST     : dim=128 | ||e||_2=1.0000 | Ref==NEON cos=0.999955 | Allocs=0
+
+[Suite 19/22] IQ4_NL & IQ4_XS Importance-Matrix Quants + Multi-Image VLM Parity...
+  PASS IQ4_NL       : MV cos NEON=1.000000 Vulkan=1.000000 | MM(M=17) cos=1.000000
+  PASS IQ4_XS       : MV cos NEON=1.000000 Vulkan=1.000000 | MM(M=17) cos=1.000000
+  PASS IQ4_XS+NL E2E: Ref == NEON == Metal bit-exact (35 B) | Allocs=0
+  PASS Multi-Image  : 2 images (40 vis tok) | Ref == NEON == Metal (12 B) | Allocs=0
+
+[Suite 20/22] Qualcomm QNN HTP Bridge, HyperOS NPU Budget Guard & DSP Circuit Breaker...
+  PASS QNN HTP Offload : slices_offloaded=1 | out=13 B | Allocs=0
+  PASS HyperOS & SSR   : oversized .bin blocked + 2-strike DSP circuit breaker verified
+
+[Suite 21/22] Rolling Context Compaction, Pinned Prefix Preservation & KV Reclamation...
+  PASS Context Compact: 595 -> 148 KV tok (-75.1%, pinned=68) | Ref == NEON == Metal | Allocs=0
+
+[Suite 22/22] Anti-Repetition & Modern Samplers (repeat_penalty, min_p, top_p, top_k + Zero-Alloc Spec Parity)...
+  PASS Modern Samplers | repeat_penalty (Std == M=4 Spec, Ref == NEON == Metal) + min_p/top_p/top_k | Allocs=0
+
+[23/23] Two-Zone LSE Merge, Non-Contiguous Pinned Spans & R07 Ring-Rollback Safety Oracle...
+  PASS LSE 2/3-Way   | Exact FP64 parity (<1e-6) across D=32..256 + -inf empty-zone NaN guards
+  PASS 2-Zone KV     | Pinned+Hot FP16 + Far Turbo3 err: 2.0234 -> 0.00021 (9732.7x more accurate, Ref==NEON cos=1.000000, Allocs=0)
+  PASS R07 Rollback  | >4*W thinking-token ring wrap + rewind_to(P) bit-exact (diff=0.0)
+  PASS Pinned Spans  | Non-contiguous spans [10,14)&[22,28) survived evict_middle -> [4,8)&[10,16) bit-exact
+  PASS 2-Zone E2E    | Auto <tools> Pin + .kvsnap v3 + Ref==NEON==Metal parity | Allocs=0
+
+[24/24] Native LastKV (N->1L Shared Donor, PartialRoPE + Qwen4 xhdual + Single-Pool QSA + Compact .kvsnap)...
+  PASS LastKV-Qwen3.5| 8L->1L [L5] + PartialRoPE + Turbo3 | .kvsnap 967312B -> 299778B (3.23x smaller) | Ref==NEON==Metal | Allocs=0
+  PASS LastKV-Qwen4  | xhdual Cross-Head Donor + Single-Pool QSA + Turbo3 | Ref==NEON==Metal | Allocs=0
+  PASS LastKV Guard  | Invalid donor_layer=99 cleanly rejected with PRT_ERR_CORRUPT_GGUF
+
+[25/25] LastKV Official 5-Case Golden Parity (< 1e-4 Spec: sliding_1c, PartialRoPE, xhdual+dyn, Pinned, APC)...
+  PASS 5-Case Golden | c1=1.79e-07 c2=1.19e-07 c3=2.38e-07 c4=1.79e-07 c5=1.79e-07 (all << 1e-4 spec) | Allocs=0
+
+[Suite 26/26] MoE Counting-Sort Grouped GEMM (M=1 vs M=5/37) & Async LES Cross-Layer Prefetcher...
+  PASS Grouped-MoE   | bt=1 | M=5 err=0.00e+00 | M=37 Q8-GEMM err=0.00e+00 | AMX/Prefill cos=1.000000 (err=0.00e+00)
+  PASS Grouped-MoE   | bt=2 | M=5 err=0.00e+00 | M=37 Q8-GEMM err=0.00e+00 | AMX/Prefill cos=0.999977 (err=1.24e-02)
+  PASS Async-LES-LRU | Bit-Exact | PredHit=134/144 | TailWarm=60 | AsyncIO=247 | Evict=241 | Resident=16/16 | Allocs=0
+
+[Suite 27/28] MFlashKV Compact QSA (512-Ring + FP16 Pool, -90% RAM) & Quest Page Bounding-Box Sparsity...
+  PASS QSA-128K-RAM  | Legacy=800.0 MiB -> Compact=82.50 MiB (-89.7%) | +LastKV=8.25 MiB (-99.0%)
+  PASS QSA-512-Wrap  | >555 tok wrap + .kvsnap restore: Ref == NEON bit-exact | Allocs=0
+  PASS Quest-2Zone   | 2048/2048 exact UB (0 violations + post-evict) | 7.3x Far-Prune cos=0.999722 (rel_l2=0.0456) | Allocs=0
+
+[Suite 28/28] 16KB Page-Aligned MoE Repack & OpenBMB les.moe.layout v1 (LCO-*) Zero-Copy Loader...
+  PASS LCO-ZeroCopy  | Mixed Q2_K/Q3_K + Q4_0/Q4_1: Raw32 == Std16K == LES-v1 across Ref/NEON | Allocs=0
+  PASS LES-Hardening | Unknown requires/version -> UNSUPPORTED_ARCH | Bad stride -> CORRUPT_GGUF
+
+[Suite 29/30] Unified GPU TURBO3_2ZONE (+ Pinned Spans + Quest) & Wide-M BM=64 Matrix-Core GEMM...
+  PASS GEMM-64x32    | M={64,131,256} across Q4_0/Q8_0/Q4_K/Q2_K/F16: Ref == NEON == Vulkan (cos > 0.9998)
+  PASS 2Zone-Oracle  | TURBO3_2ZONE + Pinned Spans: Ref == NEON | Allocs=0
+
+[Suite 30/30] Qualcomm QNN HTP v2 LLM/MoE Bridge (v73 W8A8 Guard + HyperOS Segmented Slots + SSR)...
+  PASS HTP-v73-MoE   | HyperOS Segmented 1MB Guard + F16=0 blocked | Q4=96 MoE=16 (Batch=2) == CpuRef | Allocs=0
+  PASS HTP-v79-SSR   | v79 FP16 enabled (F16=1) + 2-strike mid-decode SSR fallback == CpuRef | Allocs=0
+
+[Suite 31/31] Unified-GPU LastKV (PartialRoPE + SwiGLU dynq/dyno + xhdual + 2-Zone) & Vulkan 128K/Turbo3...
+  PASS Vulkan-LastKV | 4L->1L + PartialRoPE + SwiGLU dynq/dyno (F32/F16/BF16) + 2Zone/K8V3 + .kvsnap: Ref==NEON==Vulkan | Allocs=0
+  PASS 128K-Turbo3   | 128K YaRN (32x mscale^2) + Turbo3/K8V3 GPU Graph & 39 SPIR-V shaders validated | Allocs=0
+
+[Suite 32/34] Live dlopen(libpocketrt_qnn) + rpcmem Segmented ION LRU Slots + qti.aisw::MatMul...
+  PASS QNN-v73-W8A8  | rpcmem=2048/2048 KB | ION-MH=258 | Hits=55 Evict=193 Graphs=17 | cos=0.999759 | Allocs=0
+  PASS QNN-v79-FP16  | Hexagon v79 FLOAT_16 HMX + rpcmem ION DMA MatMul+MoE | cos=1.000000 | Allocs=0
+
+[Suite 33/34] QnnInterface_getProviders Vtable + NEON Direct Unpack & Unified-GPU Qwen3.5 + 2Zone Quest...
+  PASS QNN-Vtable    | QnnInterface_getProviders (coreApi=2.28) + Direct Q4_0/Q8_0->W8A8/FP16 (2688 rows) | cos73=0.999941 cos79=0.999999 | Allocs=0
+  PASS Q35-2Zone-GPU | 45 SPIR-V Shaders + Qwen3.5 DeltaNet (Split/Merged) + 2Zone Quest + 4D IMRoPE + .kvsnap (cos=0.999992) | Allocs=0
+
+[Suite 34/35] C ABI v0.3.x struct_size Prefix Negotiation, prt_abi_version() & Quest C ABI Parity...
+  PASS ABI-v0.3.1    | prt_abi_version=0x000301 | struct_size prefix negotiation & bounds guard | ARM_NEON + Quest C ABI | Allocs=0
+
+[Suite 35/35] Whole-Graph GPU ViT (48 SPIR-V, SigLIP hd=72 & Qwen3-VL DeepStack) + QNN Fused Pair & W8A16...
+  PASS GPU-ViT-Graph | 48 SPIR-V | SigLIP hd=72 (N=19->23 cos=1.000000) + Qwen3-VL 2D-RoPE/DeepStack (cos=1.000000)
+  PASS QNN-Pair+W8A16| FusedPair=38 calls | Evictions: FP16=103 -> W8A16=99 | cos_f16=1.000000 cos_w8a16=0.999977 | Allocs=0
+
+[Suite 36/36] Matrix-Core MMA ViT FlashAttn-2 (N=69/80, hd=72/80) & 4GB ViT Dirty-RAM Guard...
+  PASS MMA-ViT+Guard | N=69 hd=72 cos=1.000000 + N=80 hd=80 cos=1.000000/ds=1.000000 | BgTrim & 4GB-Guard OK
+
+[Suite 37/37] QNN K-Quant Direct NEON, Whole-Tile 1-CmdBuf VLM, On-GPU Argmax & Unified-GPU LastKV xhdual...
+  PASS QNN-KQuants   | Q4_K/Q6_K/Q2_K/Q3_K Direct NEON (4224/4224 rows, Pair=8, v3-ABI-Guard OK) | cos: W8A8=0.999624 FP16=0.999983 W8A16=0.999826 | Allocs=0
+  PASS WholeTile-ViT | 52 SPIR-V + Parallel Bicubic + Vulkan 1-CmdBuf (MiniCPM4.7 cos=1.000000, Qwen3-VL cos=1.000000/ds=1.000000)
+  PASS GPU-Argmax+LKV| On-GPU M=1/M=4 Argmax + 3L->1L LastKV xhdual + 2Zone + .kvsnap (cos=0.999994) | Allocs=0
+
+[Suite 38/38] JSON Incomplete/Buffer-Too-Small Contracts, Hostile head_dim=512 GGUF & Auxiliary KV Accounting...
+  PASS JSON-Contracts| PRT_ERR_JSON_INCOMPLETE (-11) + PRT_ERR_BUFFER_TOO_SMALL (-10, req=58 B) + 64-Deep Guard OK
+  PASS Hostile-GGUF  | head_dim=512 / rope_dims=512 cleanly rejected (PRT_ERR_CORRUPT_GGUF, 0 stack overflow)
+  PASS KV-Accounting | base=512 KB -> +Hot/Quest=1168 KB -> +QSA=1456 KB -> +PLE=1472 KB (committed=640 KB)
+
+ALL 38 POCKETRT OPERATOR & RUNTIME DIFFERENTIAL SUITES PASSED (0 failures).

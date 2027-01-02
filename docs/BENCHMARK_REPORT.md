@@ -388,6 +388,54 @@ Upgrading to `v0.3.1` (`48` SPIR-V shaders, Vulkan ViT + DeltaNet GPU graphs, QN
 
 *\*Honest 12 GB Android Non-Zero-Copy Note: On this 12 GB phone (`MemAvailable ≈ 1.98–2.28 GB` with `~3.2 GB` held by MagicOS background apps) where Adreno 830 lacks `VK_EXT_external_memory_host`, streaming `781–1,059 MB` F16 `mmproj` weights from `mmap` alongside `578–1,099 MB` pinned LLM buffers incurs UFS page-fault I/O (`5.57–25.8 s`). Conversely, on compact `<= 256 MB` ViTs (`LFM2.5-VL-450M`, **`622.2 ms`**) or zero-copy `VK_EXT_external_memory_host` GPUs, the `32×32×16` tiled Vulkan ViT stays fully GPU-resident.*
 
+#### Phase 2 (`post-PR #81/#82`) Real-Silicon Regression, K-Quant HTP NEON, Whole-Tile ViT & Raw Log Archive (`38/38` Oracle PASS)
+
+Verified on the same physical **HONOR WIN RT (`AAK-AN00`, `SM8750`, Android 17)** against `main@1692aec` (**52** SPIR-V shaders, K-Quant direct NEON unpack for QNN HTP, whole-tile 1-`VkCommandBuffer` VLM fusion, on-GPU 2-stage Argmax, Vulkan native `LastKV`, and Suite 38 security/JSON/GGUF hardening):
+- **38/38 Oracle & Runtime Suites PASS (`0` failures, `0` decode allocs)**: Full Suites 1–38 verified on Adreno 830 + Hexagon HTP v79 (including Suite 31 Vulkan `LastKV`, Suite 36 `MMA-ViT`, Suite 37 `Q4_K`/`Q6_K`/`Q2_K`/`Q3_K` Direct NEON `4224/4224` rows + Whole-Tile 1-CmdBuf ViT + On-GPU Argmax, and Suite 38 hostile GGUF/JSON contracts). Stripped `libpocketrt_qnn.so` = **`523.3 KB`** (`535,904 B`, `3/3` `PT_LOAD` segments `Align = 0x4000`, static STL, `0` network symbols). `pocketrt_android_bench` `Q4_0` 8-op = **`0.082 ms` (`53.50 GB/s`)**, Jump-Ahead FSM = **`4,558.4 eff tok/s`**, `RssAnon = 32.80 MB / 350.0 MB`.
+- **Silicon Bug Fix Caught Live on `Qwen3-VL-2B` Streaming Vulkan ViT (`backends/vulkan/vulkan_vit_streaming.hpp`)**: Real-model `Qwen3-VL-2B-Instruct` (`781 MB` F16 `mmproj`) validation on Adreno 830 caught 6 bugs in PR #81's streaming whole-tile ViT path (`> 256 MB` non-zero-copy mobile GPUs): (1) four `pipe_vit_spatial_win_` descriptor writes (`patch_reorder_merge`, `has_win_merger` permute/mean, and `has_proj` permute) bound the output buffer to SSBO binding `1` instead of binding `3` (`vit_spatial_win.comp` `OutBuf`), discarding reordered patch embeddings into `dummy_buf_` and causing `Qwen3-VL-2B` to output `"blank white rectangle"`; (2) `emit_spatial` dispatched `(n_elems + 255u) / 256u` workgroups for a `local_size_x = 128` shader (processing only half the elements); (3) `has_win_merger` ran `ds_mean` (reading `off_norm`) concurrently with in-place `ds_dsln` (`off_norm → off_norm`) in the same barrier group (now routed to `off_q`, matching `vulkan_vit_graph.hpp`). Fixing all 6 restored exact visual parity on `Qwen3-VL-2B` (`"colorful, pixelated gradient..."`, matching CPU KleidiAI) with `38/38` Oracle PASS.
+
+**C. Live Hexagon HTP v79 K-Quant (`Q4_K`) Direct NEON Unpack Operator Matrix (`qnn_v79_kquant_live_sm8750.log`, `256 MB` ION Budget)**
+
+| Hexagon HTP v79 Live Operator (`SM8750` · `neon_unpack = 24,832` rows, `evict = 0`) | Default `FP16` | **`POCKETRT_QNN_W8A16=1`** | `W8A16` vs `FP16` | Cosine (`FP16` / `W8A16`) |
+| :--- | :---: | :---: | :---: | :---: |
+| **NEW `Q4_K` Direct NEON `M=16` `[1024 × 1024]`** | `0.195 ms` (`cold=3.03 ms`) | **`0.187 ms`** (`cold=2.65 ms`) | **`1.04×` faster** | `1.000000` / `0.999961` |
+| **NEW `Q4_K` Direct NEON `M=64` `[2048 × 2048]`** | `2.570 ms` (`cold=6.69 ms`) | **`2.080 ms`** (`cold=7.08 ms`) | **`1.24×` faster** | `1.000000` / `0.999964` |
+| **`Q4_0` Direct NEON `M=64` `[2048 × 2048]`** | `3.222 ms` | **`2.043 ms`** | **`1.58×` faster** | `1.000000` / `0.999990` |
+| **`Pair Q4_0` `M=16` `[3072+3072 × 1024]`** *(fused)* | `4.050 ms` | **`1.029 ms`** | **`3.94×` faster** | `1.000000` / `0.999987` |
+| **`Pair Q4_0` `M=64` `[6144+6144 × 2048]`** *(fused)* | `9.516 ms` | **`6.048 ms`** | **`1.57×` faster** | `1.000000` / `0.999989` |
+| **Telemetry (`execs` / `fused_pair` / `mem_reg`)** | `517` / `121` / `378` | **`330` (`-36.2%`) / `66` / `196` (`-48.1%`)** | **`2×` slot density** | `vtable=1`, `arch=v79` |
+
+**D. Real-Model Phase 2 End-to-End Matrix (`Qwen2.5-0.5B Q4_K_M`, `Qwen3-0.6B`, `LFM2.5-VL-450M`, `MiniCPM-V-4.7-1B`, `Qwen3-VL-2B`, `0` Decode Allocs, 100% `VALID` JSON)**
+
+| Official GGUF & Workload (Phase 2 on `SM8750`) | Backend & Mode | Vision (`448×448`) | Prefill (`tok/s`) | Decode (`tok/s`) | Jump-Ahead JSON (`eff tok/s`) | Dirty RAM | Key Phase 2 Telemetry / Delta vs PR #80 & `v0.3.0` |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`Qwen2.5-0.5B-Instruct-Q4_K_M`** (`469 MB`) | Arm64 CPU (`BFMMLA`/SDOT) | — | **`319.6`** | `19.29` | `25.1` | **`52.9 MB`** | Zero-copy `mmap` baseline |
+| | Vulkan *(CPU fallback: `h=896 % 256 != 0`)* | — | `281.9` | `19.73` | `24.7` | `58.5 MB` | Cleanly falls back when `hidden` is not `Q4_K`-aligned |
+| | HTP v79 **`FP16`** → **`W8A16=1`** (`384 MB`) | — | `60.3 →` **`70.3`** | `19.63 / 19.60` | `25.8 / 24.7` | `88.9 / 92.8 MB` | **`+16.6%` prefill**, `misses 720→504 (-30.0%)`, `evict 656→440 (-32.9%)`, `neon_unpack=69,120` |
+| **`Qwen3-0.6B-Q8_0`** (`610 MB`) · Text | **Adreno 830 Vulkan (On-GPU Argmax)** | — | **`206.0`** | **`53.55`** | **`81.6`** | `666.9 MB` | **`+19.6%`** decode vs `v0.3.0` (`44.78`), `+2.0%` vs PR #80 (`52.53`) |
+| | HTP v79 **`FP16`** → **`W8A16=1`** (`384 MB`) | — | `59.5 →` **`71.2`** | `33.55 →` **`33.65`** | `64.2 →` **`70.1`** | `97.1 / 97.9 MB` | **`+19.7%` prefill vs FP16 (`+45.0%` vs `v0.3.0`), `+39.3%` dec, `+63.8%` JSON**, `evict -32.5%` |
+| **`LFM2.5-VL-450M`** (`209 MB`) · Text | **Adreno 830 Vulkan (On-GPU Argmax)** | — | **`332.1–339.2`** | **`128.35–143.05`** | **`216.0–221.0`** | `238.9–245.1 MB` | **Peak `+23.8%` vs PR #80 (`115.51`), `+50.4%` vs `v0.3.0` (`95.14`)!** |
+| **`LFM2.5-VL-450M`** (`389 MB`) · Full VLM | **Adreno 830 Whole-Tile 1-CmdBuf ViT** | **`623.5 ms`** | **`83.8`** | **`85.74–104.84`** | **`191.7–240.9`** | `444.2–472.4 MB` | **Whole-Tile 1-CmdBuf ViT (`623.5 ms` vs CPU `629.5 ms`); VLM decode `+25.4%`, JSON `+29.9%`** |
+| **`MiniCPM-V-4.7-1B`** (`614 MB`) · Text | **Adreno 830 Vulkan DeltaNet + Argmax** | — | **`149.1–150.5`** | **`46.06–49.17`** | **`85.6–101.4`** | `554.2–580.5 MB` | **Peak `+20.1%` vs PR #80 (`40.94`), `+36.1%` vs `v0.3.0` (`36.14`), JSON `101.4 eff`!** |
+| **`MiniCPM-V-4.7-1B`** (`1.67 GB`) · VLM | Adreno 830 Streaming Whole-Tile ViT | `6,042.6 ms`\* | `62.5`\* | **`43.07`**\* | **`84.6`**\* | `800.5–826.4 MB` | Pre-swap decode `43.07 tok/s` (`2.69×` VLM prefill vs `v0.3.0` `23.2`); exact parity |
+| **`Qwen3-VL-2B-Q4_K_M`** (`1.06 GB`) · Text | **Adreno 830 Vulkan (On-GPU Argmax)** | — | **`56.4`** | **`24.32–24.82`** | **`38.8–38.9`** | `1,099.3 MB` | **`+23.8%` vs PR #80 (`20.05`), `+10.8%` vs `v0.3.0` (`22.40`)** |
+| | HTP v79 **`W8A16=1` K-Quant NEON** (`384 MB`) | — | **`22.1`**\* | `9.87`\* | `17.2`\* | **`98.9–103.8 MB`** | **`1.71×` prefill vs `v0.3.0` (`12.9`)**, `fused_pair=294`, `neon_unpack=1,720,320` |
+| **`Qwen3-VL-2B`** (`1.84 GB`) · VLM | Adreno 830 Streaming Whole-Tile ViT+DS *(post-fix)* | `26.57 s`\* | `7.3–8.9` | **`15.16–18.50`** | **`31.8–38.2`** | `1,127.7 MB` | **Post 6-bug streaming fix: exact gradient parity vs CPU KleidiAI (`Allocs=0`)** |
+
+*\*Note: As observed in `real_models_vlm_wholetile_vit_sm8750.log`, `MemAvailable` on this 12 GB phone was `2.07–2.41 GB` (`~3.0 GB` held by MagicOS `GPUUsed`). `LFM2.5-VL-450M` (`389 MB` total) fits cleanly without paging (`Vis = 623.5 ms`), whereas `1.67–1.84 GB` VLMs trigger Android ZRAM/UFS page-fault storms during multi-GB streaming.*
+
+**E. Unmodified Physical Device Raw Telemetry Archive ([`docs/benchmarks/raw/honor_win_rt_sm8750/`](benchmarks/raw/honor_win_rt_sm8750/))**
+
+| Archived Raw File | Contents |
+| :--- | :--- |
+| [`device_profile.txt`](benchmarks/raw/honor_win_rt_sm8750/device_profile.txt) | `AAK-AN00` / `SM8750` SoC, Adreno 830, Android 17 / MagicOS 11, RAM & kernel metadata |
+| [`oracle_38_suites_sm8750.log`](benchmarks/raw/honor_win_rt_sm8750/oracle_38_suites_sm8750.log) | Full post-fix **38/38 Oracle & Runtime Suites PASS (`0` failures)** raw terminal output |
+| [`android_bench_sm8750.log`](benchmarks/raw/honor_win_rt_sm8750/android_bench_sm8750.log) | `pocketrt_android_bench` hardware gates (`53.50 GB/s` 8-op, `4,558.4 eff tok/s` FSM, `32.80 MB` RssAnon) |
+| [`qnn_v79_kquant_live_sm8750.log`](benchmarks/raw/honor_win_rt_sm8750/qnn_v79_kquant_live_sm8750.log) | Live Hexagon HTP v79 `Q4_0` + `Q4_K` Direct NEON + `F16` + `Pair` (`FP16` vs `W8A16=1`) |
+| [`real_models_llm_qwen25_qwen3_sm8750.log`](benchmarks/raw/honor_win_rt_sm8750/real_models_llm_qwen25_qwen3_sm8750.log) | `Qwen2.5-0.5B-Instruct-Q4_K_M` & `Qwen3-0.6B-Q8_0` across CPU / Vulkan / HTP `FP16` / HTP `W8A16=1` |
+| [`real_models_vlm_wholetile_vit_sm8750.log`](benchmarks/raw/honor_win_rt_sm8750/real_models_vlm_wholetile_vit_sm8750.log) | `LFM2.5-VL-450M`, `MiniCPM-V-4.7-1B`, & `Qwen3-VL-2B-Instruct` Whole-Tile ViT & post-fix parity |
+| [`sustained_15m_qwen3vl2b_k8v3.csv`](benchmarks/raw/honor_win_rt_sm8750/sustained_15m_qwen3vl2b_k8v3.csv) · [`.json`](benchmarks/raw/honor_win_rt_sm8750/sustained_15m_qwen3vl2b_k8v3.json) · [`.md`](benchmarks/raw/honor_win_rt_sm8750/sustained_15m_qwen3vl2b_k8v3.md) | 15-minute unplugged Wi-Fi sustained thermal decay & battery power telemetry (`Qwen3-VL-2B + K8V3`) |
+
 ---
 
 ## 6. Sparse MoE & `Qwen4-35B-A3B` (`qwen4exp`) Live Verification (Apple M5 Max + Physical Redmi K70)

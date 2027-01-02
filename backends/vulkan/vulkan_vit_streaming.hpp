@@ -231,7 +231,7 @@
         };
         auto emit_spatial = [&](VkDescriptorSet ds, uint32_t op, uint32_t n_elems, uint32_t pw, uint32_t sc) -> bool {
             if (!ds || !pipe_vit_spatial_win_) return false;
-            const uint32_t wg = (n_elems + 255u) / 256u;
+            const uint32_t wg = (n_elems + 127u) / 128u;
             if (wg > max_wg_count_[0]) return false;
             VitSpatialWinPushHost spc { op, n_elems, vh, pw, sc };
             fn_.cmd_bind_pipe(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_vit_spatial_win_);
@@ -394,7 +394,7 @@
             VkDescriptorSet ds_perm = VK_NULL_HANDLE;
             if (vp.patch_reorder_merge > 1u) {
                 ds_perm = next_ds();
-                write_ds(ds_perm, ab, off_norm, norm_bytes, ab, off_x, tok_bytes, db, 0, dsz, db, 0, dsz);
+                write_ds(ds_perm, ab, off_norm, norm_bytes, db, 0, dsz, db, 0, dsz, ab, off_x, tok_bytes);
             }
             fn_.reset_cmd_buf(cmd_buf_, 0);
             if (fn_.begin_cmd_buf(cmd_buf_, &bi) != VK_SUCCESS) { cleanup_stream(); return false; }
@@ -541,7 +541,7 @@
                 }
                 flush_buffer(layer_slab, 0, w_cur);
                 VkDescriptorSet ds_perm = next_ds();
-                write_ds(ds_perm, ab, off_x, tok_bytes, ab, off_norm, norm_bytes, db, 0, dsz, db, 0, dsz);
+                write_ds(ds_perm, ab, off_x, tok_bytes, db, 0, dsz, db, 0, dsz, ab, off_norm, norm_bytes);
                 VkDescriptorSet ds_ln1 = bind_ln(ln1w, ln1b, off_norm, norm_bytes, off_x, tok_bytes);
                 bind_lin(wq, off_x, tok_bytes, off_q, tok_bytes, false, false);
                 bind_lin(wk, off_x, tok_bytes, off_k, tok_bytes, false, false);
@@ -550,9 +550,9 @@
                 write_ds(ds_wattn, ab, off_q, tok_bytes, ab, off_k, tok_bytes, ab, off_v, tok_bytes, ab, off_x, tok_bytes);
                 bind_lin(wo, off_x, tok_bytes, off_norm, norm_bytes, true, false);
                 VkDescriptorSet ds_mean = next_ds();
-                write_ds(ds_mean, ab, off_norm, norm_bytes, ab, off_x, tok_bytes, db, 0, dsz, db, 0, dsz);
-                VkDescriptorSet ds_dsln = bind_ln(dslnw, dslnb, off_norm, norm_bytes, off_norm, norm_bytes);
-                bind_lin(dsup, off_norm, norm_bytes, off_work, work_bytes, false, true);
+                write_ds(ds_mean, ab, off_norm, norm_bytes, db, 0, dsz, db, 0, dsz, ab, off_x, tok_bytes);
+                VkDescriptorSet ds_dsln = bind_ln(dslnw, dslnb, off_norm, norm_bytes, off_q, tok_bytes);
+                bind_lin(dsup, off_q, tok_bytes, off_work, work_bytes, false, true);
                 bind_lin(dsdn, off_work, work_bytes, off_x, tok_bytes, true, false);
 
                 fn_.reset_cmd_buf(cmd_buf_, 0);
@@ -624,13 +624,15 @@
             VkDescriptorSet ds_pperm = VK_NULL_HANDLE;
             if (need_perm) {
                 ds_pperm = next_ds();
-                write_ds(ds_pperm, ab, off_x, tok_bytes, ab, off_norm, norm_bytes, db, 0, dsz, db, 0, dsz);
+                write_ds(ds_pperm, ab, off_x, tok_bytes, db, 0, dsz, db, 0, dsz, ab, off_norm, norm_bytes);
             }
-            VkDescriptorSet ds_pln = plnw.valid ? bind_ln(plnw, plnb, cat_off, cat_rng, cat_off, cat_rng) : VK_NULL_HANDLE;
+            const VkDeviceSize ln_out_off = plnw.valid ? off_q : cat_off;
+            const VkDeviceSize ln_out_rng = plnw.valid ? tok_bytes : cat_rng;
+            VkDescriptorSet ds_pln = plnw.valid ? bind_ln(plnw, plnb, cat_off, cat_rng, off_q, tok_bytes) : VK_NULL_HANDLE;
             if (vp.proj_linear_w.data) {
-                bind_lin(plin, cat_off, cat_rng, off_proj, proj_bytes, false, false);
+                bind_lin(plin, ln_out_off, ln_out_rng, off_proj, proj_bytes, false, false);
             } else {
-                bind_lin(pup, cat_off, cat_rng, off_work, work_bytes, false, true);
+                bind_lin(pup, ln_out_off, ln_out_rng, off_work, work_bytes, false, true);
                 bind_lin(pdn, off_work, work_bytes, off_proj, proj_bytes, false, false);
             }
 
