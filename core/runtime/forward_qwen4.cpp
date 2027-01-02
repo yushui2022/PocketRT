@@ -1495,7 +1495,7 @@ prt_status_t EngineImpl::forward_qwen4_mtp(
         }
     }
 
-    // CPU Fallback (KleidiAI-NEON / Reference)
+    // CPU Fallback (Arm64-NEON / Reference)
     StaticArena::Scope scope(arena);
     const auto& mw       = mtp_weights_;
     const auto& lw       = mw.layer;

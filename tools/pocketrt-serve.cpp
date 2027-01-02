@@ -129,12 +129,44 @@ bool send_all(int fd, const std::string& s) {
     return send_all(fd, s.data(), s.size());
 }
 
-void send_http_json(int fd, int status, const char* reason, const std::string& body) {
+bool is_loopback_origin(const std::string& origin) {
+    return origin.rfind("http://127.0.0.1", 0) == 0 ||
+           origin.rfind("http://localhost", 0) == 0 ||
+           origin.rfind("http://[::1]", 0) == 0;
+}
+
+std::string resolve_cors_header(const std::string& req_origin, const std::string& allowed_origin) {
+    if (req_origin.empty()) return "";
+    if (!allowed_origin.empty() && (allowed_origin == "*" || req_origin == allowed_origin)) {
+        return "Access-Control-Allow-Origin: " + (allowed_origin == "*" ? std::string("*") : req_origin) + "\r\nVary: Origin\r\n";
+    }
+    if (allowed_origin.empty() && is_loopback_origin(req_origin)) {
+        return "Access-Control-Allow-Origin: " + req_origin + "\r\nVary: Origin\r\n";
+    }
+    return "";
+}
+
+bool constant_time_eq(const std::string& a, const std::string& b) noexcept {
+    if (a.size() != b.size()) return false;
+    unsigned char diff = 0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        diff |= static_cast<unsigned char>(a[i]) ^ static_cast<unsigned char>(b[i]);
+    }
+    return diff == 0;
+}
+
+void send_http_json(
+    int fd,
+    int status,
+    const char* reason,
+    const std::string& body,
+    const std::string& cors_hdr = ""
+) {
     std::ostringstream oss;
     oss << "HTTP/1.1 " << status << " " << reason << "\r\n"
         << "Content-Type: application/json; charset=utf-8\r\n"
         << "Content-Length: " << body.size() << "\r\n"
-        << "Access-Control-Allow-Origin: *\r\n"
+        << cors_hdr
         << "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
         << "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
         << "Connection: close\r\n\r\n"
@@ -142,20 +174,22 @@ void send_http_json(int fd, int status, const char* reason, const std::string& b
     send_all(fd, oss.str());
 }
 
-void send_sse_headers(int fd) {
-    static const char kHdr[] =
+void send_sse_headers(int fd, const std::string& cors_hdr = "") {
+    std::string hdr =
         "HTTP/1.1 200 OK\r\n"
         "Content-Type: text/event-stream; charset=utf-8\r\n"
-        "Cache-Control: no-cache\r\n"
-        "Access-Control-Allow-Origin: *\r\n"
+        "Cache-Control: no-cache\r\n" +
+        cors_hdr +
         "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
         "Connection: close\r\n\r\n";
-    send_all(fd, kHdr, sizeof(kHdr) - 1);
+    send_all(fd, hdr);
 }
 
 struct HttpRequest {
     std::string method;
     std::string path;
+    std::string auth_bearer;
+    std::string origin;
     std::string body;
 };
 
@@ -200,8 +234,25 @@ HttpReadStatus read_http_request(int fd, HttpRequest& req) {
             char* endp = nullptr;
             unsigned long long parsed = std::strtoull(p, &endp, 10);
             if (endp == p) return HttpReadStatus::BAD_REQUEST;
-            if (parsed > 32ULL * 1024ULL * 1024ULL) return HttpReadStatus::TOO_LARGE;
+            if (parsed > 16ULL * 1024ULL * 1024ULL) return HttpReadStatus::TOO_LARGE;
             content_len = static_cast<size_t>(parsed);
+        } else if (low.rfind("authorization:", 0) == 0) {
+            std::string val = line.substr(14);
+            size_t b = 0;
+            while (b < val.size() && (val[b] == ' ' || val[b] == '\t')) ++b;
+            val.erase(0, b);
+            if (val.size() >= 7 && (val.rfind("Bearer ", 0) == 0 || val.rfind("bearer ", 0) == 0)) {
+                req.auth_bearer = val.substr(7);
+                while (!req.auth_bearer.empty() &&
+                       (req.auth_bearer.back() == ' ' || req.auth_bearer.back() == '\t')) {
+                    req.auth_bearer.pop_back();
+                }
+            }
+        } else if (low.rfind("origin:", 0) == 0) {
+            std::string val = line.substr(7);
+            size_t b = 0;
+            while (b < val.size() && (val[b] == ' ' || val[b] == '\t')) ++b;
+            req.origin = val.substr(b);
         }
         if (next == std::string::npos) break;
         pos = next + 2;
@@ -227,6 +278,9 @@ struct ServerState {
     prt_engine_t* engine = nullptr;
     prt_session_t* session = nullptr;
     std::string model_id;
+    std::string api_key;
+    std::string cors_origin;
+    size_t max_clients = 8;
     bool has_vision = false;
     bool default_no_think = false;
     bool enable_spec = true;
@@ -310,7 +364,7 @@ bool decode_image_bytes_rgba(const std::vector<uint8_t>& bytes, DecodedRgbaImage
             if (cg) {
                 const size_t w = CGImageGetWidth(cg);
                 const size_t h = CGImageGetHeight(cg);
-                if (w > 0 && h > 0 && w <= 8192 && h <= 8192) {
+                if (w > 0 && h > 0 && w <= 4096 && h <= 4096 && (w * h) <= 16777216ULL) {
                     out.width = static_cast<uint32_t>(w);
                     out.height = static_cast<uint32_t>(h);
                     out.rgba.assign(w * h * 4, 0);
@@ -504,13 +558,21 @@ void handle_client(int fd, ServerState& st) {
     const HttpReadStatus rstat = read_http_request(fd, req);
     if (rstat != HttpReadStatus::OK) {
         if (rstat == HttpReadStatus::TOO_LARGE) {
-            send_http_json(fd, 413, "Payload Too Large", "{\"error\":{\"message\":\"Payload too large (max 32 MB)\"}}");
+            send_http_json(fd, 413, "Payload Too Large", "{\"error\":{\"message\":\"Payload too large (max 16 MB)\"}}");
         }
         ::close(fd);
         return;
     }
+    const std::string cors_hdr = resolve_cors_header(req.origin, st.cors_origin);
     if (req.method == "OPTIONS") {
-        send_http_json(fd, 200, "OK", "{}");
+        send_http_json(fd, 200, "OK", "{}", cors_hdr);
+        ::close(fd);
+        return;
+    }
+    if (!st.api_key.empty() && !constant_time_eq(req.auth_bearer, st.api_key)) {
+        send_http_json(fd, 401, "Unauthorized",
+                       "{\"error\":{\"message\":\"Missing or invalid Authorization: Bearer token\"}}",
+                       cors_hdr);
         ::close(fd);
         return;
     }
@@ -604,6 +666,13 @@ void handle_client(int fd, ServerState& st) {
             ::close(fd);
             return;
         }
+        if (decoded_images.size() > 4) {
+            send_http_json(fd, 400, "Bad Request",
+                           "{\"error\":{\"message\":\"At most 4 images per request are allowed\"}}",
+                           cors_hdr);
+            ::close(fd);
+            return;
+        }
         if (!decoded_images.empty() && !st.has_vision) {
             send_http_json(fd, 400, "Bad Request",
                            "{\"error\":{\"message\":\"Model loaded without --mmproj cannot process image_url\"}}");
@@ -666,7 +735,7 @@ void handle_client(int fd, ServerState& st) {
         prt_perf_metrics_t pm {};
 
         if (stream) {
-            send_sse_headers(fd);
+            send_sse_headers(fd, cors_hdr);
             StreamCtx sctx { fd, req_id, st.model_id, created, true };
             // Initial role delta
             std::ostringstream init;
@@ -735,7 +804,7 @@ void handle_client(int fd, ServerState& st) {
              << ",\"speculative_accepted\":" << pm.speculative_tokens_accepted
              << ",\"dirty_ram_mb\":" << (ms.os_phys_footprint_bytes / (1024.0 * 1024.0))
              << ",\"decode_heap_alloc_count\":" << ms.decode_heap_alloc_count << "}}";
-        send_http_json(fd, 200, "OK", resp.str());
+        send_http_json(fd, 200, "OK", resp.str(), cors_hdr);
         ::close(fd);
         return;
     }
@@ -809,7 +878,7 @@ void handle_client(int fd, ServerState& st) {
         resp << "],\"model\":\"" << json_escape(st.model_id)
              << "\",\"usage\":{\"prompt_tokens\":" << total_toks
              << ",\"total_tokens\":" << total_toks << "}}";
-        send_http_json(fd, 200, "OK", resp.str());
+        send_http_json(fd, 200, "OK", resp.str(), cors_hdr);
         ::close(fd);
         return;
     }
@@ -833,6 +902,9 @@ void print_usage(const char* argv0) {
         "  --threads <n>        CPU thread count (default: 0 = auto)\n"
         "  --no-think           Default to skipping <think> reasoning tags\n"
         "  --no-spec            Disable lossless speculative decoding\n"
+        "  --api-key <token>    Require Authorization: Bearer <token> (or set POCKETRT_API_KEY; required for LAN --host)\n"
+        "  --cors-origin <url>  Allowed CORS origin (default: loopback only; no wildcard '*')\n"
+        "  --max-clients <n>    Max concurrent HTTP client sockets (default: 8)\n"
         "  --version            Print PocketRT version\n",
         prt_version_string(), argv0
     );
@@ -851,6 +923,10 @@ int main(int argc, char** argv) {
     prt_backend_type_t backend = PRT_BACKEND_AUTO;
     bool no_think = false;
     bool enable_spec = true;
+    bool unsafe_no_auth_lan = false;
+    std::string api_key = std::getenv("POCKETRT_API_KEY") ? std::getenv("POCKETRT_API_KEY") : "";
+    std::string cors_origin;
+    size_t max_clients = 8;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -878,11 +954,17 @@ int main(int argc, char** argv) {
         } else if (a == "--backend") {
             std::string v; if (!next_arg(v)) return 1;
             if (v == "metal") backend = PRT_BACKEND_METAL;
-            else if (v == "cpu" || v == "neon") backend = PRT_BACKEND_KLEIDIAI_CPU;
+            else if (v == "cpu" || v == "neon") backend = PRT_BACKEND_ARM_NEON;
             else if (v == "vulkan") backend = PRT_BACKEND_VULKAN;
             else backend = PRT_BACKEND_AUTO;
         } else if (a == "--no-think") { no_think = true; }
         else if (a == "--no-spec") { enable_spec = false; }
+        else if (a == "--api-key") { if (!next_arg(api_key)) return 1; }
+        else if (a == "--cors-origin") { if (!next_arg(cors_origin)) return 1; }
+        else if (a == "--max-clients") {
+            std::string v; if (!next_arg(v)) return 1;
+            max_clients = std::clamp<size_t>(std::strtoull(v.c_str(), nullptr, 10), 1u, 64u);
+        } else if (a == "--unsafe-no-auth-lan") { unsafe_no_auth_lan = true; }
         else {
             std::fprintf(stderr, "Unknown argument: %s\n", a.c_str());
             return 1;
@@ -891,6 +973,16 @@ int main(int argc, char** argv) {
 
     if (model_path.empty()) {
         print_usage(argv[0]);
+        return 1;
+    }
+    const bool is_loopback_host = (host == "127.0.0.1" || host == "localhost");
+    if (!is_loopback_host && api_key.empty() && !unsafe_no_auth_lan) {
+        std::fprintf(
+            stderr,
+            "ERROR: Refusing to bind non-loopback host '%s' without authentication.\n"
+            "       Pass --api-key <secret> (or POCKETRT_API_KEY=<secret>) to protect LAN inference.\n",
+            host.c_str()
+        );
         return 1;
     }
 
@@ -905,6 +997,9 @@ int main(int argc, char** argv) {
     auto t0 = std::chrono::steady_clock::now();
     ServerState st;
     st.model_id = basename_of(model_path);
+    st.api_key = api_key;
+    st.cors_origin = cors_origin;
+    st.max_clients = max_clients;
     st.has_vision = !mmproj_path.empty();
     st.default_no_think = no_think;
     st.enable_spec = enable_spec;
@@ -983,9 +1078,20 @@ int main(int argc, char** argv) {
         socklen_t clen = sizeof(cli);
         int cfd = ::accept(lfd, reinterpret_cast<sockaddr*>(&cli), &clen);
         if (cfd < 0) continue;
+        bool reject_busy = false;
         {
             std::lock_guard<std::mutex> lk(st.clients_mu);
-            ++st.active_clients;
+            if (st.active_clients >= st.max_clients) {
+                reject_busy = true;
+            } else {
+                ++st.active_clients;
+            }
+        }
+        if (reject_busy) {
+            send_http_json(cfd, 503, "Service Unavailable",
+                           "{\"error\":{\"message\":\"Server connection limit reached\"}}");
+            ::close(cfd);
+            continue;
         }
         std::thread([cfd, &st]() {
             handle_client(cfd, st);

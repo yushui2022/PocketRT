@@ -36,10 +36,10 @@ set(POCKETRT_CORE_SOURCES
 )
 
 set(POCKETRT_KERNEL_SOURCES
-    backends/kleidiai_cpu/cpu_ref_backend.cpp
-    backends/kleidiai_cpu/kleidiai_cpu_backend.cpp
-    backends/kleidiai_cpu/kleidiai_cpu_dotprod.cpp
-    backends/kleidiai_cpu/kleidiai_cpu_bf16.cpp
+    backends/arm_neon_cpu/cpu_ref_backend.cpp
+    backends/arm_neon_cpu/arm_neon_cpu_backend.cpp
+    backends/arm_neon_cpu/arm_neon_cpu_dotprod.cpp
+    backends/arm_neon_cpu/arm_neon_cpu_bf16.cpp
     backends/vulkan/vulkan_backend.cpp
     backends/qnn_plugin/qnn_htp_plugin.cpp
 )
@@ -86,11 +86,11 @@ if(POCKETRT_SLIM)
     if((ANDROID AND ANDROID_ABI STREQUAL "arm64-v8a") OR
        (CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64"))
         # Runtime-dispatched via AT_HWCAP (Android/Linux) or sysctl FEAT_DotProd (Apple) -> safe on ARMv8.0 / A11-A12!
-        set_source_files_properties(backends/kleidiai_cpu/kleidiai_cpu_dotprod.cpp PROPERTIES
+        set_source_files_properties(backends/arm_neon_cpu/arm_neon_cpu_dotprod.cpp PROPERTIES
             COMPILE_OPTIONS "-O3;-march=armv8.2-a+dotprod;-ffunction-sections;-fdata-sections;-fvisibility=hidden"
         )
         if(NOT APPLE)
-            set_source_files_properties(backends/kleidiai_cpu/kleidiai_cpu_bf16.cpp PROPERTIES
+            set_source_files_properties(backends/arm_neon_cpu/arm_neon_cpu_bf16.cpp PROPERTIES
                 COMPILE_OPTIONS "-O3;-march=armv8.6-a+bf16+fp16;-ffunction-sections;-fdata-sections;-fvisibility=hidden"
             )
         endif()
@@ -98,11 +98,11 @@ if(POCKETRT_SLIM)
 else()
     if((ANDROID AND ANDROID_ABI STREQUAL "arm64-v8a") OR
        (CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64"))
-        set_source_files_properties(backends/kleidiai_cpu/kleidiai_cpu_dotprod.cpp PROPERTIES
+        set_source_files_properties(backends/arm_neon_cpu/arm_neon_cpu_dotprod.cpp PROPERTIES
             COMPILE_OPTIONS "-O3;-march=armv8.2-a+dotprod"
         )
         if(NOT APPLE)
-            set_source_files_properties(backends/kleidiai_cpu/kleidiai_cpu_bf16.cpp PROPERTIES
+            set_source_files_properties(backends/arm_neon_cpu/arm_neon_cpu_bf16.cpp PROPERTIES
                 COMPILE_OPTIONS "-O3;-march=armv8.6-a+bf16+fp16"
             )
         endif()

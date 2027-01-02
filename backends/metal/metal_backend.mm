@@ -2822,6 +2822,7 @@ public:
                 const size_t alloc_cap = (off + 65535ULL) & ~65535ULL;
                 id<MTLBuffer> nb = [device_ newBufferWithLength:alloc_cap options:MTLResourceStorageModeShared];
                 if (!nb) return false;
+                std::memset([nb contents], 0, alloc_cap);
                 vit_scratch_buf_ = nb;
                 vit_scratch_cap_ = alloc_cap;
             }
@@ -2838,9 +2839,8 @@ public:
             }
 
             id<MTLCommandBuffer> cmd = [queue_ commandBuffer];
-            id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
-            id<MTLResource> res_s = scratch;
-            auto barrier = [&]() { [enc memoryBarrierWithResources:&res_s count:1]; };
+            id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+            auto barrier = [&]() {};
 
             auto enc_ln_eps = [&](const GraphTensorRef& w, const GraphTensorRef& b,
                                   size_t x_off, size_t y_off, uint32_t m_cnt, uint32_t dim, float eps_v) {
@@ -3461,20 +3461,35 @@ public:
         params.inv_std_r = inv_std_rgb[0]; params.inv_std_g = inv_std_rgb[1]; params.inv_std_b = inv_std_rgb[2];
 
         const size_t p0_bytes = static_cast<size_t>(params.src_stride) * params.src_h;
-        const size_t p1_bytes = (resolved.format == PRT_PIXEL_NV12 && resolved.plane1_data)
-            ? static_cast<size_t>(params.uv_stride) * ((params.src_h + 1) / 2)
-            : 16;
+        const size_t p0_copy_bytes = (params.src_h > 0 && params.src_w > 0)
+            ? (static_cast<size_t>(params.src_h - 1u) * params.src_stride + static_cast<size_t>(params.src_w) * bpp)
+            : 0ULL;
+        const bool has_p1 = (resolved.format == PRT_PIXEL_NV12 && resolved.plane1_data != nullptr);
+        const uint32_t uv_h = (params.src_h + 1u) / 2u;
+        const size_t p1_bytes = has_p1
+            ? static_cast<size_t>(params.uv_stride) * uv_h
+            : 16ULL;
+        const size_t p1_copy_bytes = (has_p1 && uv_h > 0 && params.src_w > 0)
+            ? (static_cast<size_t>(uv_h - 1u) * params.uv_stride + static_cast<size_t>((params.src_w + 1u) & ~1u))
+            : 0ULL;
         const size_t out_bytes = 3ULL * target_w * target_h * sizeof(float);
 
         bool gpu_ok = false;
         {
             std::lock_guard<std::mutex> lk(gpu_mu_);
-            if (out_bytes <= 32ULL * 1024ULL * 1024ULL && ensure_io_buffers(out_bytes)) {
+            if (out_bytes <= 32ULL * 1024ULL * 1024ULL && p0_copy_bytes <= p0_bytes && p1_copy_bytes <= p1_bytes && ensure_io_buffers(out_bytes)) {
                 @autoreleasepool {
-                    id<MTLBuffer> b0 = [device_ newBufferWithBytes:resolved.plane0_data length:p0_bytes options:MTLResourceStorageModeShared];
-                    id<MTLBuffer> b1 = (resolved.format == PRT_PIXEL_NV12 && resolved.plane1_data)
-                        ? [device_ newBufferWithBytes:resolved.plane1_data length:p1_bytes options:MTLResourceStorageModeShared]
-                        : b0;
+                    id<MTLBuffer> b0 = [device_ newBufferWithLength:std::max<size_t>(p0_bytes, 16ULL) options:MTLResourceStorageModeShared];
+                    if (b0 && p0_copy_bytes > 0) {
+                        std::memcpy([b0 contents], resolved.plane0_data, p0_copy_bytes);
+                    }
+                    id<MTLBuffer> b1 = b0;
+                    if (has_p1) {
+                        b1 = [device_ newBufferWithLength:std::max<size_t>(p1_bytes, 16ULL) options:MTLResourceStorageModeShared];
+                        if (b1 && p1_copy_bytes > 0) {
+                            std::memcpy([b1 contents], resolved.plane1_data, p1_copy_bytes);
+                        }
+                    }
                     if (b0 && b1) {
                         id<MTLCommandBuffer> cmd = [queue_ commandBuffer];
                         id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];

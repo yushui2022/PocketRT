@@ -2,7 +2,7 @@
 
 #include "memory_budget.hpp"
 #include "gguf_loader.hpp"
-#include "../../backends/kleidiai_cpu/kleidiai_cpu_dotprod.hpp"
+#include "../../backends/arm_neon_cpu/arm_neon_cpu_dotprod.hpp"
 
 #include <algorithm>
 #include <cmath>

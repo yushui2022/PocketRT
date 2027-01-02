@@ -436,7 +436,9 @@ final class EngineManager: ObservableObject {
             ("qwen25-05b", "Qwen2.5-0.5B", "0.5B Text", "qwen2.5-0.5b-instruct-q4_0.gguf", nil, nil),
             ("qwen3-06b", "Qwen3-0.6B", "0.6B Text", "Qwen3-0.6B-Q8_0.gguf", nil, nil),
             ("minicpm5-1b", "MiniCPM5-1B", "1B Text", "MiniCPM5-1B-Q8_0.gguf", nil, nil),
-            ("qwen35-35b-q2", "Qwen3.5-35B-A3B", "35B MoE · Q2_K", "Qwen3.5-35B-A3B-Q2_K.gguf", nil, nil),
+            ("qwen35-35b-q2", "Qwen3.5-35B-A3B", "35B MoE · Q2_K", "Qwen_Qwen3.5-35B-A3B-Q2_K.gguf", nil, nil),
+            ("qwen35-35b-ud-q2", "Qwen3.5-35B-A3B", "35B MoE · UD-Q2_K_XL", "Qwen3.5-35B-A3B-UD-Q2_K_XL.gguf", nil, nil),
+            ("qwen35-35b-q2-alias", "Qwen3.5-35B-A3B", "35B MoE · Q2_K", "Qwen3.5-35B-A3B-Q2_K.gguf", nil, nil),
             ("qwen4-35b-q4", "Qwen4-35B-A3B", "35B MoE · QSA 128K + MTP", "Qwen4-35B-A3B-Q4_0.gguf", nil, nil)
         ]
 

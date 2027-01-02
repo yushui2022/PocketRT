@@ -248,6 +248,16 @@ prt_status_t EngineImpl::parse_hyperparams_and_bind_weights() {
     hp_.n_ctx_train = static_cast<uint32_t>(gguf_.get_u64(key("context_length"), 0));
     hp_.rms_eps    = gguf_.get_f32(key("attention.layer_norm_rms_epsilon"), 1e-5f);
     hp_.rope_theta = gguf_.get_f32(key("rope.freq_base"), 10000.0f);
+    if (hp_.hidden_dim == 0 || hp_.hidden_dim > 32768u ||
+        hp_.vocab_size == 0 || hp_.vocab_size > 524288u ||
+        hp_.n_layers == 0 || hp_.n_layers > 256u ||
+        hp_.ffn_dim == 0 || hp_.ffn_dim > 262144u ||
+        hp_.n_heads == 0 || hp_.n_heads > 256u ||
+        hp_.n_kv_heads == 0 || hp_.n_kv_heads > hp_.n_heads ||
+        (hp_.n_heads % hp_.n_kv_heads) != 0u ||
+        hp_.head_dim == 0 || hp_.head_dim > 256u || (hp_.head_dim & 1u) != 0u) {
+        return PRT_ERR_CORRUPT_GGUF;
+    }
     hp_.rope_dims  = static_cast<uint32_t>(gguf_.get_u64(key("rope.dimension_count"), hp_.head_dim));
     if (hp_.rope_dims == 0 || hp_.rope_dims > hp_.head_dim || (hp_.rope_dims & 1u) != 0u) {
         return PRT_ERR_CORRUPT_GGUF;

@@ -24,14 +24,15 @@ public enum PocketRTError: Error, LocalizedError {
 }
 
 public enum PocketBackend: UInt32, Sendable {
-    case auto        = 0
-    case cpuRef      = 1
-    case kleidiAICPU = 2
-    case metal       = 3
-    case vulkan      = 4
+    case auto    = 0
+    case cpuRef  = 1
+    /// PocketRT's clean-room MIT Arm64 NEON/SDOT/BFMMLA + Accelerate SIMD backend (does not link Arm KleidiAI).
+    case armNeon = 2
+    case metal   = 3
+    case vulkan  = 4
 
-    /// Unambiguous alias for PocketRT's clean-room Arm64 NEON/SDOT/BFMMLA + Accelerate SIMD backend.
-    public static let armNeon: PocketBackend = .kleidiAICPU
+    /// Deprecated source-compatibility alias for `.armNeon`.
+    public static let kleidiAICPU: PocketBackend = .armNeon
 }
 
 public enum PocketMemoryTier: UInt32, Sendable {

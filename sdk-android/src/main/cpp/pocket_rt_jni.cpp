@@ -942,7 +942,7 @@ Java_org_pocketrt_PocketNative_nativeRunHardwareBenchJson(JNIEnv* env, jclass) {
     arena.init(1024ULL * 1024ULL);
     const double weight_gb = (static_cast<double>(nb) * sizeof(pocketrt::BlockQ4_0)) / 1e9;
 
-    auto neon = pocketrt::create_kleidiai_cpu_backend(0);
+    auto neon = pocketrt::create_arm_neon_cpu_backend(0);
     neon->matvec(pocketrt::TensorType::Q4_0, w_q4.data(), x.data(), y.data(), out_dim, in_dim, arena);
     auto t0 = Clock::now();
     for (int i = 0; i < 16; ++i) {

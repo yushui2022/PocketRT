@@ -63,7 +63,7 @@ git checkout -b feat/snapdragon-8-elite-htp-benchmarks
 ### 任务 3：真模型端到端性能矩阵实测（轻量 VLM + 35B 稀疏 MoE）
 使用 `HF_ENDPOINT=https://hf-mirror.com` 下载官方测试 GGUF（参考 `docs/MODELS.md`，存放在仓库外的临时目录或忽略目录，切勿 git add 模型文件）：
 1. 必测轻量文本与多模态模型：`Qwen3-0.6B-Q8_0.gguf`、`LFM2.5-VL-450M-Q4_0.gguf`（含 `mmproj`）、`MiniCPM-V-4_7-1B-Q4_0.gguf`（含 `mmproj`）、`Qwen3VL-2B-Instruct-Q4_K_M.gguf`（含 `mmproj`）。
-2. 若手机物理内存 >= 16GB，加测旗舰稀疏 MoE：`Qwen3.5-35B-A3B-Q2_K.gguf`（若手机为 24GB 内存可再测 `Q4_K_M` 或 `Qwen4-35B-A3B`），并用 `python3 tools/repack_moe_gguf.py --mode standard` 测试 16KB 页对齐重排前后的速度对比。
+2. 若手机物理内存 >= 16GB，加测旗舰稀疏 MoE：`bartowski/Qwen_Qwen3.5-35B-A3B-GGUF` 下的 `Qwen_Qwen3.5-35B-A3B-Q2_K.gguf`（`13.51 GB`）或 `unsloth/Qwen3.5-35B-A3B-GGUF` 下的 `Qwen3.5-35B-A3B-UD-Q2_K_XL.gguf`（`12.16 GB`；24GB 内存机型可再测 `Q4_K_M` 或 `Qwen4-35B-A3B`），并用 `python3 tools/repack_moe_gguf.py --mode standard` 测试 16KB 页对齐重排前后的速度对比。
 3. 对比记录 **Arm64 CPU (`BFMMLA`/SDOT)**、**Vulkan GPU (Adreno 830)**、以及 **Hexagon HTP v79 NPU (`--qnn-plugin`)** 下的冷加载耗时、Prefill `tok/s`、Decode `tok/s`、Jump-Ahead JSON `eff tok/s` 与峰值脏内存（`Private_Dirty` MB）。
 
 ### 任务 4：无线 ADB 拔线 15 分钟持续热衰减与 `mAh / 1K tokens` 功耗实测
@@ -122,3 +122,22 @@ gh pr create --repo yushui2022/PocketRT --base main \
    - **base repository**: `yushui2022/PocketRT` · **base**: `main`
    - **head repository**: `<你的用户名>/PocketRT` · **compare**: `feat/snapdragon-8-elite-htp-benchmarks`
 4. 点击 **Create pull request**，把 PR 链接发给我就大功告成了！
+
+---
+
+## 第六步：第二轮（Phase 2 · post-PR #81/#82）骁龙 8 Elite 专项复测、整层 FFN 下沉与原始日志归档
+
+主分支最新合入了 **52 枚 Vulkan 着色器（整 Tile 首尾融合 ViT + GPU 两阶段直接 Argmax + Vulkan 统一图原生 `LastKV`）**、**`libpocketrt_qnn.so` 全系 K 量化（`Q4_K`/`Q6_K`/`Q2_K`/`Q3_K`）单趟 Arm64 NEON 寄存器直解包**以及 **第 38 套生产安全门禁**。第二轮在荣耀 WIN RT（`SM8750` / Adreno 830 / Hexagon HTP v79）上重点推进以下 4 件事：
+
+1. **同步最新 `upstream/main` 并归档可第三方复核的原始真机日志（`docs/benchmarks/raw/honor_win_rt_sm8750/`）**：
+   - 先把自己的 Fork 同步到 `yushui2022/PocketRT:main` 最新提交，新建分支 `feat/sm8750-phase2-raw-logs-and-qnn-kquant`。
+   - 将手机 `getprop ro.soc.model` / `uname -a`、`test_oracle_and_runtime`（确认 **`38/38 PASS`**）、`pocketrt_android_bench` 输出，以及 `bench_sustained_thermal --out-json ... --out-md ...` 生成的**原始未删改日志/JSON 文件**保存进 `docs/benchmarks/raw/honor_win_rt_sm8750/`（单个文本日志 `< 200 KB`，严禁提交 `.gguf`/`.so`），彻底补齐真机原始证据链。
+2. **实测四大新特性在骁龙 8 Elite 真机上的净收益并更新 `docs/BENCHMARK_REPORT.md`**：
+   - **QNN HTP v79 K-Quant 单趟 NEON 直解包 + `POCKETRT_QNN_W8A16=1`**：实测 `Qwen3VL-2B-Instruct-Q4_K_M.gguf`（以及 `bartowski/Llama-3.2-1B-Instruct-GGUF` `Q4_K_M`）在 HTP v79 `W8A16=1` 下的 `direct_neon_unpack_rows` 遥测、冷槽位解包提速、Prefill 与 Decode `tok/s`。
+   - **Adreno 830 GPU 端两阶段直接 Argmax（免除每步 `608 KB` Logits GPU→CPU 回传）**：重测 `LFM2.5-VL-450M`、`Qwen3-0.6B`、`MiniCPM-V-4.7-1B` 在 Vulkan 图下开启贪心解码与 `M=4` 投机校验后的 Decode `tok/s` 提升（对比 PR `#80` 基线 `115.5 / 52.5 / 40.9 tok/s`）。
+   - **整 Tile 首尾全融合 Vulkan ViT + 多核 NEON 双三次图像缩放**：重测 `LFM2.5-VL-450M`（对比 PR `#80` `622.2 ms`）、`SmolVLM2-500M` 及 `MiniCPM-V-4.7-1B`（单切片 `448×448` 与流式多切片）的最新视觉编码耗时。
+   - **Adreno 830 Vulkan 统一图原生 `LastKV`（`N → 1L`）真机验证**：验证 `LastKV` 模型在 Adreno 830 Vulkan 图上 `0` CPU 回退跑通且与 Arm64 NEON 数值一致。
+3. **（进阶高价值破局）探索 QNN HTP v79「整层 SwiGLU FFN 单图融合」（减少 FastRPC 往返）**：
+   - 第一轮真机数据显示：逐算子跨 CPU↔DSP 的 FastRPC 调度开销让 0.6B 稠密模型上 QNN (`32.2 tok/s`) 慢于 Adreno 830 Vulkan 整图 (`52.5 tok/s`)。若时间允许，可在 `pocketrt_qnn_htp_wrapper.cpp` 中尝试把整个 SwiGLU FFN（`Gate MatMul + SiLU/Swish + Up MatMul + ElementWiseMultiply + Down MatMul`）编译进 **1 张 QNN Graph（单次 `QnnGraph_execute` FastRPC 完成整层 FFN）**，实测端到端 `tok/s` 跃升。
+4. **拔线无线 ADB 归档一组无后台抢占的 `LFM2.5-VL-450M`（或 `Qwen3-0.6B`）15 分钟热稳态 + 库仑计 `mAh / 1K tok` 原始 JSON/MD 报告**：
+   - 测试前清理后台高占内存应用，用 `--out-json docs/benchmarks/raw/honor_win_rt_sm8750/sustained_15m_lfm25vl.json --out-md docs/benchmarks/raw/honor_win_rt_sm8750/sustained_15m_lfm25vl.md` 直接落盘原始证据并提 PR。

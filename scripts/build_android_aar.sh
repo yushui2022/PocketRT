@@ -84,13 +84,13 @@ CORE_SRCS=(
     "${ROOT_DIR}/core/vision/image_pipeline.cpp"
 )
 KERNEL_SRCS=(
-    "${ROOT_DIR}/backends/kleidiai_cpu/cpu_ref_backend.cpp"
-    "${ROOT_DIR}/backends/kleidiai_cpu/kleidiai_cpu_backend.cpp"
+    "${ROOT_DIR}/backends/arm_neon_cpu/cpu_ref_backend.cpp"
+    "${ROOT_DIR}/backends/arm_neon_cpu/arm_neon_cpu_backend.cpp"
     "${ROOT_DIR}/backends/vulkan/vulkan_backend.cpp"
     "${ROOT_DIR}/backends/qnn_plugin/qnn_htp_plugin.cpp"
 )
-DOTPROD_SRC="${ROOT_DIR}/backends/kleidiai_cpu/kleidiai_cpu_dotprod.cpp"
-BF16_SRC="${ROOT_DIR}/backends/kleidiai_cpu/kleidiai_cpu_bf16.cpp"
+DOTPROD_SRC="${ROOT_DIR}/backends/arm_neon_cpu/arm_neon_cpu_dotprod.cpp"
+BF16_SRC="${ROOT_DIR}/backends/arm_neon_cpu/arm_neon_cpu_bf16.cpp"
 
 echo "==> [1/4] Compiling PocketRTCore (-Oz) & Arm64 NEON/DotProd/BFMMLA/Vulkan1.1 Kernels (-O3) for arm64-v8a..."
 OBJS=()
@@ -104,10 +104,10 @@ for src in "${KERNEL_SRCS[@]}"; do
     "${CXX}" -std=c++20 -O3 -g "${ARCH_FLAGS[@]}" "${INC_FLAGS[@]}" -c "${src}" -o "${obj}"
     OBJS+=("${obj}")
 done
-DOTPROD_OBJ="${OBJ_DIR}/kleidiai_cpu_dotprod.cpp.o"
+DOTPROD_OBJ="${OBJ_DIR}/arm_neon_cpu_dotprod.cpp.o"
 "${CXX}" -std=c++20 -O3 -g "${DOTPROD_FLAGS[@]}" "${INC_FLAGS[@]}" -c "${DOTPROD_SRC}" -o "${DOTPROD_OBJ}"
 OBJS+=("${DOTPROD_OBJ}")
-BF16_OBJ="${OBJ_DIR}/kleidiai_cpu_bf16.cpp.o"
+BF16_OBJ="${OBJ_DIR}/arm_neon_cpu_bf16.cpp.o"
 "${CXX}" -std=c++20 -O3 -g "${BF16_FLAGS[@]}" "${INC_FLAGS[@]}" -c "${BF16_SRC}" -o "${BF16_OBJ}"
 OBJS+=("${BF16_OBJ}")
 
@@ -204,7 +204,8 @@ fi
 PLATFORM_JAR="$(ls -d "${ANDROID_SDK_DIR}/platforms"/android-*/android.jar 2>/dev/null | sort -V | tail -n 1 || true)"
 if [[ -n "${PLATFORM_JAR}" && -f "${PLATFORM_JAR}" ]] && command -v javac >/dev/null 2>&1; then
     javac -source 11 -target 11 -cp "${PLATFORM_JAR}" -d "${AAR_CLASSES}" \
-        "${ROOT_DIR}/apps/android-showcase/src/org/pocketrt/PocketNative.java"
+        "${ROOT_DIR}/apps/android-showcase/src/org/pocketrt/PocketNative.java" \
+        "${ROOT_DIR}/apps/android-showcase/src/org/pocketrt/PocketLiteEngine.java"
     (cd "${AAR_CLASSES}" && jar cf "${AAR_STAGE}/classes.jar" .)
 else
     (cd "${AAR_STAGE}" && jar cf classes.jar -C "${AAR_STAGE}" R.txt)

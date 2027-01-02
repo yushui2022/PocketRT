@@ -52,7 +52,7 @@ int main() {
     arena.init(16 * 1024 * 1024);
 
     auto ref_b   = create_cpu_ref_backend();
-    auto neon_b  = create_kleidiai_cpu_backend(caps.cpu_logical_cores / 2);
+    auto neon_b  = create_arm_neon_cpu_backend(caps.cpu_logical_cores / 2);
 #if defined(__APPLE__)
     auto gpu_b   = create_metal_backend(nullptr); // standalone GPU mode for direct shader roofline
 #else
@@ -281,7 +281,7 @@ int main() {
 #if defined(__APPLE__)
     run_fsm_bench(PRT_BACKEND_METAL, "Metal");
 #else
-    run_fsm_bench(PRT_BACKEND_KLEIDIAI_CPU, "Arm64-DotProd-NEON");
+    run_fsm_bench(PRT_BACKEND_ARM_NEON, "Arm64-DotProd-NEON");
     if (caps.has_vulkan_compute) {
         run_fsm_bench(PRT_BACKEND_VULKAN, "Vulkan-LayerFused-1CmdBuf");
     }
@@ -345,7 +345,7 @@ int main() {
 #if defined(__APPLE__)
         ecfg.backend = PRT_BACKEND_METAL;
 #else
-        ecfg.backend = PRT_BACKEND_KLEIDIAI_CPU;
+        ecfg.backend = PRT_BACKEND_ARM_NEON;
 #endif
         ecfg.memory_tier = PRT_MEM_TIER_4GB_STRICT;
         ecfg.kv_quant = PRT_KV_QUANT_TURBO3;

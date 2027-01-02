@@ -22,10 +22,10 @@ CORE_SRCS=(
     "${ROOT_DIR}/core/vision/image_pipeline.cpp"
 )
 KERNEL_CPP_SRCS=(
-    "${ROOT_DIR}/backends/kleidiai_cpu/cpu_ref_backend.cpp"
-    "${ROOT_DIR}/backends/kleidiai_cpu/kleidiai_cpu_backend.cpp"
-    "${ROOT_DIR}/backends/kleidiai_cpu/kleidiai_cpu_dotprod.cpp"
-    "${ROOT_DIR}/backends/kleidiai_cpu/kleidiai_cpu_bf16.cpp"
+    "${ROOT_DIR}/backends/arm_neon_cpu/cpu_ref_backend.cpp"
+    "${ROOT_DIR}/backends/arm_neon_cpu/arm_neon_cpu_backend.cpp"
+    "${ROOT_DIR}/backends/arm_neon_cpu/arm_neon_cpu_dotprod.cpp"
+    "${ROOT_DIR}/backends/arm_neon_cpu/arm_neon_cpu_bf16.cpp"
     "${ROOT_DIR}/backends/vulkan/vulkan_backend.cpp"
     "${ROOT_DIR}/backends/qnn_plugin/qnn_htp_plugin.cpp"
 )
@@ -67,7 +67,7 @@ else
     clang++ -shared "${OBJS[@]}" "${LINK_FLAGS[@]}" -o "${BUILD_DIR}/libpocketrt.so"
 fi
 
-echo "==> [2/4] Building Host QNN HTP Operator Module & Running 37 Operator & Runtime Differential Suites..."
+echo "==> [2/4] Building Host QNN HTP Operator Module & Running 38 Operator, Security & Runtime Differential Suites..."
 "${ROOT_DIR}/scripts/build_qnn_plugin.sh" --host
 FAKE_EXT="so"
 FAKE_LDFLAGS=(-ldl)

@@ -21,13 +21,13 @@ import java.util.concurrent.atomic.AtomicBoolean
 enum class PocketBackend(val code: Int) {
     AUTO(0),
     CPU_REF(1),
-    KLEIDIAI_CPU(2),
+    ARM_NEON(2),
     METAL(3),
     VULKAN(4);
 
     companion object {
-        /** Unambiguous alias for PocketRT's clean-room Arm64 NEON/SDOT/BFMMLA CPU backend. */
-        val ARM_NEON: PocketBackend = KLEIDIAI_CPU
+        /** Deprecated source-compatibility alias for [ARM_NEON] (clean-room MIT Arm64 NEON/SDOT/BFMMLA backend). */
+        val KLEIDIAI_CPU: PocketBackend = ARM_NEON
         fun fromCode(code: Int): PocketBackend = entries.firstOrNull { it.code == code } ?: AUTO
     }
 }

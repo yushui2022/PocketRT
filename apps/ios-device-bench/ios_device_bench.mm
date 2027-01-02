@@ -270,13 +270,13 @@ static void bench_printf(BenchAppDelegate* app, NSMutableString* fullLog, const 
              (caps.recommended_tier == PRT_MEM_TIER_6GB_BALANCED ? "6GB_BALANCED" : "8GB_PRO"));
         bench_printf(self, report, "App State    : %s (Metal GPU Allowed: %s)",
              isFg ? "Foreground Active" : "Screen Locked / Background",
-             isFg ? "YES" : "NO (Auto-Fallback to KleidiAI-NEON)");
+             isFg ? "YES" : "NO (Auto-Fallback to Arm64-NEON)");
         bench_printf(self, report, "");
 
-        // 1. Differential Numerical Oracle on real iPhone Silicon (pure Metal GPU vs KleidiAI-NEON vs FP32-Ref)
-        bench_printf(self, report, "[1/4] Silicon Differential Oracle (FP32-Ref vs Arm64-KleidiAI-NEON vs %s):", gpuCStr);
+        // 1. Differential Numerical Oracle on real iPhone Silicon (pure Metal GPU vs Arm64-NEON vs FP32-Ref)
+        bench_printf(self, report, "[1/4] Silicon Differential Oracle (FP32-Ref vs Arm64-NEON vs %s):", gpuCStr);
         auto ref_b = create_cpu_ref_backend();
-        auto neon_b = create_kleidiai_cpu_backend(0); // auto-pin to Apple Silicon P-cores (2 Firestorm cores on A15)
+        auto neon_b = create_arm_neon_cpu_backend(0); // auto-pin to Apple Silicon P-cores (2 Firestorm cores on A15)
         auto metal_b = create_metal_backend(nullptr); // standalone GPU mode so every shader runs on A15 GPU
         if (metal_b) metal_b->set_app_foreground(isFg);
 
@@ -333,7 +333,7 @@ static void bench_printf(BenchAppDelegate* app, NSMutableString* fullLog, const 
             for (int i = 0; i < kNeonIters; ++i) neon_b->matvec(TensorType::Q4_0, raw_q4, bx.data(), by.data(), b_od, b_id, arena);
             double neon_ms = ms_between(t0, Clock::now()) / kNeonIters;
             double neon_gbps = (double(q4_bytes) / (1024.0 * 1024.0 * 1024.0)) / (neon_ms / 1000.0);
-            bench_printf(self, report, "  Arm64-KleidiAI-NEON (M=1 decode)    : %6.3f ms | %5.2f GB/s (%.1f%% of 34.1 GB/s A15 Peak)",
+            bench_printf(self, report, "  Arm64-NEON (M=1 decode)    : %6.3f ms | %5.2f GB/s (%.1f%% of 34.1 GB/s A15 Peak)",
                  neon_ms, neon_gbps, (neon_gbps / 34.1) * 100.0);
         }
         if (metal_b && isFg) {
@@ -370,7 +370,7 @@ static void bench_printf(BenchAppDelegate* app, NSMutableString* fullLog, const 
 
         DecodeAllocationTracker::reset_violations();
         prt_engine_config_t cfg = prt_default_engine_config();
-        cfg.backend = isFg ? PRT_BACKEND_METAL : PRT_BACKEND_KLEIDIAI_CPU;
+        cfg.backend = isFg ? PRT_BACKEND_METAL : PRT_BACKEND_ARM_NEON;
         cfg.memory_tier = PRT_MEM_TIER_AUTO; // Should auto-select 4GB_STRICT on iPhone 13!
 
         prt_engine_t* eng = nullptr;
@@ -478,7 +478,7 @@ static void bench_printf(BenchAppDelegate* app, NSMutableString* fullLog, const 
             DecodeAllocationTracker::reset_violations();
 
             prt_engine_config_t rcfg = prt_default_engine_config();
-            rcfg.backend = PRT_BACKEND_KLEIDIAI_CPU;
+            rcfg.backend = PRT_BACKEND_ARM_NEON;
             rcfg.memory_tier = PRT_MEM_TIER_AUTO;
             rcfg.max_context_tokens = 512;
             auto tl0 = Clock::now();
@@ -605,7 +605,7 @@ static void bench_printf(BenchAppDelegate* app, NSMutableString* fullLog, const 
             };
 
             prt_engine_config_t vcfg = prt_default_engine_config();
-            vcfg.backend = PRT_BACKEND_KLEIDIAI_CPU;
+            vcfg.backend = PRT_BACKEND_ARM_NEON;
             vcfg.memory_tier = PRT_MEM_TIER_AUTO;
             vcfg.max_context_tokens = 512;
             vcfg.mmproj_gguf_path = [vlmProjPath UTF8String];
@@ -695,7 +695,7 @@ static void bench_printf(BenchAppDelegate* app, NSMutableString* fullLog, const 
                 DecodeAllocationTracker::reset_violations();
 
                 prt_engine_config_t acfg = prt_default_engine_config();
-                acfg.backend = PRT_BACKEND_KLEIDIAI_CPU;
+                acfg.backend = PRT_BACKEND_ARM_NEON;
                 acfg.vision_accel = PRT_VISION_ACCEL_COREML_ANE;
                 acfg.memory_tier = PRT_MEM_TIER_AUTO;
                 acfg.max_context_tokens = 512;
@@ -824,7 +824,7 @@ static void bench_printf(BenchAppDelegate* app, NSMutableString* fullLog, const 
                     DecodeAllocationTracker::reset_violations();
 
                     prt_engine_config_t mc = prt_default_engine_config();
-                    mc.backend = PRT_BACKEND_KLEIDIAI_CPU;
+                    mc.backend = PRT_BACKEND_ARM_NEON;
                     mc.memory_tier = PRT_MEM_TIER_AUTO;
                     mc.max_context_tokens = mv.ctx_tokens;
                     mc.mmproj_gguf_path = [pp UTF8String];
@@ -903,7 +903,7 @@ static void bench_printf(BenchAppDelegate* app, NSMutableString* fullLog, const 
                 DecodeAllocationTracker::reset_violations();
 
                 prt_engine_config_t lc = prt_default_engine_config();
-                lc.backend = PRT_BACKEND_KLEIDIAI_CPU;
+                lc.backend = PRT_BACKEND_ARM_NEON;
                 lc.memory_tier = PRT_MEM_TIER_AUTO;
                 lc.max_context_tokens = 0; // Auto: 16K in Q8_0, 32K in Q4_0!
                 lc.kv_quant = PRT_KV_QUANT_Q4_0;
@@ -1000,7 +1000,7 @@ static void bench_printf(BenchAppDelegate* app, NSMutableString* fullLog, const 
                 if (![[NSFileManager defaultManager] fileExistsAtPath:mp]) continue;
 
                 prt_engine_config_t sc = prt_default_engine_config();
-                sc.backend = PRT_BACKEND_KLEIDIAI_CPU;
+                sc.backend = PRT_BACKEND_ARM_NEON;
                 sc.memory_tier = PRT_MEM_TIER_AUTO;
                 prt_engine_t* seng = nullptr;
                 prt_session_t* ssess = nullptr;

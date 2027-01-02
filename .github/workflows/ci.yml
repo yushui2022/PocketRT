@@ -22,17 +22,17 @@ jobs:
       - name: Enforce <6.0 MB iOS arm64 App Binary Delta Gate
         run: ./scripts/audit_binary_size.sh
 
-      - name: Cache Official HuggingFace GGUF Checkpoint for Real-Model E2E Gate
+      - name: Cache Official HuggingFace GGUF Checkpoints for Dual-Architecture Real-Model E2E Gate
         uses: actions/cache@v4
         with:
           path: ~/.cache/pocketrt
-          key: pocketrt-real-gguf-qwen25-05b-q4-v1
+          key: pocketrt-real-gguf-dual-arch-v2
 
-      - name: Run Real-Model Official GGUF E2E Quality, JSON Latency & TURBO3_2ZONE Gate
+      - name: Run Dual-Architecture Real-Model Official GGUF E2E Gate (Qwen2 Q4_0 + Llama Q4_K_M)
         run: python3 ./scripts/run_real_model_e2e_ci.py --auto-download --lib build-host/libpocketrt.dylib
 
   linux-cmake-and-oracle:
-    name: Linux C++20 CMake, Live Mesa Lavapipe Vulkan & 37-Suite Oracle
+    name: Linux C++20 CMake, Live Mesa Lavapipe Vulkan, ASan/UBSan & 38-Suite Oracle
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -54,8 +54,22 @@ jobs:
             -o build-host/libfake_qnn_htp.so
           ln -sfn ../build-host build/build-host
 
-      - name: Run Live Mesa Lavapipe Vulkan + QNN Dynamic Plugin 37-Suite Oracle
+      - name: Run Live Mesa Lavapipe Vulkan + QNN Dynamic Plugin 38-Suite Oracle
         run: ctest --test-dir build --output-on-failure -V
+
+      - name: Run AddressSanitizer + UndefinedBehaviorSanitizer Memory-Safety Gate (38 Suites)
+        run: |
+          cmake -B build-asan \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DPOCKETRT_SLIM=OFF \
+            -DPOCKETRT_BUILD_TESTS=ON \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+          cmake --build build-asan --target test_oracle_and_runtime -j$(nproc)
+          VK_ICD_FILENAMES=/nonexistent \
+          ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 \
+          UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+          ./build-asan/test_oracle_and_runtime
 
       - name: Verify Shared Library Zero-Network, Pure dlopen Vulkan & Python SDK Probe
         run: |
@@ -64,6 +78,15 @@ jobs:
           ! nm -D build-shared/libpocketrt.so | grep -E " (socket|connect|getaddrinfo)(@|$)"
           ! ldd build-shared/libpocketrt.so | grep -q "libvulkan"
           python3 -c 'import sys; sys.path.insert(0, "sdk-python"); import pocketrt; assert pocketrt.version("build-shared/libpocketrt.so") == "0.3.1"; assert pocketrt.abi_version("build-shared/libpocketrt.so") == 0x000301; caps = pocketrt.probe_capabilities("build-shared/libpocketrt.so"); assert caps["has_vulkan_compute"] is True, f"Expected live Lavapipe Vulkan in CI, got {caps}"; print("Linux Python SDK + Live Lavapipe Vulkan probe OK:", caps)'
+
+      - name: Cache Official Llama Q4_K_M GGUF Checkpoint for Live Linux Vulkan E2E Gate
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pocketrt
+          key: pocketrt-real-gguf-smollm2-q4km-v1
+
+      - name: Run Real-Model Official Llama Q4_K_M E2E Gate Live on Mesa Lavapipe Vulkan 1.3
+        run: python3 ./scripts/run_real_model_e2e_ci.py --auto-download --secondary-only --require-vulkan --lib build-shared/libpocketrt.so
 
   android-ndk-arm64-size-gate:
     name: Android NDK arm64-v8a (Vulkan + dotprod + 16KB Align + <6MB Gate)
@@ -120,6 +143,17 @@ jobs:
           pkg = re.sub(r'//[^\n]*', '', (root / "Package.swift").read_text(encoding="utf-8"))
           if "unsafeFlags" in pkg:
               print("FAIL: Package.swift contains unsafeFlags (breaks remote SPM installs)"); sys.exit(1)
+          if (root / "backends/kleidiai_cpu").exists():
+              print("FAIL: legacy backends/kleidiai_cpu dir found; use backends/arm_neon_cpu"); sys.exit(1)
+          rm_en = (root / "README.md").read_text(encoding="utf-8")
+          rm_zh = (root / "docs/README.zh-CN.md").read_text(encoding="utf-8")
+          b_en = re.search(r'iOS_arm64_Delta-\+([0-9.]+)_KB', rm_en)
+          b_zh = re.search(r'iOS_arm64_增量-\+([0-9.]+)_KB', rm_zh)
+          if not b_en or not b_zh or b_en.group(1) != b_zh.group(1):
+              print("FAIL: README.md and docs/README.zh-CN.md iOS binary delta badges drifted"); sys.exit(1)
+          models_md = (root / "docs/MODELS.md").read_text(encoding="utf-8")
+          if "Qwen_Qwen3.5-35B-A3B-Q2_K.gguf" not in models_md:
+              print("FAIL: docs/MODELS.md missing verified bartowski Qwen_Qwen3.5-35B-A3B-Q2_K.gguf"); sys.exit(1)
           all_files = sorted((root / "apps/ios-showcase").glob("*.swift")) + sorted((root / "apps/android-showcase/src/org/pocketrt/showcase").glob("*.java"))
           errors = []
           for p in all_files:

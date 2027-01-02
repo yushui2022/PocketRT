@@ -234,15 +234,22 @@ struct QnnDynamicApi {
                 const QnnInterface_t** provs = nullptr;
                 uint32_t n_provs = 0;
                 if (get_prov(&provs, &n_provs) == QNN_SUCCESS && provs && n_provs > 0) {
+                    const char* allow_untested = std::getenv("POCKETRT_QNN_ALLOW_UNTESTED_MINOR");
+                    const bool allow_any_minor = (allow_untested && allow_untested[0] == '1');
                     const QnnInterface_t* chosen = nullptr;
                     for (uint32_t i = 0; i < n_provs; ++i) {
                         const auto* p = provs[i];
-                        if (!p || p->apiVersion.coreApiVersion.major != 2u) continue;
-                        if (!chosen || p->apiVersion.coreApiVersion.minor > chosen->apiVersion.coreApiVersion.minor) {
+                        if (!p) continue;
+                        const uint32_t maj = p->apiVersion.coreApiVersion.major;
+                        const uint32_t min = p->apiVersion.coreApiVersion.minor;
+                        if (maj != PRT_QNN_CORE_API_MAJOR_SUPPORTED) continue;
+                        if (min < PRT_QNN_MIN_CORE_API_MINOR) continue;
+                        if (!allow_any_minor && min > PRT_QNN_MAX_TESTED_CORE_API_MINOR) continue;
+                        if (!chosen || min > chosen->apiVersion.coreApiVersion.minor) {
                             chosen = p;
                         }
                     }
-                    if (!chosen) chosen = provs[0];
+                    // Never fall back to an incompatible major/minor vtable (prevents cross-QAIRT ABI crashes)!
                     if (chosen) {
                         const auto& q = chosen->QNN_INTERFACE_VER_NAME;
                         if (!backendCreate)             backendCreate             = q.backendCreate;
@@ -262,7 +269,11 @@ struct QnnDynamicApi {
                         if (!tensorCreateGraphTensor)   tensorCreateGraphTensor   = q.tensorCreateGraphTensor;
                         if (!memRegister)               memRegister               = q.memRegister;
                         if (!memDeRegister)             memDeRegister             = q.memDeRegister;
-                        bound_via_vtable = (backendCreate != nullptr && graphExecute != nullptr);
+                        bound_via_vtable = (backendCreate != nullptr && backendFree != nullptr &&
+                                            contextCreate != nullptr && contextFree != nullptr &&
+                                            graphCreate != nullptr && graphAddNode != nullptr &&
+                                            graphFinalize != nullptr && graphExecute != nullptr &&
+                                            tensorCreateContextTensor != nullptr && tensorCreateGraphTensor != nullptr);
                     }
                 }
             }
@@ -299,12 +310,11 @@ struct QnnDynamicApi {
                     if (get_sys(&sp, &ns) == QNN_SUCCESS && sp && ns > 0) {
                         const QnnSystemInterface_t* chosen_sys = nullptr;
                         for (uint32_t i = 0; i < ns; ++i) {
-                            if (sp[i] && sp[i]->systemApiVersion.major == 1u) {
+                            if (sp[i] && sp[i]->systemApiVersion.major == PRT_QNN_SYSTEM_API_MAJOR_SUPPORTED) {
                                 chosen_sys = sp[i];
                                 break;
                             }
                         }
-                        if (!chosen_sys) chosen_sys = sp[0];
                         if (chosen_sys) {
                             const auto& s = chosen_sys->QNN_SYSTEM_INTERFACE_VER_NAME;
                             if (!systemContextCreate)        systemContextCreate        = s.systemContextCreate;
@@ -353,7 +363,11 @@ struct QnnDynamicApi {
                 rpcmem_ready = true;
             }
         }
-        return (backendCreate != nullptr && graphExecute != nullptr);
+        return (backendCreate != nullptr && backendFree != nullptr &&
+                contextCreate != nullptr && contextFree != nullptr &&
+                graphCreate != nullptr && graphAddNode != nullptr &&
+                graphFinalize != nullptr && graphExecute != nullptr &&
+                tensorCreateContextTensor != nullptr && tensorCreateGraphTensor != nullptr);
     }
 
     void unload() noexcept {

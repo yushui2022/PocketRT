@@ -1,6 +1,6 @@
 #include "runtime_helpers.hpp"
 #include "lastkv_ops.hpp"
-#include "../../backends/kleidiai_cpu/kleidiai_cpu_dotprod.hpp"
+#include "../../backends/arm_neon_cpu/arm_neon_cpu_dotprod.hpp"
 
 #include <chrono>
 #include <cmath>
@@ -51,8 +51,8 @@ void apply_interleaved_mrope(
     float rope_scaling_factor = 1.0f,
     uint32_t rope_orig_ctx = 0
 ) noexcept {
-    const uint32_t rdims = rope_dims ? rope_dims : head_dim;
-    const uint32_t half_rot = rdims / 2;
+    const uint32_t rdims = std::min<uint32_t>(rope_dims ? rope_dims : head_dim, 256u);
+    const uint32_t half_rot = std::min<uint32_t>(rdims / 2u, 128u);
     float inv_freq[128];
     for (uint32_t i = 0; i < half_rot; ++i) {
         inv_freq[i] = rope_inv_freq(i, rdims, rope_theta, rope_scaling_type, rope_scaling_factor, rope_orig_ctx);
@@ -157,15 +157,15 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
         if (st != PRT_OK) return st;
     }
 
-    // Always instantiate KleidiAI-pattern Arm64/SIMD CPU fallback first
-    cpu_fallback_ = create_kleidiai_cpu_backend(cfg.num_threads);
+    // Always instantiate Clean-room Arm64 NEON Arm64/SIMD CPU fallback first
+    cpu_fallback_ = create_arm_neon_cpu_backend(cfg.num_threads);
 
     switch (cfg.backend) {
         case PRT_BACKEND_CPU_REF:
             backend_ = create_cpu_ref_backend();
             break;
-        case PRT_BACKEND_KLEIDIAI_CPU:
-            backend_ = create_kleidiai_cpu_backend(cfg.num_threads);
+        case PRT_BACKEND_ARM_NEON:
+            backend_ = create_arm_neon_cpu_backend(cfg.num_threads);
             break;
         case PRT_BACKEND_METAL:
 #if defined(__APPLE__)
@@ -185,7 +185,7 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
             backend_ = create_vulkan_backend(cpu_fallback_.get());
 #endif
             if (!backend_) {
-                backend_ = create_kleidiai_cpu_backend(cfg.num_threads);
+                backend_ = create_arm_neon_cpu_backend(cfg.num_threads);
             }
             break;
     }
@@ -196,10 +196,10 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
         backend_->type() != PRT_BACKEND_METAL) {
         const bool probe_qnn_llm = (cfg.qnn_plugin_lib_path != nullptr && cfg.qnn_plugin_lib_path[0] != '\0')
 #if defined(__ANDROID__)
-            || (cfg.backend == PRT_BACKEND_AUTO || cfg.backend == PRT_BACKEND_KLEIDIAI_CPU)
+            || (cfg.backend == PRT_BACKEND_AUTO || cfg.backend == PRT_BACKEND_ARM_NEON)
 #endif
         ;
-        if (probe_qnn_llm && backend_->type() == PRT_BACKEND_KLEIDIAI_CPU) {
+        if (probe_qnn_llm && backend_->type() == PRT_BACKEND_ARM_NEON) {
             backend_ = maybe_wrap_qnn_htp_llm_backend(std::move(backend_), cfg.qnn_plugin_lib_path);
         }
     }
@@ -329,7 +329,7 @@ prt_status_t EngineImpl::init(const char* gguf_path, const prt_engine_config_t& 
     // - Apple Metal: ALL 4 architectures (Dense, Qwen3-VL IMRoPE+DeepStack, LFM2 ShortConv, Qwen3.5 DeltaNet)
     // - Android Vulkan: Dense, Qwen3-VL (Q4_K/Q6_K + Q4_0 KV + 3D IMRoPE + DeepStack), & LFM2 ShortConv Hybrid!
     //   In PRT_BACKEND_AUTO on modern Android SoCs with Arm64 DotProd/BFMMLA and no VK_EXT_external_memory_host,
-    //   keep Vulkan for fused 1.24ms GPU image preprocessing while executing LLM/VLM on zero-copy mmap KleidiAI-NEON
+    //   keep Vulkan for fused 1.24ms GPU image preprocessing while executing LLM/VLM on zero-copy mmap Arm64-NEON
     //   (2-3x faster decode/prefill & 4-11x lower Dirty RAM!). Explicit PRT_BACKEND_VULKAN always enables GPU Graph.
     prt_capabilities_t hw_caps {};
     prt_probe_capabilities(&hw_caps);

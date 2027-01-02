@@ -297,7 +297,7 @@ struct VitBlockGraphParams {
     bool writeback_x_inout = false;
 };
 
-// Pluggable Hardware Execution Interface (Metal / Vulkan / Arm KleidiAI-NEON / FP32 Reference)
+// Pluggable Hardware Execution Interface (Metal / Vulkan / Clean-Room Arm64 NEON / FP32 Reference)
 class ComputeBackend {
 public:
     virtual ~ComputeBackend() = default;
@@ -790,7 +790,10 @@ public:
 
 // Factory declarations
 std::unique_ptr<ComputeBackend> create_cpu_ref_backend();
-std::unique_ptr<ComputeBackend> create_kleidiai_cpu_backend(uint32_t num_threads = 0);
+std::unique_ptr<ComputeBackend> create_arm_neon_cpu_backend(uint32_t num_threads = 0);
+inline std::unique_ptr<ComputeBackend> create_kleidiai_cpu_backend(uint32_t num_threads = 0) {
+    return create_arm_neon_cpu_backend(num_threads);
+}
 std::unique_ptr<ComputeBackend> create_metal_backend(ComputeBackend* cpu_fallback);
 std::unique_ptr<ComputeBackend> create_vulkan_backend(ComputeBackend* cpu_fallback);
 
