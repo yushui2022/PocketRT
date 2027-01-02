@@ -119,7 +119,8 @@ prt_status_t format_chat_messages_str(
                     if (is_qwen4_effort) {
                         out += enable_thinking ? "<think>" : "<think></think>";
                     } else if (tok.has_think_token() &&
-                               (rct.empty() || rct.find("enable_thinking") != std::string::npos)) {
+                               (rct.empty() || rct.find("enable_thinking") != std::string::npos ||
+                                rct.find("<think>") != std::string::npos)) {
                         out += enable_thinking ? "<think>\n" : "<think>\n\n</think>\n\n";
                     }
                 }
