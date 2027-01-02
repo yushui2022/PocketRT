@@ -4,6 +4,14 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#if defined(__APPLE__)
+#include <dispatch/dispatch.h>
+#else
+#include <thread>
+#endif
+#if defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
+#endif
 
 namespace pocketrt {
 
@@ -79,6 +87,40 @@ inline double pil_bicubic_filter(double x) noexcept {
     return 0.0;
 }
 
+template <typename ChunkFn>
+inline void parallel_for_row_chunks(uint32_t n_rows, bool enable_mt, ChunkFn&& fn) {
+    if (!enable_mt || n_rows < 32u) {
+        fn(0u, n_rows);
+        return;
+    }
+#if defined(__APPLE__)
+    const uint32_t n_chunks = std::min<uint32_t>(8u, (n_rows + 15u) / 16u);
+    const uint32_t chunk = (n_rows + n_chunks - 1u) / n_chunks;
+    dispatch_apply(n_chunks, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t ci) {
+        const uint32_t y0 = static_cast<uint32_t>(ci) * chunk;
+        const uint32_t y1 = std::min(n_rows, y0 + chunk);
+        if (y0 < y1) fn(y0, y1);
+    });
+#else
+    const uint32_t hw = std::clamp<uint32_t>(std::thread::hardware_concurrency(), 1u, 6u);
+    const uint32_t n_chunks = std::min<uint32_t>(hw, (n_rows + 15u) / 16u);
+    if (n_chunks <= 1u) {
+        fn(0u, n_rows);
+        return;
+    }
+    const uint32_t chunk = (n_rows + n_chunks - 1u) / n_chunks;
+    std::vector<std::thread> workers;
+    workers.reserve(n_chunks - 1u);
+    for (uint32_t ci = 1u; ci < n_chunks; ++ci) {
+        const uint32_t y0 = ci * chunk;
+        const uint32_t y1 = std::min(n_rows, y0 + chunk);
+        if (y0 < y1) workers.emplace_back([&, y0, y1]() { fn(y0, y1); });
+    }
+    fn(0u, std::min(n_rows, chunk));
+    for (auto& th : workers) th.join();
+#endif
+}
+
 // Separable 2-pass anti-aliased PIL BICUBIC resize into tight RGB888 buffer (matches llama.cpp mtmd-image.cpp).
 void resize_rgb8_bicubic(
     const prt_image_view_t& src,
@@ -127,46 +169,94 @@ void resize_rgb8_bicubic(
     build_coeffs(sw, dst_w, h_xmin, h_cnt, h_w, h_ks);
     build_coeffs(sh, dst_h, v_xmin, v_cnt, v_w, v_ks);
 
-    // Pass 1: Horizontal -> [sh, dst_w, 3] float
-    std::vector<float> tmp(static_cast<size_t>(sh) * dst_w * 3);
-    std::vector<uint8_t> src_row(static_cast<size_t>(sw) * 3);
-    for (uint32_t y = 0; y < sh; ++y) {
-        for (uint32_t x = 0; x < sw; ++x) read_view_rgb8(src, x, y, src_row.data() + static_cast<size_t>(x) * 3);
-        float* dst_row = tmp.data() + static_cast<size_t>(y) * dst_w * 3;
-        for (uint32_t dx = 0; dx < dst_w; ++dx) {
-            const int x0 = h_xmin[dx];
-            const int cnt = h_cnt[dx];
-            const float* wrow = h_w.data() + static_cast<size_t>(dx) * h_ks;
-            float r = 0.0f, g = 0.0f, b = 0.0f;
-            for (int k = 0; k < cnt; ++k) {
-                const uint8_t* sp = src_row.data() + static_cast<size_t>(x0 + k) * 3;
-                const float w = wrow[k];
-                r += w * sp[0]; g += w * sp[1]; b += w * sp[2];
-            }
-            dst_row[dx * 3 + 0] = r;
-            dst_row[dx * 3 + 1] = g;
-            dst_row[dx * 3 + 2] = b;
-        }
-    }
+    const bool mt = (static_cast<uint64_t>(sh) * dst_w >= 32768ULL) ||
+                    (static_cast<uint64_t>(dst_h) * dst_w >= 32768ULL);
+    const size_t row_ch = static_cast<size_t>(dst_w) * 3ULL;
 
-    // Pass 2: Vertical -> [dst_h, dst_w, 3] uint8
-    for (uint32_t dy = 0; dy < dst_h; ++dy) {
-        const int y0 = v_xmin[dy];
-        const int cnt = v_cnt[dy];
-        const float* wrow = v_w.data() + static_cast<size_t>(dy) * v_ks;
-        uint8_t* out_row = out_rgb.data() + static_cast<size_t>(dy) * dst_w * 3;
-        for (uint32_t dx = 0; dx < dst_w; ++dx) {
-            float r = 0.0f, g = 0.0f, b = 0.0f;
-            for (int k = 0; k < cnt; ++k) {
-                const float* sp = tmp.data() + (static_cast<size_t>(y0 + k) * dst_w + dx) * 3;
-                const float w = wrow[k];
-                r += w * sp[0]; g += w * sp[1]; b += w * sp[2];
+    // Pass 1: Horizontal -> [sh, dst_w, 3] float (zero-copy row scan on RGB888, multi-row parallel)
+    std::vector<float> tmp(static_cast<size_t>(sh) * row_ch);
+    parallel_for_row_chunks(sh, mt, [&](uint32_t y_beg, uint32_t y_end) {
+        std::vector<uint8_t> row_buf;
+        if (src.format != PRT_PIXEL_RGB888) row_buf.resize(static_cast<size_t>(sw) * 3ULL);
+        for (uint32_t y = y_beg; y < y_end; ++y) {
+            const uint8_t* src_row_ptr = nullptr;
+            if (src.format == PRT_PIXEL_RGB888) {
+                const uint32_t stride = src.stride_bytes > 0 ? src.stride_bytes : sw * 3u;
+                src_row_ptr = src.plane0_data + static_cast<size_t>(y) * stride;
+            } else if (src.format == PRT_PIXEL_BGRA8888) {
+                const uint32_t stride = src.stride_bytes > 0 ? src.stride_bytes : sw * 4u;
+                const uint8_t* p = src.plane0_data + static_cast<size_t>(y) * stride;
+                uint8_t* d = row_buf.data();
+                for (uint32_t x = 0; x < sw; ++x, p += 4, d += 3) { d[0] = p[2]; d[1] = p[1]; d[2] = p[0]; }
+                src_row_ptr = row_buf.data();
+            } else if (src.format == PRT_PIXEL_NV12) {
+                for (uint32_t x = 0; x < sw; ++x) read_view_rgb8(src, x, y, row_buf.data() + static_cast<size_t>(x) * 3);
+                src_row_ptr = row_buf.data();
+            } else {
+                const uint32_t stride = src.stride_bytes > 0 ? src.stride_bytes : sw * 4u;
+                const uint8_t* p = src.plane0_data + static_cast<size_t>(y) * stride;
+                uint8_t* d = row_buf.data();
+                for (uint32_t x = 0; x < sw; ++x, p += 4, d += 3) { d[0] = p[0]; d[1] = p[1]; d[2] = p[2]; }
+                src_row_ptr = row_buf.data();
             }
-            out_row[dx * 3 + 0] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::floor(r + 0.5f)), 0, 255));
-            out_row[dx * 3 + 1] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::floor(g + 0.5f)), 0, 255));
-            out_row[dx * 3 + 2] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::floor(b + 0.5f)), 0, 255));
+
+            float* dst_row = tmp.data() + static_cast<size_t>(y) * row_ch;
+            for (uint32_t dx = 0; dx < dst_w; ++dx) {
+                const int x0 = h_xmin[dx];
+                const int cnt = h_cnt[dx];
+                const float* wrow = h_w.data() + static_cast<size_t>(dx) * h_ks;
+                const uint8_t* sp = src_row_ptr + static_cast<size_t>(x0) * 3ULL;
+                float r = 0.0f, g = 0.0f, b = 0.0f;
+                for (int k = 0; k < cnt; ++k, sp += 3) {
+                    const float w = wrow[k];
+                    r += w * sp[0]; g += w * sp[1]; b += w * sp[2];
+                }
+                dst_row[dx * 3 + 0] = r;
+                dst_row[dx * 3 + 1] = g;
+                dst_row[dx * 3 + 2] = b;
+            }
         }
-    }
+    });
+
+    // Pass 2: Vertical -> [dst_h, dst_w, 3] uint8 (Arm64 NEON 16-channel vectorized + multi-row parallel)
+    parallel_for_row_chunks(dst_h, mt, [&](uint32_t dy_beg, uint32_t dy_end) {
+        for (uint32_t dy = dy_beg; dy < dy_end; ++dy) {
+            const int y0 = v_xmin[dy];
+            const int cnt = v_cnt[dy];
+            const float* wrow = v_w.data() + static_cast<size_t>(dy) * v_ks;
+            uint8_t* out_row = out_rgb.data() + static_cast<size_t>(dy) * row_ch;
+            size_t ch = 0;
+#if defined(__aarch64__) || defined(_M_ARM64)
+            const float32x4_t vhalf = vdupq_n_f32(0.5f);
+            const float32x4_t vzero = vdupq_n_f32(0.0f);
+            const float32x4_t v255  = vdupq_n_f32(255.0f);
+            for (; ch + 16ULL <= row_ch; ch += 16ULL) {
+                float32x4_t a0 = vzero, a1 = vzero, a2 = vzero, a3 = vzero;
+                for (int k = 0; k < cnt; ++k) {
+                    const float* sp = tmp.data() + static_cast<size_t>(y0 + k) * row_ch + ch;
+                    const float32x4_t vw = vdupq_n_f32(wrow[k]);
+                    a0 = vfmaq_f32(a0, vld1q_f32(sp +  0), vw);
+                    a1 = vfmaq_f32(a1, vld1q_f32(sp +  4), vw);
+                    a2 = vfmaq_f32(a2, vld1q_f32(sp +  8), vw);
+                    a3 = vfmaq_f32(a3, vld1q_f32(sp + 12), vw);
+                }
+                auto to_u16 = [&](float32x4_t lo, float32x4_t hi) -> uint16x8_t {
+                    const uint32x4_t u0 = vcvtq_u32_f32(vminq_f32(vmaxq_f32(vaddq_f32(lo, vhalf), vzero), v255));
+                    const uint32x4_t u1 = vcvtq_u32_f32(vminq_f32(vmaxq_f32(vaddq_f32(hi, vhalf), vzero), v255));
+                    return vcombine_u16(vqmovn_u32(u0), vqmovn_u32(u1));
+                };
+                vst1q_u8(out_row + ch, vcombine_u8(vqmovn_u16(to_u16(a0, a1)), vqmovn_u16(to_u16(a2, a3))));
+            }
+#endif
+            for (; ch < row_ch; ++ch) {
+                float v = 0.0f;
+                for (int k = 0; k < cnt; ++k) {
+                    v += wrow[k] * tmp[static_cast<size_t>(y0 + k) * row_ch + ch];
+                }
+                out_row[ch] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::floor(v + 0.5f)), 0, 255));
+            }
+        }
+    });
 }
 
 void rgb8_crop_to_chw_norm(
@@ -185,10 +275,32 @@ void rgb8_crop_to_chw_norm(
     float* g_p = out_chw + plane;
     float* b_p = out_chw + 2 * plane;
     constexpr float kInv255 = 1.0f / 255.0f;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    const float32x4_t sc0 = vdupq_n_f32(kInv255 * inv_std[0]), bi0 = vdupq_n_f32(-mean[0] * inv_std[0]);
+    const float32x4_t sc1 = vdupq_n_f32(kInv255 * inv_std[1]), bi1 = vdupq_n_f32(-mean[1] * inv_std[1]);
+    const float32x4_t sc2 = vdupq_n_f32(kInv255 * inv_std[2]), bi2 = vdupq_n_f32(-mean[2] * inv_std[2]);
+    auto store_u8x16_norm = [](uint8x16_t u, float32x4_t sc, float32x4_t bi, float* dst) {
+        const uint16x8_t lo16 = vmovl_u8(vget_low_u8(u));
+        const uint16x8_t hi16 = vmovl_u8(vget_high_u8(u));
+        vst1q_f32(dst +  0, vfmaq_f32(bi, vcvtq_f32_u32(vmovl_u16(vget_low_u16(lo16))),  sc));
+        vst1q_f32(dst +  4, vfmaq_f32(bi, vcvtq_f32_u32(vmovl_u16(vget_high_u16(lo16))), sc));
+        vst1q_f32(dst +  8, vfmaq_f32(bi, vcvtq_f32_u32(vmovl_u16(vget_low_u16(hi16))),  sc));
+        vst1q_f32(dst + 12, vfmaq_f32(bi, vcvtq_f32_u32(vmovl_u16(vget_high_u16(hi16))), sc));
+    };
+#endif
     for (uint32_t y = 0; y < crop_h; ++y) {
         const uint8_t* src_row = rgb_buf + (static_cast<size_t>(crop_y + y) * buf_w + crop_x) * 3;
         const size_t row_off = static_cast<size_t>(y) * crop_w;
-        for (uint32_t x = 0; x < crop_w; ++x) {
+        uint32_t x = 0;
+#if defined(__aarch64__) || defined(_M_ARM64)
+        for (; x + 16u <= crop_w; x += 16u) {
+            const uint8x16x3_t rgb = vld3q_u8(src_row + x * 3u);
+            store_u8x16_norm(rgb.val[0], sc0, bi0, r_p + row_off + x);
+            store_u8x16_norm(rgb.val[1], sc1, bi1, g_p + row_off + x);
+            store_u8x16_norm(rgb.val[2], sc2, bi2, b_p + row_off + x);
+        }
+#endif
+        for (; x < crop_w; ++x) {
             r_p[row_off + x] = (static_cast<float>(src_row[x * 3 + 0]) * kInv255 - mean[0]) * inv_std[0];
             g_p[row_off + x] = (static_cast<float>(src_row[x * 3 + 1]) * kInv255 - mean[1]) * inv_std[1];
             b_p[row_off + x] = (static_cast<float>(src_row[x * 3 + 2]) * kInv255 - mean[2]) * inv_std[2];
@@ -342,6 +454,35 @@ static uint64_t compute_vit_gpu_budget_bytes(
     return (max_dirty_ram_bytes > 0) ? ((max_dirty_ram_bytes * 55ULL) / 100ULL) : 0ULL;
 }
 
+static void fill_vit_layer_descs(
+    const std::vector<VisionLayerWeights>& layers,
+    uint32_t l_begin,
+    uint32_t l_end,
+    std::vector<VitLayerGraphDesc>& vld
+) {
+    const uint32_t cnt = l_end - l_begin;
+    vld.assign(cnt, VitLayerGraphDesc{});
+    for (uint32_t i = 0; i < cnt; ++i) {
+        const auto& vw = layers[l_begin + i];
+        auto& d = vld[i];
+        d.ln1_w = make_vit_ref(vw.ln1_w); d.ln1_b = make_vit_ref(vw.ln1_b);
+        d.wq    = make_vit_ref(vw.wq);    d.qb    = make_vit_ref(vw.qb);
+        d.wk    = make_vit_ref(vw.wk);    d.kb    = make_vit_ref(vw.kb);
+        d.wv    = make_vit_ref(vw.wv);    d.vb    = make_vit_ref(vw.vb);
+        d.wqkv  = make_vit_ref(vw.wqkv);  d.qkvb  = make_vit_ref(vw.qkvb);
+        d.wo    = make_vit_ref(vw.wo);    d.ob    = make_vit_ref(vw.ob);
+        d.ln2_w = make_vit_ref(vw.ln2_w); d.ln2_b = make_vit_ref(vw.ln2_b);
+        d.fc1_w = make_vit_ref(vw.fc1_w); d.fc1_b = make_vit_ref(vw.fc1_b);
+        d.fc2_w = make_vit_ref(vw.fc2_w); d.fc2_b = make_vit_ref(vw.fc2_b);
+        if (vw.has_deepstack()) {
+            d.ds_norm_w  = make_vit_ref(vw.ds_norm_w); d.ds_norm_b = make_vit_ref(vw.ds_norm_b);
+            d.ds_fc1_w   = make_vit_ref(vw.ds_fc1_w);  d.ds_fc1_b  = make_vit_ref(vw.ds_fc1_b);
+            d.ds_fc2_w   = make_vit_ref(vw.ds_fc2_w);  d.ds_fc2_b  = make_vit_ref(vw.ds_fc2_b);
+            d.ds_fc1_dim = static_cast<uint32_t>(vw.ds_fc1_w->dims[1]);
+        }
+    }
+}
+
 static bool try_run_vit_gpu_graph(
     ComputeBackend& backend,
     const std::vector<VisionLayerWeights>& layers,
@@ -365,30 +506,11 @@ static bool try_run_vit_gpu_graph(
     float* out_deepstack = nullptr
 ) {
     if (l_end <= l_begin || l_end > layers.size() || !x_inout) return false;
-    const uint32_t cnt = l_end - l_begin;
-    std::vector<VitLayerGraphDesc> vld(cnt);
-    for (uint32_t i = 0; i < cnt; ++i) {
-        const auto& vw = layers[l_begin + i];
-        auto& d = vld[i];
-        d.ln1_w = make_vit_ref(vw.ln1_w); d.ln1_b = make_vit_ref(vw.ln1_b);
-        d.wq    = make_vit_ref(vw.wq);    d.qb    = make_vit_ref(vw.qb);
-        d.wk    = make_vit_ref(vw.wk);    d.kb    = make_vit_ref(vw.kb);
-        d.wv    = make_vit_ref(vw.wv);    d.vb    = make_vit_ref(vw.vb);
-        d.wqkv  = make_vit_ref(vw.wqkv);  d.qkvb  = make_vit_ref(vw.qkvb);
-        d.wo    = make_vit_ref(vw.wo);    d.ob    = make_vit_ref(vw.ob);
-        d.ln2_w = make_vit_ref(vw.ln2_w); d.ln2_b = make_vit_ref(vw.ln2_b);
-        d.fc1_w = make_vit_ref(vw.fc1_w); d.fc1_b = make_vit_ref(vw.fc1_b);
-        d.fc2_w = make_vit_ref(vw.fc2_w); d.fc2_b = make_vit_ref(vw.fc2_b);
-        if (vw.has_deepstack()) {
-            d.ds_norm_w  = make_vit_ref(vw.ds_norm_w); d.ds_norm_b = make_vit_ref(vw.ds_norm_b);
-            d.ds_fc1_w   = make_vit_ref(vw.ds_fc1_w);  d.ds_fc1_b  = make_vit_ref(vw.ds_fc1_b);
-            d.ds_fc2_w   = make_vit_ref(vw.ds_fc2_w);  d.ds_fc2_b  = make_vit_ref(vw.ds_fc2_b);
-            d.ds_fc1_dim = static_cast<uint32_t>(vw.ds_fc1_w->dims[1]);
-        }
-    }
+    std::vector<VitLayerGraphDesc> vld;
+    fill_vit_layer_descs(layers, l_begin, l_end, vld);
     VitBlockGraphParams vp {};
     vp.layers             = vld.data();
-    vp.n_layers           = cnt;
+    vp.n_layers           = static_cast<uint32_t>(vld.size());
     vp.n_tok              = n_tok;
     vp.hidden_dim         = vh;
     vp.ffn_dim            = vff;
@@ -444,6 +566,38 @@ void EngineImpl::encode_single_slice_vit(
                     }
                 }
             }
+        }
+    }
+
+    const uint64_t vit_gpu_budget = compute_vit_gpu_budget_bytes(config_, mem_policy_.tier, mem_policy_.max_dirty_ram_bytes);
+    if (!(config_.enable_template_patch_cache && patch_hashes) && hp_.vis_n_layers > 0 && hp_.vis_n_layers <= vis_layers_.size()) {
+        std::vector<VitLayerGraphDesc> vld;
+        fill_vit_layer_descs(vis_layers_, 0, hp_.vis_n_layers, vld);
+        const float* pos_ptr = (vis_pos_embd_ && vis_pos_embd_->type == TensorType::F32 &&
+                                vis_pos_embd_->num_elements() >= static_cast<size_t>(n_patches) * vh)
+            ? static_cast<const float*>(vis_pos_embd_->data) : nullptr;
+        VitBlockGraphParams vp {};
+        vp.layers         = vld.data();
+        vp.n_layers       = static_cast<uint32_t>(vld.size());
+        vp.n_tok          = n_patches;
+        vp.hidden_dim     = vh;
+        vp.ffn_dim        = hp_.vis_ffn_dim;
+        vp.n_heads        = std::max(1u, hp_.vis_n_heads);
+        vp.ln_eps         = hp_.vis_ln_eps;
+        vp.pos_w          = grid;
+        vp.pos_h          = grid;
+        vp.spatial_merge  = std::max(1u, hp_.vis_spatial_merge);
+        vp.llm_hidden_dim = hp_.hidden_dim;
+        vp.gpu_budget_bytes = vit_gpu_budget;
+        vp.patch_cols     = patch_cols;
+        vp.pos_embd_host  = pos_ptr;
+        vp.patch_in_dim   = patch_in_dim;
+        vp.patch_w        = make_vit_ref(vis_patch_w_);
+        vp.proj_merge     = std::max(1u, hp_.vis_spatial_merge);
+        vp.proj_linear_w  = make_vit_ref(mm_proj_w_);
+        vp.out_projected  = out_slice_embeds;
+        if (backend_->forward_vit_block_graph(vp)) {
+            return;
         }
     }
 
@@ -597,7 +751,11 @@ prt_status_t EngineImpl::encode_minicpmv47_tile(
     float* x = arena.alloc_array<float>(static_cast<size_t>(n_pos) * vh);
     if (!x) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
 
+    const uint64_t vit_gpu_budget = compute_vit_gpu_budget_bytes(config_, mem_policy_.tier, mem_policy_.max_dirty_ram_bytes);
+
     // 1. Patch Conv2D (im2col in [c][dy][dx] order matches ggml v.patch_embd.weight [14,14,3,1152]) + bias + 70x70 bucket pos embd
+    //    Single-CommandBuffer Whole-Tile GPU fast-path fuses Patch Projection + Stage-1 ViT + Intra-ViT 2x2 Window Merger +
+    //    Stage-2 ViT + Post-LN + Final DownsampleMLP Projector with zero intermediate CPU-GPU round-trips!
     {
         StaticArena::Scope p_scope(arena);
         const uint32_t patch_in = 3 * ps * ps;
@@ -619,11 +777,11 @@ prt_status_t EngineImpl::encode_minicpmv47_tile(
                 }
             }
         }
-        backend_->matmul(vis_patch_w_->type, vis_patch_w_->data, cols, x, n_pos, vh, patch_in, arena);
-        add_bias_rows_inplace(x, n_pos, vh, vis_patch_b_);
 
-        // 2D SigLIP position buckets (matches mtmd-subcontext.cpp: floor(70.0 * i / pos_h) * 70 + floor(70.0 * j / pos_w))
+        float* pos_buf = nullptr;
         if (vis_pos_embd_ && vis_pos_embd_->type == TensorType::F32) {
+            pos_buf = arena.alloc_array<float>(static_cast<size_t>(n_pos) * vh);
+            if (!pos_buf) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
             const auto* pos_tbl = static_cast<const float*>(vis_pos_embd_->data);
             const uint32_t side = static_cast<uint32_t>(std::lround(std::sqrt(static_cast<double>(vis_pos_embd_->dims[1]))));
             for (uint32_t py = 0; py < pos_h; ++py) {
@@ -631,15 +789,87 @@ prt_status_t EngineImpl::encode_minicpmv47_tile(
                 for (uint32_t px = 0; px < pos_w; ++px) {
                     const uint32_t bw = std::min(side - 1, static_cast<uint32_t>(std::floor(static_cast<double>(side) * px / pos_w)));
                     const uint32_t pid = bh * side + bw;
-                    vec_add_scaled_inplace(x + static_cast<size_t>(py * pos_w + px) * vh,
-                                           pos_tbl + static_cast<size_t>(pid) * vh, 1.0f, vh);
+                    std::memcpy(pos_buf + static_cast<size_t>(py * pos_w + px) * vh,
+                                pos_tbl + static_cast<size_t>(pid) * vh, vh * sizeof(float));
                 }
             }
+        }
+
+        if (hp_.vis_n_layers > 0 && hp_.vis_n_layers <= vis_layers_.size()) {
+            std::vector<VitLayerGraphDesc> vld;
+            fill_vit_layer_descs(vis_layers_, 0, hp_.vis_n_layers, vld);
+            VitBlockGraphParams vp {};
+            vp.layers           = vld.data();
+            vp.n_layers         = static_cast<uint32_t>(vld.size());
+            vp.n_tok            = n_pos;
+            vp.hidden_dim       = vh;
+            vp.ffn_dim          = vff;
+            vp.n_heads          = nh;
+            vp.ln_eps           = eps;
+            vp.pos_w            = pos_w;
+            vp.pos_h            = pos_h;
+            vp.spatial_merge    = 2u;
+            vp.post_ln_w        = make_vit_ref(vis_post_ln_w_);
+            vp.post_ln_b        = make_vit_ref(vis_post_ln_b_);
+            vp.llm_hidden_dim   = hp_.hidden_dim;
+            vp.gpu_budget_bytes = vit_gpu_budget;
+            vp.patch_cols       = cols;
+            vp.pos_embd_host    = pos_buf;
+            vp.patch_in_dim     = patch_in;
+            vp.patch_w          = make_vit_ref(vis_patch_w_);
+            vp.patch_b          = make_vit_ref(vis_patch_b_);
+            if (!is_4x && vit_merger_.ds_up_w) {
+                vp.has_win_merger         = true;
+                vp.win_merger_after_layer = hp_.vis_insert_layer_id;
+                vp.win_merger.ln1_w       = make_vit_ref(vit_merger_.ln1_w);
+                vp.win_merger.ln1_b       = make_vit_ref(vit_merger_.ln1_b);
+                vp.win_merger.wq          = make_vit_ref(vit_merger_.wq);
+                vp.win_merger.qb          = make_vit_ref(vit_merger_.qb);
+                vp.win_merger.wk          = make_vit_ref(vit_merger_.wk);
+                vp.win_merger.kb          = make_vit_ref(vit_merger_.kb);
+                vp.win_merger.wv          = make_vit_ref(vit_merger_.wv);
+                vp.win_merger.vb          = make_vit_ref(vit_merger_.vb);
+                vp.win_merger.wo          = make_vit_ref(vit_merger_.wo);
+                vp.win_merger.ob          = make_vit_ref(vit_merger_.ob);
+                vp.win_merger.ds_ln_w     = make_vit_ref(vit_merger_.ds_ln_w);
+                vp.win_merger.ds_ln_b     = make_vit_ref(vit_merger_.ds_ln_b);
+                vp.win_merger.ds_up_w     = make_vit_ref(vit_merger_.ds_up_w);
+                vp.win_merger.ds_up_b     = make_vit_ref(vit_merger_.ds_up_b);
+                vp.win_merger.ds_down_w   = make_vit_ref(vit_merger_.ds_down_w);
+                vp.win_merger.ds_down_b   = make_vit_ref(vit_merger_.ds_down_b);
+                vp.win_merger.ds_ffn_dim  = static_cast<uint32_t>(vit_merger_.ds_up_w->dims[1]);
+            }
+            vp.proj_merge    = 2u;
+            vp.proj_ln_eps   = eps;
+            vp.proj_ln_w     = make_vit_ref(mm_input_norm_w_);
+            vp.proj_ln_b     = make_vit_ref(mm_input_norm_b_);
+            vp.proj_up_w     = make_vit_ref(mm_up_w_);
+            vp.proj_up_b     = make_vit_ref(mm_up_b_);
+            vp.proj_down_w   = make_vit_ref(mm_down_w_);
+            vp.proj_down_b   = make_vit_ref(mm_down_b_);
+            vp.proj_up_dim   = static_cast<uint32_t>(mm_up_w_->dims[1]);
+            vp.proj_gelu_erf = true;
+            vp.out_projected = out_tile_embeds;
+            if (backend_->forward_vit_block_graph(vp)) {
+                const uint32_t n_out_f = (is_4x ? (pos_h / 2u) : (pos_h / 4u)) * (is_4x ? (pos_w / 2u) : (pos_w / 4u));
+                if (vis_tok_embd_sep_ && meta.n_suffix > 0) {
+                    for (uint32_t s = 0; s < meta.n_suffix; ++s) {
+                        float* dst = out_tile_embeds + static_cast<size_t>(n_out_f + s) * hp_.hidden_dim;
+                        read_tensor_row_to_f32(*vis_tok_embd_sep_, meta.suffix_rows[s], hp_.hidden_dim, dst);
+                    }
+                }
+                return PRT_OK;
+            }
+        }
+
+        backend_->matmul(vis_patch_w_->type, vis_patch_w_->data, cols, x, n_pos, vh, patch_in, arena);
+        add_bias_rows_inplace(x, n_pos, vh, vis_patch_b_);
+        if (pos_buf) {
+            vec_add_scaled_inplace(x, pos_buf, 1.0f, static_cast<size_t>(n_pos) * vh);
         }
     }
 
     // Scoped ViT layer runner (whole-graph single-CmdBuf GPU fast-path -> CPU AMX/GCD fallback)
-    const uint64_t vit_gpu_budget = compute_vit_gpu_budget_bytes(config_, mem_policy_.tier, mem_policy_.max_dirty_ram_bytes);
     auto run_vit_layers = [&](uint32_t n_tok, uint32_t l_begin, uint32_t l_end) -> prt_status_t {
         if (try_run_vit_gpu_graph(*backend_, vis_layers_, l_begin, l_end, n_tok, vh, vff, nh, eps, x, vit_gpu_budget)) {
             return PRT_OK;
@@ -1156,20 +1386,69 @@ prt_status_t EngineImpl::encode_image_siglip_projector(
                 }
             }
         }
-        backend_->matmul(vis_patch_w_->type, vis_patch_w_->data, cols, x, n_pos, vh, patch_in, vision_arena);
-        add_bias_rows_inplace(x, n_pos, vh, vis_patch_b_);
-
+        const float* pos_ptr = nullptr;
         if (vis_pos_embd_ && vis_pos_embd_->type == TensorType::F32) {
             const auto* pos_tbl = static_cast<const float*>(vis_pos_embd_->data);
             const uint32_t src_side = static_cast<uint32_t>(std::lround(std::sqrt(static_cast<double>(vis_pos_embd_->dims[1]))));
             if (src_side == pos_w && src_side == pos_h) {
-                vec_add_scaled_inplace(x, pos_tbl, 1.0f, static_cast<size_t>(n_pos) * vh);
+                pos_ptr = pos_tbl;
             } else {
                 float* pos_rs = vision_arena.alloc_array<float>(static_cast<size_t>(n_pos) * vh);
                 if (!pos_rs) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
                 bilinear_resize_pos_embd(pos_tbl, src_side, pos_w, pos_h, vh, /*align_corners=*/false, pos_rs);
-                vec_add_scaled_inplace(x, pos_rs, 1.0f, static_cast<size_t>(n_pos) * vh);
+                pos_ptr = pos_rs;
             }
+        }
+
+        if (hp_.vis_n_layers > 0 && hp_.vis_n_layers <= vis_layers_.size()) {
+            std::vector<VitLayerGraphDesc> vld;
+            fill_vit_layer_descs(vis_layers_, 0, hp_.vis_n_layers, vld);
+            VitBlockGraphParams vp {};
+            vp.layers           = vld.data();
+            vp.n_layers         = static_cast<uint32_t>(vld.size());
+            vp.n_tok            = n_pos;
+            vp.hidden_dim       = vh;
+            vp.ffn_dim          = vff;
+            vp.n_heads          = nh;
+            vp.ln_eps           = eps;
+            vp.pos_w            = pos_w;
+            vp.pos_h            = pos_h;
+            vp.spatial_merge    = merge;
+            vp.post_ln_w        = make_vit_ref(vis_post_ln_w_);
+            vp.post_ln_b        = make_vit_ref(vis_post_ln_b_);
+            vp.llm_hidden_dim   = hp_.hidden_dim;
+            vp.gpu_budget_bytes = compute_vit_gpu_budget_bytes(config_, mem_policy_.tier, mem_policy_.max_dirty_ram_bytes);
+            vp.patch_cols       = cols;
+            vp.pos_embd_host    = pos_ptr;
+            vp.patch_in_dim     = patch_in;
+            vp.patch_w          = make_vit_ref(vis_patch_w_);
+            vp.patch_b          = make_vit_ref(vis_patch_b_);
+            vp.proj_merge       = merge;
+            vp.out_projected    = out_visual_embeds.data();
+            if (hp_.vis_projector == VisionProjectorType::Idefics3) {
+                vp.proj_linear_w = make_vit_ref(mm_proj_w_);
+            } else {
+                vp.proj_ln_eps = 1e-5f;
+                vp.proj_ln_w   = make_vit_ref(mm_input_norm_w_);
+                vp.proj_ln_b   = make_vit_ref(mm_input_norm_b_);
+                vp.proj_up_w   = make_vit_ref(mm_up_w_);
+                vp.proj_up_b   = make_vit_ref(mm_up_b_);
+                vp.proj_down_w = make_vit_ref(mm_down_w_);
+                vp.proj_down_b = make_vit_ref(mm_down_b_);
+                vp.proj_up_dim = static_cast<uint32_t>(mm_up_w_->dims[1]);
+            }
+            if (backend_->forward_vit_block_graph(vp)) {
+                auto te1 = Clock::now();
+                out_encode_ms = elapsed_ms(te0, te1);
+                if (out_canvas) *out_canvas = std::move(canvas);
+                return PRT_OK;
+            }
+        }
+
+        backend_->matmul(vis_patch_w_->type, vis_patch_w_->data, cols, x, n_pos, vh, patch_in, vision_arena);
+        add_bias_rows_inplace(x, n_pos, vh, vis_patch_b_);
+        if (pos_ptr) {
+            vec_add_scaled_inplace(x, pos_ptr, 1.0f, static_cast<size_t>(n_pos) * vh);
         }
     }
 
@@ -1361,10 +1640,7 @@ prt_status_t EngineImpl::encode_image_qwen3vl(
         StaticArena::Scope p_scope(vision_arena);
         const uint32_t patch_in = 3 * ps * ps;
         float* cols = vision_arena.alloc_array<float>(static_cast<size_t>(n_pos) * patch_in);
-        float* x_grid = vision_arena.alloc_array<float>(static_cast<size_t>(n_pos) * vh);
-        float* x_tmp  = vis_patch_w1_ ? vision_arena.alloc_array<float>(static_cast<size_t>(n_pos) * vh) : nullptr;
-        if (!cols || !x_grid || (vis_patch_w1_ && !x_tmp)) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
-
+        if (!cols) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
         const size_t plane = static_cast<size_t>(tile_sz) * tile_sz;
         for (uint32_t py = 0; py < pos_h; ++py) {
             for (uint32_t px = 0; px < pos_w; ++px) {
@@ -1380,19 +1656,70 @@ prt_status_t EngineImpl::encode_image_qwen3vl(
                 }
             }
         }
+        float* pos_rs = nullptr;
+        if (vis_pos_embd_ && vis_pos_embd_->type == TensorType::F32) {
+            const auto* pos_tbl = static_cast<const float*>(vis_pos_embd_->data);
+            const uint32_t src_side = static_cast<uint32_t>(std::lround(std::sqrt(static_cast<double>(vis_pos_embd_->dims[1]))));
+            pos_rs = vision_arena.alloc_array<float>(static_cast<size_t>(n_pos) * vh);
+            if (!pos_rs) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+            bilinear_resize_pos_embd(pos_tbl, src_side, pos_w, pos_h, vh, /*align_corners=*/true, pos_rs);
+        }
+
+        if (hp_.vis_n_layers > 0 && hp_.vis_n_layers <= vis_layers_.size()) {
+            std::vector<VitLayerGraphDesc> vld;
+            fill_vit_layer_descs(vis_layers_, 0, hp_.vis_n_layers, vld);
+            VitBlockGraphParams vp {};
+            vp.layers              = vld.data();
+            vp.n_layers            = static_cast<uint32_t>(vld.size());
+            vp.n_tok               = n_pos;
+            vp.hidden_dim          = vh;
+            vp.ffn_dim             = vff;
+            vp.n_heads             = nh;
+            vp.ln_eps              = eps;
+            vp.use_rope_2d         = true;
+            vp.pos_w               = pos_w;
+            vp.pos_h               = pos_h;
+            vp.spatial_merge       = merge;
+            vp.post_ln_w           = make_vit_ref(vis_post_ln_w_);
+            vp.post_ln_b           = make_vit_ref(vis_post_ln_b_);
+            vp.n_deepstack_layers  = n_ds;
+            vp.llm_hidden_dim      = hp_.hidden_dim;
+            vp.out_deepstack       = n_ds > 0 ? canvas.deepstack_embeds.data() : nullptr;
+            vp.gpu_budget_bytes    = compute_vit_gpu_budget_bytes(config_, mem_policy_.tier, mem_policy_.max_dirty_ram_bytes);
+            vp.patch_cols          = cols;
+            vp.pos_embd_host       = pos_rs;
+            vp.patch_in_dim        = patch_in;
+            vp.patch_reorder_merge = merge;
+            vp.patch_w             = make_vit_ref(vis_patch_w_);
+            vp.patch_w1            = make_vit_ref(vis_patch_w1_);
+            vp.patch_b             = make_vit_ref(vis_patch_b_);
+            vp.proj_merge          = merge;
+            vp.proj_pre_merged     = true;
+            vp.proj_up_w           = make_vit_ref(mm_up_w_);
+            vp.proj_up_b           = make_vit_ref(mm_up_b_);
+            vp.proj_down_w         = make_vit_ref(mm_down_w_);
+            vp.proj_down_b         = make_vit_ref(mm_down_b_);
+            vp.proj_up_dim         = static_cast<uint32_t>(mm_up_w_->dims[1]);
+            vp.out_projected       = out_visual_embeds.data();
+            if (backend_->forward_vit_block_graph(vp)) {
+                auto te1 = Clock::now();
+                out_encode_ms = elapsed_ms(te0, te1);
+                if (out_canvas) *out_canvas = std::move(canvas);
+                return PRT_OK;
+            }
+        }
+
+        float* x_grid = vision_arena.alloc_array<float>(static_cast<size_t>(n_pos) * vh);
+        float* x_tmp  = vis_patch_w1_ ? vision_arena.alloc_array<float>(static_cast<size_t>(n_pos) * vh) : nullptr;
+        if (!x_grid || (vis_patch_w1_ && !x_tmp)) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
+
         backend_->matmul(vis_patch_w_->type, vis_patch_w_->data, cols, x_grid, n_pos, vh, patch_in, vision_arena);
         if (vis_patch_w1_) {
             backend_->matmul(vis_patch_w1_->type, vis_patch_w1_->data, cols, x_tmp, n_pos, vh, patch_in, vision_arena);
             vec_add_scaled_inplace(x_grid, x_tmp, 1.0f, static_cast<size_t>(n_pos) * vh);
         }
         add_bias_rows_inplace(x_grid, n_pos, vh, vis_patch_b_);
-
-        if (vis_pos_embd_ && vis_pos_embd_->type == TensorType::F32) {
-            const auto* pos_tbl = static_cast<const float*>(vis_pos_embd_->data);
-            const uint32_t src_side = static_cast<uint32_t>(std::lround(std::sqrt(static_cast<double>(vis_pos_embd_->dims[1]))));
-            float* pos_rs = vision_arena.alloc_array<float>(static_cast<size_t>(n_pos) * vh);
-            if (!pos_rs) return PRT_ERR_MEMORY_BUDGET_EXCEEDED;
-            bilinear_resize_pos_embd(pos_tbl, src_side, pos_w, pos_h, vh, /*align_corners=*/true, pos_rs);
+        if (pos_rs) {
             vec_add_scaled_inplace(x_grid, pos_rs, 1.0f, static_cast<size_t>(n_pos) * vh);
         }
 

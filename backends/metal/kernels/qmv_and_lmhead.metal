@@ -23,7 +23,7 @@ struct MvParams {
     uint  batch_m;
     uint  out_dim;
     uint  in_dim;
-    uint  mode;   // 0: y=scale*dot, 1: y+=scale*dot, 2: y=dot+bias, 3: y+=dot+bias, 4: y=gelu_tanh(dot+bias)
+    uint  mode;   // 0: y=scale*dot, 1: y+=scale*dot, 2: y=dot+bias, 3: y+=dot+bias, 4: y=gelu_tanh(dot+bias), 5: y=gelu_erf(dot+bias)
     float scale;
     float rms_eps;
 };
@@ -57,6 +57,14 @@ struct LmArgmaxParams {
 
 struct ArgmaxPair { float val; uint idx; };
 
+inline float erf_approx_msl(float x) {
+    const float s = (x < 0.0f) ? -1.0f : 1.0f;
+    const float ax = fabs(x);
+    const float t = 1.0f / (1.0f + 0.3275911f * ax);
+    const float poly = (((((1.061405429f * t - 1.453152027f) * t) + 1.421413741f) * t - 0.284496736f) * t + 0.254829592f) * t;
+    return s * (1.0f - poly * exp(-ax * ax));
+}
+
 inline void store_mv_out(device float* y, device const uchar* w_raw, constant MvParams& p, uint m, uint row, float val) {
     const ulong idx = ulong(m) * ulong(p.out_dim) + ulong(row);
     if (p.mode == 1u) {
@@ -71,6 +79,9 @@ inline void store_mv_out(device float* y, device const uchar* w_raw, constant Mv
         const float v = val + ((p.b_off != ~0ul) ? reinterpret_cast<device const float*>(w_raw + p.b_off)[row] : 0.0f);
         const float t = tanh(clamp(0.7978845608f * (v + 0.044715f * v * v * v), -15.0f, 15.0f));
         y[idx] = 0.5f * v * (1.0f + t);
+    } else if (p.mode == 5u) {
+        const float v = val + ((p.b_off != ~0ul) ? reinterpret_cast<device const float*>(w_raw + p.b_off)[row] : 0.0f);
+        y[idx] = 0.5f * v * (1.0f + erf_approx_msl(v * 0.7071067811865475f));
     } else {
         y[idx] = val * p.scale;
     }

@@ -164,6 +164,7 @@ struct MtpEhParamsHost { uint64_t enorm_off, hnorm_off; uint32_t batch_m, hc, h;
 struct LayerNormParamsHost { uint64_t w_off, b_off; uint32_t batch_m, dim; float eps; };
 struct VitQkvRope2DParamsHost { uint32_t n_tok, n_heads, head_dim, pos_w, merge, use_rope_2d; };
 struct VitAttnParamsHost { uint32_t n_tok, n_heads, head_dim; float scale; };
+struct VitSpatialParamsHost { uint32_t op, n_elems, vh, pos_w, scale; };
 
 static constexpr uint32_t kNumSpecTypes = 14u;
 static int tensor_type_to_slot(TensorType t) noexcept {
@@ -665,7 +666,7 @@ public:
             int out_sl = tensor_type_to_slot(desc.output_weight.type);
             if (out_sl >= 0) {
                 get_lm_argmax_pso(out_sl, !desc.is_qwen4);
-                get_lm_argmax_m_pso(out_sl, !desc.is_qwen4);
+                get_lm_argmax_m_pso(out_sl, false);
                 get_sparse_pso(out_sl);
             }
         }
@@ -882,10 +883,11 @@ public:
         }
         const int lm_rms_idx = gd.is_qwen4 ? 0 : 1;
         const bool do_gpu_argmax = (rp.out_argmax_token && rp.out_argmax_computed &&
+                                    gd.final_logit_softcap <= 0.0f &&
                                     (!rp.compute_all_logits || rp.out_argmax_all_m) && !use_sparse &&
                                     out_slot >= 0 &&
                                     (rp.out_argmax_all_m && M > 1u
-                                        ? (M <= 4u && pso_lm_argmax_m_[lm_rms_idx][out_slot] != nil)
+                                        ? (M <= 4u && pso_lm_argmax_m_[0][out_slot] != nil)
                                         : (pso_lm_argmax_[lm_rms_idx][out_slot] != nil)));
         const bool need_logits = (rp.out_logits != nullptr) || do_gpu_argmax;
 
@@ -1938,6 +1940,23 @@ public:
                             enc_linear(gd.output_weight, L.xn, L.logits, 1u, gd.vocab_size, h, 0u, gd.logit_scale);
                         }
                     }
+                } else if (rp.out_argmax_all_m && do_gpu_argmax && M > 1u && M <= 4u) {
+                    enc_rmsnorm(L.x, gd.output_norm, L.xn, M, h);
+                    barrier();
+                    const uint32_t lm_tgs = std::clamp<uint32_t>((gd.vocab_size + 7u) / 8u, 1u, 2048u);
+                    LmArgmaxParamsHost lap { woff(gd.output_weight), 0ULL, gd.vocab_size, h, lm_tgs * 8u, M, gd.logit_scale };
+                    [enc setComputePipelineState:pso_lm_argmax_m_[0][out_slot]];
+                    [enc setBuffer:graph_wbuf_    offset:0         atIndex:0];
+                    [enc setBuffer:graph_scratch_ offset:L.xn      atIndex:1];
+                    [enc setBuffer:graph_scratch_ offset:L.am_part atIndex:2];
+                    [enc setBytes:&lap length:sizeof(lap) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(lm_tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    barrier();
+                    [enc setComputePipelineState:pso_argmax_s2_];
+                    [enc setBuffer:graph_scratch_ offset:L.am_part atIndex:0];
+                    [enc setBuffer:graph_scratch_ offset:L.am_out  atIndex:1];
+                    [enc setBytes:&lm_tgs length:sizeof(lm_tgs) atIndex:2];
+                    [enc dispatchThreadgroups:MTLSizeMake(1, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 } else if (rp.compute_all_logits && M > 1u) {
                     enc_rmsnorm(L.x, gd.output_norm, L.xn, M, h);
                     barrier();
@@ -2546,8 +2565,10 @@ public:
         if (!is_foreground_.load(std::memory_order_relaxed) || !device_ || !queue_ || !library_) {
             return false;
         }
+        const bool has_patch = (vp.patch_cols != nullptr && vp.patch_w.data != nullptr && vp.patch_in_dim > 0u);
+        const bool has_proj  = (vp.proj_merge > 0u && vp.out_projected != nullptr && vp.llm_hidden_dim > 0u);
         if (!vp.layers || vp.n_layers == 0 || vp.n_tok == 0 || vp.hidden_dim == 0 ||
-            vp.ffn_dim == 0 || vp.n_heads == 0 || !vp.x_inout) {
+            vp.ffn_dim == 0 || vp.n_heads == 0 || (!has_patch && !vp.x_inout) || (!has_proj && !vp.x_inout)) {
             return false;
         }
         const uint32_t N   = vp.n_tok;
@@ -2559,6 +2580,32 @@ public:
         if (vp.use_rope_2d && (hd % 4u != 0 || vp.spatial_merge == 0 || vp.pos_w == 0 ||
                                (vp.pos_w % vp.spatial_merge) != 0)) {
             return false;
+        }
+        if (has_patch && vp.patch_reorder_merge > 1u &&
+            (vp.pos_w == 0u || vp.pos_h == 0u || vp.pos_w * vp.pos_h != N ||
+             (vp.pos_w % vp.patch_reorder_merge) != 0u || (vp.pos_h % vp.patch_reorder_merge) != 0u)) {
+            return false;
+        }
+        if (vp.has_win_merger) {
+            if (vp.win_merger_after_layer >= vp.n_layers || vp.pos_w < 2u || vp.pos_h < 2u ||
+                (vp.pos_w & 1u) != 0u || (vp.pos_h & 1u) != 0u || vp.pos_w * vp.pos_h != N ||
+                vp.win_merger.ds_ffn_dim == 0u) {
+                return false;
+            }
+        }
+        const uint32_t end_N = vp.has_win_merger ? (N / 4u) : N;
+        const uint32_t end_w = vp.has_win_merger ? (vp.pos_w / 2u) : vp.pos_w;
+        const uint32_t end_h = vp.has_win_merger ? (vp.pos_h / 2u) : vp.pos_h;
+        const uint32_t m2_p  = has_proj ? (vp.proj_merge * vp.proj_merge) : 1u;
+        const uint32_t n_proj_out = (has_proj && (end_N % m2_p) == 0u) ? (end_N / m2_p) : 0u;
+        const uint32_t proj_cat_dim = vh * m2_p;
+        if (has_proj) {
+            if (n_proj_out == 0u) return false;
+            if (!vp.proj_pre_merged && vp.proj_merge > 1u &&
+                (end_w == 0u || end_h == 0u || end_w * end_h != end_N ||
+                 (end_w % vp.proj_merge) != 0u || (end_h % vp.proj_merge) != 0u)) {
+                return false;
+            }
         }
 
         std::lock_guard<std::mutex> lk(gpu_mu_);
@@ -2610,6 +2657,28 @@ public:
             return get_mv_pso_for(r.type) != nil;
         };
 
+        if (has_patch) {
+            if (!chk_lin(vp.patch_w, vh, vp.patch_in_dim, N) || !chk_buf(vp.patch_b, size_t(vh) * 4)) return false;
+            if (vp.patch_w1.data && !chk_lin(vp.patch_w1, vh, vp.patch_in_dim, N)) return false;
+        }
+        if (vp.has_win_merger) {
+            const auto& wm = vp.win_merger;
+            const uint32_t n_ds_w = N / 4u;
+            const uint32_t cat_d  = vh * 4u;
+            if (!wm.ln1_w.data || wm.ln1_w.type != TensorType::F32 ||
+                !chk_buf(wm.ln1_w, size_t(vh) * 4) || !chk_buf(wm.ln1_b, size_t(vh) * 4) ||
+                !chk_lin(wm.wq, vh, vh, N) || !chk_buf(wm.qb, size_t(vh) * 4) ||
+                !chk_lin(wm.wk, vh, vh, N) || !chk_buf(wm.kb, size_t(vh) * 4) ||
+                !chk_lin(wm.wv, vh, vh, N) || !chk_buf(wm.vb, size_t(vh) * 4) ||
+                !chk_lin(wm.wo, vh, vh, N) || !chk_buf(wm.ob, size_t(vh) * 4) ||
+                !wm.ds_ln_w.data || wm.ds_ln_w.type != TensorType::F32 ||
+                !chk_buf(wm.ds_ln_w, size_t(cat_d) * 4) || !chk_buf(wm.ds_ln_b, size_t(cat_d) * 4) ||
+                !chk_lin(wm.ds_up_w, wm.ds_ffn_dim, cat_d, n_ds_w) || !chk_buf(wm.ds_up_b, size_t(wm.ds_ffn_dim) * 4) ||
+                !chk_lin(wm.ds_down_w, vh, wm.ds_ffn_dim, n_ds_w) || !chk_buf(wm.ds_down_b, size_t(vh) * 4)) {
+                return false;
+            }
+        }
+
         bool has_fused_qkv = false;
         uint32_t n_ds_actual = 0;
         const uint32_t merge = std::max(1u, vp.spatial_merge);
@@ -2620,6 +2689,7 @@ public:
 
         for (uint32_t l = 0; l < vp.n_layers; ++l) {
             const auto& d = vp.layers[l];
+            const uint32_t lN = (vp.has_win_merger && l > vp.win_merger_after_layer) ? end_N : N;
             if (!d.ln1_w.data || d.ln1_w.type != TensorType::F32 || !chk_buf(d.ln1_w, size_t(vh) * 4) ||
                 !chk_buf(d.ln1_b, size_t(vh) * 4) ||
                 !d.ln2_w.data || d.ln2_w.type != TensorType::F32 || !chk_buf(d.ln2_w, size_t(vh) * 4) ||
@@ -2628,17 +2698,17 @@ public:
             }
             if (d.wqkv.data) {
                 has_fused_qkv = true;
-                if (!chk_lin(d.wqkv, 3u * vh, vh, N) || !chk_buf(d.qkvb, size_t(3u * vh) * 4)) return false;
+                if (!chk_lin(d.wqkv, 3u * vh, vh, lN) || !chk_buf(d.qkvb, size_t(3u * vh) * 4)) return false;
             } else {
-                if (!chk_lin(d.wq, vh, vh, N) || !chk_buf(d.qb, size_t(vh) * 4) ||
-                    !chk_lin(d.wk, vh, vh, N) || !chk_buf(d.kb, size_t(vh) * 4) ||
-                    !chk_lin(d.wv, vh, vh, N) || !chk_buf(d.vb, size_t(vh) * 4)) {
+                if (!chk_lin(d.wq, vh, vh, lN) || !chk_buf(d.qb, size_t(vh) * 4) ||
+                    !chk_lin(d.wk, vh, vh, lN) || !chk_buf(d.kb, size_t(vh) * 4) ||
+                    !chk_lin(d.wv, vh, vh, lN) || !chk_buf(d.vb, size_t(vh) * 4)) {
                     return false;
                 }
             }
-            if (!chk_lin(d.wo, vh, vh, N) || !chk_buf(d.ob, size_t(vh) * 4) ||
-                !chk_lin(d.fc1_w, vff, vh, N) || !chk_buf(d.fc1_b, size_t(vff) * 4) ||
-                !chk_lin(d.fc2_w, vh, vff, N) || !chk_buf(d.fc2_b, size_t(vh) * 4)) {
+            if (!chk_lin(d.wo, vh, vh, lN) || !chk_buf(d.ob, size_t(vh) * 4) ||
+                !chk_lin(d.fc1_w, vff, vh, lN) || !chk_buf(d.fc1_b, size_t(vff) * 4) ||
+                !chk_lin(d.fc2_w, vh, vff, lN) || !chk_buf(d.fc2_b, size_t(vh) * 4)) {
                 return false;
             }
             if (d.ds_fc1_w.data && vp.out_deepstack && n_ds_actual < vp.n_deepstack_layers) {
@@ -2660,23 +2730,61 @@ public:
                 return false;
             }
         }
+        if (has_proj) {
+            if (vp.proj_ln_w.data) {
+                if (vp.proj_ln_w.type != TensorType::F32 ||
+                    !chk_buf(vp.proj_ln_w, size_t(proj_cat_dim) * 4) ||
+                    !chk_buf(vp.proj_ln_b, size_t(proj_cat_dim) * 4)) {
+                    return false;
+                }
+            }
+            if (vp.proj_linear_w.data) {
+                if (!chk_lin(vp.proj_linear_w, vp.llm_hidden_dim, proj_cat_dim, n_proj_out) ||
+                    !chk_buf(vp.proj_linear_b, size_t(vp.llm_hidden_dim) * 4)) {
+                    return false;
+                }
+            } else {
+                if (!vp.proj_up_w.data || !vp.proj_down_w.data || vp.proj_up_dim == 0u ||
+                    !chk_lin(vp.proj_up_w, vp.proj_up_dim, proj_cat_dim, n_proj_out) ||
+                    !chk_buf(vp.proj_up_b, size_t(vp.proj_up_dim) * 4) ||
+                    !chk_lin(vp.proj_down_w, vp.llm_hidden_dim, vp.proj_up_dim, n_proj_out) ||
+                    !chk_buf(vp.proj_down_b, size_t(vp.llm_hidden_dim) * 4)) {
+                    return false;
+                }
+            }
+        }
 
+        const bool need_spatial = (has_patch && vp.patch_reorder_merge > 1u) ||
+                                  vp.has_win_merger ||
+                                  (has_proj && !vp.proj_pre_merged && vp.proj_merge > 1u);
         if (!pso_layernorm_) pso_layernorm_ = make_pso(@"prt_layernorm");
         id<MTLComputePipelineState> pso_attn_mma = (N >= 16u && (hd & 7u) == 0u && hd <= 128u) ? get_vit_attn_mma_pso(hd) : nil;
-        if (!pso_attn_mma && !pso_vit_bidir_attn_) pso_vit_bidir_attn_ = make_pso(@"prt_vit_bidir_attn");
+        if ((!pso_attn_mma || end_N < 16u) && !pso_vit_bidir_attn_) pso_vit_bidir_attn_ = make_pso(@"prt_vit_bidir_attn");
         if (has_fused_qkv && !pso_vit_qkv_rope2d_) pso_vit_qkv_rope2d_ = make_pso(@"prt_vit_qkv_split_rope2d");
-        if (!pso_layernorm_ || (!pso_attn_mma && !pso_vit_bidir_attn_) || (has_fused_qkv && !pso_vit_qkv_rope2d_)) {
+        if (need_spatial && !pso_vit_spatial_) pso_vit_spatial_ = make_pso(@"prt_vit_spatial_ops");
+        if (vp.has_win_merger && !pso_vit_win_attn_4x4_) pso_vit_win_attn_4x4_ = make_pso(@"prt_vit_win_attn_4x4");
+        if (!pso_layernorm_ || (!pso_attn_mma && !pso_vit_bidir_attn_) ||
+            (end_N < 16u && !pso_vit_bidir_attn_) ||
+            (has_fused_qkv && !pso_vit_qkv_rope2d_) ||
+            (need_spatial && !pso_vit_spatial_) ||
+            (vp.has_win_merger && !pso_vit_win_attn_4x4_)) {
             return false;
         }
 
         auto align256 = [](size_t n) -> size_t { return (n + 255ULL) & ~255ULL; };
         const size_t tok_bytes = align256(size_t(N) * vh * sizeof(float));
-        const size_t work_elems = std::max<size_t>({ size_t(N) * vff,
-                                                     has_fused_qkv ? size_t(N) * 3u * vh : size_t(0),
-                                                     max_ds_mid_elems });
+        const size_t work_elems = std::max<size_t>({
+            size_t(N) * vff,
+            has_fused_qkv ? size_t(N) * 3u * vh : size_t(0),
+            max_ds_mid_elems,
+            has_patch ? size_t(N) * vp.patch_in_dim : size_t(0),
+            vp.has_win_merger ? size_t(N / 4u) * vp.win_merger.ds_ffn_dim : size_t(0),
+            (has_proj && vp.proj_up_dim > 0u) ? size_t(n_proj_out) * vp.proj_up_dim : size_t(0)
+        });
         const size_t work_bytes = std::max<size_t>(align256(work_elems * sizeof(float)),
                                                    has_fused_qkv ? size_t(0) : (3ULL * tok_bytes));
         const size_t ds_one_bytes = (n_ds_actual > 0) ? align256(size_t(n_out) * vp.llm_hidden_dim * sizeof(float)) : 0ULL;
+        const size_t proj_out_bytes = has_proj ? align256(size_t(n_proj_out) * vp.llm_hidden_dim * sizeof(float)) : 0ULL;
 
         size_t off = 0;
         const size_t off_x    = off; off += tok_bytes;
@@ -2695,6 +2803,8 @@ public:
         }
         const size_t off_ds_all = off;
         off += ds_one_bytes * n_ds_actual;
+        const size_t off_proj = off;
+        off += proj_out_bytes;
         if (off == 0 || off > 128ULL * 1024ULL * 1024ULL) return false;
 
         auto woff = [&](const GraphTensorRef& ref) -> uint64_t {
@@ -2717,22 +2827,44 @@ public:
             }
             id<MTLBuffer> scratch = vit_scratch_buf_;
             auto* sb = static_cast<uint8_t*>([scratch contents]);
-            std::memcpy(sb + off_x, vp.x_inout, size_t(N) * vh * sizeof(float));
+            if (has_patch) {
+                std::memcpy(sb + off_work, vp.patch_cols, size_t(N) * vp.patch_in_dim * sizeof(float));
+                if (vp.pos_embd_host) {
+                    const size_t pos_dst = (vp.patch_reorder_merge > 1u) ? off_norm : off_x;
+                    std::memcpy(sb + pos_dst, vp.pos_embd_host, size_t(N) * vh * sizeof(float));
+                }
+            } else {
+                std::memcpy(sb + off_x, vp.x_inout, size_t(N) * vh * sizeof(float));
+            }
 
             id<MTLCommandBuffer> cmd = [queue_ commandBuffer];
             id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
             id<MTLResource> res_s = scratch;
             auto barrier = [&]() { [enc memoryBarrierWithResources:&res_s count:1]; };
 
-            auto enc_ln = [&](const GraphTensorRef& w, const GraphTensorRef& b,
-                              size_t x_off, size_t y_off, uint32_t m_cnt, uint32_t dim) {
-                LayerNormParamsHost lp { woff(w), boff_f32(b), m_cnt, dim, vp.ln_eps };
+            auto enc_ln_eps = [&](const GraphTensorRef& w, const GraphTensorRef& b,
+                                  size_t x_off, size_t y_off, uint32_t m_cnt, uint32_t dim, float eps_v) {
+                LayerNormParamsHost lp { woff(w), boff_f32(b), m_cnt, dim, eps_v };
                 [enc setComputePipelineState:pso_layernorm_];
                 [enc setBuffer:scratch offset:x_off atIndex:0];
                 [enc setBuffer:wbuf    offset:0     atIndex:1];
                 [enc setBuffer:scratch offset:y_off atIndex:2];
                 [enc setBytes:&lp length:sizeof(lp) atIndex:3];
                 [enc dispatchThreadgroups:MTLSizeMake(m_cnt, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            };
+            auto enc_ln = [&](const GraphTensorRef& w, const GraphTensorRef& b,
+                              size_t x_off, size_t y_off, uint32_t m_cnt, uint32_t dim) {
+                enc_ln_eps(w, b, x_off, y_off, m_cnt, dim, vp.ln_eps);
+            };
+            auto enc_spatial = [&](uint32_t op, size_t src_off, size_t dst_off,
+                                   uint32_t n_elems, uint32_t pw, uint32_t sc) {
+                VitSpatialParamsHost sp { op, n_elems, vh, pw, sc };
+                [enc setComputePipelineState:pso_vit_spatial_];
+                [enc setBuffer:scratch offset:src_off atIndex:0];
+                [enc setBuffer:scratch offset:dst_off atIndex:1];
+                [enc setBytes:&sp length:sizeof(sp) atIndex:2];
+                [enc dispatchThreadgroups:MTLSizeMake((n_elems + 255u) / 256u, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             };
 
             auto enc_lin = [&](const GraphTensorRef& w, const GraphTensorRef& bias,
@@ -2774,21 +2906,39 @@ public:
                 }
             };
 
+            // 0. Optional Fused Head Patch Projection (+ temporal pair + pos_embd + 2x2 window reorder)
+            if (has_patch) {
+                const size_t patch_dst = (vp.patch_reorder_merge > 1u) ? off_norm : off_x;
+                enc_lin(vp.patch_w, vp.patch_b, off_work, patch_dst, N, vh, vp.patch_in_dim,
+                        vp.pos_embd_host ? 3u : 2u);
+                barrier();
+                if (vp.patch_w1.data) {
+                    enc_lin(vp.patch_w1, {}, off_work, patch_dst, N, vh, vp.patch_in_dim, 1u);
+                    barrier();
+                }
+                if (vp.patch_reorder_merge > 1u) {
+                    enc_spatial(0u, off_norm, off_x, N * vh, vp.pos_w, vp.patch_reorder_merge);
+                    barrier();
+                }
+            }
+
             const float attn_scale = 1.0f / std::sqrt(static_cast<float>(hd));
             uint32_t ds_idx = 0;
+            uint32_t cur_N  = N;
+            uint32_t cur_w  = vp.pos_w;
 
             for (uint32_t l = 0; l < vp.n_layers; ++l) {
                 const auto& d = vp.layers[l];
 
                 // 1. Pre-Attn LayerNorm
-                enc_ln(d.ln1_w, d.ln1_b, off_x, off_norm, N, vh);
+                enc_ln(d.ln1_w, d.ln1_b, off_x, off_norm, cur_N, vh);
                 barrier();
 
                 // 2. QKV Projections (+ optional 2D Vision RoPE for Qwen3-VL)
                 if (d.wqkv.data) {
-                    enc_lin(d.wqkv, d.qkvb, off_norm, off_work, N, 3u * vh, vh, 2u);
+                    enc_lin(d.wqkv, d.qkvb, off_norm, off_work, cur_N, 3u * vh, vh, 2u);
                     barrier();
-                    VitQkvRope2DParamsHost rp { N, nh, hd, vp.pos_w, merge, vp.use_rope_2d ? 1u : 0u };
+                    VitQkvRope2DParamsHost rp { cur_N, nh, hd, cur_w, merge, vp.use_rope_2d ? 1u : 0u };
                     [enc setComputePipelineState:pso_vit_qkv_rope2d_];
                     [enc setBuffer:scratch offset:off_work atIndex:0];
                     [enc setBuffer:scratch offset:off_q    atIndex:1];
@@ -2796,25 +2946,25 @@ public:
                     [enc setBuffer:scratch offset:off_v    atIndex:3];
                     [enc setBytes:&rp length:sizeof(rp) atIndex:4];
                     const uint32_t tpg = ((hd / 2u) <= 32u) ? 32u : 64u;
-                    [enc dispatchThreadgroups:MTLSizeMake(nh, N, 1) threadsPerThreadgroup:MTLSizeMake(tpg, 1, 1)];
+                    [enc dispatchThreadgroups:MTLSizeMake(nh, cur_N, 1) threadsPerThreadgroup:MTLSizeMake(tpg, 1, 1)];
                     barrier();
                 } else {
-                    enc_lin(d.wq, d.qb, off_norm, off_q, N, vh, vh, 2u);
-                    enc_lin(d.wk, d.kb, off_norm, off_k, N, vh, vh, 2u);
-                    enc_lin(d.wv, d.vb, off_norm, off_v, N, vh, vh, 2u);
+                    enc_lin(d.wq, d.qb, off_norm, off_q, cur_N, vh, vh, 2u);
+                    enc_lin(d.wk, d.kb, off_norm, off_k, cur_N, vh, vh, 2u);
+                    enc_lin(d.wv, d.vb, off_norm, off_v, cur_N, vh, vh, 2u);
                     barrier();
                 }
 
-                // 3. Tiled Bidirectional FlashAttention (4-simdgroup Matrix-Core MMA when hd%8==0 & N>=16) -> off_norm
-                VitAttnParamsHost ap { N, nh, hd, attn_scale };
-                if (pso_attn_mma) {
+                // 3. Tiled Bidirectional FlashAttention -> off_norm
+                VitAttnParamsHost ap { cur_N, nh, hd, attn_scale };
+                if (pso_attn_mma && cur_N >= 16u) {
                     [enc setComputePipelineState:pso_attn_mma];
                     [enc setBuffer:scratch offset:off_q    atIndex:0];
                     [enc setBuffer:scratch offset:off_k    atIndex:1];
                     [enc setBuffer:scratch offset:off_v    atIndex:2];
                     [enc setBuffer:scratch offset:off_norm atIndex:3];
                     [enc setBytes:&ap length:sizeof(ap) atIndex:4];
-                    [enc dispatchThreadgroups:MTLSizeMake(nh, (N + 31u) / 32u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    [enc dispatchThreadgroups:MTLSizeMake(nh, (cur_N + 31u) / 32u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 } else {
                     [enc setComputePipelineState:pso_vit_bidir_attn_];
                     [enc setBuffer:scratch offset:off_q    atIndex:0];
@@ -2822,20 +2972,20 @@ public:
                     [enc setBuffer:scratch offset:off_v    atIndex:2];
                     [enc setBuffer:scratch offset:off_norm atIndex:3];
                     [enc setBytes:&ap length:sizeof(ap) atIndex:4];
-                    [enc dispatchThreadgroups:MTLSizeMake(nh, (N + 7u) / 8u, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    [enc dispatchThreadgroups:MTLSizeMake(nh, (cur_N + 7u) / 8u, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 }
                 barrier();
 
                 // 4. Output Projection + Fused Bias + Residual Add directly into off_x
-                enc_lin(d.wo, d.ob, off_norm, off_x, N, vh, vh, 3u);
+                enc_lin(d.wo, d.ob, off_norm, off_x, cur_N, vh, vh, 3u);
                 barrier();
 
                 // 5. Pre-FFN LayerNorm -> FC1+Bias+GELU -> FC2+Bias+Residual Add into off_x
-                enc_ln(d.ln2_w, d.ln2_b, off_x, off_norm, N, vh);
+                enc_ln(d.ln2_w, d.ln2_b, off_x, off_norm, cur_N, vh);
                 barrier();
-                enc_lin(d.fc1_w, d.fc1_b, off_norm, off_work, N, vff, vh, 4u);
+                enc_lin(d.fc1_w, d.fc1_b, off_norm, off_work, cur_N, vff, vh, 4u);
                 barrier();
-                enc_lin(d.fc2_w, d.fc2_b, off_work, off_x, N, vh, vff, 3u);
+                enc_lin(d.fc2_w, d.fc2_b, off_work, off_x, cur_N, vh, vff, 3u);
                 barrier();
 
                 // 6. Optional Qwen3-VL DeepStack Merger Branch
@@ -2849,10 +2999,71 @@ public:
                     barrier();
                     ++ds_idx;
                 }
+
+                // 7. Optional MiniCPM-V 4.7 Intra-ViT 2x2 Window Attention + 4->1 Downsample Merger
+                if (vp.has_win_merger && l == vp.win_merger_after_layer) {
+                    const auto& wm = vp.win_merger;
+                    const uint32_t n_ds_w = cur_N / 4u;
+                    const uint32_t cat_d  = vh * 4u;
+                    enc_spatial(0u, off_x, off_norm, cur_N * vh, cur_w, 2u);
+                    barrier();
+                    enc_ln(wm.ln1_w, wm.ln1_b, off_norm, off_x, cur_N, vh);
+                    barrier();
+                    enc_lin(wm.wq, wm.qb, off_x, off_q, cur_N, vh, vh, 2u);
+                    enc_lin(wm.wk, wm.kb, off_x, off_k, cur_N, vh, vh, 2u);
+                    enc_lin(wm.wv, wm.vb, off_x, off_v, cur_N, vh, vh, 2u);
+                    barrier();
+                    VitAttnParamsHost wap { n_ds_w, nh, hd, attn_scale };
+                    [enc setComputePipelineState:pso_vit_win_attn_4x4_];
+                    [enc setBuffer:scratch offset:off_q atIndex:0];
+                    [enc setBuffer:scratch offset:off_k atIndex:1];
+                    [enc setBuffer:scratch offset:off_v atIndex:2];
+                    [enc setBuffer:scratch offset:off_x atIndex:3];
+                    [enc setBytes:&wap length:sizeof(wap) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake(nh, n_ds_w, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    barrier();
+                    enc_lin(wm.wo, wm.ob, off_x, off_norm, cur_N, vh, vh, 3u);
+                    barrier();
+                    enc_spatial(1u, off_norm, off_x, n_ds_w * vh, 0u, 2u);
+                    barrier();
+                    enc_ln(wm.ds_ln_w, wm.ds_ln_b, off_norm, off_norm, n_ds_w, cat_d);
+                    barrier();
+                    enc_lin(wm.ds_up_w, wm.ds_up_b, off_norm, off_work, n_ds_w, wm.ds_ffn_dim, cat_d, 4u);
+                    barrier();
+                    enc_lin(wm.ds_down_w, wm.ds_down_b, off_work, off_x, n_ds_w, vh, wm.ds_ffn_dim, 3u);
+                    barrier();
+                    cur_N = n_ds_w;
+                    cur_w /= 2u;
+                }
             }
 
             if (vp.post_ln_w.data) {
-                enc_ln(vp.post_ln_w, vp.post_ln_b, off_x, off_x, N, vh);
+                enc_ln(vp.post_ln_w, vp.post_ln_b, off_x, off_x, cur_N, vh);
+                if (has_proj) barrier();
+            }
+
+            // 8. Optional Trailing Spatial-Merge Multimodal Projector -> off_proj
+            if (has_proj) {
+                size_t cat_off = off_x;
+                if (!vp.proj_pre_merged && vp.proj_merge > 1u) {
+                    enc_spatial(0u, off_x, off_norm, cur_N * vh, cur_w, vp.proj_merge);
+                    barrier();
+                    cat_off = off_norm;
+                }
+                if (vp.proj_ln_w.data) {
+                    enc_ln_eps(vp.proj_ln_w, vp.proj_ln_b, cat_off, cat_off, n_proj_out, proj_cat_dim, vp.proj_ln_eps);
+                    barrier();
+                }
+                if (vp.proj_linear_w.data) {
+                    enc_lin(vp.proj_linear_w, vp.proj_linear_b, cat_off, off_proj,
+                            n_proj_out, vp.llm_hidden_dim, proj_cat_dim, vp.proj_linear_b.data ? 2u : 0u);
+                } else {
+                    enc_lin(vp.proj_up_w, vp.proj_up_b, cat_off, off_work,
+                            n_proj_out, vp.proj_up_dim, proj_cat_dim, vp.proj_gelu_erf ? 5u : 4u);
+                    barrier();
+                    enc_lin(vp.proj_down_w, vp.proj_down_b, off_work, off_proj,
+                            n_proj_out, vp.llm_hidden_dim, vp.proj_up_dim, 2u);
+                }
             }
 
             [enc endEncoding];
@@ -2860,7 +3071,12 @@ public:
             [cmd waitUntilCompleted];
             if (cmd.status != MTLCommandBufferStatusCompleted) return false;
 
-            std::memcpy(vp.x_inout, sb + off_x, size_t(N) * vh * sizeof(float));
+            if (vp.x_inout && (!has_proj || vp.writeback_x_inout)) {
+                std::memcpy(vp.x_inout, sb + off_x, size_t(cur_N) * vh * sizeof(float));
+            }
+            if (has_proj) {
+                std::memcpy(vp.out_projected, sb + off_proj, size_t(n_proj_out) * vp.llm_hidden_dim * sizeof(float));
+            }
             if (n_ds_actual > 0 && vp.out_deepstack) {
                 const size_t h = vp.llm_hidden_dim;
                 for (uint32_t di = 0; di < n_ds_actual; ++di) {
@@ -3627,6 +3843,8 @@ private:
     id<MTLComputePipelineState> pso_vit_qkv_rope2d_   = nil;
     id<MTLComputePipelineState> pso_vit_bidir_attn_   = nil;
     id<MTLComputePipelineState> pso_vit_bidir_attn_mma_[17] = { nil };
+    id<MTLComputePipelineState> pso_vit_spatial_      = nil;
+    id<MTLComputePipelineState> pso_vit_win_attn_4x4_ = nil;
     id<MTLComputePipelineState> pso_argmax_s2_        = nil;
     id<MTLComputePipelineState> pso_img_              = nil;
 

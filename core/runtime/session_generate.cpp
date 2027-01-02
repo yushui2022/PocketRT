@@ -1252,9 +1252,18 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
                         }
                         engine_.embed_tokens(verify_ids, vm, verify_embeds);
 
+                        uint32_t verify_argmax[4] = {};
+                        bool verify_am_ok = false;
+                        const bool greedy_v = (opts.temperature <= 1e-5f && !has_repeat_penalty &&
+                                               !hp.hybrid_qwen35 && !hp.hybrid_lfm2);
                         vst = engine_.forward_llm_embeddings(
                             verify_embeds, vm, saved_len, kv_cache_, arena_, verify_logits,
-                            nullptr, nullptr, 0, nullptr, /*compute_all_logits=*/true, lfm2_snaps
+                            nullptr, nullptr, 0, nullptr, /*compute_all_logits=*/true, lfm2_snaps,
+                            greedy_v ? verify_argmax : nullptr,
+                            greedy_v ? &verify_am_ok : nullptr,
+                            verify_ids,
+                            nullptr,
+                            greedy_v
                         );
                         if (vst == PRT_OK) {
                             ++metrics.model_forward_steps;
@@ -1262,9 +1271,16 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
 
                             bool all_ok = true;
                             for (uint32_t i = 0; i < k_draft; ++i) {
-                                float* row = verify_logits + static_cast<size_t>(i) * hp.vocab_size;
                                 uint32_t target_id = 0;
-                                if (verify_draft_token(row, draft_ids[i], base_gen + i, target_id, draft_ids, i)) {
+                                bool matched = false;
+                                if (verify_am_ok) {
+                                    target_id = verify_argmax[i];
+                                    matched = (target_id == draft_ids[i]);
+                                } else {
+                                    float* row = verify_logits + static_cast<size_t>(i) * hp.vocab_size;
+                                    matched = verify_draft_token(row, draft_ids[i], base_gen + i, target_id, draft_ids, i);
+                                }
+                                if (matched) {
                                     if (tok.is_eos(draft_ids[i])) {
                                         all_ok = false;
                                         next_after_verify = draft_ids[i];
@@ -1278,8 +1294,10 @@ prt_status_t SessionImpl::generate_with_preencoded_vision(
                                 }
                             }
                             if (all_ok) {
-                                float* bonus_row = verify_logits + static_cast<size_t>(k_draft) * hp.vocab_size;
-                                next_after_verify = sample_logits_row(bonus_row, base_gen + k_draft, draft_ids, k_draft);
+                                next_after_verify = verify_am_ok
+                                    ? verify_argmax[k_draft]
+                                    : sample_logits_row(verify_logits + static_cast<size_t>(k_draft) * hp.vocab_size,
+                                                        base_gen + k_draft, draft_ids, k_draft);
                             }
 
                             // Rewind rejected KV & recurrent states cleanly to exact position `saved_len + accepted + 1`

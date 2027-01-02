@@ -1,0 +1,105 @@
+#version 450
+
+// PocketRT Vulkan 1.0+ Wave-Portable Whole-Tile ViT Spatial Permute, 4x Pool & 4x4 Window Self-Attention
+// - op = 0: patch_merge_permute (`scale x scale` spatial window reorder)
+// - op = 1: mean_4x_pool (`4` contiguous tokens -> `1` mean residual vector)
+// - op = 2: vit_win_attn_4x4 (exact 4x4 multi-head window self-attention for MiniCPM-V 4.7 Intra-ViT Merger)
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer In0Buf  { float in0[]; };
+layout(std430, binding = 1) readonly buffer In1Buf  { float in1[]; };
+layout(std430, binding = 2) readonly buffer In2Buf  { float in2[]; };
+layout(std430, binding = 3) writeonly buffer OutBuf { float out_data[]; };
+
+layout(push_constant) uniform VitSpatialWinPush {
+    uint op;
+    uint n_items;       // n_elems (op 0/1) or n_win (op 2)
+    uint vh_or_nh;      // vh (op 0/1) or n_heads (op 2)
+    uint pos_w_or_hd;   // pos_w (op 0) or head_dim (op 2)
+    uint scale_or_bits; // spatial scale (op 0) or floatBitsToUint(attn_scale) (op 2)
+} pc;
+
+shared float s_k[4][128];
+shared float s_v[4][128];
+shared float s_red[4][32];
+
+void main() {
+    if (pc.op < 2u) {
+        uint gid = gl_GlobalInvocationID.x;
+        if (gid >= pc.n_items) return;
+        uint vh = pc.vh_or_nh;
+        uint d  = gid % vh;
+        uint t  = gid / vh;
+        if (pc.op == 0u) {
+            uint scale = pc.scale_or_bits;
+            uint pos_w = pc.pos_w_or_hd;
+            uint s2    = scale * scale;
+            uint out_w = pos_w / scale;
+            uint grp   = t / s2;
+            uint sub   = t - grp * s2;
+            uint gy    = grp / out_w;
+            uint gx    = grp - gy * out_w;
+            uint dy    = sub / scale;
+            uint dx    = sub - dy * scale;
+            uint st    = (gy * scale + dy) * pos_w + (gx * scale + dx);
+            out_data[gid] = in0[st * vh + d];
+        } else {
+            uint base = (4u * t) * vh + d;
+            out_data[gid] = 0.25 * (in0[base] + in0[base + vh] + in0[base + 2u * vh] + in0[base + 3u * vh]);
+        }
+        return;
+    }
+
+    // op == 2: 4x4 Window Self-Attention (grid = (n_heads, n_win, 1), 128 threads = 4 queries x 32 lanes)
+    uint h = gl_WorkGroupID.x;
+    uint w = gl_WorkGroupID.y;
+    if (h >= pc.vh_or_nh || w >= pc.n_items) return;
+
+    uint tid  = gl_LocalInvocationID.x;
+    uint qi   = tid >> 5;   // 0..3
+    uint lane = tid & 31u;  // 0..31
+    uint hd   = pc.pos_w_or_hd;
+    uint vh   = pc.vh_or_nh * hd;
+    uint base = (4u * w) * vh + h * hd;
+    float scale = uintBitsToFloat(pc.scale_or_bits);
+
+    float qr0 = 0.0, qr1 = 0.0, qr2 = 0.0, qr3 = 0.0;
+    uint qoff = base + qi * vh;
+    if (lane + 0u  < hd) { qr0 = in0[qoff + lane + 0u];  s_k[qi][lane + 0u]  = in1[qoff + lane + 0u];  s_v[qi][lane + 0u]  = in2[qoff + lane + 0u];  }
+    if (lane + 32u < hd) { qr1 = in0[qoff + lane + 32u]; s_k[qi][lane + 32u] = in1[qoff + lane + 32u]; s_v[qi][lane + 32u] = in2[qoff + lane + 32u]; }
+    if (lane + 64u < hd) { qr2 = in0[qoff + lane + 64u]; s_k[qi][lane + 64u] = in1[qoff + lane + 64u]; s_v[qi][lane + 64u] = in2[qoff + lane + 64u]; }
+    if (lane + 96u < hd) { qr3 = in0[qoff + lane + 96u]; s_k[qi][lane + 96u] = in1[qoff + lane + 96u]; s_v[qi][lane + 96u] = in2[qoff + lane + 96u]; }
+    barrier();
+
+    float sc[4];
+    for (uint ki = 0u; ki < 4u; ++ki) {
+        float dp = 0.0;
+        if (lane + 0u  < hd) dp = fma(qr0, s_k[ki][lane + 0u],  dp);
+        if (lane + 32u < hd) dp = fma(qr1, s_k[ki][lane + 32u], dp);
+        if (lane + 64u < hd) dp = fma(qr2, s_k[ki][lane + 64u], dp);
+        if (lane + 96u < hd) dp = fma(qr3, s_k[ki][lane + 96u], dp);
+        s_red[qi][lane] = dp;
+        barrier();
+        for (uint s = 16u; s > 0u; s >>= 1) {
+            if (lane < s) s_red[qi][lane] += s_red[qi][lane + s];
+            barrier();
+        }
+        sc[ki] = s_red[qi][0] * scale;
+        barrier();
+    }
+
+    float m_val = max(max(sc[0], sc[1]), max(sc[2], sc[3]));
+    float p0 = exp(sc[0] - m_val);
+    float p1 = exp(sc[1] - m_val);
+    float p2 = exp(sc[2] - m_val);
+    float p3 = exp(sc[3] - m_val);
+    float inv_s = 1.0 / max(p0 + p1 + p2 + p3, 1e-30);
+
+    for (uint c = 0u; c < 4u; ++c) {
+        uint d = c * 32u + lane;
+        if (d < hd) {
+            out_data[qoff + d] = (p0 * s_v[0][d] + p1 * s_v[1][d] + p2 * s_v[2][d] + p3 * s_v[3][d]) * inv_s;
+        }
+    }
+}

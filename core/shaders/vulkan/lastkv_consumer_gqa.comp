@@ -1,0 +1,842 @@
+#version 450
+
+// PocketRT Vulkan 1.0+ Wave-Portable Native LastKV (`N -> 1L`) Consumer GQA Kernel
+// - Supports Partial-RoPE Dual-Subspace Adapter (`mk_rope_a/b`, `mk_nope`, `mv`),
+//   SwiGLU dynamic rank-R `dynq_w1/w2/w3` & `dyno_w1/wq/w2`, Cross-Head `xhdual`,
+//   all 4 Donor KV quantization modes (`Q8_0`, `Q4_0`, `Turbo3`, `K8V3`), AND
+//   Two-Zone (`TURBO3_2ZONE`) Lossless FP16 Hot-Ring + Pinned Spans via exact 2-way LSE merge.
+// - Subgroup-agnostic (`local_size_x = 128`, 15.06 KB shared SRAM < 16 KB Vulkan 1.0 minimum),
+//   with 100% uniform workgroup barriers across Adreno, Mali, and Mesa Lavapipe.
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer DonorBuf       { uint d_words[];   };
+layout(std430, binding = 1) readonly buffer ConsBuf        { uint c_words[];   };
+layout(std430, binding = 2) readonly buffer AdapterMetaBuf { uint ad_words[];  };
+layout(std430, binding = 3) buffer          ActBuf         { uint act_words[]; };
+
+layout(push_constant) uniform LastKvGqaPush {
+    uint  batch_m;
+    uint  start_pos;
+    uint  cons_valid_floor;
+    uint  cons_max_written_end;
+    uint  chunk_size;
+    uint  sink_tokens;
+    uint  cons_ring_cap;
+    uint  cons_pin_stride_cap;
+    uint  pinned_len;
+    uint  max_seq_len;
+    uint  hot_window;
+    uint  hot_ring_cap;
+    uint  hot_pin_cap;
+    uint  hot_valid_floor;
+    uint  hot_max_written_end;
+    float scale;
+} pc;
+
+shared float s_qh[256];
+shared float s_qp0[256];     // reused as s_don0 in Phase 3/4
+shared float s_qp0_raw[256]; // reused as o_proj in Phase 4
+shared float s_qp1[256];     // reused as s_don1 in Phase 3/4
+shared float s_qp1_raw[256];
+shared float s_own[256];
+shared float s_u[512];
+shared float s_dq[512];
+shared float s_mid[128];
+shared float s_acc[4 * 256];
+shared float s_red[128];
+shared float sg_m[4];
+shared float sg_l[4];
+shared uint  sg_cnt[4];
+shared float s_lse_own;
+shared float s_lse_don;
+shared uint  s_total_don;
+
+const float kTurbo3Centroids[8] = float[8](
+    -2.1519927, -1.3439093, -0.7560052, -0.2450942,
+     0.2450942,  0.7560052,  1.3439093,  2.1519927
+);
+
+float ad_f32(uint off, uint idx) {
+    return uintBitsToFloat(ad_words[off + idx]);
+}
+
+float reduce_sum_32(float val, uint tid, uint lane) {
+    s_red[tid] = val;
+    barrier();
+    for (uint s = 16u; s > 0u; s >>= 1) {
+        if (lane < s) s_red[tid] += s_red[tid + s];
+        barrier();
+    }
+    float res = s_red[tid - lane];
+    barrier();
+    return res;
+}
+
+float lkv_rms_u(uint base, uint n, uint tid) {
+    float ss = 0.0;
+    for (uint i = tid; i < n; i += 128u) {
+        float v = s_u[base + i];
+        ss = fma(v, v, ss);
+    }
+    s_red[tid] = ss;
+    barrier();
+    for (uint s = 64u; s > 0u; s >>= 1) {
+        if (tid < s) s_red[tid] += s_red[tid + s];
+        barrier();
+    }
+    float res = sqrt(s_red[0] / float(max(1u, n)) + 1e-6);
+    barrier();
+    return res;
+}
+
+float turbo3_rht_sign(uint i) {
+    uint h = (i + 0x9E3779B9u) * 0x85EBCA6Bu;
+    h ^= h >> 13;
+    h *= 0xC2B2AE35u;
+    h ^= h >> 16;
+    return ((h & 1u) != 0u) ? -1.0 : 1.0;
+}
+
+void rht_sram_u(uint tid, uint hd, bool inverse) {
+    if (!inverse) {
+        for (uint d = tid; d < hd; d += 128u) s_u[d] *= turbo3_rht_sign(d);
+    }
+    barrier();
+    bool pow2  = ((hd & (hd - 1u)) == 0u);
+    uint lim   = pow2 ? hd : 32u;
+    uint pairs = hd >> 1;
+    for (uint st = 1u; st < lim; st <<= 1) {
+        for (uint p = tid; p < pairs; p += 128u) {
+            uint blk = p / st;
+            uint j   = p % st;
+            uint i0  = blk * (st << 1) + j;
+            uint i1  = i0 + st;
+            float a  = s_u[i0];
+            float b  = s_u[i1];
+            s_u[i0]  = a + b;
+            s_u[i1]  = a - b;
+        }
+        barrier();
+    }
+    float inv_s = inversesqrt(float(lim));
+    for (uint d = tid; d < hd; d += 128u) {
+        s_u[d] *= inverse ? (inv_s * turbo3_rht_sign(d)) : inv_s;
+    }
+    barrier();
+}
+
+int read_pin_map(uint map_word_off, uint pos) {
+    if (pos >= pc.max_seq_len) return -1;
+    uint w = act_words[map_word_off + (pos >> 1)];
+    uint raw16 = ((pos & 1u) == 0u) ? (w & 0xFFFFu) : (w >> 16);
+    return ((raw16 & 0x8000u) != 0u) ? (int(raw16) - 65536) : int(raw16);
+}
+
+float read_cons_f16(uint base_word, uint d) {
+    vec2 pair = unpackHalf2x16(c_words[base_word + (d >> 1)]);
+    return ((d & 1u) == 0u) ? pair.x : pair.y;
+}
+
+float read_donor_f16(uint base_word, uint d) {
+    vec2 pair = unpackHalf2x16(d_words[base_word + (d >> 1)]);
+    return ((d & 1u) == 0u) ? pair.x : pair.y;
+}
+
+uint read_u16_d(uint byte_off) {
+    uint sh = (byte_off & 3u) * 8u;
+    uint w0 = d_words[byte_off >> 2];
+    if (sh == 0u)  return w0 & 0xFFFFu;
+    if (sh == 16u) return w0 >> 16;
+    uint w1 = d_words[(byte_off >> 2) + 1u];
+    return ((w0 >> sh) | (w1 << (32u - sh))) & 0xFFFFu;
+}
+
+uint read_u8_d(uint byte_off) {
+    return (d_words[byte_off >> 2] >> ((byte_off & 3u) * 8u)) & 0xFFu;
+}
+
+float unpack_donor_q8(uint base_byte, uint blk_idx, uint lane) {
+    uint boff = base_byte + blk_idx * 34u;
+    float dk  = unpackHalf2x16(read_u16_d(boff)).x;
+    uint raw  = read_u8_d(boff + 2u + lane);
+    int  sb   = ((raw & 0x80u) != 0u) ? (int(raw) - 256) : int(raw);
+    return dk * float(sb);
+}
+
+float unpack_donor_q4(uint base_byte, uint blk_idx, uint lane) {
+    uint boff = base_byte + blk_idx * 18u;
+    float dk  = unpackHalf2x16(read_u16_d(boff)).x;
+    uint qb   = read_u8_d(boff + 2u + (lane & 15u));
+    uint nib  = (lane < 16u) ? (qb & 0xFu) : (qb >> 4);
+    return dk * (float(nib) - 8.0);
+}
+
+float unpack_donor_t3(uint base_byte, uint blk_idx, uint lane) {
+    uint boff = base_byte + blk_idx * 14u;
+    float sc  = unpackHalf2x16(read_u16_d(boff)).x;
+    uint b    = boff + 2u + (lane >> 3) * 3u;
+    uint u24  = read_u8_d(b) | (read_u8_d(b + 1u) << 8) | (read_u8_d(b + 2u) << 16);
+    return sc * kTurbo3Centroids[(u24 >> ((lane & 7u) * 3u)) & 7u];
+}
+
+void main() {
+    uint n_heads    = ad_words[0];
+    uint n_kv_heads = ad_words[1];
+    uint hd         = ad_words[2];
+    uint kv_mode    = ad_words[3];
+    uint is_2zone   = ad_words[4];
+    bool use_xhdual = (ad_words[5] != 0u) && (n_kv_heads == 2u);
+    uint rot_d      = min(ad_words[6], hd);
+    uint R          = ad_words[7];
+    uint dv_byte    = ad_words[8];
+    uint dz1_word   = ad_words[9];
+    uint k_fl_off   = ad_words[10];
+    uint v_fl_off   = ad_words[11];
+    uint out_fl_off = ad_words[12];
+    uint hpin_w_off = ad_words[13];
+    uint cpin_w_off = ad_words[14];
+    uint ad_flags   = ad_words[15];
+
+    uint h   = gl_WorkGroupID.x;
+    uint m   = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    if (h >= n_heads || m >= pc.batch_m) return;
+
+    uint grp        = tid >> 5;   // 0..3
+    uint lane       = tid & 31u;  // 0..31
+    uint q_pos      = pc.start_pos + m;
+    uint causal_len = q_pos + 1u;
+    uint kv_h       = h / (n_heads / n_kv_heads);
+    uint bph        = hd >> 5;
+    uint hw         = hd >> 1;
+    uint row_words  = n_kv_heads * hw;
+
+    uint q_base = (m * n_heads + h) * hd;
+    for (uint d = tid; d < hd; d += 128u) {
+        s_qh[d] = uintBitsToFloat(act_words[q_base + d]);
+    }
+    barrier();
+
+    float q_reg[8];
+    float acc0[8];
+    for (uint c = 0u; c < 8u; ++c) {
+        q_reg[c] = (c < bph) ? s_qh[c * 32u + lane] : 0.0;
+        acc0[c]  = 0.0;
+    }
+
+    uint k_sink_base = 0u;
+    uint v_sink_base = pc.sink_tokens * row_words;
+    uint k_ring_base = 2u * pc.sink_tokens * row_words;
+    uint v_ring_base = (2u * pc.sink_tokens + pc.cons_ring_cap) * row_words;
+    uint k_pin_base  = 2u * (pc.sink_tokens + pc.cons_ring_cap) * row_words;
+    uint v_pin_base  = (2u * (pc.sink_tokens + pc.cons_ring_cap) + pc.cons_pin_stride_cap) * row_words;
+
+    // 1. Own Zone Online-Softmax across 4 wave-portable 32-lane sub-groups
+    float m_own   = -1e30;
+    float l_own   = 0.0;
+    uint  don_cnt = 0u;
+    uint  own_lim = (causal_len + 3u) & ~3u;
+    for (uint p0 = 0u; p0 < own_lim; p0 += 4u) {
+        uint pos    = p0 + grp;
+        bool is_act = false;
+        int  pslot  = -1;
+        if (pos < causal_len) {
+            pslot = read_pin_map(cpin_w_off, pos);
+            bool is_pin   = (pos < pc.pinned_len) || (pslot >= 0);
+            bool want_own = ((q_pos - pos) < pc.chunk_size) || (pos < pc.sink_tokens) || is_pin;
+            bool has_fp16 = (pos < pc.sink_tokens && pos < pc.cons_max_written_end) ||
+                            (pslot >= 0) ||
+                            (pos >= pc.cons_valid_floor && pos < pc.cons_max_written_end);
+            bool in_own = want_own && (pos >= pc.start_pos || has_fp16);
+            bool in_don = (!in_own) && (pos < pc.start_pos);
+            if (in_don && lane == 0u) ++don_cnt;
+            is_act = in_own;
+        }
+
+        float dot_loc = 0.0;
+        uint  c_k_word = 0u;
+        uint  c_v_word = 0u;
+        if (is_act) {
+            if (pos >= pc.start_pos) {
+                uint kf_base = k_fl_off + ((pos - pc.start_pos) * n_kv_heads + kv_h) * hd;
+                for (uint c = 0u; c < bph; ++c) {
+                    dot_loc = fma(q_reg[c], uintBitsToFloat(act_words[kf_base + c * 32u + lane]), dot_loc);
+                }
+            } else {
+                if (pos < pc.sink_tokens) {
+                    uint off_w = (pos * n_kv_heads + kv_h) * hw;
+                    c_k_word = k_sink_base + off_w;
+                    c_v_word = v_sink_base + off_w;
+                } else if (pslot >= 0) {
+                    uint off_w = (uint(pslot) * n_kv_heads + kv_h) * hw;
+                    c_k_word = k_pin_base + off_w;
+                    c_v_word = v_pin_base + off_w;
+                } else {
+                    uint off_w = ((pos % pc.cons_ring_cap) * n_kv_heads + kv_h) * hw;
+                    c_k_word = k_ring_base + off_w;
+                    c_v_word = v_ring_base + off_w;
+                }
+                for (uint c = 0u; c < bph; ++c) {
+                    dot_loc = fma(q_reg[c], read_cons_f16(c_k_word, c * 32u + lane), dot_loc);
+                }
+            }
+        }
+
+        float sc = reduce_sum_32(dot_loc, tid, lane) * pc.scale;
+        if (is_act) {
+            float m_new = max(m_own, sc);
+            float alpha = (l_own > 0.0) ? exp(m_own - m_new) : 0.0;
+            float w     = exp(sc - m_new);
+            l_own = fma(l_own, alpha, w);
+            m_own = m_new;
+            if (pos >= pc.start_pos) {
+                uint vf_base = v_fl_off + ((pos - pc.start_pos) * n_kv_heads + kv_h) * hd;
+                for (uint c = 0u; c < bph; ++c) {
+                    acc0[c] = fma(acc0[c], alpha, w * uintBitsToFloat(act_words[vf_base + c * 32u + lane]));
+                }
+            } else {
+                for (uint c = 0u; c < bph; ++c) {
+                    acc0[c] = fma(acc0[c], alpha, w * read_cons_f16(c_v_word, c * 32u + lane));
+                }
+            }
+        }
+    }
+
+    if (lane == 0u) {
+        sg_m[grp]   = m_own;
+        sg_l[grp]   = l_own;
+        sg_cnt[grp] = don_cnt;
+    }
+    for (uint c = 0u; c < bph; ++c) s_acc[grp * hd + c * 32u + lane] = acc0[c];
+    barrier();
+
+    if (grp == 0u) {
+        float gm = -1e30;
+        for (uint k = 0u; k < 4u; ++k) if (sg_l[k] > 0.0) gm = max(gm, sg_m[k]);
+        float w_sg[4];
+        float sum_l = 0.0;
+        uint  tot_d = 0u;
+        for (uint k = 0u; k < 4u; ++k) {
+            w_sg[k] = (sg_l[k] > 0.0) ? exp(sg_m[k] - gm) : 0.0;
+            sum_l   = fma(w_sg[k], sg_l[k], sum_l);
+            tot_d  += sg_cnt[k];
+        }
+        if (lane == 0u) {
+            s_lse_own   = (sum_l > 0.0) ? (gm + log(max(sum_l, 1e-30))) : (-1.0 / 0.0);
+            s_total_don = tot_d;
+        }
+        float inv_l = (sum_l > 0.0) ? (1.0 / max(sum_l, 1e-30)) : 0.0;
+        for (uint c = 0u; c < bph; ++c) {
+            uint idx = c * 32u + lane;
+            float sv = 0.0;
+            for (uint k = 0u; k < 4u; ++k) sv = fma(w_sg[k], s_acc[k * hd + idx], sv);
+            s_own[idx] = sv * inv_l;
+        }
+    }
+    barrier();
+
+    uint out_base = out_fl_off + (m * n_heads + h) * hd;
+    if (s_total_don == 0u) {
+        for (uint d = tid; d < hd; d += 128u) act_words[out_base + d] = floatBitsToUint(s_own[d]);
+        return;
+    }
+
+    // 2. Partial-RoPE Dual-Subspace Query Projection
+    uint half_r    = rot_d >> 1;
+    uint nope_d    = hd - rot_d;
+    bool has_rab   = (ad_flags & 1u) != 0u;
+    bool has_mn    = (ad_flags & 2u) != 0u;
+    bool has_mv    = (ad_flags & 4u) != 0u;
+    bool has_dynq  = (ad_flags & 8u) != 0u;
+    bool has_dyno  = (ad_flags & 16u) != 0u;
+    uint o_ra      = ad_words[16];
+    uint o_rb      = ad_words[17];
+    uint o_mn      = ad_words[18];
+    uint o_mv      = ad_words[19];
+    uint o_q1      = ad_words[20];
+    uint o_q2      = ad_words[21];
+    uint o_q3      = ad_words[22];
+    uint o_o1      = ad_words[23];
+    uint o_oq      = ad_words[24];
+    uint o_o2      = ad_words[25];
+
+    if (!use_xhdual) {
+        for (uint i = tid; i < half_r; i += 128u) {
+            float a  = has_rab ? ad_f32(o_ra, kv_h * half_r + i) : 1.0;
+            float b  = has_rab ? ad_f32(o_rb, kv_h * half_r + i) : 0.0;
+            float q0 = s_qh[i];
+            float q1 = s_qh[half_r + i];
+            s_qp0[i]          = fma(a, q0, b * q1);
+            s_qp0[half_r + i] = fma(-b, q0, a * q1);
+        }
+        if (nope_d > 0u) {
+            if (has_mn) {
+                uint mat_off  = kv_h * nope_d * nope_d;
+                uint nope_lim = (nope_d + 3u) & ~3u;
+                for (uint o0 = 0u; o0 < nope_lim; o0 += 4u) {
+                    uint  o  = o0 + grp;
+                    float dl = 0.0;
+                    if (o < nope_d) {
+                        uint roff = mat_off + o * nope_d;
+                        for (uint j = lane; j < nope_d; j += 32u) {
+                            dl = fma(s_qh[rot_d + j], ad_f32(o_mn, roff + j), dl);
+                        }
+                    }
+                    float tot = reduce_sum_32(dl, tid, lane);
+                    if (o < nope_d && lane == 0u) s_qp0[rot_d + o] = tot;
+                }
+            } else {
+                for (uint i = tid; i < nope_d; i += 128u) s_qp0[rot_d + i] = s_qh[rot_d + i];
+            }
+        }
+        barrier();
+
+        if (nope_d > 0u && R > 0u && has_dynq) {
+            for (uint i = tid; i < nope_d; i += 128u) s_u[i] = s_qh[rot_d + i];
+            barrier();
+            float inv_rms_qn = 1.0 / lkv_rms_u(0u, nope_d, tid);
+            for (uint i = tid; i < nope_d; i += 128u) s_u[i] *= inv_rms_qn;
+            barrier();
+            if (tid < R) {
+                uint up_off = h * nope_d * R;
+                float a1 = 0.0, a3 = 0.0;
+                for (uint i = 0u; i < nope_d; ++i) {
+                    float x = s_u[i];
+                    a1 = fma(x, ad_f32(o_q1, up_off + i * R + tid), a1);
+                    a3 = fma(x, ad_f32(o_q3, up_off + i * R + tid), a3);
+                }
+                s_mid[tid] = (a1 / (1.0 + exp(-a1))) * a3;
+            }
+            barrier();
+            for (uint i = tid; i < nope_d; i += 128u) {
+                uint dn_off = h * R * nope_d;
+                float acc_d = 0.0;
+                for (uint r = 0u; r < R; ++r) {
+                    acc_d = fma(s_mid[r], ad_f32(o_q2, dn_off + r * nope_d + i), acc_d);
+                }
+                s_dq[i] = acc_d;
+                s_u[i]  = s_qp0[rot_d + i];
+            }
+            barrier();
+            float rms_qpn = lkv_rms_u(0u, nope_d, tid);
+            for (uint i = tid; i < nope_d; i += 128u) {
+                s_qp0[rot_d + i] = fma(tanh(s_dq[i]), rms_qpn, s_qp0[rot_d + i]);
+            }
+            barrier();
+        }
+    } else {
+        for (uint dh = 0u; dh < 2u; ++dh) {
+            for (uint i = tid; i < half_r; i += 128u) {
+                uint rbase = (dh * 2u + kv_h) * half_r;
+                float a  = has_rab ? ad_f32(o_ra, rbase + i) : 1.0;
+                float b  = has_rab ? ad_f32(o_rb, rbase + i) : 0.0;
+                float q0 = s_qh[i];
+                float q1 = s_qh[half_r + i];
+                if (dh == 0u) {
+                    s_qp0[i]          = fma(a, q0, b * q1);
+                    s_qp0[half_r + i] = fma(-b, q0, a * q1);
+                } else {
+                    s_qp1[i]          = fma(a, q0, b * q1);
+                    s_qp1[half_r + i] = fma(-b, q0, a * q1);
+                }
+            }
+            if (nope_d > 0u) {
+                if (has_mn) {
+                    uint stride   = 2u * nope_d;
+                    uint nope_lim = (nope_d + 3u) & ~3u;
+                    for (uint o0 = 0u; o0 < nope_lim; o0 += 4u) {
+                        uint  o  = o0 + grp;
+                        float dl = 0.0;
+                        if (o < nope_d) {
+                            uint roff = (dh * nope_d + o) * stride + kv_h * nope_d;
+                            for (uint j = lane; j < nope_d; j += 32u) {
+                                dl = fma(s_qh[rot_d + j], ad_f32(o_mn, roff + j), dl);
+                            }
+                        }
+                        float tot = reduce_sum_32(dl, tid, lane);
+                        if (o < nope_d && lane == 0u) {
+                            if (dh == 0u) s_qp0[rot_d + o] = tot;
+                            else          s_qp1[rot_d + o] = tot;
+                        }
+                    }
+                } else {
+                    for (uint i = tid; i < nope_d; i += 128u) {
+                        if (dh == 0u) s_qp0[rot_d + i] = s_qh[rot_d + i];
+                        else          s_qp1[rot_d + i] = s_qh[rot_d + i];
+                    }
+                }
+            }
+        }
+        barrier();
+
+        if (nope_d > 0u && R > 0u && has_dynq) {
+            uint nope2 = 2u * nope_d;
+            for (uint i = tid; i < nope_d; i += 128u) s_u[i] = s_qh[rot_d + i];
+            barrier();
+            float inv_rms_qn = 1.0 / lkv_rms_u(0u, nope_d, tid);
+            for (uint i = tid; i < nope_d; i += 128u) s_u[i] *= inv_rms_qn;
+            barrier();
+            if (tid < R) {
+                uint up_off = h * nope_d * R;
+                float a1 = 0.0, a3 = 0.0;
+                for (uint i = 0u; i < nope_d; ++i) {
+                    float x = s_u[i];
+                    a1 = fma(x, ad_f32(o_q1, up_off + i * R + tid), a1);
+                    a3 = fma(x, ad_f32(o_q3, up_off + i * R + tid), a3);
+                }
+                s_mid[tid] = (a1 / (1.0 + exp(-a1))) * a3;
+            }
+            barrier();
+            for (uint i = tid; i < nope2; i += 128u) {
+                uint dn_off = h * R * nope2;
+                float acc_d = 0.0;
+                for (uint r = 0u; r < R; ++r) {
+                    acc_d = fma(s_mid[r], ad_f32(o_q2, dn_off + r * nope2 + i), acc_d);
+                }
+                s_dq[i] = acc_d;
+            }
+            for (uint i = tid; i < nope_d; i += 128u) {
+                s_u[i]          = s_qp0[rot_d + i];
+                s_u[nope_d + i] = s_qp1[rot_d + i];
+            }
+            barrier();
+            float rms_flat = lkv_rms_u(0u, nope2, tid);
+            for (uint i = tid; i < nope_d; i += 128u) {
+                s_qp0[rot_d + i] = fma(tanh(s_dq[i]),          rms_flat, s_qp0[rot_d + i]);
+                s_qp1[rot_d + i] = fma(tanh(s_dq[nope_d + i]), rms_flat, s_qp1[rot_d + i]);
+            }
+            barrier();
+        }
+    }
+
+    for (uint d = tid; d < hd; d += 128u) {
+        s_qp0_raw[d] = s_qp0[d];
+        if (use_xhdual) s_qp1_raw[d] = s_qp1[d];
+    }
+    barrier();
+
+    if (kv_mode == 2u) {
+        for (uint d = tid; d < hd; d += 128u) s_u[d] = s_qp0[d];
+        barrier();
+        rht_sram_u(tid, hd, false);
+        for (uint d = tid; d < hd; d += 128u) s_qp0[d] = s_u[d];
+        barrier();
+        if (use_xhdual) {
+            for (uint d = tid; d < hd; d += 128u) s_u[d] = s_qp1[d];
+            barrier();
+            rht_sram_u(tid, hd, false);
+            for (uint d = tid; d < hd; d += 128u) s_qp1[d] = s_u[d];
+            barrier();
+        }
+    }
+
+    // 3. Shared Donor Zone Online-Softmax across 4 wave-portable 32-lane sub-groups
+    float qp0_reg[8], qp0_raw_reg[8], qp1_reg[8], qp1_raw_reg[8];
+    float d0_raw[8], d0_rot[8], d1_raw[8], d1_rot[8];
+    for (uint c = 0u; c < 8u; ++c) {
+        uint idx = c * 32u + lane;
+        bool ok  = (c < bph);
+        qp0_reg[c]     = ok ? s_qp0[idx]     : 0.0;
+        qp0_raw_reg[c] = ok ? s_qp0_raw[idx] : 0.0;
+        qp1_reg[c]     = (ok && use_xhdual) ? s_qp1[idx]     : 0.0;
+        qp1_raw_reg[c] = (ok && use_xhdual) ? s_qp1_raw[idx] : 0.0;
+        d0_raw[c] = 0.0; d0_rot[c] = 0.0;
+        d1_raw[c] = 0.0; d1_rot[c] = 0.0;
+    }
+    barrier();
+
+    uint hot_win_start  = (causal_len > pc.hot_window) ? (causal_len - pc.hot_window) : 0u;
+    uint hot_start      = max(hot_win_start, pc.hot_valid_floor);
+    uint z1_hot_k_base  = dz1_word;
+    uint z1_hot_v_base  = dz1_word + pc.hot_ring_cap * row_words;
+    uint z1_pin_k_base  = dz1_word + 2u * pc.hot_ring_cap * row_words;
+    uint z1_pin_v_base  = dz1_word + (2u * pc.hot_ring_cap + pc.hot_pin_cap) * row_words;
+
+    float m_don   = -1e30;
+    float l_don   = 0.0;
+    uint  don_lim = (pc.start_pos + 3u) & ~3u;
+    for (uint p0 = 0u; p0 < don_lim; p0 += 4u) {
+        uint pos    = p0 + grp;
+        bool is_act = false;
+        if (pos < pc.start_pos) {
+            int  pslot    = read_pin_map(cpin_w_off, pos);
+            bool is_pin   = (pos < pc.pinned_len) || (pslot >= 0);
+            bool want_own = ((q_pos - pos) < pc.chunk_size) || (pos < pc.sink_tokens) || is_pin;
+            bool has_fp16 = (pos < pc.sink_tokens && pos < pc.cons_max_written_end) ||
+                            (pslot >= 0) ||
+                            (pos >= pc.cons_valid_floor && pos < pc.cons_max_written_end);
+            bool in_own = want_own && has_fp16;
+            is_act = !in_own;
+        }
+
+        int  hp_slot   = -1;
+        bool exact_f16 = false;
+        float dot_loc  = 0.0;
+        if (is_act) {
+            if (is_2zone != 0u) {
+                hp_slot   = read_pin_map(hpin_w_off, pos);
+                exact_f16 = (hp_slot >= 0) || (pos >= hot_start && pos < pc.hot_max_written_end);
+            }
+            uint nh_loop = use_xhdual ? 2u : 1u;
+            for (uint hi = 0u; hi < nh_loop; ++hi) {
+                uint dh = use_xhdual ? hi : kv_h;
+                if (exact_f16) {
+                    uint kw = (hp_slot >= 0)
+                        ? (z1_pin_k_base + (uint(hp_slot) * n_kv_heads + dh) * hw)
+                        : (z1_hot_k_base + ((pos % pc.hot_ring_cap) * n_kv_heads + dh) * hw);
+                    for (uint c = 0u; c < bph; ++c) {
+                        float qv = (hi == 0u) ? qp0_raw_reg[c] : qp1_raw_reg[c];
+                        dot_loc = fma(qv, read_donor_f16(kw, c * 32u + lane), dot_loc);
+                    }
+                } else {
+                    uint base_blk = (pos * n_kv_heads + dh) * bph;
+                    for (uint c = 0u; c < bph; ++c) {
+                        float qv = (hi == 0u) ? qp0_reg[c] : qp1_reg[c];
+                        float kv = (kv_mode == 2u) ? unpack_donor_t3(0u, base_blk + c, lane)
+                                 : ((kv_mode == 1u) ? unpack_donor_q4(0u, base_blk + c, lane)
+                                                    : unpack_donor_q8(0u, base_blk + c, lane));
+                        dot_loc = fma(qv, kv, dot_loc);
+                    }
+                }
+            }
+        }
+
+        float sc = reduce_sum_32(dot_loc, tid, lane) * pc.scale;
+        if (is_act) {
+            float m_new = max(m_don, sc);
+            float alpha = (l_don > 0.0) ? exp(m_don - m_new) : 0.0;
+            float w     = exp(sc - m_new);
+            l_don = fma(l_don, alpha, w);
+            m_don = m_new;
+
+            uint nh_loop = use_xhdual ? 2u : 1u;
+            for (uint hi = 0u; hi < nh_loop; ++hi) {
+                uint dh = use_xhdual ? hi : kv_h;
+                if (exact_f16) {
+                    uint vw = (hp_slot >= 0)
+                        ? (z1_pin_v_base + (uint(hp_slot) * n_kv_heads + dh) * hw)
+                        : (z1_hot_v_base + ((pos % pc.hot_ring_cap) * n_kv_heads + dh) * hw);
+                    for (uint c = 0u; c < bph; ++c) {
+                        float vv = read_donor_f16(vw, c * 32u + lane);
+                        if (hi == 0u) { d0_raw[c] = fma(d0_raw[c], alpha, w * vv); d0_rot[c] *= alpha; }
+                        else          { d1_raw[c] = fma(d1_raw[c], alpha, w * vv); d1_rot[c] *= alpha; }
+                    }
+                } else {
+                    uint base_blk = (pos * n_kv_heads + dh) * bph;
+                    bool rot_v = (kv_mode == 2u || kv_mode == 3u);
+                    for (uint c = 0u; c < bph; ++c) {
+                        if (rot_v) {
+                            float vv = unpack_donor_t3(dv_byte, base_blk + c, lane);
+                            if (hi == 0u) { d0_raw[c] *= alpha; d0_rot[c] = fma(d0_rot[c], alpha, w * vv); }
+                            else          { d1_raw[c] *= alpha; d1_rot[c] = fma(d1_rot[c], alpha, w * vv); }
+                        } else {
+                            float vv = (kv_mode == 1u) ? unpack_donor_q4(dv_byte, base_blk + c, lane)
+                                                       : unpack_donor_q8(dv_byte, base_blk + c, lane);
+                            if (hi == 0u) d0_raw[c] = fma(d0_raw[c], alpha, w * vv);
+                            else          d1_raw[c] = fma(d1_raw[c], alpha, w * vv);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (lane == 0u) { sg_m[grp] = m_don; sg_l[grp] = l_don; }
+    barrier();
+
+    float w_sg[4];
+    float inv_ld = 0.0;
+    {
+        float gm = -1e30;
+        for (uint k = 0u; k < 4u; ++k) if (sg_l[k] > 0.0) gm = max(gm, sg_m[k]);
+        float sum_l = 0.0;
+        for (uint k = 0u; k < 4u; ++k) {
+            w_sg[k] = (sg_l[k] > 0.0) ? exp(sg_m[k] - gm) : 0.0;
+            sum_l   = fma(w_sg[k], sg_l[k], sum_l);
+        }
+        if (tid == 0u) s_lse_don = (sum_l > 0.0) ? (gm + log(max(sum_l, 1e-30))) : (-1.0 / 0.0);
+        inv_ld = (sum_l > 0.0) ? (1.0 / max(sum_l, 1e-30)) : 0.0;
+    }
+    barrier();
+
+    if (isinf(s_lse_don) || isnan(s_lse_don)) {
+        for (uint d = tid; d < hd; d += 128u) act_words[out_base + d] = floatBitsToUint(s_own[d]);
+        return;
+    }
+
+    bool has_rot_v = (kv_mode == 2u || kv_mode == 3u);
+    // Reduce Donor Head 0 into `s_qp0` (reused as `s_don0`)
+    for (uint d = tid; d < hd; d += 128u) s_u[d] = 0.0;
+    barrier();
+    if (has_rot_v) {
+        for (uint c = 0u; c < bph; ++c) s_acc[grp * hd + c * 32u + lane] = d0_rot[c];
+        barrier();
+        if (grp == 0u) {
+            for (uint c = 0u; c < bph; ++c) {
+                uint idx = c * 32u + lane;
+                float sv = 0.0;
+                for (uint k = 0u; k < 4u; ++k) sv = fma(w_sg[k], s_acc[k * hd + idx], sv);
+                s_u[idx] = sv * inv_ld;
+            }
+        }
+        barrier();
+        rht_sram_u(tid, hd, true);
+    }
+    for (uint c = 0u; c < bph; ++c) s_acc[grp * hd + c * 32u + lane] = d0_raw[c];
+    barrier();
+    if (grp == 0u) {
+        for (uint c = 0u; c < bph; ++c) {
+            uint idx = c * 32u + lane;
+            float sv = 0.0;
+            for (uint k = 0u; k < 4u; ++k) sv = fma(w_sg[k], s_acc[k * hd + idx], sv);
+            s_qp0[idx] = fma(sv, inv_ld, s_u[idx]);
+        }
+    }
+    barrier();
+
+    if (use_xhdual) {
+        for (uint d = tid; d < hd; d += 128u) s_u[d] = 0.0;
+        barrier();
+        if (has_rot_v) {
+            for (uint c = 0u; c < bph; ++c) s_acc[grp * hd + c * 32u + lane] = d1_rot[c];
+            barrier();
+            if (grp == 0u) {
+                for (uint c = 0u; c < bph; ++c) {
+                    uint idx = c * 32u + lane;
+                    float sv = 0.0;
+                    for (uint k = 0u; k < 4u; ++k) sv = fma(w_sg[k], s_acc[k * hd + idx], sv);
+                    s_u[idx] = sv * inv_ld;
+                }
+            }
+            barrier();
+            rht_sram_u(tid, hd, true);
+        }
+        for (uint c = 0u; c < bph; ++c) s_acc[grp * hd + c * 32u + lane] = d1_raw[c];
+        barrier();
+        if (grp == 0u) {
+            for (uint c = 0u; c < bph; ++c) {
+                uint idx = c * 32u + lane;
+                float sv = 0.0;
+                for (uint k = 0u; k < 4u; ++k) sv = fma(w_sg[k], s_acc[k * hd + idx], sv);
+                s_qp1[idx] = fma(sv, inv_ld, s_u[idx]);
+            }
+        }
+        barrier();
+    }
+
+    // 4. Donor Output Adapter Projection (`s_qp0`/`s_qp1` -> `s_qp0_raw` as `o_proj`) + 2-Way LSE Merge
+    if (!use_xhdual) {
+        if (has_mv) {
+            uint mat_off = kv_h * hd * hd;
+            for (uint d = tid; d < hd; d += 128u) {
+                float acc = 0.0;
+                for (uint i = 0u; i < hd; ++i) acc = fma(s_qp0[i], ad_f32(o_mv, mat_off + i * hd + d), acc);
+                s_qp0_raw[d] = acc;
+            }
+        } else {
+            for (uint d = tid; d < hd; d += 128u) s_qp0_raw[d] = s_qp0[d];
+        }
+        barrier();
+
+        if (R > 0u && has_dyno) {
+            uint q_in_d = (nope_d > 0u) ? nope_d : hd;
+            uint q_off  = (nope_d > 0u) ? rot_d  : 0u;
+            for (uint i = tid; i < hd;     i += 128u) s_u[i]      = s_qp0[i];
+            for (uint i = tid; i < q_in_d; i += 128u) s_u[hd + i] = s_qh[q_off + i];
+            barrier();
+            float inv_rms_on = 1.0 / lkv_rms_u(0u, hd, tid);
+            float inv_rms_qn = 1.0 / lkv_rms_u(hd, q_in_d, tid);
+            for (uint i = tid; i < hd;     i += 128u) s_u[i]      *= inv_rms_on;
+            for (uint i = tid; i < q_in_d; i += 128u) s_u[hd + i] *= inv_rms_qn;
+            barrier();
+            if (tid < R) {
+                uint o1_off = h * hd     * R;
+                uint oq_off = h * q_in_d * R;
+                float g1 = 0.0, gq = 0.0;
+                for (uint i = 0u; i < hd;     ++i) g1 = fma(s_u[i],      ad_f32(o_o1, o1_off + i * R + tid), g1);
+                for (uint i = 0u; i < q_in_d; ++i) gq = fma(s_u[hd + i], ad_f32(o_oq, oq_off + i * R + tid), gq);
+                s_mid[tid] = (g1 / (1.0 + exp(-g1))) * gq;
+            }
+            barrier();
+            for (uint d = tid; d < hd; d += 128u) {
+                uint o2_off = h * R * hd;
+                float dv = 0.0;
+                for (uint r = 0u; r < R; ++r) dv = fma(s_mid[r], ad_f32(o_o2, o2_off + r * hd + d), dv);
+                s_dq[d] = dv;
+                s_u[d]  = s_qp0_raw[d];
+            }
+            barrier();
+            float rms_od = lkv_rms_u(0u, hd, tid);
+            for (uint d = tid; d < hd; d += 128u) {
+                s_qp0_raw[d] = fma(tanh(s_dq[d]), rms_od, s_qp0_raw[d]);
+            }
+            barrier();
+        }
+    } else {
+        if (has_mv) {
+            uint stride = 2u * hd;
+            for (uint d = tid; d < hd; d += 128u) {
+                uint col_off = kv_h * hd + d;
+                float acc = 0.0;
+                for (uint i = 0u; i < hd; ++i) {
+                    acc = fma(s_qp0[i], ad_f32(o_mv, i        * stride + col_off), acc);
+                    acc = fma(s_qp1[i], ad_f32(o_mv, (hd + i) * stride + col_off), acc);
+                }
+                s_qp0_raw[d] = acc;
+            }
+        } else {
+            for (uint d = tid; d < hd; d += 128u) s_qp0_raw[d] = (kv_h == 0u) ? s_qp0[d] : s_qp1[d];
+        }
+        barrier();
+
+        if (R > 0u && has_dyno) {
+            uint hd2    = 2u * hd;
+            uint q_in_d = (nope_d > 0u) ? nope_d : hd;
+            uint q_off  = (nope_d > 0u) ? rot_d  : 0u;
+            for (uint i = tid; i < hd; i += 128u) { s_u[i] = s_qp0[i]; s_u[hd + i] = s_qp1[i]; }
+            barrier();
+            float inv_rms_oh = 1.0 / lkv_rms_u(0u, hd2, tid);
+            for (uint i = tid; i < hd2;    i += 128u) s_dq[i] = s_u[i] * inv_rms_oh;
+            for (uint i = tid; i < q_in_d; i += 128u) s_u[i]  = s_qh[q_off + i];
+            barrier();
+            float inv_rms_qn = 1.0 / lkv_rms_u(0u, q_in_d, tid);
+            for (uint i = tid; i < q_in_d; i += 128u) s_u[i] *= inv_rms_qn;
+            barrier();
+            if (tid < R) {
+                uint o1_off = h * hd2    * R;
+                uint oq_off = h * q_in_d * R;
+                float g1 = 0.0, gq = 0.0;
+                for (uint i = 0u; i < hd2;    ++i) g1 = fma(s_dq[i], ad_f32(o_o1, o1_off + i * R + tid), g1);
+                for (uint i = 0u; i < q_in_d; ++i) gq = fma(s_u[i],  ad_f32(o_oq, oq_off + i * R + tid), gq);
+                s_mid[tid] = (g1 / (1.0 + exp(-g1))) * gq;
+            }
+            barrier();
+            for (uint d = tid; d < hd; d += 128u) {
+                uint o2_off = h * R * hd;
+                float dv = 0.0;
+                for (uint r = 0u; r < R; ++r) dv = fma(s_mid[r], ad_f32(o_o2, o2_off + r * hd + d), dv);
+                s_dq[d] = dv;
+                s_u[d]  = s_qp0_raw[d];
+            }
+            barrier();
+            float rms_ol = lkv_rms_u(0u, hd, tid);
+            for (uint d = tid; d < hd; d += 128u) {
+                s_qp0_raw[d] = fma(tanh(s_dq[d]), rms_ol, s_qp0_raw[d]);
+            }
+            barrier();
+        }
+    }
+
+    float l1 = s_lse_own;
+    float l2 = s_lse_don;
+    bool own_empty = isinf(l1) || isnan(l1);
+    float mm = own_empty ? l2 : max(l1, l2);
+    float w1 = own_empty ? 0.0 : exp(l1 - mm);
+    float w2 = exp(l2 - mm);
+    float inv_w = 1.0 / max(w1 + w2, 1e-30);
+    for (uint d = tid; d < hd; d += 128u) {
+        float out_v = own_empty ? s_qp0_raw[d] : ((w1 * s_own[d] + w2 * s_qp0_raw[d]) * inv_w);
+        act_words[out_base + d] = floatBitsToUint(out_v);
+    }
+}
