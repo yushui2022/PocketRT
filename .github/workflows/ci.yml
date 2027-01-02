@@ -16,14 +16,29 @@ jobs:
       - name: Run C++20/Metal Numerical Oracle, Roofline Bench & Swift Tests
         run: ./scripts/run_tests_and_bench.sh
 
+      - name: Run macOS Apple Silicon ASan + UBSan Gate (All Suites incl. Metal)
+        run: |
+          cmake -B build-asan-mac \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DPOCKETRT_SLIM=OFF \
+            -DPOCKETRT_BUILD_TESTS=ON \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+          cmake --build build-asan-mac --target test_oracle_and_runtime -j$(sysctl -n hw.ncpu)
+          ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 \
+          UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+          ./build-asan-mac/test_oracle_and_runtime
+
       - name: Build Universal PocketRT.xcframework & Separate .dSYM
         run: ./scripts/build_xcframework.sh
 
       - name: Enforce <800 KB iOS arm64 App Binary Delta Gate
         run: ./scripts/audit_binary_size.sh
 
-      - name: Verify C ABI Struct Layout, Symbol Exports & Android JNI Parity
-        run: python3 ./scripts/check_abi_layout.py --lib build-host/libpocketrt.dylib
+      - name: Verify C ABI Struct Layout, Symbol Exports, JNI Parity & Docs Consistency
+        run: |
+          python3 ./scripts/check_abi_layout.py --lib build-host/libpocketrt.dylib
+          python3 ./scripts/check_docs_consistency.py
 
       - name: Cache Official HuggingFace GGUF Checkpoints for Tri-Architecture Real-Model E2E Gate (incl. VLM)
         uses: actions/cache@v4

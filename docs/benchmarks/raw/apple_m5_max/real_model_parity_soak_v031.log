@@ -1,0 +1,19 @@
+=== PocketRT Real-Model Parity, Soak & Independent Schema Check ===
+lib=build-host/libpocketrt.dylib | models_dir=/Users/orlando/.cache/pocketrt | soak_turns=10
+[PASS] Qwen2.5-0.5B-Instruct-Q4_0 | parity=EXACT | soak=10T phys=184.8->184.8MB (d=+0.0MB) arena_ovf=0 | json_valid=True (18.9ms, 11 steps, fail_closed=3/3) | 0.6s
+       JSON: {'merchant': 'Starbucks Coffee', 'total': 38.5, 'currency': 'USD', 'paid': True}
+[PASS] SmolLM2-135M-Instruct-Q4_K_M | parity=EXACT | soak=10T phys=178.1->178.1MB (d=+0.0MB) arena_ovf=0 | json_valid=True (20.8ms, 12 steps, fail_closed=3/3) | 0.5s
+       JSON: {'merchant': 'Starbucks Coffee', 'total': 38.5, 'currency': 'USD', 'paid': False}
+[PASS] Qwen3-1.7B-Q4_K_M | parity=DIFF(lcp=18/103) | soak=10T phys=229.7->229.8MB (d=+0.0MB) arena_ovf=0 | json_valid=True (50.0ms, 11 steps, fail_closed=3/3) | 2.4s
+       NEON : "The Pacific Ocean is the largest ocean, covering about 61% of Earth's surface, c"
+       METAL: "The Pacific Ocean covers about 61% of Earth's surface, is the largest body of wa"
+       JSON: {'merchant': 'Starbucks Coffee', 'total': 38.5, 'currency': 'USD', 'paid': True}
+[PASS] LFM2.5-1.2B-Instruct-Q4_K_M | parity=DIFF(lcp=61/116) | soak=10T phys=266.6->266.7MB (d=+0.0MB) arena_ovf=0 | json_valid=True (31.6ms, 12 steps, fail_closed=3/3) | 1.3s
+       NEON : 'The Pacific Ocean is the largest and deepest ocean on Earth, spans over 40 milli'
+       METAL: 'The Pacific Ocean is the largest and deepest ocean on Earth, covering over 60% o'
+       JSON: {'merchant': 'Starbucks', 'total': 38.5, 'currency': 'USD', 'paid': True}
+[PASS] MiniCPM-V-4.7-1B-Q4_K_M | parity=DIFF(lcp=18/115) | soak=10T phys=242.0->263.2MB (d=+0.1MB) arena_ovf=0 | json_valid=True (34.1ms, 11 steps, fail_closed=3/3) | 1.8s
+       NEON : 'The Pacific Ocean is the world’s largest ocean, spanning from the Arctic to the '
+       METAL: 'The Pacific Ocean spans nearly 20,000 miles, connects all major continents, and '
+       JSON: {'merchant': 'Starbucks Coffee', 'total': 38.5, 'currency': 'USD', 'paid': True}
+=== SUMMARY: tested=5 failures=0 ===
