@@ -381,7 +381,14 @@ void test_end_to_end_backends_and_memory_budget() {
 
     CHECK(out_ref == out_gpu, "Greedy decode parity mismatch between CPU_REF and GPU!");
     CHECK(st_gpu.decode_heap_alloc_count == 0, "Decode loop performed heap allocations!");
-#if !defined(__SANITIZE_ADDRESS__) && !(defined(__has_feature) && __has_feature(address_sanitizer))
+#if defined(__SANITIZE_ADDRESS__)
+#define PRT_UNDER_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define PRT_UNDER_ASAN 1
+#endif
+#endif
+#if !defined(PRT_UNDER_ASAN)
     CHECK(st_gpu.os_phys_footprint_bytes < st_gpu.budget_limit_bytes,
           "Dirty RAM %.1f MB exceeded 4GB Strict budget %.1f MB",
           st_gpu.os_phys_footprint_bytes / (1024.0 * 1024.0),
