@@ -8,7 +8,7 @@ on:
 
 jobs:
   apple-oracle-swift-and-ios-size-gate:
-    name: Apple Silicon (Oracle + Swift SDK + iOS arm64 <6MB Gate)
+    name: Apple Silicon (Oracle + Swift SDK + iOS arm64 <800KB Gate)
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
@@ -19,7 +19,7 @@ jobs:
       - name: Build Universal PocketRT.xcframework & Separate .dSYM
         run: ./scripts/build_xcframework.sh
 
-      - name: Enforce <6.0 MB iOS arm64 App Binary Delta Gate
+      - name: Enforce <800 KB iOS arm64 App Binary Delta Gate
         run: ./scripts/audit_binary_size.sh
 
       - name: Verify C ABI Struct Layout, Symbol Exports & Android JNI Parity

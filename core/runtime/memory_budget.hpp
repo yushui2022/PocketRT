@@ -29,7 +29,9 @@ ResolvedMemoryPolicy resolve_memory_policy(
     uint32_t requested_max_slices
 ) noexcept;
 
-// Thread-local decode-loop heap allocation detector
+// Thread-local StaticArena overflow detector inside DecodeNoMallocGuard.
+// Note: tracks arena exhaustion only (does NOT interpose global malloc/operator new;
+// see Suite 38D for real operator new interposition checks on the forward decode step).
 class DecodeAllocationTracker {
 public:
     static void enter_decode_scope() noexcept;

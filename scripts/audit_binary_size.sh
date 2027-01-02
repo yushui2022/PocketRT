@@ -5,7 +5,7 @@
 #   1. Full PocketRT.xcframework disk footprint (3 slices: iOS + iOS-Sim + macOS)
 #   2. Single-slice ios-arm64 static & dynamic stripped library sizes
 #   3. Exact linked iOS arm64 Mach-O App Binary Delta (`PocketRTHostApp - BlankHostApp`)
-#      Enforces hard gate: App Binary Delta < 6,000,000 bytes (6.0 MB).
+#      Enforces hard gate: App Binary Delta < 819,200 bytes (800 KB).
 #
 set -euo pipefail
 
@@ -97,7 +97,6 @@ print(f"1. Universal PocketRT.xcframework (3 slices) : {xc_mb:.2f} MB  (vs ~369 
 print(f"2. Single-slice ios-arm64 libpocketrt.a      : {st_kb:.1f} KB")
 print(f"   Single-slice ios-arm64 libpocketrt.dylib  : {dy_kb:.1f} KB  (external .dSYM separated)")
 print(f"3. Linked iOS arm64 Mach-O App Binary Delta  : +{dl_kb:.1f} KB (+{dl_mb:.3f} MB)  [Blank={bl_kb:.1f} KB -> Linked={pr_kb:.1f} KB]")
-assert ${DELTA_BYTES} < 6000000, f"Binary size gate failed: {dl_mb:.2f} MB >= 6.0 MB"
-status = "WITHIN 800 KB TARGET" if ${DELTA_BYTES} < 800 * 1024 else "OVER 800 KB TARGET (below 6.0 MB hard gate)"
-print(f"GATE PASSED: Linked iOS arm64 binary delta is {status} (hard ceiling 6.0 MB)!")
+assert ${DELTA_BYTES} < 819200, f"Binary size gate failed: {dl_kb:.1f} KB >= 800.0 KB"
+print(f"GATE PASSED: Linked iOS arm64 binary delta is +{dl_kb:.1f} KB (< 800.0 KB hard ceiling)!")
 EOF

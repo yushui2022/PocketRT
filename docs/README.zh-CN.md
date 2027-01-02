@@ -11,9 +11,9 @@
 <p>
   <a href="../LICENSE"><img src="https://img.shields.io/badge/开源协议-MIT-16a34a?style=flat-square" alt="MIT"></a>
   <a href="https://github.com/yushui2022/PocketRT/releases/latest"><img src="https://img.shields.io/badge/Releases-v0.3.1_(APK_%7C_IPA_%7C_SDK_%7C_Whl)-2563eb?style=flat-square" alt="Releases"></a>
-  <a href="BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/iOS_arm64_增量-+593.6_KB-b04322?style=flat-square" alt="iOS 增量"></a>
-  <a href="BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/Android_APK_增量-~522_KB-0d9488?style=flat-square" alt="Android APK 增量"></a>
-  <img src="https://img.shields.io/badge/验证门禁-40%2F40_套件_%2B_ASan_%2B_Linux_Vulkan_%2B_双真模型CI-16a34a?style=flat-square" alt="40/40 套件 + ASan + Linux Vulkan + 双真模型CI">
+  <a href="BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/iOS_arm64_增量-+609.6_KB_(门禁<800KB)-b04322?style=flat-square" alt="iOS 增量"></a>
+  <a href="BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/Android_AAR-1.48_MB_(~522KB_APK)-0d9488?style=flat-square" alt="Android AAR 体积"></a>
+  <a href="https://github.com/yushui2022/PocketRT/actions/workflows/ci.yml"><img src="https://github.com/yushui2022/PocketRT/actions/workflows/ci.yml/badge.svg?style=flat-square" alt="CI 状态"></a>
   <img src="https://img.shields.io/badge/平台-iOS_16%2B_%7C_Android_8%2B_%7C_macOS_%7C_Linux_%7C_Python-475569?style=flat-square" alt="支持平台">
 </p>
 
@@ -38,9 +38,9 @@
 
 全部能力收口在单一 C 头文件（[`core/include/pocket_rt.h`](../core/include/pocket_rt.h)）之后，重点针对移动端内嵌的四个工程约束设计：
 
-- **可控的宿主包体净增量**：通过分目录 `-Oz` / `-O3` 编译与 zlib 压缩内嵌着色器，iOS `arm64` 链接后 Mach-O 净增量为 **`+593.6 KB`**，Android 压缩 APK 净增量 **`~522 KB`**（独立零依赖 Prefab-v2 AAR `1.48 MB`，满足 16KB 页对齐；Kotlin `PocketEngine` 走 `sdk-android/` 模块），架构范围聚焦于约 15 个主流端侧模型家族。
-- **低 iOS Jetsam 脏内存与解码期 0 堆分配**：使用只读 `O_RDONLY + MAP_SHARED` 映射 GGUF，使权重页保持干净可回收、不计入 `phys_footprint` 脏内存；配合 16KB 按需匿名分页 KV 池与预分配 `StaticArena`，生成解码循环保持 **`0` 次动态堆内存分配**。
-- **强约束结构化 JSON 与离线工具调用**：Jump-Ahead 压缩状态机将确定性 JSON 语法字面量合并为微批 Prefill，并在分叉处仅计算合法词表行，核心库（`core/` 与 `backends/`）`0` 网络符号。
+- **可控的宿主包体净增量**：通过分目录 `-Oz` / `-O3` 编译与 zlib 压缩内嵌着色器，iOS `arm64` 链接后 Mach-O 净增量为 **`+609.6 KB`**（[`scripts/audit_binary_size.sh`](../scripts/audit_binary_size.sh) 硬 CI 门禁已收紧至 **`< 800 KB`**），Android 压缩 APK 净增量 **`~522 KB`**（独立零依赖 Prefab-v2 AAR `1.48 MB`，满足 16KB 页对齐；Kotlin `PocketEngine` 走 `sdk-android/` 模块），架构范围聚焦于约 15 个主流端侧模型家族。
+- **低 iOS Jetsam 脏内存与前向零堆分配说明**：使用只读 `O_RDONLY + MAP_SHARED` 映射 GGUF，使权重页保持干净可回收、不计入 `phys_footprint` 脏内存；配合 16KB 按需匿名分页 KV 池与预分配 `StaticArena`。Suite 38D 通过真实全局 `operator new` 拦截验证模型前向 Decode 单步 **`0` 次堆分配**；需要如实说明的是，运行时字段 `decode_heap_alloc_count` 统计的是 `DecodeNoMallocGuard` 内的 **`StaticArena` 越界次数**（并非全局 `malloc`/`new` hook），且 JSON 状态机候选选择（`select_next_value_token`）在 guard 外仍使用小型堆上临时向量。
+- **受控 JSON Schema 子集与 Fail-Closed 校验**：Jump-Ahead 压缩状态机将确定性语法字面量合并为微批 Prefill，并在分叉处仅计算合法词表行（核心库 `0` 网络符号）。当前支持明确子集（`type`：`object`/`array`/`string`/`integer`/`number`/`boolean`、`properties`、`items`、`maxItems` `0..16`、`maxLength` `1..256`、`minimum`/`maximum`、字符串 `enum`、`properties` 内 `required`、`additionalProperties: false`）；遇到 `$ref`、`anyOf`/`oneOf`/`allOf`、联合 `type`、`pattern`、`uniqueItems`、`minItems > 0` 等未支持关键字会直接返回 **`PRT_ERR_SCHEMA_INVALID (-8)` 失败关闭**，不再静默忽略。
 - **原生移动芯片异构后端**：Apple 端覆盖统一 Metal 计算图与异步 16 核 CoreML ANE；Android/Linux 端覆盖自研 MIT Arm64 NEON（`SDOT` / `8×8 BFMMLA`）、58 枚着色器的 Vulkan 1.1+ 计算图（覆盖全部 15 种 GGUF 量化、稀疏 MoE 与 Qwen4 HC/PLE/QSA），以及可选 `dlopen` 加载的高通 QNN Hexagon HTP 动态算子插件（`libpocketrt_qnn.so`，`377 KB`）。
 
 ---
@@ -105,8 +105,8 @@
   - **主流架构、量化格式与外部零拷贝挂载**：原生零拷贝支持 `F32`/`F16`/`BF16`、`Q4_0`/`Q4_1`/`Q5_0`/`Q8_0`、`Q2_K`–`Q6_K` 及社区主流 **`IQ4_NL`（4.50 bpw）与 `IQ4_XS`（4.25 bpw）** 量化；支持 `Qwen2.5/3/3.5/4`、`Qwen3-VL`、`MiniCPM-V 4.7 / MiniCPM5`、`LiquidAI LFM2.5-VL`、`SmolVLM2`、**`Llama-3.2`**、**`Gemma-2 / Gemma-3`**、**`Phi-3.5 / Phi-4-mini`**、**`Mistral / Ministral`** 与 **`DeepSeek-R1-Distill`**；双端 Showcase 支持外部存储 GGUF **零拷贝原地挂载**（0 字节重复拷贝）、**多图对比问答**（`prt_session_generate_images` / `prt_session_chat_images`）及**多页 PDF 结构化 JSON 提取**（iOS `PDFKit` / Android `PdfRenderer`，零第三方依赖）。
   - **零堆分配现代采样器（`repeat_penalty` / `min_p` / `top_p` / `top_k`）**：在预分配 Arena 环形窗口内完成防复读惩罚与 `min_p`/核采样，并与 `M=4` 及 Qwen4 原生 MTP 投机解码保持逐比特无损一致（Decode 0 堆分配）。
   - **7 大家族自动对话模板、多模态 OpenAI `image_url` 与预编译 Python Wheel**：C ABI、Swift/Kotlin/Python SDK（含 GitHub Actions 自动构建的 `macos-arm64` / `linux-x86_64` / `linux-aarch64` 预编译 Wheel、Android Prefab v2 AAR 与二进制 XCFramework）、`pocketrt-serve` 与双端 Showcase `LocalApiServer` 全面接入 GGUF 自动模板识别、OpenAI `/v1/chat/completions` 多模态 `data:image/...;base64,...` `image_url` 及 `POST /v1/embeddings` 语义向量接口。
-- **强约束结构化 JSON 与工具调用**：Jump-Ahead 压缩状态机跳过确定性 JSON 语法字面量，并配合稀疏 LM Head（`matvec_rows`）仅计算合法候选词行，100% 输出合法 `Swift Codable` / `Kotlin Serializable` / Python `dict` 结构。
-- **生产级安全加固与零网络核心**：抗恶意畸形 GGUF 越界/OOM/递归栈溢出防护、Attention-Sink 滑动窗口、`cancel()` 原子中断、超大图片安全降采样；核心 SDK（`core/` 与 `backends/`）严格零网络请求，可选本地 OpenAI 兼容 API（`127.0.0.1:8080`，支持 JSON 与 SSE 流式）严格隔离在 Showcase App 层（`apps/`）。官方模型直链与镜像见 [MODELS.md](MODELS.md)。
+- **强约束结构化 JSON 与工具调用**：Jump-Ahead 压缩状态机跳过确定性语法字面量，并配合稀疏 LM Head（`matvec_rows`）仅计算合法候选词行；未支持的 Schema 关键字严格 fail-closed 返回 `PRT_ERR_SCHEMA_INVALID (-8)`（详见上方支持子集）。
+- **安全加固与零网络核心**：包含 GGUF / JSON Schema 越界与递归防护、Attention-Sink 滑动窗口、`cancel()` 原子中断、超大图片降采样；核心 SDK（`core/` 与 `backends/`）严格 `0` 网络符号，可选本地 OpenAI 兼容服务端严格隔离在 `apps/` / `tools/`。官方模型直链与镜像见 [MODELS.md](MODELS.md)。
 
 ---
 
@@ -126,7 +126,7 @@ PocketRT 系统吸收并改编了 2023–2026 年各大实验室与大厂的高�
 | **闪存感知权重捆绑与页对齐** | **Apple *LLM in a Flash*** *(ACL 2024)* | 提供 `tools/repack_moe_gguf.py` 将常驻热权重前置、对齐 iOS/Android 16KB 物理页边界，并无损捆绑单专家 `gate/up/down` 行列权重，消除跨页读放大与闪存随机寻道。 |
 | **跨层前瞻预取与专家分桶 GEMM** | **面壁智能 *LES 1.0 / 2.0* & `llama.cpp-omni`** *(2026)* | 零脏内存休眠式 SPSC I/O 线程利用 `L → L+1` 单调门控近似提前发起异步 `MADV_WILLNEED`（耗时 `~4 µs`/层，实测命中率 **`93.1%`**）；Prefill 与投机校验采用零分配计数排序 **Expert-Major Grouped GEMM**，并原生零拷贝直跑面壁 `les.moe.layout` v1（`LCO-*`）格式（单专家闪存 IOPS 从 `3 → 1`）。 |
 | **跨层全局 LRU 与移动端 NPU 保护** | **上海交大 IPADS *PowerInfer-2*** · ***MoE-Infinity*** *(2024)* · ***MobiInfer*** *(2026)* | 采用不按层死板切分的跨层全局统一 Exact-LRU 冷专家按需驱逐（`MADV_DONTNEED`）+ 电梯升序闪存扫描；高通 Hexagon HTP 支持 `v68/v73` `W8A8` 与 `v75/v79` `FP16` 架构路由及小米澎湃 OS `900 MB` FastRPC 内存映射保护墙。 |
-| **强约束 JSON 跳步解码** | **LMSYS *SGLang Compressed FSM*** · ***Outlines*** *(2024)* | 预编译 JSON Schema 确定性跳步状态机（Jump-Ahead），跳过唯一语法字面量并配合稀疏 LM Head（`matvec_rows`）仅计算合法词表子集，强约束 JSON 吞吐提速 **`3.9×–8.4×`**。 |
+| **强约束 JSON 跳步解码** | **LMSYS *SGLang Compressed FSM*** · ***Outlines*** *(2024)* | 预编译 JSON Schema 支持子集的确定性跳步状态机（Jump-Ahead）并配合稀疏 LM Head（`matvec_rows`），端到端解码墙钟缩短 `2.76×–6.35×`（含跳步语法 `3.9×–8.4× eff tok/s`，未支持关键字 fail-closed 报错）。 |
 | **原生多词预测与零重放回滚** | **DeepSeek-V3 / Qwen4 *Native MTP*** · ***EAGLE-3*** *(2025)* | 单 CommandBuffer 全 GPU 执行 Qwen4 `blk.40` 原生 MTP 草稿生成与批校验，配合 DeltaNet / PLE `step-0` `O(1)` 状态快照回滚（解码提速 **`+42.6%`**，较 `llama.cpp` 快 **`+53.3%`**）与多词专家去重校验。 |
 
 ---
@@ -173,7 +173,7 @@ python3 tools/repack_moe_gguf.py --in Qwen_Qwen3.5-35B-A3B-Q2_K.gguf --out Qwen_
 
 为方便研发团队客观做技术评估与选型，明确以下工程边界：
 
-- **差分算子套件 vs. 真实模型与目标真机验收**：`tests/oracle/` 中的 `40/40` C++ 套件基于确定性微型合成 GGUF、云端 `ASan + UBSan` 内存消毒、Linux Mesa Lavapipe 软件 Vulkan 1.3 真执行（含 58 枚 SPIR-V 着色器静态校验及新加 7 种量化 / MoE / Qwen4 统一图对拍）与 QNN 仿真 Provider，持续回归跨后端算子数值等价（`CpuRef == ARM_NEON == Metal/Vulkan`）、JSON 完整性/截断错误码契约、异常 GGUF 维度上界与 Decode `0` 堆分配；真实官方权重质量由 CI 中的 [`scripts/run_real_model_e2e_ci.py`](../scripts/run_real_model_e2e_ci.py) 同时验证 **`Qwen2.5-0.5B-Instruct Q4_0`（`qwen2`）与 `SmolLM2-135M-Instruct Q4_K_M`（`llama` + `Q4_K`/`Q6_K`）** 及 macOS **`LFM2.5-VL-450M` 真图 SROIE 小票提取（`--with-vlm`）**。`prt_memory_stats_t.kv_cache_allocated_bytes` 已切换为基于 OS `mincore()` 的真实常驻页字节数（区别于公式估算的逻辑高水位 `committed_bytes()`；在 Apple Metal 上，`IOGPU` 会在首次提交时将整块 no-copy KV `MTLBuffer` 标记为 `MINCORE_INCORE`，而 XNU 仍会压缩零页/低熵页，因此 `os_phys_footprint_bytes` 可低于 `kv_cache_allocated_bytes`）。[BENCHMARK_REPORT.md](BENCHMARK_REPORT.md) 中的真机成绩为项目组实测报告——上线前应仅加载来源可信且校验过 SHA-256 的 GGUF，固定具体 Release 标签或 Commit，并在目标机型上完成长稳与准确率验收。
+- **差分算子套件、自建冒烟题集与真实模型边界**：`tests/oracle/` 中的 `40/40` C++ 套件基于确定性微型合成 GGUF、ASan/UBSan、Linux Mesa Lavapipe 软件 Vulkan 1.3 真执行（含 58 枚 SPIR-V 静态校验及全部 15 种量化 / MoE / Qwen4 统一图对拍）与 QNN 仿真 Provider，回归算子数值等价、Fail-Closed Schema 校验、JSON 完整性/截断错误码与异常 GGUF 维度上界。真实官方权重 CI（[`scripts/run_real_model_e2e_ci.py`](../scripts/run_real_model_e2e_ci.py)）覆盖 **`Qwen2.5-0.5B-Instruct Q4_0`**、**`SmolLM2-135M-Instruct Q4_K_M`** 及 macOS **`LFM2.5-VL-450M` 真图小票提取**。[`scripts/bench_small_models_eval.py`](../scripts/bench_small_models_eval.py) 为**自建 90 题 `GSM8K-style / MMLU-style / CEval-style` 简易回归集**，不是官方标准榜单成绩；[BENCHMARK_REPORT.md](BENCHMARK_REPORT.md) 中与 `llama.cpp` 的对比数据为项目组自测报告（尚待第三方复现）。`prt_memory_stats_t.kv_cache_allocated_bytes` 通过 OS `mincore()` 返回真实常驻页字节数（在 Apple Metal 上，`IOGPU` 会在首次提交时将整块 no-copy KV `MTLBuffer` 标记为 `MINCORE_INCORE`，而 XNU 仍会压缩零页/低熵页，因此 `os_phys_footprint_bytes` 可低于 `kv_cache_allocated_bytes`）。上线前请务必在目标机型上用可信 SHA-256 校验过的 GGUF 与业务 Schema 做独立验收。
 - **零依赖运行时 SDK vs. Kotlin 模块与离线导出工具链**：核心 `libpocketrt`、`PocketRT.xcframework`、独立 `PocketRT-arm64-v8a.aar`（内含 Prefab v2 + 零依赖 Java `org.pocketrt.PocketLiteEngine` / `PocketNative`）以及 Python SDK（`sdk-python/pocketrt.py`）均**零第三方包依赖、零网络调用**；如需协程与类型安全封装的高级 Kotlin **`PocketEngine`**，请使用仓库内的 [`sdk-android/`](../sdk-android/) Gradle 源码模块（依赖 `kotlinx-coroutines-android` 与 `kotlinx-serialization-json`）。仅在开发机上运行 `tools/` 下的离线模型导出脚本（CoreML ANE / LastKV 叠加 / QNN 导出）时才需安装 `numpy`、`torch`、`coremltools`、`safetensors`（详见 [`tools/requirements-export.txt`](../tools/requirements-export.txt)）。
 - **自研 Arm64 NEON 命名与骁龙 QNN 设备侧运行时**：`PRT_BACKEND_ARM_NEON`（保留 `PRT_BACKEND_KLEIDIAI_CPU` 兼容别名）是仓库内完全自研的 MIT 协议 Armv8.2/v8.6/v9 NEON（`SDOT`/`BFMMLA`）微内核，**并非链接 Arm 官方 KleidiAI 库**。同理，`libpocketrt_qnn.so` 编译期仅需标准 Android NDK（零专有头文件），但在骁龙手机真机上开启 Hexagon NPU 加速时，仍需加载对应的 Qualcomm QNN HTP 运行时库（`libQnnHtp.so` / `libQnnHtpV*Skel.so`）与系统 FastRPC 库（`libcdsprpc.so`）。
 - **Apple Silicon 架构切片、早期版本成熟度与 `0.x` C ABI 约定**：PocketRT 目前处于快速演进的 `v0.3.x`（`pre-1.0`）阶段（2026 年 12 月底开源，采用 AI 辅助工程开发并由 40 套差分对拍、Metal/Lavapipe-Vulkan CI 与真模型门禁持续校验）。预编译 `PocketRT.xcframework` 包含 `ios-arm64`、`ios-arm64-simulator` 与 `macos-arm64` 三个 Apple Silicon 切片（Intel `x86_64` Mac 请通过 CMake 源码编译）。在 `1.0.0` 正式冻结二进制 ABI 前，公开配置结构体通过首字段 `struct_size` 与 `prt_abi_version()` 协商兼容；商业项目集成时应固定具体 Release 标签或 Commit、保持头文件与库同版本配套，并在目标机型上完成长稳与业务准确率验收。

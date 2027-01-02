@@ -160,7 +160,7 @@ typedef struct prt_memory_stats_s {
     uint64_t kv_cache_allocated_bytes;  /* OS-resident KV pages (mincore, 0 allocs); note: Metal IOGPU marks full no-copy MTLBuffer INCORE while phys_footprint stays compressed */
     uint64_t os_phys_footprint_bytes;   /* Kernel dirty RAM (iOS Jetsam metric!)  */
     uint64_t budget_limit_bytes;        /* Enforced dirty RAM ceiling             */
-    uint64_t decode_heap_alloc_count;   /* Must remain 0 during decode loop       */
+    uint64_t decode_heap_alloc_count;   /* StaticArena overflow count inside DecodeNoMallocGuard (not global malloc hook) */
 } prt_memory_stats_t;
 
 typedef struct prt_perf_metrics_s {

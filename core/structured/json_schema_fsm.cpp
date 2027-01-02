@@ -208,59 +208,124 @@ bool parse_json_strict(const std::string& src, JsonNode& out_root) {
 
 // ── JumpAheadJsonDecoder ────────────────────────────────────────────────────
 
+namespace {
+
+bool is_supported_schema_keyword(const std::string& k) noexcept {
+    return k == "type" || k == "properties" || k == "items" ||
+           k == "maxItems" || k == "maxLength" || k == "minimum" || k == "maximum" ||
+           k == "enum" || k == "required" || k == "additionalProperties" ||
+           k == "minItems" || k == "minLength" ||
+           k == "title" || k == "description" || k == "$schema" ||
+           k == "default" || k == "examples";
+}
+
+bool node_has_property(const JsonNode& node, const std::string& key) {
+    const JsonNode* props = node.find("properties");
+    return props && props->kind == JsonNode::Kind::OBJECT && props->find(key) != nullptr;
+}
+
+} // namespace
+
 std::shared_ptr<SchemaValueSpec> JumpAheadJsonDecoder::build_spec_from_node(const JsonNode& node) {
-    auto spec = std::make_shared<SchemaValueSpec>();
-    if (const JsonNode* en = node.find("enum"); en && en->kind == JsonNode::Kind::ARRAY && !en->arr_items.empty()) {
-        spec->kind = SchemaValueSpec::Kind::ENUM_STRING;
-        for (const auto& it : en->arr_items) {
-            if (it.kind == JsonNode::Kind::STRING) {
-                spec->enum_values.push_back("\"" + escape_json_key(it.str_val) + "\"");
-            }
-        }
-        if (!spec->enum_values.empty()) return spec;
+    if (node.kind != JsonNode::Kind::OBJECT) return nullptr;
+
+    // Fail closed on any unsupported JSON Schema keyword rather than silently ignoring constraints.
+    for (const auto& kv : node.obj_fields) {
+        if (!is_supported_schema_keyword(kv.first)) return nullptr;
+    }
+    if (const JsonNode* ap = node.find("additionalProperties")) {
+        if (!(ap->kind == JsonNode::Kind::BOOL && ap->bool_val == false)) return nullptr;
+    }
+    if (const JsonNode* mi = node.find("minItems")) {
+        if (mi->kind != JsonNode::Kind::NUMBER || mi->num_val != 0.0) return nullptr;
+    }
+    if (const JsonNode* ml = node.find("minLength")) {
+        if (ml->kind != JsonNode::Kind::NUMBER || ml->num_val != 0.0) return nullptr;
     }
 
-    const std::string t = node.get_str("type", "object");
+    auto spec = std::make_shared<SchemaValueSpec>();
+    if (const JsonNode* en = node.find("enum")) {
+        if (en->kind != JsonNode::Kind::ARRAY || en->arr_items.empty()) return nullptr;
+        spec->kind = SchemaValueSpec::Kind::ENUM_STRING;
+        for (const auto& it : en->arr_items) {
+            if (it.kind != JsonNode::Kind::STRING) return nullptr;
+            spec->enum_values.push_back("\"" + escape_json_key(it.str_val) + "\"");
+        }
+        return spec;
+    }
+
+    const JsonNode* type_node = node.find("type");
+    std::string t;
+    if (type_node) {
+        if (type_node->kind != JsonNode::Kind::STRING) return nullptr; // reject union types like ["string","null"]
+        t = type_node->str_val;
+    } else if (node.find("properties") != nullptr) {
+        t = "object";
+    } else {
+        return nullptr;
+    }
+
     if (t == "object") {
         spec->kind = SchemaValueSpec::Kind::OBJECT;
-        if (const JsonNode* props = node.find("properties"); props && props->kind == JsonNode::Kind::OBJECT) {
+        if (const JsonNode* props = node.find("properties")) {
+            if (props->kind != JsonNode::Kind::OBJECT) return nullptr;
             for (const auto& kv : props->obj_fields) {
-                spec->fields.emplace_back(kv.first, build_spec_from_node(kv.second));
+                auto child = build_spec_from_node(kv.second);
+                if (!child) return nullptr;
+                spec->fields.emplace_back(kv.first, std::move(child));
+            }
+        }
+        if (const JsonNode* req = node.find("required")) {
+            if (req->kind != JsonNode::Kind::ARRAY) return nullptr;
+            for (const auto& r : req->arr_items) {
+                if (r.kind != JsonNode::Kind::STRING || !node_has_property(node, r.str_val)) return nullptr;
             }
         }
     } else if (t == "array") {
         spec->kind = SchemaValueSpec::Kind::ARRAY;
-        int64_t mi = node.get_int("maxItems", 4);
-        spec->max_items = static_cast<uint32_t>(std::clamp<int64_t>(mi, 1, 16));
+        if (const JsonNode* mx = node.find("maxItems")) {
+            if (mx->kind != JsonNode::Kind::NUMBER || mx->num_val < 0.0 || mx->num_val > 16.0 ||
+                mx->num_val != static_cast<double>(static_cast<int64_t>(mx->num_val))) {
+                return nullptr;
+            }
+            spec->max_items = static_cast<uint32_t>(mx->num_val);
+        } else {
+            spec->max_items = 4u;
+        }
         if (const JsonNode* items = node.find("items")) {
-            spec->array_item = build_spec_from_node(*items);
+            auto item_spec = build_spec_from_node(*items);
+            if (!item_spec) return nullptr;
+            spec->array_item = std::move(item_spec);
         } else {
             auto s = std::make_shared<SchemaValueSpec>();
             s->kind = SchemaValueSpec::Kind::STRING;
             spec->array_item = s;
         }
-    } else if (t == "integer") {
-        spec->kind = SchemaValueSpec::Kind::INTEGER;
-        if (const JsonNode* mn = node.find("minimum"); mn && mn->kind == JsonNode::Kind::NUMBER) {
+    } else if (t == "integer" || t == "number") {
+        spec->kind = (t == "integer") ? SchemaValueSpec::Kind::INTEGER : SchemaValueSpec::Kind::NUMBER;
+        if (const JsonNode* mn = node.find("minimum")) {
+            if (mn->kind != JsonNode::Kind::NUMBER) return nullptr;
             spec->has_min = true; spec->min_val = mn->num_val;
         }
-        if (const JsonNode* mx = node.find("maximum"); mx && mx->kind == JsonNode::Kind::NUMBER) {
-            spec->has_max = true; spec->max_val = mx->num_val;
-        }
-    } else if (t == "number") {
-        spec->kind = SchemaValueSpec::Kind::NUMBER;
-        if (const JsonNode* mn = node.find("minimum"); mn && mn->kind == JsonNode::Kind::NUMBER) {
-            spec->has_min = true; spec->min_val = mn->num_val;
-        }
-        if (const JsonNode* mx = node.find("maximum"); mx && mx->kind == JsonNode::Kind::NUMBER) {
+        if (const JsonNode* mx = node.find("maximum")) {
+            if (mx->kind != JsonNode::Kind::NUMBER) return nullptr;
             spec->has_max = true; spec->max_val = mx->num_val;
         }
     } else if (t == "boolean") {
         spec->kind = SchemaValueSpec::Kind::BOOLEAN;
-    } else {
+    } else if (t == "string") {
         spec->kind = SchemaValueSpec::Kind::STRING;
-        int64_t ml = node.get_int("maxLength", 48);
-        spec->max_length = static_cast<uint32_t>(std::clamp<int64_t>(ml, 1, 256));
+        if (const JsonNode* ml = node.find("maxLength")) {
+            if (ml->kind != JsonNode::Kind::NUMBER || ml->num_val < 1.0 || ml->num_val > 256.0 ||
+                ml->num_val != static_cast<double>(static_cast<int64_t>(ml->num_val))) {
+                return nullptr;
+            }
+            spec->max_length = static_cast<uint32_t>(ml->num_val);
+        } else {
+            spec->max_length = 48u;
+        }
+    } else {
+        return nullptr; // reject "null" or unknown types
     }
     return spec;
 }
@@ -270,10 +335,12 @@ bool JumpAheadJsonDecoder::compile_json_schema(const std::string& schema_json, c
     if (!parse_json_strict(schema_json, root) || root.kind != JsonNode::Kind::OBJECT) {
         return false;
     }
+    auto compiled = build_spec_from_node(root);
+    if (!compiled) return false;
     tokenizer_ = &tokenizer;
     is_tool_mode_ = false;
     tools_.clear();
-    root_spec_ = build_spec_from_node(root);
+    root_spec_ = std::move(compiled);
     build_sparse_token_subsets();
     reset();
     return true;
@@ -284,24 +351,29 @@ bool JumpAheadJsonDecoder::compile_tool_catalog(const std::string& tools_json, c
     if (!parse_json_strict(tools_json, root) || root.kind != JsonNode::Kind::ARRAY || root.arr_items.empty()) {
         return false;
     }
-    tokenizer_ = &tokenizer;
-    is_tool_mode_ = true;
-    tools_.clear();
+    std::vector<ToolEntry> compiled_tools;
     for (const auto& item : root.arr_items) {
+        if (item.kind != JsonNode::Kind::OBJECT) return false;
         const JsonNode* fn = item.find("function") ? item.find("function") : &item;
+        if (!fn || fn->kind != JsonNode::Kind::OBJECT) return false;
         std::string name = fn->get_str("name");
         if (name.empty()) continue;
         ToolEntry te;
         te.name = name;
         if (const JsonNode* params = fn->find("parameters")) {
-            te.params_spec = build_spec_from_node(*params);
+            auto pspec = build_spec_from_node(*params);
+            if (!pspec) return false;
+            te.params_spec = std::move(pspec);
         } else {
             te.params_spec = std::make_shared<SchemaValueSpec>();
             te.params_spec->kind = SchemaValueSpec::Kind::OBJECT;
         }
-        tools_.push_back(std::move(te));
+        compiled_tools.push_back(std::move(te));
     }
-    if (tools_.empty()) return false;
+    if (compiled_tools.empty()) return false;
+    tokenizer_ = &tokenizer;
+    is_tool_mode_ = true;
+    tools_ = std::move(compiled_tools);
     root_spec_.reset();
     build_sparse_token_subsets();
     reset();
@@ -500,6 +572,11 @@ void JumpAheadJsonDecoder::advance_deterministic_transitions() {
                 continue;
             }
             if (sp.kind == SchemaValueSpec::Kind::ARRAY) {
+                if (sp.max_items == 0u) {
+                    enqueue_literal("[]");
+                    stack_.pop_back();
+                    continue;
+                }
                 enqueue_literal("[");
                 top.elem_count = 0;
                 top.phase = Frame::Phase::ARR_ELEM_VALUE;

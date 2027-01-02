@@ -44,8 +44,8 @@ struct SchemaValueSpec {
 // Jump-Ahead Compressed FSM Constrained Decoder:
 // 1. Collapses deterministic JSON boilerplate (keys, colons, quotes, commas, braces)
 //    into multi-token jump-ahead sequences executed via single batched micro-prefill!
-// 2. Validates dynamic value tokens against incremental character-level grammar rules
-//    so 100% of emitted JSON matches the schema on the first pass.
+// 2. Validates dynamic value tokens against the supported JSON Schema subset
+//    (unsupported keywords fail closed at compile time with false / PRT_ERR_SCHEMA_INVALID).
 class JumpAheadJsonDecoder {
 public:
     bool compile_json_schema(const std::string& schema_json, const Tokenizer& tokenizer);

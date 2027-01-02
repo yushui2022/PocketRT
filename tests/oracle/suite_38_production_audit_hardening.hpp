@@ -132,4 +132,82 @@ void test_external_audit_security_and_json_contract_oracle() {
         std::printf("  PASS KV-Accounting | base=%zu KB -> +Hot/Quest=%zu KB -> +QSA=%zu KB -> +PLE=%zu KB (committed=%zu KB)\n",
                     base_res / 1024, after_hot_quest / 1024, after_qsa / 1024, after_ple / 1024, kv.committed_bytes() / 1024);
     }
+
+    // 38D. Fail-Closed JSON Schema Subset (`PRT_ERR_SCHEMA_INVALID`), `maxItems: 0` & Real `operator new` Probe
+    {
+        const std::string p = get_tmp_path("pocketrt_schema_heap_s38d.gguf");
+        CHECK(build_test_multimodal_gguf(p, "qwen3", 64, 128, 2, 32, 256), "s38d build GGUF");
+        EngineImpl eng;
+        prt_engine_config_t cfg = prt_default_engine_config();
+        cfg.backend = PRT_BACKEND_ARM_NEON;
+        cfg.max_context_tokens = 128;
+        CHECK(eng.init(p.c_str(), cfg) == PRT_OK, "s38d eng init");
+
+        // 1) Unsupported JSON Schema constructs MUST fail closed (never silently compile to `{}` or drop rules!)
+        const char* bad_schemas[] = {
+            R"({"type":["string","null"]})",
+            R"({"type":"null"})",
+            R"({"$ref":"#/$defs/foo","$defs":{"foo":{"type":"string"}}})",
+            R"({"anyOf":[{"type":"string"},{"type":"integer"}]})",
+            R"({"oneOf":[{"type":"string"},{"type":"boolean"}]})",
+            R"({"allOf":[{"type":"object","properties":{"a":{"type":"string"}}}]})",
+            R"({"type":"string","pattern":"^[a-z]+$"})",
+            R"({"type":"array","items":{"type":"string"},"uniqueItems":true})",
+            R"({"type":"array","items":{"type":"string"},"minItems":1})",
+            R"({"type":"array","items":{"type":"string"},"maxItems":32})",
+            R"({"type":"object","properties":{"a":{"type":"string"}},"additionalProperties":true})",
+            R"({"type":"object","properties":{"a":{"type":"string"}},"required":["missing"]})",
+            R"({"enum":[1,2,3]})",
+        };
+        JumpAheadJsonDecoder dec;
+        for (const char* bs : bad_schemas) {
+            CHECK(!dec.compile_json_schema(bs, eng.tokenizer()), "Unsupported schema MUST fail closed: %s", bs);
+        }
+
+        // 2) `maxItems: 0` MUST emit exact empty array `[]` (not force `["`!)
+        CHECK(dec.compile_json_schema(R"({"type":"array","items":{"type":"string"},"maxItems":0})", eng.tokenizer()),
+              "maxItems:0 schema should compile");
+        auto empty_arr_toks = dec.pop_jump_ahead_tokens(true);
+        CHECK(!empty_arr_toks.empty() && dec.is_finished() && dec.accumulated_json() == "[]",
+              "Expected maxItems:0 to emit '[]', got [%s]", dec.accumulated_json().c_str());
+
+        // 3) Real global operator new probe: forward decode step vs JSON FSM candidate selection
+        QuantizedKVCache kv;
+        CHECK(kv.init(2, 128, 2, 32, PRT_KV_QUANT_Q8_0), "s38d kv init");
+        StaticArena arena;
+        CHECK(arena.init(eng.recommended_session_arena_bytes(32)), "s38d arena init");
+        const uint32_t pre_id = 1u, dec_id = 2u;
+        std::vector<float> emb(64), logits(256);
+        eng.embed_tokens(&pre_id, 1, emb.data());
+        CHECK(eng.forward_llm_embeddings(emb.data(), 1, 0, kv, arena, logits.data(), nullptr, nullptr, 0, nullptr, false, nullptr, nullptr, nullptr, &pre_id) == PRT_OK, "s38d prefill");
+        eng.embed_tokens(&dec_id, 1, emb.data());
+
+        CHECK(dec.compile_json_schema(R"({"type":"object","properties":{"merchant":{"type":"string","maxLength":8}}})", eng.tokenizer()),
+              "s38d fsm compile");
+        (void)dec.pop_jump_ahead_tokens(true);
+        uint32_t picked = 0;
+
+#if defined(PRT_HAS_REAL_HEAP_PROBE)
+        prt_heap_probe::new_calls = 0;
+        prt_heap_probe::enabled = true;
+        {
+            DecodeNoMallocGuard g;
+            CHECK(eng.forward_llm_embeddings(emb.data(), 1, 1, kv, arena, logits.data(), nullptr, nullptr, 0, nullptr, false, nullptr, nullptr, nullptr, &dec_id) == PRT_OK, "s38d decode");
+        }
+        prt_heap_probe::enabled = false;
+        const uint64_t fwd_new = prt_heap_probe::new_calls;
+        CHECK(fwd_new == 0, "Expected 0 real operator new calls during forward decode step, got %llu", (unsigned long long)fwd_new);
+
+        prt_heap_probe::new_calls = 0;
+        prt_heap_probe::enabled = true;
+        (void)dec.select_next_value_token(logits.data(), 256, 0.0f, 0u, picked);
+        prt_heap_probe::enabled = false;
+        const uint64_t fsm_new = prt_heap_probe::new_calls;
+        std::printf("  PASS Schema+Heap   | 13 unsupported schemas rejected | maxItems:0 -> '[]' | real op new: fwd=%llu, fsm_select=%llu (honest)\n",
+                    (unsigned long long)fwd_new, (unsigned long long)fsm_new);
+#else
+        std::printf("  PASS Schema+Heap   | 13 unsupported schemas rejected | maxItems:0 -> '[]' | real op new probe SKIP (ASan)\n");
+#endif
+        ::unlink(p.c_str());
+    }
 }

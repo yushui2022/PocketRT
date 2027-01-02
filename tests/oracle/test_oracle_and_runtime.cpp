@@ -1,4 +1,30 @@
 #include "../../core/shaders/vulkan/generated_spirv.hpp"
+#include <cstdlib>
+#include <new>
+
+// Real C++ global operator new counter for Suite 38D (disabled under ASan, which interposes operator new itself).
+#if !defined(__SANITIZE_ADDRESS__) && !(defined(__has_feature) && __has_feature(address_sanitizer))
+namespace prt_heap_probe {
+inline thread_local bool enabled = false;
+inline thread_local uint64_t new_calls = 0;
+} // namespace prt_heap_probe
+void* operator new(std::size_t sz) {
+    if (prt_heap_probe::enabled) ++prt_heap_probe::new_calls;
+    if (void* p = std::malloc(sz ? sz : 1u)) return p;
+    throw std::bad_alloc();
+}
+void* operator new[](std::size_t sz) {
+    if (prt_heap_probe::enabled) ++prt_heap_probe::new_calls;
+    if (void* p = std::malloc(sz ? sz : 1u)) return p;
+    throw std::bad_alloc();
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete[](void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
+#  define PRT_HAS_REAL_HEAP_PROBE 1
+#endif
+
 #include "oracle_common.hpp"
 #include "suites_01_09_core_and_vlm.hpp"
 #include "suites_10_16_moe_turbo3_128k.hpp"
