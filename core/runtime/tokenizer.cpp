@@ -341,10 +341,13 @@ bool Tokenizer::load_from_gguf(const GGUFModelFile& gguf) {
         }
         if (ttype == 4 && !raw.empty()) {
             // User-defined added tokens (e.g. <think>, </think>, <tool_call>) are matched verbatim on encode
-            // and decode to their literal text.
-            special_tokens_.emplace_back(raw, id);
-            id_to_decoded_[i] = raw;
-            continue;
+            // and decode to their literal text. Non-'<' USER_DEFINED tokens (e.g. Gemma-3 '\n', '\n\n') must
+            // fall through to decoded_to_id_ / byte_to_id_ because encode() only scans special_tokens_ at '<'.
+            if (raw.front() == '<') {
+                special_tokens_.emplace_back(raw, id);
+                id_to_decoded_[i] = raw;
+                continue;
+            }
         }
 
         std::string dec;
@@ -361,7 +364,14 @@ bool Tokenizer::load_from_gguf(const GGUFModelFile& gguf) {
         }
 
         if (!dec.empty()) {
-            if (decoded_to_id_.find(dec) == decoded_to_id_.end()) {
+            // Never let SentencePiece BYTE fallback tokens (ttype == 6, e.g. <0x31> for '1')
+            // shadow real trained NORMAL tokens (ttype == 1, e.g. id=236770 '1' in Gemma-3)!
+            if (ttype != 6) {
+                auto it = decoded_to_id_.find(dec);
+                if (it == decoded_to_id_.end()) {
+                    decoded_to_id_.emplace(dec, id);
+                }
+            } else if (style_ != Style::SENTENCEPIECE && decoded_to_id_.find(dec) == decoded_to_id_.end()) {
                 decoded_to_id_.emplace(dec, id);
             }
             max_piece_bytes_ = std::max(max_piece_bytes_, dec.size());
